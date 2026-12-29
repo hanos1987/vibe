@@ -1,0 +1,98 @@
+FnDecl 2:1
+  name: "casts"
+  params:
+    [3]
+    - [2]
+      - "a"
+      - TName 2:12
+        name: "vec2"
+    - [2]
+      - "b"
+      - TName 2:20
+        name: "vec2"
+    - [2]
+      - "s"
+      - TName 2:28
+        name: "f32"
+  ret:
+    TName 2:33
+      name: "vec4"
+  body:
+    [5]
+    - Let 3:3
+      name: "v"
+      ty:
+        TName 3:7
+          name: "vec4"
+      init:
+        CastN 3:14
+          ty:
+            TName 3:14
+              name: "vec4"
+          args:
+            [2]
+            - Ident 3:19
+              name: "a"
+            - Ident 3:22
+              name: "b"
+      mut: F
+    - Let 4:3
+      name: "w"
+      ty:
+        TName 4:7
+          name: "vec3"
+      init:
+        CastN 4:14
+          ty:
+            TName 4:14
+              name: "vec3"
+          args:
+            [2]
+            - Ident 4:19
+              name: "a"
+            - Ident 4:22
+              name: "s"
+      mut: F
+    - Let 5:3
+      name: "x"
+      ty:
+        TName 5:7
+          name: "vec4"
+      init:
+        Cast 5:14
+          ty:
+            TName 5:14
+              name: "vec4"
+          e:
+            Ident 5:19
+              name: "s"
+      mut: F
+    - Let 6:3
+      name: "y"
+      ty:
+        TName 6:7
+          name: "s32"
+      init:
+        Cast 6:13
+          ty:
+            TName 6:13
+              name: "s32"
+          e:
+            Ident 6:17
+              name: "s"
+      mut: F
+    - Return 7:3
+      value:
+        CastN 7:5
+          ty:
+            TName 7:5
+              name: "vec4"
+          args:
+            [2]
+            - Ident 7:10
+              name: "a"
+            - Ident 7:13
+              name: "b"
+  entry: F
+  pub: T
+  tparams: _

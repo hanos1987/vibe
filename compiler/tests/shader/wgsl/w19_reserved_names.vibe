@@ -1,0 +1,13 @@
+; flags: --emit-wgsl
+
+@ bufferLength (x f32) f32 {
+  ^ x
+}
+
+@\fragment shade () vec4 {
+  $ debugger f32 = 0.25
+  $ instanceof f32 = 0.5
+  $ non_coherent f32 = 0.75
+  $ noncoherent f32 = bufferLength(1.0)
+  ^ vec4(debugger, instanceof, non_coherent, noncoherent)
+}

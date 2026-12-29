@@ -1,0 +1,7 @@
+; flags: --dump=decls
+%Inner { p vec2, q f32 }
+%Outer { i %Inner, k [2]%Inner }
+%Holder { n s32, o %Outer }
+@! () s64 {
+  ^ 0
+}

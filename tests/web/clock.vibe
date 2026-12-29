@@ -1,0 +1,12 @@
+; out: 11
+; exit: 0
+;
+; clock_gettime through the stdlib: the time is positive and never goes back.
+<<"std.vibe"
+@! () s64 {
+  $ a s64 = now_ns()
+  $ b s64 = now_ns()
+  pn(s64(a > 0))
+  pn(s64(b >= a))
+  ^ 0
+}

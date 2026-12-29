@@ -1,0 +1,49 @@
+; g03_trig.vibe: sin, cos, tan, asin, acos, atan and atan2 on the CPU, in a vertex
+; entry. Exact: sin(0) = 0, cos(0) = 1, tan(0) = 0, atan(0) = 0 (the first four, printed times 16),
+; atan2(0, 1) = 0 and asin(0) = 0 (the last two, times 16): line exact. Within 2 ulp: each near value is
+; 1 when its f32 bits are within 2 of the correctly rounded f32 of Python's math module result (the bit
+; pattern in brackets): sin(1.25) [0x3f72f0a8], cos(1.25) [0x3ea171ef], tan(1.25) [0x40409cca],
+; sin(-2.75) [0xbec36912] (line near); cos(10.5) [0xbef37994], tan(-0.625) [0xbf38b334],
+; asin(0.625) [0x3f2cd56c], acos(0.625) [0x3f654a4a] (line near2); acos(-0.25) [0x3fe967ae],
+; atan(2.75) [0x3f9c6b53], atan(-0.375) [0xbeb7b0ca], atan2(1.25, -0.5) [0x3ff9c449] (line near3);
+; atan2(-3, 2) [0xbf7b985f], sin(1000.5) [0x3f7eca46] (line near4).
+; run:
+; out: exact 0 16 0 0 0 0
+; out: near 1 1 1 1
+; out: near2 1 1 1 1
+; out: near3 1 1 1 1
+; out: near4 1 1
+<<"heap.vibe"
+
+%POut { pos vec4 \position, a vec4 \loc(0), b vec4 \loc(1), c vec4 \loc(2), d vec4 \loc(3), e vec4 \loc(4), f vec4 \loc(5) }
+
+@\vertex probe (i u32 \vertex_index) %POut {
+  $~ o %POut
+  o.pos = vec4(0.0, 0.0, 0.0, 1.0)
+  o.a = vec4(\sin(0.0), \cos(0.0), \tan(0.0), \atan(0.0)) * 16.0
+  o.b = vec4(\atan2(0.0, 1.0), \asin(0.0), 0.0, 0.0) * 16.0
+  o.c = vec4(\sin(1.25), \cos(1.25), \tan(1.25), \sin(-2.75))
+  o.d = vec4(\cos(10.5), \tan(-0.625), \asin(0.625), \acos(0.625))
+  o.e = vec4(\acos(-0.25), \atan(2.75), \atan(-0.375), \atan2(1.25, -0.5))
+  o.f = vec4(\atan2(-3.0, 2.0), \sin(1000.5), 0.0, 0.0)
+  ^ o
+}
+
+; near: 1 when x's f32 bits are within 2 of the bit pattern r
+@ near (x f32, r u32) s64 {
+  $ d s64 = s64(\bitcast<u32>(x)) - s64(r)
+  ? (d >= -2) && (d <= 2) {
+    ^ 1
+  }
+  ^ 0
+}
+
+@! () s64 {
+  $ o %POut = probe(0)
+  \print("exact {} {} {} {} {} {}\n", s32(o.a.x), s32(o.a.y), s32(o.a.z), s32(o.a.w), s32(o.b.x), s32(o.b.y))
+  \print("near {} {} {} {}\n", near(o.c.x, 0x3f72f0a8), near(o.c.y, 0x3ea171ef), near(o.c.z, 0x40409cca), near(o.c.w, 0xbec36912))
+  \print("near2 {} {} {} {}\n", near(o.d.x, 0xbef37994), near(o.d.y, 0xbf38b334), near(o.d.z, 0x3f2cd56c), near(o.d.w, 0x3f654a4a))
+  \print("near3 {} {} {} {}\n", near(o.e.x, 0x3fe967ae), near(o.e.y, 0x3f9c6b53), near(o.e.z, 0xbeb7b0ca), near(o.e.w, 0x3ff9c449))
+  \print("near4 {} {}\n", near(o.f.x, 0xbf7b985f), near(o.f.y, 0x3f7eca46))
+  ^ 0
+}

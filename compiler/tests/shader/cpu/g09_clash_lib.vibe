@@ -1,0 +1,27 @@
+; g09_clash_lib.vibe: a shader program that declares its own shf_floor and also uses \floor in shader code.
+; The lowering calls the library's floor (std.shf_floor, the renamed library routine, front.vibe nm_prefix),
+; not the program's: \floor of (2.5, -0.5, 1, 3) is (2, -1, 1, 3), and the program's shf_floor(2.5) is 102.5.
+; run:
+; out: clash 2 -1 1 3
+; out: user 102.500000
+<<"heap.vibe"
+
+@ shf_floor (x f64) f64 {
+  ^ x + 100.0
+}
+
+%POut { pos vec4 \position, a vec4 \loc(0) }
+
+@\vertex probe (i u32 \vertex_index) %POut {
+  $~ o %POut
+  o.pos = vec4(0.0, 0.0, 0.0, 1.0)
+  o.a = \floor(vec4(2.5, -0.5, 1.0, 3.0))
+  ^ o
+}
+
+@! () s64 {
+  $ o %POut = probe(0)
+  \print("clash {} {} {} {}\n", s32(o.a.x), s32(o.a.y), s32(o.a.z), s32(o.a.w))
+  \print("user {}\n", shf_floor(2.5))
+  ^ 0
+}

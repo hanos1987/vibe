@@ -1,0 +1,98 @@
+FnDecl 2:1
+  name: "bits"
+  params:
+    [4]
+    - [2]
+      - "x"
+      - TName 2:11
+        name: "u32"
+    - [2]
+      - "v"
+      - TName 2:18
+        name: "vec4"
+    - [2]
+      - "m"
+      - TName 2:26
+        name: "mat4"
+    - [2]
+      - "i"
+      - TName 2:34
+        name: "s32"
+  ret:
+    TName 2:39
+      name: "u32"
+  body:
+    [6]
+    - Let 3:3
+      name: "u"
+      ty:
+        TName 3:7
+          name: "u32"
+      init:
+        IntrinsicT 3:13
+          name: "bitcast"
+          targ:
+            TName 3:22
+              name: "u32"
+          args:
+            [1]
+            - Ident 3:27
+              name: "x"
+      mut: F
+    - Let 4:3
+      name: "c"
+      ty:
+        TName 4:7
+          name: "vec3"
+      init:
+        Field 4:15
+          base:
+            Ident 4:14
+              name: "v"
+          name: "rgb"
+      mut: F
+    - Let 5:3
+      name: "z"
+      ty:
+        TName 5:7
+          name: "f32"
+      init:
+        Field 5:14
+          base:
+            Ident 5:13
+              name: "v"
+          name: "z"
+      mut: F
+    - Let 6:3
+      name: "k"
+      ty:
+        TName 6:7
+          name: "vec2"
+      init:
+        Field 6:15
+          base:
+            Ident 6:14
+              name: "v"
+          name: "zyx"
+      mut: F
+    - Let 7:3
+      name: "col"
+      ty:
+        TName 7:9
+          name: "vec4"
+      init:
+        Index 7:17
+          base:
+            Ident 7:16
+              name: "m"
+          idx:
+            Ident 7:18
+              name: "i"
+      mut: F
+    - Return 8:3
+      value:
+        Ident 8:5
+          name: "u"
+  entry: F
+  pub: T
+  tparams: _

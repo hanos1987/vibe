@@ -108,21 +108,169 @@ $~ aleft = 0
 
 ; ---- float output ----------------------------------------------------------
 
+$$ PF_LIMIT f64 = 9200000000000000000.0 ; below the largest s64
+
+; all the digits of v (finite, not negative) with dp decimals, rounded half up,
+; for what does not fit pf's s64 path. v = m * 2**x, held in 32-bit limbs.
+@ pf_exact (v f64, dp s64) v {
+  $ bits u64 = \bits(v)
+  $~ e s64 = s64(bits >> 52)
+  $~ m u64 = bits & 0x000FFFFFFFFFFFFF
+  ? e == 0 {
+    e = 1
+  } : {
+    m = m | 0x0010000000000000
+  }
+  $ x s64 = e - 1075
+  $~ w [36]u64
+  * i 0 36 {
+    w[i] = 0
+  }
+  ? x >= 0 {
+    $ at s64 = x / 32
+    $ off u64 = u64(x % 32)
+    w[at] = (m << off) & 0xFFFFFFFF
+    w[at + 1] = (m >> (32 - off)) & 0xFFFFFFFF
+    ? off > 0 {
+      w[at + 2] = m >> (64 - off)
+    }
+  } : ? x > -64 {
+    $ ip u64 = m >> u64(-x)
+    w[0] = ip & 0xFFFFFFFF
+    w[1] = ip >> 32
+  }
+  ; the integer part, lowest digit first
+  $~ t [320]u8
+  $~ nt s64 = 0
+  $~ more b = 1
+  * more {
+    $~ r u64 = 0
+    $~ i s64 = 35
+    more = 0
+    * i >= 0 {
+      $ cur u64 = (r << 32) | w[i]
+      w[i] = cur / 10
+      r = cur % 10
+      ? w[i] != 0 {
+        more = 1
+      }
+      i -= 1
+    }
+    t[nt] = u8(r)
+    nt += 1
+  }
+  $~ d [1400]u8
+  $~ n s64 = 0
+  * nt > 0 {
+    nt -= 1
+    d[n] = t[nt]
+    n += 1
+  }
+  $ ni s64 = n
+  ; the fraction is w / 2**k; an f64 has none past 1074 decimals
+  $~ k s64 = 0
+  * i 0 36 {
+    w[i] = 0
+  }
+  ? x < 0 {
+    k = -x
+    $~ f u64 = m
+    ? k < 64 {
+      f = m & ((u64(1) << u64(k)) - 1)
+    }
+    w[0] = f & 0xFFFFFFFF
+    w[1] = f >> 32
+  }
+  $~ nf s64 = dp
+  ? nf < 0 {
+    nf = 0
+  }
+  ? nf > 1074 {
+    nf = 1074
+  }
+  $ at s64 = k / 32
+  $ off u64 = u64(k % 32)
+  * j 0 nf {
+    $~ digit u64 = 0
+    ? k > 0 {
+      $~ carry u64 = 0
+      * i 0 36 {
+        $ cur u64 = (w[i] * 10) + carry
+        w[i] = cur & 0xFFFFFFFF
+        carry = cur >> 32
+      }
+      digit = (w[at] | (w[at + 1] << 32)) >> off
+      w[at] = w[at] & ((u64(1) << off) - 1)
+      w[at + 1] = 0
+    }
+    d[n] = u8(digit)
+    n += 1
+  }
+  ; round up when what is left is a half or more
+  ? k > 0 {
+    ? ((w[(k - 1) / 32] >> u64((k - 1) % 32)) & 1) == 1 {
+      $~ i s64 = n - 1
+      * (i >= 0) && (d[i] == 9) {
+        d[i] = 0
+        i -= 1
+      }
+      ? i < 0 {
+        pc(`1)
+      } : {
+        d[i] += 1
+      }
+    }
+  }
+  * i 0 n {
+    ? i == ni {
+      pc(`.)
+    }
+    pc((`0 + d[i]))
+  }
+  ; decimals past the last an f64 can have
+  * i 0 (dp - 1074) {
+    pc(`0)
+  }
+  ^
+}
+
+; x with dp decimals: "nan", "inf" and "-inf" for those; every digit of a large
+; value. (No string literals here: they would be kept in every program.)
 @ pf (x f64, dp s64) v {
+  ? x != x {
+    pc(`n)
+    pc(`a)
+    pc(`n)
+    ^
+  }
   $~ v f64 = x
   ? v < 0.0 {
     pc(`-)
     v = -v
   }
+  ? v == (1.0 / 0.0) {
+    pc(`i)
+    pc(`n)
+    pc(`f)
+    ^
+  }
   ? dp <= 0 {
-    pn(s64((v + 0.5)))
+    ? v < PF_LIMIT {
+      pn(s64((v + 0.5)))
+    } : {
+      pf_exact(v, 0)
+    }
     ^
   }
   $~ scale = 1
   $~ k = 0
-  * k < dp {
+  * (k < dp) && (k < 18) {
     scale *= 10
     k += 1
+  }
+  ? (dp > 18) || (!(((v * f64(scale)) + 0.5) < PF_LIMIT)) {
+    pf_exact(v, dp)
+    ^
   }
   ; round at the last digit asked for, so 2.7182818 to 6 places is 2.718282
   $ scaled s64 = s64(((v * f64(scale)) + 0.5))
@@ -285,4 +433,83 @@ $$ SO_REUSEADDR s64 = 2
 
 @ acc (fd s64) s64 {
   ^ \43(fd, 0, 0)
+}
+
+; ---- sockets for net.vibe: addresses, bind to an address, connect, errors ---
+;
+; An address is a u32 in network byte order: ip4(127, 0, 0, 1) is the loopback.
+; Sockets made here are non-blocking; net.vibe waits on them with poll().
+
+$$ SOCK_NONBLOCK s64 = 2048
+$$ SOCK_CLOEXEC  s64 = 524288
+$$ SO_ERROR      s64 = 4
+$$ MSG_NOSIGNAL  s64 = 16384
+
+; the address a.b.c.d (each 0 to 255), in network byte order
+@ ip4 (a s64, b s64, c s64, d s64) u32 {
+  $ x s64 = ((a & 255) | ((b & 255) << 8))
+  $ y s64 = ((c & 255) | ((d & 255) << 8))
+  ^ u32((x | (y << 16)))
+}
+
+@ sa4 (addr u32, port s64) %SockAddr {
+  ^ %SockAddr{ fam: u16(AF_INET), port: hton16(port), addr: addr, pad: [0, 0, 0, 0, 0, 0, 0, 0] }
+}
+
+; as srv, but on the IPv4 address addr; port 0 picks a free port. Returns the
+; listening fd, or the negative errno.
+@ srv_at (addr u32, port s64, backlog s64) s64 {
+  $ fd s64 = \41(AF_INET, (SOCK_STREAM | SOCK_CLOEXEC), 0)
+  ? fd < 0 {
+    ^ fd
+  }
+  $~ one s32 = 1
+  \54(fd, SOL_SOCKET, SO_REUSEADDR, &one, 4)
+  $ sa %SockAddr = sa4(addr, port)
+  $ r s64 = \49(fd, &sa, 16)
+  ? r < 0 {
+    fc(fd)
+    ^ r
+  }
+  $ l s64 = \50(fd, backlog)
+  ? l < 0 {
+    fc(fd)
+    ^ l
+  }
+  ^ fd
+}
+
+; start a connect to addr:port on the (non-blocking) socket fd. 0 when it is
+; already connected, -115 (EINPROGRESS) when the handshake is still running,
+; or the negative errno
+@ sock_connect (fd s64, addr u32, port s64) s64 {
+  $ sa %SockAddr = sa4(addr, port)
+  $ r s64 = \42(fd, &sa, 16)
+  ? r < 0 {
+    ^ r
+  }
+  ^ 0
+}
+
+; the pending error of the socket (SO_ERROR): 0, or the negative errno
+@ sock_error (fd s64) s64 {
+  $~ se s32 = 0
+  $~ len u32 = 4
+  $ r s64 = \55(fd, SOL_SOCKET, SO_ERROR, &se, &len)
+  ? r < 0 {
+    ^ r
+  }
+  ^ -s64(se)
+}
+
+; the local port the socket is bound to, or the negative errno
+@ sock_port (fd s64) s64 {
+  $~ sa %SockAddr
+  $~ len u32 = 16
+  $ r s64 = \51(fd, &sa, &len)
+  ? r < 0 {
+    ^ r
+  }
+  $ hi s64 = s64(sa.port)
+  ^ (((hi & 255) << 8) | ((hi >> 8) & 255))
 }

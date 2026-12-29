@@ -1,0 +1,752 @@
+; VIBE lexer, written in VIBE: the port of vibelang/lexer.py. It makes the same tokens
+; at the same line and column, and fails with the same messages. Include it yourself:
+; <<"lexer.vibe" (it includes std.vibe, coll.vibe and fparse.vibe).
+;
+;   src_norm(raw) %Str           the text with \r\n and lone \r made \n (universal newlines)
+;   utf8_ok(p, n) b              valid UTF-8, with Python's rules (no surrogates, no overlongs)
+;   lex_all(src, file, json) %Vec<%Tok>   the tokens, or exits 1 with the error
+;   tok_dump(o, toks)            the --dump=tokens lines (docs/plans/dump-format.md)
+;
+; Columns count code points. INT payloads are decimal text, so any size is exact.
+
+<<"std.vibe"
+<<"coll.vibe"
+<<"fparse.vibe"
+
+$$ TK_ID s64 = 0
+$$ TK_P s64 = 1
+$$ TK_INT s64 = 2
+$$ TK_FLT s64 = 3
+$$ TK_STR s64 = 4
+$$ TK_NL s64 = 5
+$$ TK_EOF s64 = 6
+
+$ TK_NAMES [7]%Str = ["ID", "P", "INT", "FLT", "STR", "NL", "EOF"]
+
+; one token. txt: the text (ID, P), the decimal value (INT), the bytes (STR).
+; flt: the value of a FLT.
+%Tok { kind s64, line s64, col s64, txt %Str, flt f64 }
+
+%Lx { src %Str, i s64, n s64, line s64, col s64, file %Str, json s64, toks %Vec<%Tok> }
+
+; the punctuation table, longest match first in the order of lexer.py
+$$ NPUNCT s64 = 56
+$ PUNCT [56]%Str = [
+  "$$", "$~", "$",
+  "@!", "@<", "@",
+  "<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+  "%|", "%",
+  "??",
+  "*<", "*>", "*",
+  "<<", ">>", "<=", ">=", "<", ">",
+  "==", "!=", "!",
+  "&&", "||", "&", "|",
+  "\\\\", "\\",
+  "?", ":", "^", "~", "#", "'",
+  "+", "-", "/",
+  "(", ")", "{", "}", "[", "]",
+  "...", ",", ".", "="
+]
+
+; ---- text ------------------------------------------------------------------------
+
+; the text with \r\n and a lone \r both made into \n, as Python reads a file
+@ src_norm (raw %Str) %Str {
+  $~ b = bnew()
+  $~ i s64 = 0
+  * i < raw.n {
+    $ c = raw.p[i]
+    ? c == 0x0d {
+      bpc(&b, 0x0a)
+      ? ((i + 1) < raw.n) && (raw.p[i + 1] == 0x0a) {
+        i += 1
+      }
+    } : {
+      bpc(&b, c)
+    }
+    i += 1
+  }
+  ^ bstr(&b)
+}
+
+; is p[0 .. n) valid UTF-8: no overlong forms, no surrogates, nothing above U+10FFFF
+@ utf8_ok (p *u8, n s64) b {
+  $~ i s64 = 0
+  * i < n {
+    $ c = p[i]
+    ? c < 0x80 {
+      i += 1
+      *>
+    }
+    $~ need s64 = 0
+    $~ lo u8 = 0x80
+    $~ hi u8 = 0xbf
+    ? (c >= 0xc2) && (c <= 0xdf) {
+      need = 1
+    } : ? c == 0xe0 {
+      need = 2
+      lo = 0xa0
+    } : ? ((c >= 0xe1) && (c <= 0xec)) || (c == 0xee) || (c == 0xef) {
+      need = 2
+    } : ? c == 0xed {
+      need = 2
+      hi = 0x9f
+    } : ? c == 0xf0 {
+      need = 3
+      lo = 0x90
+    } : ? (c >= 0xf1) && (c <= 0xf3) {
+      need = 3
+    } : ? c == 0xf4 {
+      need = 3
+      hi = 0x8f
+    } : {
+      ^ 0
+    }
+    $~ t s64 = 0
+    * t < need {
+      ? ((i + 1) + t) >= n {
+        ^ 0
+      }
+      $ d = p[(i + 1) + t]
+      ? (d < lo) || (d > hi) {
+        ^ 0
+      }
+      lo = 0x80
+      hi = 0xbf
+      t += 1
+    }
+    i += (need + 1)
+  }
+  ^ 1
+}
+
+; the bytes of the code point that starts at p[i]: 1 to 4
+@ cp_len (p *u8, i s64) s64 {
+  $ c = p[i]
+  ? c < 0xc0 {
+    ^ 1
+  }
+  ? c < 0xe0 {
+    ^ 2
+  }
+  ? c < 0xf0 {
+    ^ 3
+  }
+  ^ 4
+}
+
+; the code point at p[i], which is L bytes long
+@ cp_decode (p *u8, i s64, L s64) s64 {
+  $ c = p[i]
+  ? L == 1 {
+    ^ s64(c)
+  }
+  $~ acc s64 = 0
+  ? L == 2 {
+    acc = s64(c & 0x1f)
+  } : ? L == 3 {
+    acc = s64(c & 0x0f)
+  } : {
+    acc = s64(c & 0x07)
+  }
+  $~ k s64 = 1
+  * k < L {
+    acc = ((acc * 64) + s64(p[(i + k)] & 0x3f))
+    k += 1
+  }
+  ^ acc
+}
+
+; ---- character classes -----------------------------------------------------------
+
+@ is_digit (c u8) b {
+  ^ (c >= 0x30) && (c <= 0x39)
+}
+
+@ is_hex (c u8) b {
+  ^ is_digit(c) || ((c >= 0x61) && (c <= 0x66)) || ((c >= 0x41) && (c <= 0x46))
+}
+
+; an identifier starts with a letter, _, or any non-ASCII code point
+@ is_id_start (c u8) b {
+  ^ ((c >= 0x61) && (c <= 0x7a)) || ((c >= 0x41) && (c <= 0x5a)) || (c == 0x5f) || (c >= 0x80)
+}
+
+@ is_id_cont (c u8) b {
+  ^ is_id_start(c) || is_digit(c)
+}
+
+; a digit of the base, or _ (which numbers may contain)
+@ dig_ok (c u8, radix s64) b {
+  ? c == 0x5f {
+    ^ 1
+  }
+  ? radix == 16 {
+    ^ is_hex(c)
+  }
+  ? radix == 2 {
+    ^ (c == 0x30) || (c == 0x31)
+  }
+  ? radix == 8 {
+    ^ (c >= 0x30) && (c <= 0x37)
+  }
+  ^ is_digit(c)
+}
+
+; the value of a hex, decimal, octal or binary digit
+@ dval (c u8) s64 {
+  ? is_digit(c) {
+    ^ (s64(c) - 0x30)
+  }
+  ? (c >= 0x61) && (c <= 0x66) {
+    ^ ((s64(c) - 0x61) + 10)
+  }
+  ^ ((s64(c) - 0x41) + 10)
+}
+
+; ---- the lexer state ---------------------------------------------------------------
+
+; the byte at i, or 0 past the end
+@ lx_at (lx *%Lx, i s64) u8 {
+  ? i >= lx.n {
+    ^ 0
+  }
+  ^ lx.src.p[i]
+}
+
+; move past k code points, counting lines and columns as lexer.py's _adv does
+@ lx_adv (lx *%Lx, k s64) v {
+  * t 0 k {
+    ? lx.i < lx.n {
+      ? lx.src.p[lx.i] == 0x0a {
+        lx.line += 1
+        lx.col = 1
+      } : {
+        lx.col += 1
+      }
+      lx.i += cp_len(lx.src.p, lx.i)
+    } : {
+      lx.col += 1
+      lx.i += 1
+    }
+  }
+  ^
+}
+
+@ lx_push (lx *%Lx, kind s64, line s64, col s64, txt %Str, flt f64) v {
+  vpush(&lx.toks, %Tok{ kind: kind, line: line, col: col, txt: txt, flt: flt })
+  ^
+}
+
+; the error, at the lexer's current line and column, then exit 1. In JSON mode the
+; list goes to stdout; otherwise the text goes to stderr.
+@ lx_fail (lx *%Lx, msg %Str) v {
+  ? lx.json == 1 {
+    $~ o = bnew()
+    bps(&o, "[{\"file\": ")
+    jstr(&o, lx.file)
+    bps(&o, ", \"line\": ")
+    bpn(&o, lx.line)
+    bps(&o, ", \"col\": ")
+    bpn(&o, lx.col)
+    bps(&o, ", \"message\": ")
+    $~ k s64 = 0
+    * (k < msg.n) && (msg.p[k] != 0x0a) {
+      k += 1
+    }
+    jstr(&o, %Str{ p: msg.p, n: k })
+    bps(&o, "}]\n")
+    out_buf(1, &o)
+  } : {
+    $~ o = bnew()
+    bps(&o, lx.file)
+    bpc(&o, 0x3a)
+    bpn(&o, lx.line)
+    bpc(&o, 0x3a)
+    bpn(&o, lx.col)
+    bps(&o, ": ")
+    bps(&o, msg)
+    bpc(&o, 0x0a)
+    out_buf(2, &o)
+  }
+  ex(1)
+}
+
+; a crash of the Python compiler, which prints a traceback and exits 1. msg is the
+; last line of it, the exception.
+@ crash (msg %Str) v {
+  $~ o = bnew()
+  bps(&o, "Traceback (most recent call last):\n")
+  bps(&o, msg)
+  bpc(&o, 0x0a)
+  out_buf(2, &o)
+  ex(1)
+}
+
+; write all of the buffer to fd
+@ out_buf (fd s64, o *%Buf) v {
+  $~ off s64 = 0
+  * off < o.n {
+    $ k = wr(fd, o.p + off, o.n - off)
+    ? k <= 0 {
+      ^
+    }
+    off += k
+  }
+  ^
+}
+
+; the JSON string for the bytes of s (json.dumps with its default ASCII escapes)
+@ jstr (o *%Buf, s %Str) v {
+  bpc(o, 0x22)
+  $~ i s64 = 0
+  * i < s.n {
+    $ c = s.p[i]
+    ? c == 0x22 {
+      bps(o, "\\\"")
+      i += 1
+      *>
+    }
+    ? c == 0x5c {
+      bps(o, "\\\\")
+      i += 1
+      *>
+    }
+    ? c == 0x0a {
+      bps(o, "\\n")
+      i += 1
+      *>
+    }
+    ? c == 0x0d {
+      bps(o, "\\r")
+      i += 1
+      *>
+    }
+    ? c == 0x09 {
+      bps(o, "\\t")
+      i += 1
+      *>
+    }
+    ? c == 0x08 {
+      bps(o, "\\b")
+      i += 1
+      *>
+    }
+    ? c == 0x0c {
+      bps(o, "\\f")
+      i += 1
+      *>
+    }
+    ? (c >= 0x20) && (c <= 0x7e) {
+      bpc(o, c)
+      i += 1
+      *>
+    }
+    $ L = cp_len(s.p, i)
+    ? (c < 0x80) || ((i + L) > s.n) {
+      bps(o, "\\u")
+      bphex(o, u64(c), 4)
+      i += 1
+      *>
+    }
+    $ cp = cp_decode(s.p, i, L)
+    ? cp < 0x10000 {
+      bps(o, "\\u")
+      bphex(o, u64(cp), 4)
+    } : {
+      $ hi = (cp - 0x10000) / 1024
+      $ lo = (cp - 0x10000) % 1024
+      bps(o, "\\u")
+      bphex(o, u64(0xd800 + hi), 4)
+      bps(o, "\\u")
+      bphex(o, u64(0xdc00 + lo), 4)
+    }
+    i += L
+  }
+  bpc(o, 0x22)
+  ^
+}
+
+; ---- tokens ------------------------------------------------------------------------
+
+@ lx_match (lx *%Lx, p %Str) b {
+  ? (lx.i + p.n) > lx.n {
+    ^ 0
+  }
+  ^ beq(lx.src.p + lx.i, p.p, p.n)
+}
+
+; `*<` and `*>` are tokens only at the start of a statement or after `{`, so in
+; `(a*<b)` the `*` is a multiply. True when p must be skipped here.
+@ lx_star_skip (lx *%Lx, p %Str) b {
+  ? (p.n != 2) || (p.p[0] != 0x2a) {
+    ^ 0
+  }
+  ? (p.p[1] != 0x3c) && (p.p[1] != 0x3e) {
+    ^ 0
+  }
+  ? lx.toks.n == 0 {
+    ^ 0
+  }
+  $ last %Tok = lx.toks.p[lx.toks.n - 1]
+  ? last.kind == TK_NL {
+    ^ 0
+  }
+  ? (last.kind == TK_P) && (last.txt == "{") {
+    ^ 0
+  }
+  ^ 1
+}
+
+; a copy of p[0 .. n) without the _ characters, as a %Str
+@ digits_of (p *u8, n s64) %Str {
+  $~ b = bnew()
+  * i 0 n {
+    ? p[i] != 0x5f {
+      bpc(&b, p[i])
+    }
+  }
+  ^ bstr(&b)
+}
+
+; the decimal text of the value of digits (no _) in base 2, 8, 10 or 16. Each limb
+; holds nine decimal digits, least significant first.
+@ intstr (p *u8, n s64, radix s64) %Str {
+  $~ limbs %Vec<s64> = vnew<s64>()
+  * i 0 n {
+    $~ carry s64 = dval(p[i])
+    $ nlimbs s64 = limbs.n
+    * t 0 nlimbs {
+      $ x s64 = ((limbs.p[t] * radix) + carry)
+      limbs.p[t] = (x % 1000000000)
+      carry = (x / 1000000000)
+    }
+    * carry > 0 {
+      vpush(&limbs, carry % 1000000000)
+      carry = (carry / 1000000000)
+    }
+  }
+  $~ o = bnew()
+  ? limbs.n == 0 {
+    bpc(&o, 0x30)
+  } : {
+    bpn(&o, limbs.p[limbs.n - 1])
+    $~ t s64 = (limbs.n - 2)
+    * t >= 0 {
+      bpadn(&o, limbs.p[t], 9, 0x30)
+      t -= 1
+    }
+  }
+  ^ bstr(&o)
+}
+
+; a number: 0x, 0b and 0o prefixes, decimal integers and floats
+@ lx_number (lx *%Lx, tl s64, tc s64) v {
+  $ j = lx.i
+  $ c0 = lx_at(lx, j)
+  $ c1 = lx_at(lx, j + 1)
+  $~ radix s64 = 10
+  ? c0 == 0x30 {
+    ? (c1 == 0x78) || (c1 == 0x58) {
+      radix = 16
+    } : ? (c1 == 0x62) || (c1 == 0x42) {
+      radix = 2
+    } : ? (c1 == 0x6f) || (c1 == 0x4f) {
+      radix = 8
+    }
+  }
+  $~ start = j
+  ? radix != 10 {
+    start = (j + 2)
+  }
+  $~ k = start
+  * (k < lx.n) && dig_ok(lx.src.p[k], radix) {
+    k += 1
+  }
+
+  ? radix != 10 {
+    $ dg %Str = digits_of(lx.src.p + start, (k - start))
+    ? dg.n == 0 {
+      ? radix == 16 {
+        lx_fail(lx, "0x needs hexadecimal digits")
+      }
+      ? radix == 2 {
+        lx_fail(lx, "0b needs binary digits")
+      }
+      lx_fail(lx, "0o needs octal digits")
+    }
+    $ vs %Str = intstr(dg.p, dg.n, radix)
+    lx_adv(lx, (k - j))
+    lx_push(lx, TK_INT, tl, tc, vs, 0.0)
+    ^
+  }
+
+  $~ q = j
+  * (q < lx.n) && dig_ok(lx.src.p[q], 10) {
+    q += 1
+  }
+  $~ isf s64 = 0
+  ? ((q + 1) < lx.n) && (lx.src.p[q] == 0x2e) && is_digit(lx.src.p[q + 1]) {
+    isf = 1
+    q += 1
+    * (q < lx.n) && dig_ok(lx.src.p[q], 10) {
+      q += 1
+    }
+  }
+  ? (q < lx.n) && ((lx.src.p[q] == 0x65) || (lx.src.p[q] == 0x45)) {
+    $~ m = (q + 1)
+    ? (m < lx.n) && ((lx.src.p[m] == 0x2b) || (lx.src.p[m] == 0x2d)) {
+      m += 1
+    }
+    ? (m < lx.n) && is_digit(lx.src.p[m]) {
+      isf = 1
+      q = m
+      * (q < lx.n) && is_digit(lx.src.p[q]) {
+        q += 1
+      }
+    }
+  }
+  $ text %Str = digits_of(lx.src.p + j, (q - j))
+  lx_adv(lx, (q - j))
+  ? isf == 1 {
+    lx_push(lx, TK_FLT, tl, tc, "", fparse(text))
+  } : {
+    lx_push(lx, TK_INT, tl, tc, intstr(text.p, text.n, 10), 0.0)
+  }
+  ^
+}
+
+; the hex digits of \xHH, after the x. Two code points are needed, and both must be ASCII hex
+; digits (Python's int() accepted a sign, a space or other digits, and crashed on the rest).
+@ lx_hex_escape (lx *%Lx, b *%Buf) v {
+  ? lx.i >= lx.n {
+    lx_fail(lx, "bad \\x escape")
+  }
+  $ l1 = cp_len(lx.src.p, lx.i)
+  ? (lx.i + l1) >= lx.n {
+    lx_fail(lx, "bad \\x escape")
+  }
+  $ l2 = cp_len(lx.src.p, (lx.i + l1))
+  $ h1 = lx.src.p[lx.i]
+  $ h2 = lx.src.p[(lx.i + l1)]
+  ? (l1 == 1) && (l2 == 1) && is_hex(h1) && is_hex(h2) {
+    $ hv s64 = ((dval(h1) * 16) + dval(h2))
+    lx_adv(lx, 2)
+    bpc(b, u8(hv))
+    ^
+  }
+  lx_fail(lx, "bad \\x escape: needs two hex digits")
+}
+
+; the value of an escape letter, or -1 when e is not one of ESCAPES
+@ esc_value (e u8) s64 {
+  ? e == 0x6e {
+    ^ 10
+  }
+  ? e == 0x74 {
+    ^ 9
+  }
+  ? e == 0x72 {
+    ^ 13
+  }
+  ? e == 0x30 {
+    ^ 0
+  }
+  ? e == 0x5c {
+    ^ 92
+  }
+  ? e == 0x27 {
+    ^ 39
+  }
+  ? e == 0x22 {
+    ^ 34
+  }
+  ? e == 0x65 {
+    ^ 27
+  }
+  ? e == 0x60 {
+    ^ 96
+  }
+  ^ -1
+}
+
+; one character of a string or byte literal, into b; an escape is decoded
+@ lx_escape (lx *%Lx, b *%Buf) v {
+  $ c = lx.src.p[lx.i]
+  ? c != 0x5c {
+    bpb(b, lx.src.p + lx.i, cp_len(lx.src.p, lx.i))
+    lx_adv(lx, 1)
+    ^
+  }
+  lx_adv(lx, 1)
+  ? lx.i >= lx.n {
+    lx_fail(lx, "unterminated escape")
+  }
+  $ e = lx.src.p[lx.i]
+  ? e == 0x78 {
+    lx_adv(lx, 1)
+    lx_hex_escape(lx, b)
+    ^
+  }
+  $ ev s64 = esc_value(e)
+  ? ev >= 0 {
+    lx_adv(lx, 1)
+    bpc(b, u8(ev))
+    ^
+  }
+  $~ m = bnew()
+  bps(&m, "unknown escape \\")
+  bpb(&m, lx.src.p + lx.i, cp_len(lx.src.p, lx.i))
+  lx_fail(lx, bstr(&m))
+}
+
+@ lx_string (lx *%Lx, tl s64, tc s64) v {
+  lx_adv(lx, 1)
+  $~ b = bnew()
+  * (0 == 0) {
+    ? lx.i >= lx.n {
+      lx_fail(lx, "unterminated string")
+    }
+    $ c = lx.src.p[lx.i]
+    ? c == 0x22 {
+      lx_adv(lx, 1)
+      *<
+    }
+    ? c == 0x0a {
+      lx_fail(lx, "newline in string")
+    }
+    lx_escape(lx, &b)
+  }
+  lx_push(lx, TK_STR, tl, tc, bstr(&b), 0.0)
+  ^
+}
+
+; a byte literal: a backtick, then one byte
+@ lx_char (lx *%Lx, tl s64, tc s64) v {
+  lx_adv(lx, 1)
+  ? lx.i >= lx.n {
+    lx_fail(lx, "unterminated byte literal")
+  }
+  $~ b = bnew()
+  lx_escape(lx, &b)
+  ? b.n != 1 {
+    lx_fail(lx, "byte literal must be a single byte")
+  }
+  $~ o = bnew()
+  bpn(&o, s64(b.p[0]))
+  lx_push(lx, TK_INT, tl, tc, bstr(&o), 0.0)
+  ^
+}
+
+; "unexpected character" with Python's repr of the character
+@ lx_unexpected (lx *%Lx, c u8) v {
+  $~ m = bnew()
+  bps(&m, "unexpected character '")
+  ? (c < 0x20) || (c == 0x7f) {
+    bxesc(&m, c)
+  } : {
+    bpc(&m, c)
+  }
+  bpc(&m, 0x27)
+  lx_fail(lx, bstr(&m))
+}
+
+; the tokens of src, which must be valid UTF-8 with \n line ends. file is the base
+; name used in messages. Exits 1 at the first error, as lexer.py raises it.
+@ lex_all (src %Str, file %Str, json s64) %Vec<%Tok> {
+  $~ lx %Lx = %Lx{ src: src, i: 0, n: src.n, line: 1, col: 1, file: file, json: json, toks: vnew<%Tok>() }
+  * lx.i < lx.n {
+    $ c = lx.src.p[lx.i]
+    ? (c == 0x20) || (c == 0x09) || (c == 0x0d) {
+      lx_adv(&lx, 1)
+      *>
+    }
+    ? c == 0x3b {
+      * (lx.i < lx.n) && (lx.src.p[lx.i] != 0x0a) {
+        lx_adv(&lx, 1)
+      }
+      *>
+    }
+    ? c == 0x0a {
+      $ nl_line = lx.line
+      $ nl_col = lx.col
+      lx_adv(&lx, 1)
+      ? (lx.toks.n > 0) && (lx.toks.p[lx.toks.n - 1].kind != TK_NL) {
+        lx_push(&lx, TK_NL, nl_line, nl_col, "", 0.0)
+      }
+      *>
+    }
+    $ tl = lx.line
+    $ tc = lx.col
+    ? is_digit(c) {
+      lx_number(&lx, tl, tc)
+      *>
+    }
+    ? is_id_start(c) {
+      $~ j = lx.i
+      $~ cnt s64 = 0
+      * (j < lx.n) && is_id_cont(lx.src.p[j]) {
+        j += cp_len(lx.src.p, j)
+        cnt += 1
+      }
+      $ name %Str = %Str{ p: lx.src.p + lx.i, n: (j - lx.i) }
+      lx_adv(&lx, cnt)
+      lx_push(&lx, TK_ID, tl, tc, name, 0.0)
+      *>
+    }
+    ? c == 0x22 {
+      lx_string(&lx, tl, tc)
+      *>
+    }
+    ? c == 0x60 {
+      lx_char(&lx, tl, tc)
+      *>
+    }
+    $~ hit s64 = 0
+    * k 0 NPUNCT {
+      $ p %Str = PUNCT[k]
+      ? lx_star_skip(&lx, p) {
+        *>
+      }
+      ? lx_match(&lx, p) {
+        lx_adv(&lx, p.n)
+        lx_push(&lx, TK_P, tl, tc, p, 0.0)
+        hit = 1
+        *<
+      }
+    }
+    ? hit == 0 {
+      lx_unexpected(&lx, c)
+    }
+  }
+  ? (lx.toks.n > 0) && (lx.toks.p[lx.toks.n - 1].kind != TK_NL) {
+    lx_push(&lx, TK_NL, lx.line, lx.col, "", 0.0)
+  }
+  lx_push(&lx, TK_EOF, lx.line, lx.col, "", 0.0)
+  ^ lx.toks
+}
+
+; the --dump=tokens lines: "line:col KIND" and the payload, as dump-format.md says
+@ tok_dump (o *%Buf, toks *%Vec<%Tok>) v {
+  * i 0 toks.n {
+    $ t %Tok = toks.p[i]
+    bpn(o, t.line)
+    bpc(o, 0x3a)
+    bpn(o, t.col)
+    bpc(o, 0x20)
+    bps(o, TK_NAMES[t.kind])
+    ? (t.kind == TK_ID) || (t.kind == TK_P) || (t.kind == TK_INT) {
+      bpc(o, 0x20)
+      bps(o, t.txt)
+    } : ? t.kind == TK_FLT {
+      bps(o, " f")
+      bphex(o, f64bits(t.flt), 16)
+    } : ? t.kind == TK_STR {
+      bps(o, " b\"")
+      bbytes_esc(o, t.txt)
+      bpc(o, 0x22)
+    }
+    bpc(o, 0x0a)
+  }
+  ^
+}

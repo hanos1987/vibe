@@ -1,0 +1,10 @@
+; err: e51_texture_local.vibe:5:3: shader 'fs': shader code can't use the texture or sampler type 'tex2d' in a local (bindings and parameters only)
+; exit: 1
+\texture(1, 0) hist tex2d
+@\fragment fs (o f32 \loc(0)) vec4 {
+  $ t tex2d = hist
+  ^ vec4(o)
+}
+@! () s64 {
+  ^ 0
+}

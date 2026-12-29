@@ -1,0 +1,16 @@
+; edge case: arithmetic shift of negative sized integers
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  chk(s64(s8(-128) >> 1), -64)
+  chk(s64(s16(-1) >> 15), -1)
+  chk(s64(s32(-65536) >> 4), -4096)
+  ^ 0
+}

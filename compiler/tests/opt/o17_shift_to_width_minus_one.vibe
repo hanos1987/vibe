@@ -1,0 +1,16 @@
+; edge case: shifts that reach the sign bit
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  chk(s64(s64(1) << 63), -9223372036854775808)
+  $ one u64 = 1
+  chk(s64((one << 63) >> 63), 1)
+  ^ 0
+}

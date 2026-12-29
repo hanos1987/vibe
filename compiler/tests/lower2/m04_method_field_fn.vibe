@@ -1,0 +1,8 @@
+%Box { cb @(s64) s64 }
+@ dbl (x s64) s64 {
+  ^ x * 2
+}
+@! () s64 {
+  $~ b %Box = %Box{ cb: @dbl }
+  ^ b.cb(4)
+}

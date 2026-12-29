@@ -1,0 +1,5 @@
+; err: does not fit in f32
+$ g f32 = 1e300
+@! () s64 {
+  ^ 0
+}

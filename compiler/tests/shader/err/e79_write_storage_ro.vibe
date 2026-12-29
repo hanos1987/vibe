@@ -1,0 +1,16 @@
+; err: e79_write_storage_ro.vibe:6:3: shader code can't write the read-only storage 'cells'
+; exit: 1
+\storage(0, 0) cells [4]f32
+%VOut { pos vec4 \position }
+@ f () f32 {
+  cells[0] = 2.0
+  ^ 1.0
+}
+@\vertex vs (i u32 \vertex_index) %VOut {
+  $~ o %VOut
+  o.pos = vec4(f(), 0.0, 0.0, 1.0)
+  ^ o
+}
+@! () s64 {
+  ^ 0
+}

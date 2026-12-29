@@ -1,0 +1,54 @@
+; date: ISO 8601 from Unix time (including negative times and the year 9999), the strftime subset, unknown conversions
+; out: 1970-01-01T00:00:00Z
+; out: 2009-02-13T23:31:30Z
+; out: 2001-09-09T01:46:40Z
+; out: 2000-02-29T00:00:00Z
+; out: 1969-12-31T23:59:59Z
+; out: 1900-01-01T00:00:00Z
+; out: 9999-12-31T23:59:59Z
+; out: 2025-12-20T00:00:00Z
+; out: Fri Friday Feb February 13 044 5 5
+; out: 2000-02-29 00:00:00 00:00 02/29/00 951782400 UTC +0000 %
+; out: 70|%C
+; out: x%
+; out: 11016
+; out: -1
+; out: 365 Wed
+; out: Thu Thursday Jan January  1 001 4 4
+; out: Sat Saturday 6 6 354
+<<"date.vibe"
+
+@ iso (t s64) v {
+  $ s %Str = date_iso(t)
+  ps(s)
+  nl()
+  del(s.p)
+}
+
+@ fmt (t s64, f %Str) v {
+  $ s %Str = date_fmt(t, f)
+  ps(s)
+  nl()
+  del(s.p)
+}
+
+@! () s64 {
+  iso(0)
+  iso(1234567890)
+  iso(1000000000)
+  iso(951782400)
+  iso(-1)
+  iso(-2208988800)
+  iso(253402300799)
+  iso(1766188800)
+  fmt(1234567890, "%a %A %b %B %e %j %u %w")
+  fmt(951782400, "%F %T %R %D %s %Z %z %%")
+  fmt(0, "%y|%C")
+  fmt(1, "x%")
+  pnl(days_from_civil(2000, 2, 29))
+  pnl(days_from_civil(1969, 12, 31))
+  fmt(-1, "%j %a")
+  fmt(0, "%a %A %b %B %e %j %u %w")
+  fmt(1766188800, "%a %A %u %w %j")
+  ^ 0
+}

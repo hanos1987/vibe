@@ -1,0 +1,11 @@
+; flags: --check
+; err: t03_multi_swizzle_assign.vibe:6:4: a swizzle of several components can't be assigned: assign each component on its own
+; exit: 1
+@ asg (v vec4) vec4 {
+  $~ u vec4 = v
+  u.xy = v.zw
+  ^ u
+}
+@! () s64 {
+  ^ 0
+}

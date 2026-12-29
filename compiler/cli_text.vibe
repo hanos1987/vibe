@@ -1,0 +1,34 @@
+; cli_text.vibe: the text cli.py prints or puts in a web page, as Vibe string literals.
+; Generated from vibelang/cli.py by compiler/tests/cli/gen_text.py (the same bytes).
+; Change the text in cli.py first, then regenerate; the parity check (compiler/tests/cli/
+; run_parity.py) compares the output of both compilers.
+
+; the usage text: cli.py's module docstring, for -h, --help and no file name
+@ cli_usage () %Str {
+  ^ "vibec - the VIBE compiler command line.\n\n  vibec prog.vibe -o prog      compile to a static x86-64 Linux executable\n  vibec prog.vibe --run        compile to a temp file and run it\n  vibec prog.vibe --ir         print the mid-level IR, the same as --dump=ir\n  vibec prog.vibe -O0          no optimisation, no register allocation\n  vibec prog.vibe --backend c  build through gcc/clang -O3 (fastest code)\n  vibec prog.vibe --target=wasm   compile to WebAssembly: prog.wasm\n  vibec prog.vibe --target=web    web page in the directory prog-web/\n  vibec prog.vibe --target=web --single-file   one index.html with all of it inside\n  vibec prog.vibe --emit-c     print the generated C\n  vibec prog.vibe -s           strip the symbol table from the binary\n  vibec prog.vibe --check      trap, with file:line, on a bad index or divide by zero\n  vibec prog.vibe --json       report errors as JSON on stdout\n  vibec prog.vibe --dump=tokens|ast|ir0|ir|ra   print one pass as text (docs/plans/dump-format.md)\n  vibec prog.vibe -I dir       look for <<\"name.vibe\" includes in dir (repeatable)\n  vibec --version              print the version\n\nIncludes are looked up in the including file's folder, then the -I folders in\norder, then the folders in VIBE_PATH (colon-separated), then the standard library.\n\nNo assembler, linker or C library is involved: vibec writes the ELF or wasm bytes.\n"
+}
+
+; the page template (WEB_PAGE): @HEAD@, @CANVAS@ and @SCRIPT@ are filled in
+@ cli_tpl_page () %Str {
+  ^ "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<link rel=\"icon\" href=\"data:,\">\n<title>VIBE</title>\n<style>\nhtml, body { margin: 0; background: #111; color: #ddd; }\npre { margin: 16px; font: 14px/1.4 monospace; white-space: pre-wrap; }\n</style>\n@HEAD@</head>\n<body>\n@CANVAS@<pre id=\"out\"></pre>\n<script type=\"module\">\n@SCRIPT@\n</script>\n</body>\n</html>\n"
+}
+
+; the shared finish code (WEB_FINISH)
+@ cli_tpl_finish () %Str {
+  ^ "const finish = (job) => job.then(\n  (r) => {\n    document.title = \"exit \" + r.code;\n    document.body.dataset.exit = String(r.code);\n  },\n  (e) => {\n    document.title = \"error\";\n    document.body.dataset.exit = \"error\";\n    document.getElementById(\"out\").append(String(e.message) + \"\\n\");\n    console.error(e);\n  });\n"
+}
+
+; the canvas of a WebGPU page (WEB_CANVAS)
+@ cli_tpl_canvas () %Str {
+  ^ "<canvas id=\"gpu\" width=\"800\" height=\"600\"></canvas>\n"
+}
+
+; the WebGPU page script (WEB_GPU_SCRIPT): @SRC@ is filled in
+@ cli_tpl_gpu_script () %Str {
+  ^ "const canvas = document.getElementById(\"gpu\");\nconst wasm = @SRC@;\nfinish(Promise.all([gpu(canvas), wasm]).then(async ([g, src]) => {\n  const r = await run(src, { imports: g.imports, onInstance: g.bind });\n  g.start();\n  return r;\n}));\n"
+}
+
+; the WebGPU adapter request in <head> (WEB_GPU_HEAD)
+@ cli_tpl_gpu_head () %Str {
+  ^ "<script>\nwindow.vibeDevice = navigator.gpu ? navigator.gpu.requestAdapter().then((a) => a?.requestDevice() ?? null).catch(() => null) : null;\n</script>\n"
+}

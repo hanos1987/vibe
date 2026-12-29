@@ -43,6 +43,7 @@ PUNCT = [
 IDENT_START = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_")
 IDENT_CONT = IDENT_START | set("0123456789")
 DIGITS = set("0123456789")
+HEXDIGITS = set("0123456789abcdefABCDEF")
 
 ESCAPES = {
     "n": 10, "t": 9, "r": 13, "0": 0, "\\": 92, "'": 39, '"': 34, "e": 27,
@@ -172,6 +173,8 @@ class Lexer:
             k = j + 2
             while k < self.n and src[k] in "01234567_":
                 k += 1
+            if not src[j + 2:k].replace("_", ""):
+                self.err("0o needs octal digits")
             v = int(src[j + 2:k].replace("_", ""), 8)
             self._adv(k - j)
             self.push("INT", v, line, col)
@@ -199,7 +202,7 @@ class Lexer:
         if isf:
             self.push("FLT", float(text), line, col)
         else:
-            self.push("INT", int(text), line, col)
+            self.push("INT", dec_int(text), line, col)
 
     def _escape(self):
         """Consume one (possibly escaped) character, return its bytes."""
@@ -217,6 +220,8 @@ class Lexer:
             h = src[self.i:self.i + 2]
             if len(h) < 2:
                 self.err("bad \\x escape")
+            if h[0] not in HEXDIGITS or h[1] not in HEXDIGITS:
+                self.err("bad \\x escape: needs two hex digits")
             self._adv(2)
             return bytes([int(h, 16)])
         if e in ESCAPES:
@@ -247,6 +252,16 @@ class Lexer:
         if len(b) != 1:
             self.err("byte literal must be a single byte")
         self.push("INT", b[0], line, col)
+
+
+def dec_int(text):
+    # int() refuses more than 4300 digits (Python 3.11 and later), and a long
+    # decimal literal is valid Vibe, so convert it in pieces
+    v = 0
+    for k in range(0, len(text), 1000):
+        piece = text[k:k + 1000]
+        v = v * 10 ** len(piece) + int(piece)
+    return v
 
 
 def lex(src, filename="<vibe>"):

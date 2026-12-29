@@ -1,0 +1,19 @@
+@ mv (m mat3, v vec3) vec3 {
+  ^ m * v
+}
+@ vm (m mat3, v vec3) vec3 {
+  ^ v * m
+}
+@ mm (a mat4, b mat4) mat4 {
+  $ c mat4 = a * b
+  $ d mat4 = (a + b) - c
+  ^ d
+}
+@ ms (m mat2, s f32) mat2 {
+  $ a mat2 = m * s
+  $ b mat2 = s * m
+  ^ a + b
+}
+@! () s64 {
+  ^ 0
+}

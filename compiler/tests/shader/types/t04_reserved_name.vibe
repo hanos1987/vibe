@@ -1,0 +1,9 @@
+; flags: --check
+; err: t04_reserved_name.vibe:4:6: 'vec3' is a built-in type name now; rename it (at vec3)
+; exit: 1
+@ f (vec3 s64) s64 {
+  ^ 0
+}
+@! () s64 {
+  ^ 0
+}

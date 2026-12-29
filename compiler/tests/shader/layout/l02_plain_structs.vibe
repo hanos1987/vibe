@@ -1,0 +1,6 @@
+; flags: --dump=decls
+%Plain { a s32, b s64, c u8 }
+%Pair { a f32, b f64 }
+@! () s64 {
+  ^ 0
+}

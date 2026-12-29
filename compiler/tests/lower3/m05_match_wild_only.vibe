@@ -1,0 +1,16 @@
+<<"std.vibe"
+
+; a match with only the |_ arm
+%| S {
+  |A(s64)
+  |B
+}
+@ f (s %S) s64 {
+  ?? s {
+    |_ { ^ 9 }
+  }
+  ^ 0
+}
+@! () s64 {
+  ^ f(%S|A(1)) + f(%S|B)
+}

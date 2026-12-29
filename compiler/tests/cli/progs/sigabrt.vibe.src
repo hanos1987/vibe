@@ -1,0 +1,8 @@
+; ends itself with SIGABRT: a child killed by a signal under --run
+<<"std.vibe"
+
+@! () s64 {
+  ps("about to abort\n")
+  \62(pid(), 6)
+  ^ 0
+}

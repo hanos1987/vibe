@@ -1,0 +1,42 @@
+; integers through the C backend: big constants, signed and unsigned division, shifts,
+; narrowing to 1, 2 and 4 bytes, bool results, compares and unary operators
+<<"std.vibe"
+
+@! () s64 {
+  $ big u64 = 0xFFFFFFFFFFFFFFFF
+  $ lo s64 = -9223372036854775808
+  $ m1 s64 = -1
+  pnl(s64(big))
+  pnl(lo)
+  pnl(lo / 3)
+  pnl(m1 % 7)
+  $~ u u64 = big
+  pnl(s64(u / 3))
+  pnl(s64(u % 10))
+  pnl(s64(u >> 4))
+  pnl(s64(-16 >> 2))
+  pnl(s64(1 << 40))
+  $ b8 u8 = 250
+  $~ c8 u8 = b8 + 10
+  pnl(s64(c8))
+  $ s8 s8 = 120
+  $~ t8 s8 = s8 + 20
+  pnl(s64(t8))
+  $ s16 s16 = -300
+  pnl(s64(s16) * 2)
+  $ u32 u32 = 4000000000
+  pnl(s64(u32) + 1)
+  $ x s32 = 7
+  pnl(s64(~x))
+  pnl(s64(-x))
+  $ t b = x > 3
+  ? t {
+    pn(9)
+  }
+  ? (x == 7) && (m1 < 0) {
+    pn(8)
+  }
+  pc(` )
+  pnl(s64(u >= 1))
+  ^ 0
+}

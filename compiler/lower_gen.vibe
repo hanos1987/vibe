@@ -1,0 +1,260 @@
+; lower_gen.vibe: the generic calls and the method calls of the lowering, in VIBE.
+; The port of Front.generic_call, Front.method_call and the bits of Front.lower_all that
+; lower the generic instances. Included by lower.vibe.
+;
+; Each step that can report an error is followed by a dead check (see front_fail): after an error
+; the call returns at once, so no instance is queued and nothing is emitted that Python would not.
+
+<<"heap.vibe"
+<<"front.vibe"
+
+; Front.generic_call: a call of a generic function. The type arguments come from the call (e.targs)
+; or are inferred from the arguments (and the wanted type); the instance Name<args> is queued in
+; f.pend the first time, and the call is then lowered as a call to it (lower_call_pre).
+@ generic_call (f *%Front, e s64, want s64, pre %Vec<%Pre>) %RV {
+  ? f.dead {
+    ^ dead_rv(f)
+  }
+  $ a *%Ast = f.ast
+  $ name %Str = fstr(a, e, "name")
+  $ dc %Decl = omget(&f.tfns, name, %Decl{ file: "", node: 0 })
+  $ d s64 = dc.node
+  $ tps %Vec<%Str> = tparams_of(a, d)
+  $ pitems %Vec<s64> = items_of(a, nd_val(a, d, "params"))
+  $ args %Vec<s64> = node_items(a, nd_val(a, e, "args"))
+  $ targs %Vec<s64> = items_of(a, nd_val(a, e, "targs"))
+  $~ bind %SMap<s64> = smnew<s64>()
+  $~ pl %Vec<%Pre> = pre
+  ? targs.n > 0 {
+    ? targs.n != tps.n {
+      front_at(f, e, \fmt("{} takes {} type argument(s), got {}", name, tps.n, targs.n))
+      ^ dead_rv(f)
+    }
+    * i 0 targs.n {
+      $ ta s64 = fe_resolve(f, a.vals.p[targs.p[i]].n)
+      ? f.dead {
+        ^ dead_rv(f)
+      }
+      smset(&bind, tps.p[i], ta)
+    }
+  } : {
+    ? args.n != pitems.n {
+      front_at(f, e, \fmt("{} takes {} argument(s), got {}", name, pitems.n, args.n))
+      ^ dead_rv(f)
+    }
+    ; the arguments: the ones lowered already (pre) and the others, which are lowered now
+    $~ pl2 %Vec<%Pre> = vnew<%Pre>()
+    * k 0 args.n {
+      ? (k < pre.n) && pre.p[k].on {
+        vpush(&pl2, pre.p[k])
+      } : {
+        vpush(&pl2, %Pre{ on: 0, v: 0, t: 0 })
+      }
+    }
+    pl = pl2
+    * k 0 args.n {
+      $ ptn s64 = a.vals.p[tup_item(a, pitems.p[k], 1)].n
+      ? pl.p[k].on {
+        fe_unify(f, e, ptn, pl.p[k].t, &tps, &bind)
+      } : ? !is_lit(a, args.p[k]) {
+        $ ar RV = rval(f, args.p[k], -1)
+        ? f.dead {
+          ^ dead_rv(f)
+        }
+        pl.p[k] = %Pre{ on: 1, v: ar.v, t: ar.t }
+        fe_unify(f, e, ptn, ar.t, &tps, &bind)
+      }
+      ? f.dead {
+        ^ dead_rv(f)
+      }
+    }
+    ? want >= 0 {
+      ; the wanted type binds what the arguments did not (probe, then setdefault)
+      $~ probe %SMap<s64> = smnew<s64>()
+      * i 0 tps.n {
+        ? smhas(&bind, tps.p[i]) {
+          smset(&probe, tps.p[i], smget(&bind, tps.p[i], -1))
+        }
+      }
+      fe_unify(f, e, fnode(a, d, "ret"), want, &tps, &probe)
+      ? f.dead {
+        ^ dead_rv(f)
+      }
+      * i 0 tps.n {
+        ? smhas(&probe, tps.p[i]) && (!smhas(&bind, tps.p[i])) {
+          smset(&bind, tps.p[i], smget(&probe, tps.p[i], -1))
+        }
+      }
+    }
+    ; a literal decides a parameter nothing else did: s64, or f64 for a float literal
+    * k 0 args.n {
+      $ ptn2 s64 = a.vals.p[tup_item(a, pitems.p[k], 1)].n
+      ? (!pl.p[k].on) && (a.nodes.p[ptn2].kind == K_TNAME) {
+        $ pn %Str = fstr(a, ptn2, "name")
+        ? in_strs(&tps, pn) && (!smhas(&bind, pn)) {
+          $~ lit s64 = args.p[k]
+          ? a.nodes.p[lit].kind == K_UN {
+            lit = fnode_opt(a, lit, "a")
+          }
+          ? a.nodes.p[lit].kind == K_FLTLIT {
+            smset(&bind, pn, tp(f, "f64"))
+          } : {
+            smset(&bind, pn, tp(f, "s64"))
+          }
+        }
+      }
+    }
+    $~ missing %Str = ""
+    $~ nmiss s64 = 0
+    * i 0 tps.n {
+      ? !smhas(&bind, tps.p[i]) {
+        ? nmiss > 0 {
+          missing = \fmt("{}, {}", missing, tps.p[i])
+        } : {
+          missing = tps.p[i]
+        }
+        nmiss += 1
+      }
+    }
+    ? nmiss > 0 {
+      front_at(f, e, \fmt("cannot infer {} for {}; write {}<type>(...)", missing, name, name))
+      ^ dead_rv(f)
+    }
+  }
+  ; the instance's key: Name<T1,T2>, the types as str() gives them
+  $~ kb %Buf = bnew()
+  bps(&kb, name)
+  bpc(&kb, 0x3c)
+  * i 0 tps.n {
+    ? i > 0 {
+      bpc(&kb, 0x2c)
+    }
+    bps(&kb, ts(f, smget(&bind, tps.p[i], -1)))
+  }
+  bpc(&kb, 0x3e)
+  $ key %Str = bstr(&kb)
+  ? !omhas(&f.fns, key) {
+    $~ saved_tb %SMap<s64> = f.tbind
+    $~ saved_file %Str = f.file
+    f.tbind = bind
+    f.file = dc.file
+    $~ ps %Vec<s64> = vnew<s64>()
+    * i 0 pitems.n {
+      vpush(&ps, fe_resolve(f, a.vals.p[tup_item(a, pitems.p[i], 1)].n))
+    }
+    $ rt s64 = fe_resolve(f, fnode(a, d, "ret"))
+    ? f.dead {
+      ; Python leaves the type arguments in place when a type fails to resolve: the same here
+      ^ dead_rv(f)
+    }
+    f.tbind = saved_tb
+    f.file = saved_file
+    omset(&f.fns, key, ty_fn(&f.tys, ps, rt))
+    f.ninst += 1
+    ? (f.ninst > 2000) || (key.n > 400) {
+      front_at(f, e, \fmt("generic {} keeps creating new instances ({}); recursion must reuse its own type arguments", name, ssub(key, 0, 80)))
+      ^ dead_rv(f)
+    }
+    vpush(&f.pend, %Pend{ file: dc.file, node: d, bind: bind, key: key })
+  }
+  ^ lower_call_pre(f, e, want, key, 1, pl)
+}
+
+; the result of a method call, or ok 0 when the call is not one (Front.method_call returns None)
+@ method_call (f *%Front, e s64, want s64) %MC {
+  $ a *%Ast = f.ast
+  ? f.dead {
+    ^ %MC{ ok: 1, r: dead_rv(f) }
+  }
+  $ c s64 = fnode_opt(a, e, "callee")
+  ? a.nodes.p[c].kind != K_FIELD {
+    ^ %MC{ ok: 0, r: dead_rv(f) }
+  }
+  $ name %Str = fstr(a, c, "name")
+  ? smhas(&f.tbind, name) || ((!omhas(&f.fns, name)) && (!omhas(&f.tfns, name))) {
+    ^ %MC{ ok: 0, r: dead_rv(f) }
+  }
+  $ base s64 = fnode_opt(a, c, "base")
+  ; the receiver is lowered exactly once: as a place when it is one (so its address is there),
+  ; otherwise as a value. When the place fails (Python catches CheckError) it is a value
+  $ bk s64 = a.nodes.p[base].kind
+  $~ is_place b = 0
+  $~ ba RV = dead_rv(f)
+  ? (bk == K_IDENT) || (bk == K_INDEX) || (bk == K_FIELD) || (bk == K_DEREF) {
+    ba = lval(f, base)
+    ? f.dead {
+      f.dead = 0
+    } : {
+      is_place = 1
+    }
+  }
+  $~ bv RV = ba
+  $~ bt s64 = ba.t
+  ? !is_place {
+    bv = rval(f, base, -1)
+    ? f.dead {
+      ^ %MC{ ok: 1, r: dead_rv(f) }
+    }
+    bt = bv.t
+  }
+  $~ st s64 = bt
+  ? tk(f, bt) == TY_PTR {
+    st = f.tys.p[bt].to
+  }
+  ? (tk(f, st) == TY_STRUCT) && (tfld(f, st, name) >= 0) {
+    ; a field holding a function: left to the caller, which lowers the receiver again. Refused
+    ; when that would repeat a side effect
+    ? has_side_effects(a, base) {
+      front_at(f, e, \fmt("'.{}' here is a field holding a function; bind the receiver to a name first", name))
+      ^ %MC{ ok: 1, r: dead_rv(f) }
+    }
+    ^ %MC{ ok: 0, r: dead_rv(f) }
+  }
+  ? is_place {
+    ? tagg(f, bt) {
+      bv = ba
+    } : {
+      bv = %RV{ v: ld(f, ba.v, bt), t: bt }
+    }
+  }
+  $~ want_ptr b = 0
+  ? omhas(&f.fns, name) {
+    $ fps %Vec<s64> = f.tys.p[omget(&f.fns, name, -1)].params
+    ? fps.n > 0 {
+      want_ptr = tk(f, fps.p[0]) == TY_PTR
+    }
+  } : {
+    $ dd %Decl = omget(&f.tfns, name, %Decl{ file: "", node: 0 })
+    $ dps %Vec<s64> = items_of(a, nd_val(a, dd.node, "params"))
+    ? dps.n > 0 {
+      want_ptr = a.nodes.p[a.vals.p[tup_item(a, dps.p[0], 1)].n].kind == K_TPTR
+    }
+  }
+  ? want_ptr && (tk(f, bt) != TY_PTR) {
+    ? tagg(f, bt) {
+      bt = ptr_to(f, bt)
+    } : ? is_place {
+      bv = %RV{ v: ba.v, t: ptr_to(f, bt) }
+      bt = ptr_to(f, bt)
+    } : {
+      front_at(f, e, \fmt("{} wants the address of its receiver, but this receiver is a value", name))
+      ^ %MC{ ok: 1, r: dead_rv(f) }
+    }
+  } : ? (!want_ptr) && (tk(f, bt) == TY_PTR) && tagg(f, f.tys.p[bt].to) {
+    bt = f.tys.p[bt].to
+  }
+  ; the call node: name(base, args...), at the place of e
+  $ cn s64 = nd_at(a, K_CALL, e)
+  nd_put(a, cn, "name", v_str(a, name))
+  $ lst s64 = v_seq(a, 0)
+  v_add(a, lst, v_node(a, base))
+  $ args %Vec<s64> = node_items(a, nd_val(a, e, "args"))
+  * k 0 args.n {
+    v_add(a, lst, v_node(a, args.p[k]))
+  }
+  nd_put(a, cn, "args", lst)
+  nd_put(a, cn, "targs", v_none())
+  $~ pre %Vec<%Pre> = vnew<%Pre>()
+  vpush(&pre, %Pre{ on: 1, v: bv.v, t: bt })
+  ^ %MC{ ok: 1, r: lower_call_pre(f, cn, want, "", 0, pre) }
+}

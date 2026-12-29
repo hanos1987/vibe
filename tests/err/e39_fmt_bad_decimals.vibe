@@ -1,0 +1,6 @@
+; err: unknown format {.x}
+<<"heap.vibe"
+@! () s64 {
+  \print("{.x}\n", 1.5)
+  ^ 0
+}

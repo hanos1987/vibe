@@ -1,0 +1,3 @@
+; err: 0o needs octal digits
+; underscores do not count as digits
+$ a s64 = 0o_

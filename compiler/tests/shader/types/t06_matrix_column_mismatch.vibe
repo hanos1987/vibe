@@ -1,0 +1,10 @@
+; flags: --check
+; err: t06_matrix_column_mismatch.vibe:5:3: type mismatch: expected vec4, got vec3
+; exit: 1
+@ col (m mat3) vec4 {
+  $ c vec4 = m[0]
+  ^ c
+}
+@! () s64 {
+  ^ 0
+}

@@ -1,0 +1,114 @@
+; Base64 (RFC 4648), the standard alphabet with = padding, written in VIBE.
+; Include it yourself: <<"base64.vibe"
+;
+;   b64_enc (s %Str) %Str               the text of the bytes of s, a heap %Str; del(r.p) when done
+;   b64_dec (s %Str) %Res<%Str, %Str>   the bytes the text stands for, a heap %Str (del(r.p) when
+;                                       done), or an error message
+;
+; b64_dec is strict. The length must be a multiple of 4. Every character must be in the
+; alphabet: no spaces and no line breaks. = may only end the text (one or two of them), and the
+; unused low bits of the last group must be zero. Anything else is an Err.
+
+<<"heap.vibe"
+
+$ B64_CHARS %Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+@ b64_enc (s %Str) %Str {
+  $ n = ((s.n + 2) / 3) * 4
+  $ p *u8 = new(n + 1)
+  * g 0 ((s.n + 2) / 3) {
+    $ i = g * 3
+    $~ b1 u32 = 0
+    $~ b2 u32 = 0
+    ? (i + 1) < s.n {
+      b1 = u32(s.p[i + 1])
+    }
+    ? (i + 2) < s.n {
+      b2 = u32(s.p[i + 2])
+    }
+    $ v u32 = (u32(s.p[i]) << 16) | (b1 << 8) | b2
+    $ o = g * 4
+    p[o] = B64_CHARS.p[s64((v >> 18) & 63)]
+    p[o + 1] = B64_CHARS.p[s64((v >> 12) & 63)]
+    p[o + 2] = B64_CHARS.p[s64((v >> 6) & 63)]
+    p[o + 3] = B64_CHARS.p[s64(v & 63)]
+    ? (i + 2) >= s.n {
+      p[o + 3] = `=
+    }
+    ? (i + 1) >= s.n {
+      p[o + 2] = `=
+    }
+  }
+  p[n] = 0
+  ^ %Str{ p: p, n: n }
+}
+
+; the value of one alphabet character, or -1 when c is not in the alphabet
+@ b64_val (c u8) s64 {
+  ? (c >= `A) && (c <= `Z) {
+    ^ s64(c - `A)
+  }
+  ? (c >= `a) && (c <= `z) {
+    ^ s64(c - `a) + 26
+  }
+  ? (c >= `0) && (c <= `9) {
+    ^ s64(c - `0) + 52
+  }
+  ? c == `+ {
+    ^ 62
+  }
+  ? c == `/ {
+    ^ 63
+  }
+  ^ -1
+}
+
+@ b64_dec (s %Str) %Res<%Str, %Str> {
+  ? (s.n % 4) != 0 {
+    ^ %Res|Err("base64: length is not a multiple of 4")
+  }
+  $~ out = bnew()
+  $~ i = 0
+  * i < s.n {
+    $ last = (i + 4) == s.n
+    ; np is the number of = at the end of this group
+    $~ np = 0
+    ? s.p[i + 2] == `= {
+      np = 2
+      ? s.p[i + 3] != `= {
+        bfree(&out)
+        ^ %Res|Err("base64: = must come in pairs or at the end")
+      }
+    } : ? s.p[i + 3] == `= {
+      np = 1
+    }
+    ? (np > 0) && (!last) {
+      bfree(&out)
+      ^ %Res|Err("base64: = before the end")
+    }
+    $~ v = 0
+    * k 0 (4 - np) {
+      $ d = b64_val(s.p[i + k])
+      ? d < 0 {
+        bfree(&out)
+        ^ %Res|Err("base64: character not in the alphabet")
+      }
+      v = (v << 6) + d
+    }
+    ; the unused low bits of the last real character must be zero
+    ? (v & ((1 << (2 * np)) - 1)) != 0 {
+      bfree(&out)
+      ^ %Res|Err("base64: unused bits are not zero")
+    }
+    v = v << (6 * np)
+    bpc(&out, u8(v >> 16))
+    ? np < 2 {
+      bpc(&out, u8((v >> 8) & 255))
+    }
+    ? np < 1 {
+      bpc(&out, u8(v & 255))
+    }
+    i += 4
+  }
+  ^ %Res|Ok(bstr(&out))
+}

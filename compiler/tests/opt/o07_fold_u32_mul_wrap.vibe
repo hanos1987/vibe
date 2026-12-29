@@ -1,0 +1,15 @@
+; edge case: u32 multiply wraps at 2^32
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  chk(s64(u32(65536) * u32(65537)), 65536)
+  chk(s64(u32(4294967295) + u32(4294967295)), 4294967294)
+  ^ 0
+}

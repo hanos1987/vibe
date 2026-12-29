@@ -1,0 +1,25 @@
+; edge case: array element that stays fixed across the inner loop
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  $~ arr [4]s64 = [3, 4, 5, 6]
+  $~ tot s64 = 0
+  $~ i s64 = 0
+  * (i < 4) {
+    $~ j s64 = 0
+    * (j < 10) {
+      tot = (tot + (arr[i] * 2))
+      j = (j + 1)
+    }
+    i = (i + 1)
+  }
+  chk(tot, 360)
+  ^ 0
+}

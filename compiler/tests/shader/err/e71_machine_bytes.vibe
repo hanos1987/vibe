@@ -1,0 +1,9 @@
+; err: e71_machine_bytes.vibe:4:3: shader 'fs': shader code can't use machine bytes
+; exit: 1
+@\fragment fs (o f32 \loc(0)) vec4 {
+  \\[0x90]
+  ^ vec4(o)
+}
+@! () s64 {
+  ^ 0
+}

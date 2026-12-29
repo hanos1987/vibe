@@ -1,0 +1,8 @@
+; err: cannot be called here
+@ twice (x s64) s64 {
+  ^ (x + x)
+}
+@! () s64 {
+  $ b @(s64) s64 = @twice
+  ^ b(3)
+}

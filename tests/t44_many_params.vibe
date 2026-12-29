@@ -1,0 +1,60 @@
+; more parameters than argument registers, mixed f64, s64 and struct parameters
+; out: 1.00
+; out: 3.25
+; out: 387.00
+; out: 222.00
+; out: 5204385.00
+; out: 1120220.00
+; out: 8.75
+; out: 108009.00
+; exit: 0
+<<"std.vibe"
+
+%Rgb { r u8, g u8, b u8 }
+
+; nine f64 and a struct; the struct field is read and a loop runs in the body
+@ depth9 (ax f64, ay f64, az f64, bx f64, by f64, bz f64, cx f64, cy f64, cz f64, c %Rgb) f64 {
+  $~ acc f64 = 0.0
+  * k 0 1 {
+    acc = (((f64(3072) * az) + (f64(512) * bz) + (f64(512) * cz)) / 4096.0)
+  }
+  ^ acc + (f64(c.r) * 0.0)
+}
+
+; ten f64 (the last two on the stack) and a struct
+@ wsum10 (a f64, b f64, c f64, d f64, e f64, f f64, g f64, h f64, i f64, j f64, s %Rgb) f64 {
+  ^ (a + (2.0 * b) + (3.0 * c) + (4.0 * d) + (5.0 * e) + (6.0 * f) + (7.0 * g) + (8.0 * h) + (9.0 * i) + (10.0 * j)) + f64(s.g)
+}
+
+; eight s64 and ten f64 with a struct in the middle: ints and floats both spill to the stack
+@ mix (a s64, b s64, c s64, d s64, e s64, f s64, g s64, h s64, x1 f64, x2 f64, x3 f64, x4 f64, st %Rgb, x5 f64, x6 f64, x7 f64, x8 f64, x9 f64, x10 f64) f64 {
+  $ ints s64 = (a + (2 * b) + (3 * c) + (4 * d) + (5 * e) + (6 * f) + (7 * g) + (8 * h))
+  ^ (f64(ints) * 1000.0) + (x1 + (2.0 * x2) + (3.0 * x3) + (4.0 * x4) + (5.0 * x5) + (6.0 * x6) + (7.0 * x7) + (8.0 * x8) + (9.0 * x9) + (10.0 * x10)) + (f64(st.g) * 1000000.0)
+}
+
+@! () s64 {
+  ; (a) the repro shape: az is the third float, bz and cz set the sum
+  pfl(depth9(0.0, 0.0, 1.0, 4.0, 0.0, 1.0, 0.0, 4.0, 1.0, %Rgb{ r: 0, g: 0, b: 0 }), 2)
+  pfl(depth9(0.0, 0.0, 4.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, %Rgb{ r: 0, g: 0, b: 0 }), 2)
+
+  ; (b) ten f64 and a struct: weights 1..10 on values 1..10, plus the struct's g
+  pfl(wsum10(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, %Rgb{ r: 1, g: 2, b: 3 }), 2)
+  pfl(wsum10(10.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0, %Rgb{ r: 1, g: 2, b: 3 }), 2)
+
+  ; (c) eight s64, a struct in the middle, ten f64
+  pfl(mix(1, 2, 3, 4, 5, 6, 7, 8, 1.0, 2.0, 3.0, 4.0, %Rgb{ r: 7, g: 5, b: 3 }, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0), 2)
+  pfl(mix(8, 7, 6, 5, 4, 3, 2, 1, 10.0, 9.0, 8.0, 7.0, %Rgb{ r: 0, g: 1, b: 0 }, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0), 2)
+
+  ; (d) calls in a loop, with the arguments changing each time
+  $~ total f64 = 0.0
+  * i 0 5 {
+    total = total + depth9(0.0, 0.0, f64(i), 4.0, 0.0, 1.0, 0.0, 4.0, 1.0, %Rgb{ r: u8(i), g: 0, b: 0 })
+  }
+  pfl(total, 2)
+  $~ tot2 f64 = 0.0
+  * j 0 3 {
+    tot2 = tot2 + mix(j, 1, 1, 1, 1, 1, 1, 1, 1.0, f64(j), 0.0, 0.0, %Rgb{ r: 0, g: 0, b: 0 }, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+  }
+  pfl(tot2, 2)
+  ^ 0
+}

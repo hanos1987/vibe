@@ -1,0 +1,18 @@
+@ logic (a vec3, b vec3, c bvec3) vec3 {
+  $ e bvec3 = \eq(a, b)
+  $ n bvec3 = \ne(a, b)
+  $ l bvec3 = \lt(a, b)
+  $ g bvec3 = \ge(a, b)
+  $ s vec3 = \select(a, b, c)
+  $ p b = \all(e) || \any(n)
+  ? p && \any(l) {
+    ^ s
+  }
+  ^ \select(vec3(0.0), s, \all(g))
+}
+@ pick (x f32, y f32, c b) f32 {
+  ^ \select(x, y, c)
+}
+@! () s64 {
+  ^ 0
+}

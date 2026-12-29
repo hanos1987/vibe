@@ -1,0 +1,1094 @@
+; wasm_struct.vibe: the remaining analyses of one function and its structurer, in VIBE (step S9b; the
+; port of vibelang/wasm.py: remat_vregs, addr_vregs, w32_vregs, split, analyse, the tree walk, cond,
+; terminator and lower). The f32 analysis is in wasm_fg.vibe; the instructions are in wasm_ins.vibe.
+;
+; Each analysis fills a flag vector per vreg. Where wasm.py used a set or a dict, the port uses a flag
+; or a value per vreg, so no iteration order can reach the output: every loop below walks the vregs
+; in number order, or the blocks in reverse postorder, as the IR gives them.
+
+$$ WA_CTX_I s64 = 2
+
+; a vector of n copies of v
+@ wa_fill (n s64, v s64) %Vec<s64> {
+  $~ r %Vec<s64> = vnew()
+  * k 0 n {
+    vpush(&r, v)
+  }
+  ^ r
+}
+
+; the per-vreg flags and values of fg, all zero (wa_fg_init must have run)
+@ wa_alloc (fg *%WF) v {
+  fg.lid = wa_fill(fg.nvreg, -1)
+  fg.hid = wa_fill(fg.nvreg, -1)
+  fg.fl32 = wa_zeros(fg.nvreg)
+  fg.rmk = wa_zeros(fg.nvreg)
+  fg.rmv = wa_zeros(fg.nvreg)
+  fg.a32 = wa_zeros(fg.nvreg)
+  fg.w32 = wa_zeros(fg.nvreg)
+  fg.used = wa_zeros(fg.nvreg)
+  fg.isp = wa_param_flags(fg)
+  ^
+}
+
+; the pool index of the instruction at position p of block b: the body, then the terminator
+@ wa_pos_ins (fg *%WF, b s64, p s64) s64 {
+  $ bl %WB = fg.blk.p[b]
+  ? p < (bl.b1 - bl.b0) {
+    ^ bl.b0 + p
+  }
+  ^ bl.term
+}
+
+; the number of instructions of block b, its terminator included
+@ wa_npos (fg *%WF, b s64) s64 {
+  $ bl %WB = fg.blk.p[b]
+  $~ n s64 = bl.b1 - bl.b0
+  ? bl.term >= 0 {
+    n += 1
+  }
+  ^ n
+}
+
+; ---- remat: integer constants that need no local (wasm.py remat_vregs) ---------------------
+
+; a vreg written once, by a const, whose every read is dominated by that write: such a read writes the
+; constant itself, so the vreg needs no local
+@ wa_remat (fg *%WF) v {
+  $ f *%Front = fg.f
+  $ n s64 = fg.nvreg
+  $ nb s64 = fg.blk.n
+  $~ wc %Vec<s64> = wa_zeros(n)
+  $~ wb %Vec<s64> = wa_zeros(n)
+  $~ wp %Vec<s64> = wa_zeros(n)
+  $~ wk %Vec<s64> = wa_zeros(n)
+  $~ w %Vec<s64> = vnew()
+  * b 0 nb {
+    $ np s64 = wa_npos(fg, b)
+    * p 0 np {
+      $ k s64 = wa_pos_ins(fg, b, p)
+      w.n = 0
+      wa_writes(fg, f.ins.p[k], &w)
+      * q 0 w.n {
+        $ v s64 = w.p[q]
+        ? wc.p[v] == 0 {
+          wb.p[v] = b
+          wp.p[v] = p
+          wk.p[v] = k
+        }
+        wc.p[v] += 1
+      }
+    }
+  }
+  $~ pf %Vec<s64> = wa_param_flags(fg)
+  $~ ok %Vec<s64> = wa_zeros(n)
+  * v 0 n {
+    ? (wc.p[v] == 1) && (pf.p[v] == 0) && seq(f.ins.p[wk.p[v]].op, "const") {
+      ok.p[v] = 1
+    }
+  }
+  * b 0 nb {
+    $ np2 s64 = wa_npos(fg, b)
+    * p 0 np2 {
+      $ k2 s64 = wa_pos_ins(fg, b, p)
+      w.n = 0
+      wa_reads(fg, f.ins.p[k2], &w)
+      * q 0 w.n {
+        $ v2 s64 = w.p[q]
+        ? ok.p[v2] == 1 {
+          $ db s64 = wb.p[v2]
+          $ dp s64 = wp.p[v2]
+          $ inside b = (b == db) && (p > dp)
+          $ fine b = inside || (fg.rpo.p[b] < 0) || ((b != db) && wa_dominates(fg, db, b))
+          ? !fine {
+            ok.p[v2] = 0
+          }
+        }
+      }
+    }
+  }
+  * v 0 n {
+    ? ok.p[v] == 1 {
+      fg.rmk.p[v] = 1
+      fg.rmv.p[v] = cb_iv(f, f.ins.p[wk.p[v]].o2)
+    }
+  }
+  ^
+}
+
+; ---- addr: the integer vregs that can be i32 locals (wasm.py addr_vregs) ---------------------
+
+; the vregs of fg that take an i32 local: a read is an address (its low 32 bits are all that is
+; used), or an add, subtract or multiply that writes such a vreg. The largest set that holds.
+@ wa_addr (fg *%WF) v {
+  $ f *%Front = fg.f
+  $~ cand %Vec<s64> = wa_cand_flags(fg)
+  $~ pf %Vec<s64> = wa_param_flags(fg)
+  $~ A %Vec<s64> = wa_zeros(fg.nvreg)
+  * v 0 fg.nvreg {
+    ? (cand.p[v] == 1) && (f.vfl.p[fg.vbase + v] == 0) && (f.vvt.p[fg.vbase + v] < 0) && (fg.rmk.p[v] == 0) && (pf.p[v] == 0) {
+      A.p[v] = 1
+    }
+  }
+  $~ changed b = 1
+  * changed {
+    changed = 0
+    $ i0 s64 = fg.i0
+    $ i1 s64 = fg.i1
+    * k i0 i1 {
+      wa_addr_ins(fg, f.ins.p[k], &A, &changed)
+    }
+  }
+  fg.a32 = A
+  ^
+}
+
+; one instruction's address reads (wasm.py address_reads): a read that does not take the low 32 bits
+; of its vreg takes it out of A
+@ wa_addr_read (fg *%WF, v s64, ok b, A *%Vec<s64>, changed *b) v {
+  ? (!ok) && (A.p[v] == 1) {
+    A.p[v] = 0
+    changed' = 1
+  }
+  ^
+}
+
+@ wa_addr_ins (fg *%WF, i %Ins, A *%Vec<s64>, changed *b) v {
+  $ f *%Front = fg.f
+  $ op %Str = i.op
+  $~ w %Vec<s64> = vnew()
+  ? seq(op, "load") || seq(op, "loadd") {
+    wa_addr_read(fg, cb_iv(f, i.o2), 1, A, changed)
+  } : ? seq(op, "loadx") {
+    wa_addr_read(fg, cb_iv(f, i.o2), 1, A, changed)
+    wa_addr_read(fg, wa_itemv(f, i.o3, 0), 1, A, changed)
+  } : ? seq(op, "store") {
+    wa_addr_read(fg, cb_iv(f, i.o1), 1, A, changed)
+    wa_addr_read(fg, cb_iv(f, i.o2), 0, A, changed)
+  } : ? seq(op, "stored") {
+    wa_addr_read(fg, cb_iv(f, i.o1), 1, A, changed)
+    wa_addr_read(fg, cb_iv(f, i.o3), 0, A, changed)
+  } : ? seq(op, "storex") {
+    wa_addr_read(fg, cb_iv(f, i.o1), 1, A, changed)
+    wa_addr_read(fg, wa_itemv(f, i.o2, 0), 1, A, changed)
+    wa_addr_read(fg, cb_iv(f, i.o3), 0, A, changed)
+  } : ? seq(op, "memcpy") {
+    wa_addr_read(fg, cb_iv(f, i.o1), 1, A, changed)
+    wa_addr_read(fg, cb_iv(f, i.o2), 1, A, changed)
+  } : ? seq(op, "memzero") {
+    wa_addr_read(fg, cb_iv(f, i.o1), 1, A, changed)
+  } : ? seq(op, "intr") && (seq(ivt(f, i.o2), "load") || seq(ivt(f, i.o2), "store") || seq(ivt(f, i.o2), "vload") || seq(ivt(f, i.o2), "vstore")) {
+    wa_addr_read(fg, wa_itemv(f, i.o3, 0), 1, A, changed)
+    $ nx s64 = ivlen(f, i.o3)
+    * k 1 nx {
+      wa_addr_read(fg, wa_itemv(f, i.o3, k), 0, A, changed)
+    }
+  } : ? seq(op, "mov") {
+    wa_addr_read(fg, cb_iv(f, i.o2), A.p[cb_iv(f, i.o1)] == 1, A, changed)
+  } : ? wa_addr_arith(fg, i, A) {
+    wa_reads(fg, i, &w)
+    * q 0 w.n {
+      wa_addr_read(fg, w.p[q], 1, A, changed)
+    }
+  } : {
+    wa_reads(fg, i, &w)
+    * q 0 w.n {
+      wa_addr_read(fg, w.p[q], 0, A, changed)
+    }
+  }
+  ^
+}
+
+; an add, subtract or multiply that writes an i32 local of A, its type not narrower than 32 bits
+; (wasm.py addr_arith)
+@ wa_addr_arith (fg *%WF, i %Ins, A *%Vec<s64>) b {
+  $ f *%Front = fg.f
+  ? !((seq(i.op, "bin") || seq(i.op, "bini")) && (i.o1 != 0)) {
+    ^ 0
+  }
+  ? A.p[cb_iv(f, i.o1)] == 0 {
+    ^ 0
+  }
+  ? !(seq(ivt(f, i.o2), "+") || seq(ivt(f, i.o2), "-") || seq(ivt(f, i.o2), "*")) {
+    ^ 0
+  }
+  $ t s64 = cb_ty(f, i.o5)
+  ? t < 0 {
+    ^ 1
+  }
+  ? wa_kind(f, t) == TY_PTR {
+    ^ 1
+  }
+  ^ (wa_kind(f, t) == TY_INT) && (f.tys.p[t].size >= 4)
+}
+
+; ---- w32: the integer vregs that are i32 locals, each with its form (wasm.py w32_vregs) -----------
+
+; the fitting forms of x: bit WA_FORM_S for a sign-extended s32, bit WA_FORM_Z for a zero-extended u32
+@ wa_fits (x s64) s64 {
+  $~ m s64 = 0
+  ? (x >= -2147483648) && (x < 2147483648) {
+    m = m | WA_FORM_S
+  }
+  ? (x >= 0) && (x < 4294967296) {
+    m = m | WA_FORM_Z
+  }
+  ^ m
+}
+
+; the bit of a form: its mask in the forms set
+@ wa_form_bit (signed b) s64 {
+  ? signed {
+    ^ WA_FORM_S
+  }
+  ^ WA_FORM_Z
+}
+
+; the 32-bit integer vregs that are i32 locals, each with its form in w32 (0 for none). A vreg
+; qualifies when every write gives it one form: an s32 or u32 add, subtract, multiply, and, or, xor,
+; negation or complement, a 4-byte load, a compare, a constant that fits, or a copy of such a vreg.
+@ wa_w32 (fg *%WF) v {
+  $ f *%Front = fg.f
+  $ n s64 = fg.nvreg
+  $~ cand %Vec<s64> = wa_cand_flags(fg)
+  $~ pf %Vec<s64> = wa_param_flags(fg)
+  * v 0 n {
+    ? (f.vfl.p[fg.vbase + v] == 1) || (f.vvt.p[fg.vbase + v] >= 0) || (fg.rmk.p[v] == 1) || (fg.a32.p[v] == 1) || (pf.p[v] == 1) {
+      cand.p[v] = 0
+    }
+  }
+  $~ need %Vec<s64> = wa_zeros(n)
+  $~ allow %Vec<s64> = wa_fill(n, 3)
+  $~ bad %Vec<s64> = wa_zeros(n)
+  $~ par %Vec<s64> = wa_zeros(n)
+  * v 0 n {
+    par.p[v] = v
+  }
+  $ i0 s64 = fg.i0
+  $ i1 s64 = fg.i1
+  * k i0 i1 {
+    $ i %Ins = f.ins.p[k]
+    ? (i.o1 != 0) && wa_is_write_op(i.op) {
+      $ v s64 = cb_iv(f, i.o1)
+      ? cand.p[v] == 1 {
+        wa_w32_ins(fg, i, v, &cand, &need, &allow, &bad, &par)
+      }
+    }
+  }
+  $~ gbad %Vec<s64> = wa_zeros(n)
+  $~ gneed %Vec<s64> = wa_zeros(n)
+  $~ gok %Vec<s64> = wa_fill(n, 3)
+  * v 0 n {
+    ? cand.p[v] == 1 {
+      $ r s64 = wa_find(&par, v)
+      ? bad.p[v] == 1 {
+        gbad.p[r] = 1
+      }
+      gneed.p[r] = gneed.p[r] | need.p[v]
+      gok.p[r] = gok.p[r] & allow.p[v]
+    }
+  }
+  * v 0 n {
+    ? cand.p[v] == 1 {
+      $ r2 s64 = wa_find(&par, v)
+      $ ng s64 = gneed.p[r2]
+      $ ok s64 = gok.p[r2]
+      ? gbad.p[r2] == 0 {
+        ? (ng != 3) && (ok != 0) && ((ng & (3 - ok)) == 0) {
+          ? ng != 0 {
+            fg.w32.p[v] = ng
+          } : ? (ok & WA_FORM_S) != 0 {
+            fg.w32.p[v] = WA_FORM_S
+          } : {
+            fg.w32.p[v] = WA_FORM_Z
+          }
+        }
+      }
+    }
+  }
+  ^
+}
+
+; one write of a candidate vreg v (the body of wa_w32)
+@ wa_w32_ins (fg *%WF, i %Ins, v s64, cand *%Vec<s64>, need *%Vec<s64>, allow *%Vec<s64>, bad *%Vec<s64>, par *%Vec<s64>) v {
+  $ f *%Front = fg.f
+  $ op %Str = i.op
+  ? seq(op, "const") {
+    allow.p[v] = allow.p[v] & wa_fits(cb_iv(f, i.o2))
+  } : ? seq(op, "bin") || seq(op, "bini") {
+    $ o %Str = ivt(f, i.o2)
+    ? wa_w32_op(o) && wa_int32(f, cb_ty(f, i.o5)) {
+      need.p[v] = need.p[v] | wa_form_bit(f.tys.p[cb_ty(f, i.o5)].signed)
+    } : {
+      bad.p[v] = 1
+    }
+  } : ? seq(op, "un") {
+    ? wa_int32(f, cb_ty(f, i.o4)) {
+      need.p[v] = need.p[v] | wa_form_bit(f.tys.p[cb_ty(f, i.o4)].signed)
+    } : {
+      bad.p[v] = 1
+    }
+  } : ? seq(op, "cmp") || seq(op, "cmpi") || seq(op, "fcmp") {
+    need.p[v] = need.p[v] | WA_FORM_Z
+  } : ? seq(op, "load") {
+    ? (cb_iv(f, i.o3) == 4) && (cb_iv(f, i.o5) == 0) {
+      need.p[v] = need.p[v] | wa_form_bit(cb_iv(f, i.o4) != 0)
+    } : {
+      bad.p[v] = 1
+    }
+  } : ? seq(op, "loadd") || seq(op, "loadx") {
+    ? (wa_itemv(f, i.o4, 0) == 4) && (wa_itemv(f, i.o4, 2) == 0) {
+      need.p[v] = need.p[v] | wa_form_bit(wa_itemv(f, i.o4, 1) != 0)
+    } : {
+      bad.p[v] = 1
+    }
+  } : ? seq(op, "mov") {
+    $ src s64 = cb_iv(f, i.o2)
+    ? fg.rmk.p[src] == 1 {
+      allow.p[v] = allow.p[v] & wa_fits(fg.rmv.p[src])
+    } : ? cand.p[src] == 1 {
+      par.p[wa_find(par, v)] = wa_find(par, src)
+    } : {
+      bad.p[v] = 1
+    }
+  } : {
+    bad.p[v] = 1
+  }
+  ^
+}
+
+; the operators with a 32-bit form (wasm.py W32_OPS)
+@ wa_w32_op (o %Str) b {
+  ^ seq(o, "+") || seq(o, "-") || seq(o, "*") || seq(o, "&") || seq(o, "|") || seq(o, "^")
+}
+
+; ---- blocks, dominators and loops (wasm.py split and analyse) ----------------------------------
+
+; is op a terminator (wasm.py TERMINATORS)
+@ wa_is_term (op %Str) b {
+  ^ seq(op, "jmp") || seq(op, "br") || seq(op, "brc") || seq(op, "fbrc") || seq(op, "ret") || seq(op, "trap")
+}
+
+; add a block: its label (when hasl), its body f.ins[b0..b1) and its terminator at term (or -1)
+@ wa_push_blk (fg *%WF, hasl b, lab %Str, b0 s64, b1 s64, term s64) v {
+  $ bl %WB = %WB{ lab: lab, hasl: hasl, b0: b0, b1: b1, term: term }
+  vpush(&fg.blk, bl)
+  ? hasl {
+    smset(&fg.lab, lab, fg.blk.n - 1)
+  }
+  ^
+}
+
+; the basic blocks of the function: a label starts one, a terminator ends one (wasm.py split)
+@ wa_split (fg *%WF) v {
+  $~ hasl b = 0
+  $~ lab %Str = ""
+  $~ bs s64 = fg.i0
+  $ i0 s64 = fg.i0
+  $ i1 s64 = fg.i1
+  * k i0 i1 {
+    $ i %Ins = fg.f.ins.p[k]
+    ? seq(i.op, "label") {
+      ? hasl || (k > bs) {
+        wa_push_blk(fg, hasl, lab, bs, k, -1)
+      }
+      hasl = 1
+      lab = cb_str(fg.f, i.o1)
+      bs = k + 1
+    } : ? wa_is_term(i.op) {
+      wa_push_blk(fg, hasl, lab, bs, k, k)
+      hasl = 0
+      lab = ""
+      bs = k + 1
+    }
+  }
+  ? hasl || (i1 > bs) {
+    wa_push_blk(fg, hasl, lab, bs, i1, -1)
+  }
+  ^
+}
+
+; the index of the block that label names (wasm.py target)
+@ wa_target (fg *%WF, label %Str) s64 {
+  ? !smhas(&fg.lab, label) {
+    \eprint("vibec: jump to unknown label {} in {}\n", label, fg.name)
+    ex(1)
+  }
+  ^ smget(&fg.lab, label, -1)
+}
+
+; the successors of every block, in sc (two slots a block) and sn (their count)
+@ wa_fill_succ (fg *%WF) v {
+  $ nb s64 = fg.blk.n
+  fg.sc = wa_zeros(2 * nb)
+  fg.sn = wa_zeros(nb)
+  * b 0 nb {
+    $ bl %WB = fg.blk.p[b]
+    $ t s64 = bl.term
+    ? t < 0 {
+      ? (b + 1) < nb {
+        wa_add_succ(fg, b, b + 1)
+      }
+    } : ? seq(fg.f.ins.p[t].op, "jmp") {
+      wa_add_succ(fg, b, wa_target(fg, ivt(fg.f, fg.f.ins.p[t].o1)))
+    } : ? seq(fg.f.ins.p[t].op, "br") {
+      wa_add_succ(fg, b, wa_target(fg, ivt(fg.f, fg.f.ins.p[t].o2)))
+      wa_add_succ(fg, b, wa_target(fg, ivt(fg.f, fg.f.ins.p[t].o3)))
+    } : ? seq(fg.f.ins.p[t].op, "brc") || seq(fg.f.ins.p[t].op, "fbrc") {
+      wa_add_succ(fg, b, wa_target(fg, wa_label_item(fg.f, fg.f.ins.p[t].o5, 0)))
+      wa_add_succ(fg, b, wa_target(fg, wa_label_item(fg.f, fg.f.ins.p[t].o5, 1)))
+    }
+  }
+  ^
+}
+
+; the text of item k of a label-pair operand
+@ wa_label_item (f *%Front, lst s64, k s64) %Str {
+  ^ ivt(f, wa_item(f, lst, k))
+}
+
+@ wa_add_succ (fg *%WF, b s64, s s64) v {
+  $~ c s64 = fg.sn.p[b]
+  fg.sc.p[(2 * b) + c] = s
+  fg.sn.p[b] = c + 1
+  ^
+}
+
+; the reverse postorder, the dominators (Cooper, Harvey and Kennedy), the loop headers and the merge
+; blocks. The predecessors are kept in pe, from ps (the start) and pc (the count), in reverse
+; postorder of the predecessor, with a duplicate for each edge, as wasm.py's lists are.
+@ wa_analyse (fg *%WF) v {
+  $ n s64 = fg.blk.n
+  wa_fill_succ(fg)
+  $~ seen %Vec<s64> = wa_zeros(n)
+  seen.p[0] = 1
+  $~ post %Vec<s64> = vnew()
+  $~ stn %Vec<s64> = vnew()
+  $~ stp %Vec<s64> = vnew()
+  vpush(&stn, 0)
+  vpush(&stp, 0)
+  * stn.n > 0 {
+    $ top s64 = stn.n - 1
+    $ node s64 = stn.p[top]
+    $~ pos s64 = stp.p[top]
+    $~ pushed b = 0
+    * (pos < fg.sn.p[node]) && (pushed == 0) {
+      $ s s64 = fg.sc.p[(2 * node) + pos]
+      pos += 1
+      ? seen.p[s] == 0 {
+        seen.p[s] = 1
+        stp.p[top] = pos
+        vpush(&stn, s)
+        vpush(&stp, 0)
+        pushed = 1
+      }
+    }
+    ? pushed == 0 {
+      vpush(&post, node)
+      stn.n -= 1
+      stp.n -= 1
+    }
+  }
+  fg.order = wa_fill(post.n, 0)
+  fg.rpo = wa_fill(n, -1)
+  * k 0 post.n {
+    fg.order.p[k] = post.p[(post.n - 1) - k]
+    fg.rpo.p[fg.order.p[k]] = k
+  }
+  ; the predecessors, in CSR form
+  fg.pc = wa_zeros(n)
+  * k 0 post.n {
+    $ x s64 = fg.order.p[k]
+    * q 0 fg.sn.p[x] {
+      fg.pc.p[fg.sc.p[(2 * x) + q]] += 1
+    }
+  }
+  fg.ps = wa_zeros(n)
+  $~ tot s64 = 0
+  * b 0 n {
+    fg.ps.p[b] = tot
+    tot += fg.pc.p[b]
+  }
+  fg.pe = wa_zeros(tot)
+  $~ fillc %Vec<s64> = wa_zeros(n)
+  * k 0 post.n {
+    $ x2 s64 = fg.order.p[k]
+    * q 0 fg.sn.p[x2] {
+      $ t s64 = fg.sc.p[(2 * x2) + q]
+      fg.pe.p[fg.ps.p[t] + fillc.p[t]] = x2
+      fillc.p[t] += 1
+    }
+  }
+  ; Cooper, Harvey and Kennedy: iterate to a fixpoint over reverse postorder
+  fg.idom = wa_fill(n, -1)
+  fg.idom.p[0] = 0
+  $~ changed b = 1
+  * changed {
+    changed = 0
+    * k 1 post.n {
+      $ b2 s64 = fg.order.p[k]
+      $~ nw s64 = -1
+      $ qa s64 = fg.ps.p[b2]
+    $ qb s64 = qa + fg.pc.p[b2]
+    * q qa qb {
+        $ p s64 = fg.pe.p[q]
+        ? fg.idom.p[p] >= 0 {
+          ? nw < 0 {
+            nw = p
+          } : {
+            nw = wa_intersect(fg, p, nw)
+          }
+        }
+      }
+      ? fg.idom.p[b2] != nw {
+        fg.idom.p[b2] = nw
+        changed = 1
+      }
+    }
+  }
+  fg.loopf = wa_zeros(n)
+  fg.mergef = wa_zeros(n)
+  * k 0 post.n {
+    $ x3 s64 = fg.order.p[k]
+    * q 0 fg.sn.p[x3] {
+      $ t3 s64 = fg.sc.p[(2 * x3) + q]
+      ? fg.rpo.p[t3] <= fg.rpo.p[x3] {
+        ? !wa_dominates(fg, t3, x3) {
+          \eprint("vibec: irreducible control flow in {}\n", fg.name)
+          ex(1)
+        }
+        fg.loopf.p[t3] = 1
+      }
+    }
+  }
+  * k 0 post.n {
+    $ t4 s64 = fg.order.p[k]
+    $~ cnt s64 = 0
+    $ ra s64 = fg.ps.p[t4]
+    $ rb s64 = ra + fg.pc.p[t4]
+    * q ra rb {
+      ? fg.rpo.p[fg.pe.p[q]] < fg.rpo.p[t4] {
+        cnt += 1
+      }
+    }
+    ? cnt >= 2 {
+      fg.mergef.p[t4] = 1
+    }
+  }
+  ^
+}
+
+; the common dominator of a and b, by the reverse postorder numbers (wasm.py intersect)
+@ wa_intersect (fg *%WF, a s64, b s64) s64 {
+  $~ x s64 = a
+  $~ y s64 = b
+  * x != y {
+    * fg.rpo.p[x] > fg.rpo.p[y] {
+      x = fg.idom.p[x]
+    }
+    * fg.rpo.p[y] > fg.rpo.p[x] {
+      y = fg.idom.p[y]
+    }
+  }
+  ^ x
+}
+
+; does block a dominate block b (wasm.py dominates)
+@ wa_dominates (fg *%WF, a s64, b s64) b {
+  $~ x s64 = b
+  $~ go b = 1
+  * go {
+    ? x == a {
+      ^ 1
+    }
+    ? x == 0 {
+      ^ 0
+    }
+    x = fg.idom.p[x]
+  }
+  ^ 0
+}
+
+; ---- the tree walk (wasm.py do_tree, node_within, branch) --------------------------------------
+
+; the children of x in the dominator tree that are merge blocks, deepest reverse postorder first
+@ wa_merge_kids (fg *%WF, x s64) %Vec<s64> {
+  $~ ys %Vec<s64> = vnew()
+  * k 1 fg.order.n {
+    $ c s64 = fg.order.p[k]
+    ? (fg.idom.p[c] == x) && (fg.mergef.p[c] == 1) {
+      vpush(&ys, c)
+    }
+  }
+  ; sorted by decreasing reverse postorder number (the numbers are distinct)
+  * i 1 ys.n {
+    $~ j s64 = i
+    * j > 0 {
+      ? fg.rpo.p[ys.p[j - 1]] < fg.rpo.p[ys.p[j]] {
+        $ tmp s64 = ys.p[j - 1]
+        ys.p[j - 1] = ys.p[j]
+        ys.p[j] = tmp
+        j -= 1
+      } : {
+        j = 0
+      }
+    }
+  }
+  ^ ys
+}
+
+; a context with code prepended (a new vector, so the caller's is kept)
+@ wa_prepend (code s64, ctx *%Vec<s64>) %Vec<s64> {
+  $~ r %Vec<s64> = vnew()
+  vpush(&r, code)
+  * k 0 ctx.n {
+    vpush(&r, ctx.p[k])
+  }
+  ^ r
+}
+
+; the context code of a loop label, a block label
+@ wa_code_l (t s64) s64 {
+  ^ t * 3
+}
+
+@ wa_code_b (t s64) s64 {
+  ^ (t * 3) + 1
+}
+
+@ wa_do_tree (fg *%WF, x s64, ctx *%Vec<s64>) v {
+  $~ ys %Vec<s64> = wa_merge_kids(fg, x)
+  ? fg.loopf.p[x] == 1 {
+    bpc(&fg.out, u8(W_LOOP))
+    bpc(&fg.out, u8(W_EMPTY))
+    $~ nc %Vec<s64> = wa_prepend(wa_code_l(x), ctx)
+    wa_node_within(fg, x, &ys, 0, &nc)
+    bpc(&fg.out, u8(W_END))
+  } : {
+    wa_node_within(fg, x, &ys, 0, ctx)
+  }
+  ^
+}
+
+; the children ys from index s on: a block around the rest, then the child's tree after its end
+@ wa_node_within (fg *%WF, x s64, ys *%Vec<s64>, s s64, ctx *%Vec<s64>) v {
+  ? s >= ys.n {
+    wa_block_body(fg, x)
+    wa_terminator(fg, x, ctx)
+    ^
+  }
+  $ y s64 = ys.p[s]
+  bpc(&fg.out, u8(W_BLOCK))
+  bpc(&fg.out, u8(W_EMPTY))
+  $~ nc %Vec<s64> = wa_prepend(wa_code_b(y), ctx)
+  wa_node_within(fg, x, ys, s + 1, &nc)
+  bpc(&fg.out, u8(W_END))
+  wa_do_tree(fg, y, ctx)
+  ^
+}
+
+; a branch from x to block t (wasm.py branch)
+@ wa_branch (fg *%WF, x s64, t s64, ctx *%Vec<s64>) v {
+  ? fg.rpo.p[t] <= fg.rpo.p[x] {
+    wa_br_to(fg, wa_code_l(t), ctx)
+  } : ? fg.mergef.p[t] == 1 {
+    wa_br_to(fg, wa_code_b(t), ctx)
+  } : {
+    wa_do_tree(fg, t, ctx)
+  }
+  ^
+}
+
+; a br to the depth of code in ctx (wasm.py br_to)
+@ wa_br_to (fg *%WF, code s64, ctx *%Vec<s64>) v {
+  $~ d s64 = -1
+  * k 0 ctx.n {
+    ? (d < 0) && (ctx.p[k] == code) {
+      d = k
+    }
+  }
+  ? d < 0 {
+    \eprint("vibec: irreducible control flow in {}\n", fg.name)
+    ex(1)
+  }
+  bpc(&fg.out, u8(W_BR))
+  wa_uleb(&fg.out, d)
+  ^
+}
+
+; the instructions of block x (wasm.py block_body)
+@ wa_block_body (fg *%WF, x s64) v {
+  $ bl %WB = fg.blk.p[x]
+  $ k0 s64 = bl.b0
+  $ kb s64 = bl.b1
+  * k k0 kb {
+    wa_ins(fg, k)
+  }
+  ^
+}
+
+; the terminator of block x, after its body (wasm.py terminator)
+@ wa_terminator (fg *%WF, x s64, ctx *%Vec<s64>) v {
+  $ nb s64 = fg.blk.n
+  $ t s64 = fg.blk.p[x].term
+  ? t < 0 {
+    ? (x + 1) < nb {
+      wa_branch(fg, x, x + 1, ctx)
+    } : {
+      bpc(&fg.out, u8(W_UNREACHABLE))
+    }
+    ^
+  }
+  $ ti %Ins = fg.f.ins.p[t]
+  ? seq(ti.op, "jmp") {
+    wa_branch(fg, x, wa_target(fg, ivt(fg.f, ti.o1)), ctx)
+  } : ? seq(ti.op, "br") || seq(ti.op, "brc") || seq(ti.op, "fbrc") {
+    wa_cond(fg, t)
+    $~ lt s64 = 0
+    $~ lf s64 = 0
+    ? seq(ti.op, "br") {
+      lt = wa_target(fg, ivt(fg.f, ti.o2))
+      lf = wa_target(fg, ivt(fg.f, ti.o3))
+    } : {
+      lt = wa_target(fg, wa_label_item(fg.f, ti.o5, 0))
+      lf = wa_target(fg, wa_label_item(fg.f, ti.o5, 1))
+    }
+    bpc(&fg.out, u8(W_IF))
+    bpc(&fg.out, u8(W_EMPTY))
+    $~ inner %Vec<s64> = wa_prepend(WA_CTX_I, ctx)
+    wa_branch(fg, x, lt, &inner)
+    bpc(&fg.out, u8(W_ELSE))
+    wa_branch(fg, x, lf, &inner)
+    bpc(&fg.out, u8(W_END))
+  } : ? seq(ti.op, "ret") {
+    ? ti.o1 == 0 {
+      * k 0 fg.rk.n {
+        wa_zero_of(fg, fg.rk.p[k])
+      }
+    } : {
+      wa_get(fg, cb_iv(fg.f, ti.o1))
+    }
+    wa_sp_restore(fg)
+    bpc(&fg.out, u8(W_RETURN))
+  } : {
+    bpc(&fg.out, u8(W_UNREACHABLE))
+  }
+  ^
+}
+
+; ---- cond: the i32 truth value of a branch (wasm.py cond) --------------------------------------
+
+; does the low 32 bits of v read as form (signed: sign-extended) in a compare
+@ wa_exact32 (fg *%WF, v s64, signed b) b {
+  $ form s64 = wa_form_bit(signed)
+  ? fg.rmk.p[v] == 1 {
+    ^ (wa_fits(fg.rmv.p[v]) & form) != 0
+  }
+  ^ fg.w32.p[v] == form
+}
+
+; the opcode of an integer compare of op o, on i32 when is32 (wasm.py I64_CMP and I32_CMP)
+@ wa_icmp_op (o %Str, signed b, is32 b) s64 {
+  $~ r s64 = 0
+  ? seq(o, "==") {
+    r = W_I64_EQ
+  } : ? seq(o, "!=") {
+    r = W_I64_NE
+  } : ? seq(o, "<") {
+    r = 0x54
+    ? signed {
+      r = 0x53
+    }
+  } : ? seq(o, "<=") {
+    r = 0x58
+    ? signed {
+      r = 0x57
+    }
+  } : ? seq(o, ">") {
+    r = 0x56
+    ? signed {
+      r = 0x55
+    }
+  } : ? seq(o, ">=") {
+    r = 0x5A
+    ? signed {
+      r = 0x59
+    }
+  } : {
+    \eprint("vibec: wasm backend: unknown integer operator {}\n", o)
+    ex(1)
+  }
+  ? is32 {
+    r -= 11
+  }
+  ^ r
+}
+
+; the opcode of a float compare of op o (wasm.py F32_CMP and F64_CMP)
+@ wa_fcmp_op (o %Str, bits s64) s64 {
+  $~ r s64 = 0
+  ? seq(o, "==") {
+    r = 0x61
+  } : ? seq(o, "!=") {
+    r = 0x62
+  } : ? seq(o, "<") {
+    r = 0x63
+  } : ? seq(o, ">") {
+    r = 0x64
+  } : ? seq(o, "<=") {
+    r = 0x65
+  } : ? seq(o, ">=") {
+    r = 0x66
+  } : {
+    \eprint("vibec: wasm backend: unknown float operator {}\n", o)
+    ex(1)
+  }
+  ? bits == 32 {
+    r -= 6
+  }
+  ^ r
+}
+
+; push the i32 truth value of the branch t (wasm.py cond)
+@ wa_cond (fg *%WF, t s64) v {
+  $ ti %Ins = fg.f.ins.p[t]
+  $ f *%Front = fg.f
+  ? seq(ti.op, "br") {
+    $ v s64 = cb_iv(f, ti.o1)
+    ? fg.w32.p[v] != 0 {
+      wa_get32(fg, v)
+      bpc(&fg.out, u8(W_I32_CONST))
+      wa_sleb(&fg.out, 0)
+      bpc(&fg.out, u8(W_I32_NE))
+    } : {
+      wa_get(fg, v)
+      wa_i64c(fg, 0)
+      bpc(&fg.out, u8(W_I64_NE))
+    }
+  } : ? seq(ti.op, "brc") {
+    $ o %Str = ivt(f, ti.o1)
+    $ sg b = wa_itemv(f, ti.o4, 0) == 1
+    $ b1 s64 = cb_iv(f, ti.o2)
+    $ imm s64 = wa_itemv(f, ti.o4, 1)
+    $ has_c b = ti.o3 != 0
+    $~ second b = 0
+    ? has_c {
+      second = wa_exact32(fg, cb_iv(f, ti.o3), sg)
+    } : {
+      second = (wa_fits(imm) & wa_form_bit(sg)) != 0
+    }
+    ? wa_exact32(fg, b1, sg) && second {
+      wa_get32(fg, b1)
+      ? has_c {
+        wa_get32(fg, cb_iv(f, ti.o3))
+      } : {
+        bpc(&fg.out, u8(W_I32_CONST))
+        wa_sleb(&fg.out, wa_s32(imm))
+      }
+      bpc(&fg.out, u8(wa_icmp_op(o, sg, 1)))
+    } : {
+      wa_get(fg, b1)
+      ? has_c {
+        wa_get(fg, cb_iv(f, ti.o3))
+      } : {
+        wa_i64c(fg, imm)
+      }
+      bpc(&fg.out, u8(wa_icmp_op(o, sg, 0)))
+    }
+  } : {
+    $~ bits s64 = 64
+    ? fg.fl32.p[cb_iv(f, ti.o2)] == 1 {
+      bits = 32
+    }
+    wa_fpush(fg, cb_iv(f, ti.o2), bits)
+    wa_fpush(fg, cb_iv(f, ti.o3), bits)
+    bpc(&fg.out, u8(wa_fcmp_op(ivt(f, ti.o1), bits)))
+  }
+  ^
+}
+
+; the zero of each kind of result (wasm.py zero_of), to the body
+@ wa_zero_of (fg *%WF, kind s64) v {
+  ? kind == W_F64 {
+    bpc(&fg.out, u8(W_F64_CONST))
+    * k 0 8 {
+      bpc(&fg.out, 0)
+    }
+  } : ? kind == W_V128 {
+    bpc(&fg.out, u8(W_PREFIX_FD))
+    wa_uleb(&fg.out, W_SIMD_V128_CONST)
+    * k 0 16 {
+      bpc(&fg.out, 0)
+    }
+  } : {
+    bpc(&fg.out, u8(W_I64_CONST))
+    bpc(&fg.out, 0)
+  }
+  ^
+}
+
+; the low 32 bits of x, as a signed i32 value (wasm.py s32)
+@ wa_s32 (x s64) s64 {
+  $~ t s64 = x & 0xFFFFFFFF
+  ? t >= 2147483648 {
+    t -= 4294967296
+  }
+  ^ t
+}
+
+; ---- the frame and the locals, and the entry point (wasm.py lower, build_frame, build_locals) ----
+
+; the frame of the slots: each at its alignment, the total rounded up to 16
+@ wa_build_frame (fg *%WF) v {
+  $~ off s64 = 0
+  fg.soff = wa_zeros(fg.nslot)
+  * s 0 fg.nslot {
+    $ sl %ISlot = fg.f.slots.p[fg.sbase + s]
+    $~ a s64 = sl.align
+    ? a < 1 {
+      a = 1
+    }
+    off = (((off + a) - 1) / a) * a
+    fg.soff.p[s] = off
+    off += sl.size
+  }
+  fg.frame = ((off + 15) / 16) * 16
+  ^
+}
+
+; the used vregs (wasm.py used_vregs): a parameter or an instruction names them
+@ wa_used (fg *%WF) v {
+  $~ cand %Vec<s64> = wa_cand_flags(fg)
+  * v 0 fg.nvreg {
+    ? (cand.p[v] == 1) || (fg.isp.p[v] == 1) {
+      fg.used.p[v] = 1
+    }
+  }
+  ^
+}
+
+; the wasm kind of local v (wasm.py lkind)
+@ wa_lkind (fg *%WF, v s64) s64 {
+  ? fg.fl32.p[v] == 1 {
+    ^ W_F32
+  }
+  ? (fg.a32.p[v] == 1) || (fg.w32.p[v] != 0) {
+    ^ W_I32
+  }
+  ^ wa_vkind(fg, v)
+}
+
+; the locals after the parameters: the wide vector params take two, then each used vreg by kind,
+; then the stack pointer, and two scratch locals (wasm.py build_locals)
+@ wa_build_locals (fg *%WF) v {
+  $ f *%Front = fg.f
+  $~ pvs %Vec<s64> = wa_param_flags(fg)
+  $~ k s64 = 0
+  $ fn %IFn = f.funcs.p[fg.fi]
+  * q 0 fn.pars.n {
+    $ home s64 = cb_iv(f, fn.pars.p[q].home)
+    fg.lid.p[home] = k
+    ? wa_is_wide(f, fn.pars.p[q].ty) {
+      fg.hid.p[home] = k + 1
+      k += 2
+    } : {
+      k += 1
+    }
+  }
+  $~ n s64 = k
+  $~ kinds %Vec<s64> = vnew()
+  $ order0 %Vec<s64> = wa_fill(5, 0)
+  order0.p[0] = W_I64
+  order0.p[1] = W_F64
+  order0.p[2] = W_F32
+  order0.p[3] = W_I32
+  order0.p[4] = W_V128
+  * ki 0 5 {
+    $ kind s64 = order0.p[ki]
+    * v 0 fg.nvreg {
+      ? (pvs.p[v] == 0) && (fg.rmk.p[v] == 0) && (fg.used.p[v] == 1) && (wa_lkind(fg, v) == kind) {
+        fg.lid.p[v] = n
+        n += 1
+        vpush(&kinds, kind)
+        ? (f.vvt.p[fg.vbase + v] >= 0) && wa_is_wide(f, f.vvt.p[fg.vbase + v]) {
+          fg.hid.p[v] = n
+          n += 1
+          vpush(&kinds, W_V128)
+        }
+      }
+    }
+  }
+  ? fg.nslot > 0 {
+    fg.sp = n
+    n += 1
+    vpush(&kinds, W_I32)
+  }
+  fg.t32 = n
+  vpush(&kinds, W_I32)
+  fg.t64 = n + 1
+  vpush(&kinds, W_I64)
+  fg.kd = kinds
+  ^
+}
+
+; the body of one function, as the code section entry: its local groups, then the code, then END
+@ wa_lower (fg *%WF, code *%Buf) v {
+  wa_alloc(fg)
+  fg.rk = wa_results(fg)
+  wa_f32_analysis(fg)
+  wa_build_frame(fg)
+  wa_split(fg)
+  ? fg.blk.n > 0 {
+    wa_analyse(fg)
+    wa_remat(fg)
+  }
+  wa_addr(fg)
+  wa_w32(fg)
+  wa_used(fg)
+  wa_build_locals(fg)
+  ? fg.nslot > 0 {
+    bpc(&fg.out, u8(W_GLOBAL_GET))
+    bpc(&fg.out, 0)
+    bpc(&fg.out, u8(W_I32_CONST))
+    wa_sleb(&fg.out, fg.frame)
+    bpc(&fg.out, u8(W_I32_SUB))
+    bpc(&fg.out, u8(W_LOCAL_TEE))
+    wa_uleb(&fg.out, fg.sp)
+    bpc(&fg.out, u8(W_I32_CONST))
+    wa_sleb(&fg.out, fg.wg.stack_limit)
+    bpc(&fg.out, u8(W_I32_LT_U))
+    bpc(&fg.out, u8(W_IF))
+    bpc(&fg.out, u8(W_EMPTY))
+    bpc(&fg.out, u8(W_UNREACHABLE))
+    bpc(&fg.out, u8(W_END))
+    bpc(&fg.out, u8(W_LOCAL_GET))
+    wa_uleb(&fg.out, fg.sp)
+    bpc(&fg.out, u8(W_GLOBAL_SET))
+    bpc(&fg.out, 0)
+  }
+  ? fg.blk.n > 0 {
+    $~ top %Vec<s64> = vnew()
+    wa_do_tree(fg, 0, &top)
+  }
+  bpc(&fg.out, u8(W_UNREACHABLE))
+  ; the local groups: runs of one kind, as the code section gives them
+  $~ groups %Vec<s64> = vnew()
+  $~ gcount %Vec<s64> = vnew()
+  * k 0 fg.kd.n {
+    $ kd s64 = fg.kd.p[k]
+    ? (groups.n > 0) && (groups.p[groups.n - 1] == kd) {
+      gcount.p[gcount.n - 1] += 1
+    } : {
+      vpush(&groups, kd)
+      vpush(&gcount, 1)
+    }
+  }
+  wa_uleb(code, groups.n)
+  * k 0 groups.n {
+    wa_uleb(code, gcount.p[k])
+    bpc(code, u8(groups.p[k]))
+  }
+  bpb(code, fg.out.p, fg.out.n)
+  bpc(code, u8(W_END))
+  ^
+}

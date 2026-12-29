@@ -1,0 +1,7 @@
+@! () s64 {
+  $ v f32x4 = f32x4(1.0)
+  $ lane s64 = 2
+  $ a f32 = \vget(v, lane)
+  $ b f32 = \vget(v, 4)
+  ^ 0
+}

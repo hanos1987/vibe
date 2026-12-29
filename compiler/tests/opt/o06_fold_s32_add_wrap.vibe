@@ -1,0 +1,15 @@
+; edge case: s32 add overflow wraps to INT_MIN
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  chk(s64(s32(2147483647) + s32(1)), -2147483648)
+  chk(s64(s32(-2147483648) * s32(-1)), -2147483648)
+  ^ 0
+}

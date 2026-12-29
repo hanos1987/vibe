@@ -1,0 +1,11 @@
+; a bad index, trapped with file and line under --check
+<<"std.vibe"
+
+@! () s64 {
+  $ a [3]s64
+  $~ i s64 = 0
+  i = 7
+  ps("before\n")
+  a[i] = 1
+  ^ 0
+}

@@ -1,0 +1,10 @@
+@ one () s64 {
+  $ a s64 = "x"
+  ^ a
+}
+@ two () s64 {
+  ^ undefined_name
+}
+@! () s64 {
+  ^ one() + two()
+}

@@ -1,0 +1,25 @@
+<<"std.vibe"
+<<"lib/ns_inner.vibe" n
+
+; `!` on a %Res and an %Opt that come from a namespaced include
+@ twice () %Res<s64, s64> {
+  $ v s64 = n.h()!
+  ^ %Res|Ok(v * 2)
+}
+@ fail () %Res<s64, s64> {
+  $ v s64 = n.bad()!
+  ^ %Res|Ok(v)
+}
+@ opt () %Opt<s64> {
+  $ v s64 = n.o()!
+  ^ %Opt|Some(v)
+}
+@! () s64 {
+  $ r %Res<s64, s64> = twice()
+  $ q %Res<s64, s64> = fail()
+  ?? q {
+    |Ok(v) { ^ v }
+    |Err(e) { ^ e }
+  }
+  ^ 0
+}

@@ -1,0 +1,1153 @@
+; wasm_mod.vibe: the module of the wasm backend, in VIBE (step S9b; the port of the module part of
+; vibelang/wasm.py: WasmGen, the helper bodies, the data layout and the sections).
+;
+; The module has the host imports (module "vibe": write, exit, now, sys, in that order, only the ones
+; the code calls), the C externs (module lib), the functions of the program, the start function
+; "_start", the helpers (f2i, f2u, srem, bswap, mmap, munmap, clock) added as they are used, one table of the
+; functions that are taken by address (leaf), one memory, and the data.
+;
+; The order of registration matters for the output: a function's type is registered before its body is
+; lowered, and a helper's type before its body is written (as wasm.py does).
+
+$$ WA_NVIBE s64 = 4
+
+; opcodes only the memory helpers (mmap, munmap) use
+$$ W_BR_IF s64 = 0x0D
+$$ W_MEM_SIZE s64 = 0x3F
+$$ W_I64_LT_S s64 = 0x53
+$$ W_I64_LT_U s64 = 0x54
+$$ W_I64_GE_U s64 = 0x5A
+; the global with the address of the first free range (global 0 is the stack pointer)
+$$ WA_FREE s64 = 1
+
+; a function type (the params and results of wasm.py's type_index key)
+%WTy { pa %Vec<s64>, ra %Vec<s64> }
+; an import: its module, its field and its type
+%WImp { imod %Str, ifld %Str, tid s64 }
+; a code entry: its type and its body (locals, code, end)
+%WCode { tid s64, body %Buf }
+
+; the state of the module (wasm.py WasmGen)
+%WG {
+  f *%Front,
+  pages s64,
+  stack_limit s64,
+  stack_top s64,
+  argv_addr s64,
+  data %Buf,
+  dlen s64,
+  addr %SMap<s64>,
+  fpos %SMap<s64>,
+  base s64,
+  start_index s64,
+  helper_base s64,
+  types %Vec<%WTy>,
+  helpers %Vec<%Str>,
+  ext %Vec<%Str>,
+  vlist %Vec<%Str>,
+  vseen %Vec<%Str>,
+  table %Vec<%Str>,
+  imports %Vec<%WImp>,
+  codes %Vec<%WCode>
+}
+
+; ---- small helpers ------------------------------------------------------------------------------
+
+; the index of s in v, -1 if it is not there
+@ wa_str_index (v *%Vec<%Str>, s %Str) s64 {
+  * k 0 v.n {
+    ? seq(v.p[k], s) {
+      ^ k
+    }
+  }
+  ^ -1
+}
+
+; the index of s in v, appended first if it is not there
+@ wa_str_add (v *%Vec<%Str>, s %Str) s64 {
+  $ k s64 = wa_str_index(v, s)
+  ? k >= 0 {
+    ^ k
+  }
+  vpush(v, s)
+  ^ v.n - 1
+}
+
+; a copy of a vector of value types
+@ wa_vcopy (v *%Vec<s64>) %Vec<s64> {
+  $~ c %Vec<s64> = vnew()
+  * k 0 v.n {
+    vpush(&c, v.p[k])
+  }
+  ^ c
+}
+
+; two vectors of wasm value types are equal
+@ wa_vec_eq (a *%Vec<s64>, b *%Vec<s64>) b {
+  ? a.n != b.n {
+    ^ 0
+  }
+  * k 0 a.n {
+    ? a.p[k] != b.p[k] {
+      ^ 0
+    }
+  }
+  ^ 1
+}
+
+; the byte and immediates of the helper bodies, written to a buffer
+@ wa_b (b *%Buf, op s64) v {
+  bpc(b, u8(op))
+  ^
+}
+
+@ wa_bu (b *%Buf, n s64) v {
+  wa_uleb(b, n)
+  ^
+}
+
+@ wa_bs (b *%Buf, n s64) v {
+  wa_sleb(b, n)
+  ^
+}
+
+; a memory instruction: its opcode, the alignment and the offset
+@ wa_bmem (b *%Buf, op s64, align s64, off s64) v {
+  bpc(b, u8(op))
+  wa_uleb(b, align)
+  wa_uleb(b, off)
+  ^
+}
+
+; the local index idx, get or set
+@ wa_bget (b *%Buf, idx s64) v {
+  wa_b(b, W_LOCAL_GET)
+  wa_bu(b, idx)
+  ^
+}
+
+@ wa_bset (b *%Buf, idx s64) v {
+  wa_b(b, W_LOCAL_SET)
+  wa_bu(b, idx)
+  ^
+}
+
+; the host imports: the name, the parameter types and the result types of VIBE_IMPORTS entry k
+@ wa_vibe_name (k s64) %Str {
+  ? k == 0 {
+    ^ "write"
+  } : ? k == 1 {
+    ^ "exit"
+  } : ? k == 2 {
+    ^ "now"
+  }
+  ^ "sys"
+}
+
+@ wa_vibe_pars (k s64) %Vec<s64> {
+  $~ p %Vec<s64> = vnew()
+  ? k == 0 {
+    vpush(&p, W_I32)
+    vpush(&p, W_I32)
+    vpush(&p, W_I32)
+  } : ? k == 1 {
+    vpush(&p, W_I32)
+  } : ? k == 3 {
+    vpush(&p, W_I32)
+    * j 0 6 {
+      vpush(&p, W_I64)
+    }
+  }
+  ^ p
+}
+
+@ wa_vibe_ress (k s64) %Vec<s64> {
+  $~ r %Vec<s64> = vnew()
+  ? k == 0 {
+    vpush(&r, W_I32)
+  } : ? k == 2 {
+    vpush(&r, W_F64)
+  } : ? k == 3 {
+    vpush(&r, W_I64)
+  }
+  ^ r
+}
+
+; the parameter and result types of a helper (wasm.py HELPERS)
+@ wa_helper_pars (name %Str) %Vec<s64> {
+  $~ p %Vec<s64> = vnew()
+  ? seq(name, "f2i") || seq(name, "f2u") {
+    vpush(&p, W_F64)
+  } : ? seq(name, "srem") || seq(name, "munmap") {
+    vpush(&p, W_I64)
+    vpush(&p, W_I64)
+  } : {
+    vpush(&p, W_I64)
+  }
+  ^ p
+}
+
+@ wa_helper_ress (name %Str) %Vec<s64> {
+  $~ r %Vec<s64> = vnew()
+  vpush(&r, W_I64)
+  ^ r
+}
+
+; ---- the type, import, function and table registers (wasm.py type_index, function, ...) -----------
+
+@ wa_type_idx (wg *%WG, p *%Vec<s64>, r *%Vec<s64>) s64 {
+  * k 0 wg.types.n {
+    ? wa_vec_eq(&wg.types.p[k].pa, p) && wa_vec_eq(&wg.types.p[k].ra, r) {
+      ^ k
+    }
+  }
+  vpush(&wg.types, %WTy{pa: wa_vcopy(p), ra: wa_vcopy(r)})
+  ^ (wg.types.n - 1)
+}
+
+; a host import: marks it used and gives its index among the imports
+@ wa_vibe_idx (wg *%WG, name %Str) s64 {
+  wa_str_add(&wg.vseen, name)
+  ^ wa_str_index(&wg.vlist, name)
+}
+
+; a helper: added to the helper list if new, its function index
+@ wa_helper_idx (wg *%WG, name %Str) s64 {
+  ^ wg.helper_base + wa_str_add(&wg.helpers, name)
+}
+
+; a C extern: its index after the host imports
+@ wa_ext_idx (wg *%WG, name %Str) s64 {
+  ^ wg.vlist.n + wa_str_index(&wg.ext, name)
+}
+
+; a function: its index in the module (the imports come first)
+@ wa_func_idx (wg *%WG, name %Str) s64 {
+  ? !smhas(&wg.fpos, name) {
+    \eprint("vibec: call to unknown function {}\n", name)
+    ex(1)
+  }
+  ^ wg.base + smget(&wg.fpos, name, 0)
+}
+
+@ wa_func_ret (wg *%WG, name %Str) s64 {
+  ^ wg.f.funcs.p[smget(&wg.fpos, name, 0)].ret
+}
+
+; a function taken by address: its slot in the table, from 1
+@ wa_table_idx (wg *%WG, name %Str) s64 {
+  ^ wa_str_add(&wg.table, name) + 1
+}
+
+; the address of a data item
+@ wa_addr_of (wg *%WG, label %Str) s64 {
+  ? !smhas(&wg.addr, label) {
+    \eprint("vibec: no data item {}\n", label)
+    ex(1)
+  }
+  ^ smget(&wg.addr, label, 0)
+}
+
+@ wa_is_extern_used (wg *%WG, name %Str) b {
+  ^ wa_str_index(&wg.ext, name) >= 0
+}
+
+; ---- the memory helpers: mmap and munmap (wasm.py mmap_body, munmap_body) -------------------------
+;
+; Wasm memory only grows, so freed memory is kept in the module and used again. The free ranges are a
+; list sorted by address, and no two overlap or touch. The global WA_FREE holds the address of the
+; first one (0 = none). The first 16 bytes of a range are its header: [+0] the next range, [+8] the
+; range's end address. Addresses are i64 here, because the top of memory can be 2^32.
+
+; i64.const n
+@ wa_bc (c *%Buf, n s64) v {
+  wa_b(c, W_I64_CONST)
+  wa_bs(c, n)
+  ^
+}
+
+; the i64 at off from the address in local at
+@ wa_bload (c *%Buf, at s64, off s64) v {
+  wa_bget(c, at)
+  wa_b(c, W_I32_WRAP_I64)
+  wa_bmem(c, W_I64_LOAD, 3, off)
+  ^
+}
+
+; local val stored at off from the address in local at
+@ wa_bstore (c *%Buf, at s64, off s64, val s64) v {
+  wa_bget(c, at)
+  wa_b(c, W_I32_WRAP_I64)
+  wa_bget(c, val)
+  wa_bmem(c, W_I64_STORE, 3, off)
+  ^
+}
+
+; an if that returns the error err when the i32 on the stack is not 0
+@ wa_bfail (c *%Buf, err s64) v {
+  wa_b(c, W_IF)
+  wa_b(c, W_EMPTY)
+  wa_bc(c, err)
+  wa_b(c, W_RETURN)
+  wa_b(c, W_END)
+  ^
+}
+
+; the size of the memory in bytes
+@ wa_btop (c *%Buf) v {
+  wa_b(c, W_MEM_SIZE)
+  wa_bu(c, 0)
+  wa_b(c, W_I64_EXTEND_I32_U)
+  wa_bc(c, 16)
+  wa_b(c, W_I64_SHL)
+  ^
+}
+
+; memory.grow by the bytes on the stack (a multiple of 64 KiB): the old size in pages, or -1
+@ wa_bgrow (c *%Buf) v {
+  wa_bc(c, 16)
+  wa_b(c, W_I64_SHR_U)
+  wa_b(c, W_I32_WRAP_I64)
+  wa_b(c, W_MEM_GROW)
+  wa_bu(c, 0)
+  wa_b(c, W_I64_EXTEND_I32_S)
+  ^
+}
+
+; local val becomes the range after the one in local prev, or the first range when prev is 0
+@ wa_blink (c *%Buf, prev s64, val s64) v {
+  wa_bget(c, prev)
+  wa_bc(c, 0)
+  wa_b(c, W_I64_NE)
+  wa_b(c, W_IF)
+  wa_b(c, W_EMPTY)
+  wa_bstore(c, prev, 0, val)
+  wa_b(c, W_ELSE)
+  wa_bget(c, val)
+  wa_b(c, W_GLOBAL_SET)
+  wa_bu(c, WA_FREE)
+  wa_b(c, W_END)
+  ^
+}
+
+; memory.fill with zeros from the address in local at: wa_bfill0, then the i64 length, then wa_bfill1
+@ wa_bfill0 (c *%Buf, at s64) v {
+  wa_bget(c, at)
+  wa_b(c, W_I32_WRAP_I64)
+  wa_b(c, W_I32_CONST)
+  wa_bs(c, 0)
+  ^
+}
+
+@ wa_bfill1 (c *%Buf) v {
+  wa_b(c, W_I32_WRAP_I64)
+  wa_b(c, W_PREFIX_FC)
+  wa_bu(c, W_FC_MEMORY_FILL)
+  wa_bu(c, 0)
+  ^
+}
+
+; mmap(n): zeroed memory, whole 64 KiB pages. The first free range that fits gives its front; else a
+; range at the top of memory is grown by what is missing; else the memory grows by the whole size.
+; -22 (EINVAL) for n == 0, -12 (ENOMEM) when the memory cannot grow (the free list is then unchanged).
+@ wa_mmap_code (c *%Buf) v {
+  $ n s64 = 0
+  $ size s64 = 1
+  $ prev s64 = 2
+  $ cur s64 = 3
+  $ end s64 = 4
+  $ nxt s64 = 5
+  wa_bu(c, 1)
+  wa_bu(c, 5)
+  wa_b(c, W_I64)
+  ; size = the pages that hold n bytes; no overflow for any n
+  wa_bget(c, n)
+  wa_bc(c, 16)
+  wa_b(c, W_I64_SHR_U)
+  wa_bget(c, n)
+  wa_bc(c, 65535)
+  wa_b(c, W_I64_AND)
+  wa_bc(c, 0)
+  wa_b(c, W_I64_NE)
+  wa_b(c, W_I64_EXTEND_I32_U)
+  wa_b(c, W_I64_ADD)
+  wa_bset(c, size)
+  wa_bget(c, size)
+  wa_bc(c, 0)
+  wa_b(c, W_I64_EQ)
+  wa_bfail(c, -22)
+  wa_bget(c, size)
+  wa_bc(c, W_PAGE)
+  wa_b(c, W_I64_GT_U)
+  wa_bfail(c, -12)
+  ; size in bytes
+  wa_bget(c, size)
+  wa_bc(c, 16)
+  wa_b(c, W_I64_SHL)
+  wa_bset(c, size)
+  wa_b(c, W_GLOBAL_GET)
+  wa_bu(c, WA_FREE)
+  wa_bset(c, cur)
+  ; the list is empty: nothing to search
+  wa_bget(c, cur)
+  wa_bc(c, 0)
+  wa_b(c, W_I64_NE)
+  wa_b(c, W_IF)
+  wa_b(c, W_EMPTY)
+  wa_b(c, W_LOOP)
+  wa_b(c, W_EMPTY)
+  wa_bload(c, cur, 8)
+  wa_bset(c, end)
+  wa_bload(c, cur, 0)
+  wa_bset(c, nxt)
+  wa_bget(c, end)
+  wa_bget(c, cur)
+  wa_b(c, W_I64_SUB)
+  wa_bget(c, size)
+  wa_b(c, W_I64_GE_U)
+  wa_b(c, W_IF)
+  wa_b(c, W_EMPTY)
+  ; it fits. What is left of it (n is now its address) takes its place in the list
+  wa_bget(c, cur)
+  wa_bget(c, size)
+  wa_b(c, W_I64_ADD)
+  wa_bset(c, n)
+  wa_bget(c, n)
+  wa_bget(c, end)
+  wa_b(c, W_I64_NE)
+  wa_b(c, W_IF)
+  wa_b(c, W_EMPTY)
+  wa_bstore(c, n, 0, nxt)
+  wa_bstore(c, n, 8, end)
+  wa_bget(c, n)
+  wa_bset(c, nxt)
+  wa_b(c, W_END)
+  wa_blink(c, prev, nxt)
+  wa_bfill0(c, cur)
+  wa_bget(c, size)
+  wa_bfill1(c)
+  wa_bget(c, cur)
+  wa_b(c, W_RETURN)
+  wa_b(c, W_END)
+  ; on to the next range; at the last one, cur and end stay on it
+  wa_bget(c, nxt)
+  wa_bc(c, 0)
+  wa_b(c, W_I64_NE)
+  wa_b(c, W_IF)
+  wa_b(c, W_EMPTY)
+  wa_bget(c, cur)
+  wa_bset(c, prev)
+  wa_bget(c, nxt)
+  wa_bset(c, cur)
+  wa_b(c, W_BR)
+  wa_bu(c, 1)
+  wa_b(c, W_END)
+  wa_b(c, W_END)
+  ; none fits. If the last range ends at the top of memory, grow by the shortfall (nxt is 0 here)
+  wa_bget(c, end)
+  wa_btop(c)
+  wa_b(c, W_I64_EQ)
+  wa_b(c, W_IF)
+  wa_b(c, W_EMPTY)
+  wa_bget(c, size)
+  wa_bget(c, end)
+  wa_bget(c, cur)
+  wa_b(c, W_I64_SUB)
+  wa_b(c, W_I64_SUB)
+  wa_bgrow(c)
+  wa_bc(c, -1)
+  wa_b(c, W_I64_EQ)
+  wa_bfail(c, -12)
+  wa_blink(c, prev, nxt)
+  wa_bfill0(c, cur)
+  wa_bget(c, end)
+  wa_bget(c, cur)
+  wa_b(c, W_I64_SUB)
+  wa_bfill1(c)
+  wa_bget(c, cur)
+  wa_b(c, W_RETURN)
+  wa_b(c, W_END)
+  wa_b(c, W_END)
+  ; new memory, already zero
+  wa_bget(c, size)
+  wa_bgrow(c)
+  wa_bset(c, cur)
+  wa_bget(c, cur)
+  wa_bc(c, -1)
+  wa_b(c, W_I64_EQ)
+  wa_bfail(c, -12)
+  wa_bget(c, cur)
+  wa_bc(c, 16)
+  wa_b(c, W_I64_SHL)
+  ^
+}
+
+; munmap(a, n): the range a .. a + n (n rounded up to 64 KiB) becomes free, merged with every free
+; range it overlaps or touches, so freeing twice does no harm. base is the initial memory size: the
+; data and the stack below it are never freed. -22 (EINVAL) for a range that is not whole pages of
+; the memory above base, else 0.
+@ wa_munmap_code (c *%Buf, base s64) v {
+  $ a s64 = 0
+  $ n s64 = 1
+  $ end s64 = 2
+  $ prev s64 = 3
+  $ cur s64 = 4
+  $ e s64 = 5
+  wa_bu(c, 1)
+  wa_bu(c, 4)
+  wa_b(c, W_I64)
+  wa_bget(c, a)
+  wa_bc(c, 65535)
+  wa_b(c, W_I64_AND)
+  wa_bc(c, 0)
+  wa_b(c, W_I64_NE)
+  wa_bget(c, n)
+  wa_bc(c, 0)
+  wa_b(c, W_I64_EQ)
+  wa_b(c, W_I32_OR)
+  wa_bget(c, n)
+  wa_bc(c, 4294967296)
+  wa_b(c, W_I64_GT_U)
+  wa_b(c, W_I32_OR)
+  ; signed, so an address of 2^63 or more fails here and a + n below cannot wrap
+  wa_bget(c, a)
+  wa_bc(c, base)
+  wa_b(c, W_I64_LT_S)
+  wa_b(c, W_I32_OR)
+  wa_bfail(c, -22)
+  wa_bget(c, a)
+  wa_bget(c, n)
+  wa_bc(c, 65535)
+  wa_b(c, W_I64_ADD)
+  wa_bc(c, -65536)
+  wa_b(c, W_I64_AND)
+  wa_b(c, W_I64_ADD)
+  wa_bset(c, end)
+  wa_bget(c, end)
+  wa_btop(c)
+  wa_b(c, W_I64_GT_U)
+  wa_bfail(c, -22)
+  wa_b(c, W_GLOBAL_GET)
+  wa_bu(c, WA_FREE)
+  wa_bset(c, cur)
+  ; skip the ranges that end before a
+  wa_b(c, W_BLOCK)
+  wa_b(c, W_EMPTY)
+  wa_b(c, W_LOOP)
+  wa_b(c, W_EMPTY)
+  wa_bget(c, cur)
+  wa_bc(c, 0)
+  wa_b(c, W_I64_EQ)
+  wa_b(c, W_BR_IF)
+  wa_bu(c, 1)
+  wa_bload(c, cur, 8)
+  wa_bget(c, a)
+  wa_b(c, W_I64_GE_U)
+  wa_b(c, W_BR_IF)
+  wa_bu(c, 1)
+  wa_bget(c, cur)
+  wa_bset(c, prev)
+  wa_bload(c, cur, 0)
+  wa_bset(c, cur)
+  wa_b(c, W_BR)
+  wa_bu(c, 0)
+  wa_b(c, W_END)
+  wa_b(c, W_END)
+  ; take in every range that starts at or before end
+  wa_b(c, W_BLOCK)
+  wa_b(c, W_EMPTY)
+  wa_b(c, W_LOOP)
+  wa_b(c, W_EMPTY)
+  wa_bget(c, cur)
+  wa_bc(c, 0)
+  wa_b(c, W_I64_EQ)
+  wa_b(c, W_BR_IF)
+  wa_bu(c, 1)
+  wa_bget(c, cur)
+  wa_bget(c, end)
+  wa_b(c, W_I64_GT_U)
+  wa_b(c, W_BR_IF)
+  wa_bu(c, 1)
+  wa_bget(c, cur)
+  wa_bget(c, a)
+  wa_b(c, W_I64_LT_U)
+  wa_b(c, W_IF)
+  wa_b(c, W_EMPTY)
+  wa_bget(c, cur)
+  wa_bset(c, a)
+  wa_b(c, W_END)
+  wa_bload(c, cur, 8)
+  wa_bset(c, e)
+  wa_bget(c, e)
+  wa_bget(c, end)
+  wa_b(c, W_I64_GT_U)
+  wa_b(c, W_IF)
+  wa_b(c, W_EMPTY)
+  wa_bget(c, e)
+  wa_bset(c, end)
+  wa_b(c, W_END)
+  wa_bload(c, cur, 0)
+  wa_bset(c, cur)
+  wa_b(c, W_BR)
+  wa_bu(c, 0)
+  wa_b(c, W_END)
+  wa_b(c, W_END)
+  wa_bstore(c, a, 0, cur)
+  wa_bstore(c, a, 8, end)
+  wa_blink(c, prev, a)
+  wa_bc(c, 0)
+  ^
+}
+
+; ---- the helper bodies (wasm.py helper_body) --------------------------------------------------
+
+; the code of helper name, with its local declarations and its final end
+@ wa_helper_code (wg *%WG, name %Str, c *%Buf) v {
+  ? seq(name, "f2i") {
+    ; (x >= -2^63 && x < 2^63) ? trunc(x) : INT64_MIN, as vibe_f2i
+    wa_bu(c, 0)
+    wa_bget(c, 0)
+    wa_b(c, W_F64_CONST)
+    wa_f64(c, -9223372036854775808.0)
+    wa_b(c, W_F64_GE)
+    wa_bget(c, 0)
+    wa_b(c, W_F64_CONST)
+    wa_f64(c, 9223372036854775808.0)
+    wa_b(c, W_F64_LT)
+    wa_b(c, W_I32_AND)
+    wa_b(c, W_IF)
+    wa_b(c, W_I64)
+    wa_bget(c, 0)
+    wa_b(c, W_I64_TRUNC_F64_S)
+    wa_b(c, W_ELSE)
+    wa_b(c, W_I64_CONST)
+    wa_bs(c, -9223372036854775807 - 1)
+    wa_b(c, W_END)
+  } : ? seq(name, "f2u") {
+    ; !(x >= 0) -> f2i; x < 2^64 -> unsigned trunc; else INT64_MIN
+    wa_bu(c, 0)
+    wa_bget(c, 0)
+    wa_b(c, W_F64_CONST)
+    wa_f64(c, 0.0)
+    wa_b(c, W_F64_GE)
+    wa_b(c, W_IF)
+    wa_b(c, W_I64)
+    wa_bget(c, 0)
+    wa_b(c, W_F64_CONST)
+    wa_f64(c, 18446744073709551616.0)
+    wa_b(c, W_F64_LT)
+    wa_b(c, W_IF)
+    wa_b(c, W_I64)
+    wa_bget(c, 0)
+    wa_b(c, W_I64_TRUNC_F64_U)
+    wa_b(c, W_ELSE)
+    wa_b(c, W_I64_CONST)
+    wa_bs(c, -9223372036854775807 - 1)
+    wa_b(c, W_END)
+    wa_b(c, W_ELSE)
+    wa_bget(c, 0)
+    wa_b(c, W_CALL)
+    wa_bu(c, wa_helper_idx(wg, "f2i"))
+    wa_b(c, W_END)
+  } : ? seq(name, "srem") {
+    ; INT64_MIN % -1 traps, as on x86; wasm would give 0
+    wa_bu(c, 0)
+    wa_bget(c, 0)
+    wa_b(c, W_I64_CONST)
+    wa_bs(c, -9223372036854775807 - 1)
+    wa_b(c, W_I64_EQ)
+    wa_bget(c, 1)
+    wa_b(c, W_I64_CONST)
+    wa_bs(c, -1)
+    wa_b(c, W_I64_EQ)
+    wa_b(c, W_I32_AND)
+    wa_b(c, W_IF)
+    wa_b(c, W_EMPTY)
+    wa_b(c, W_UNREACHABLE)
+    wa_b(c, W_END)
+    wa_bget(c, 0)
+    wa_bget(c, 1)
+    wa_b(c, W_I64_REM_S)
+  } : ? seq(name, "bswap") {
+    wa_bu(c, 0)
+    * j 0 2 {
+      $~ mask s64 = 0x00FF00FF00FF00FF
+      $~ shift s64 = 8
+      ? j == 1 {
+        mask = 0x0000FFFF0000FFFF
+        shift = 16
+      }
+      wa_bget(c, 0)
+      wa_b(c, W_I64_CONST)
+      wa_bs(c, mask)
+      wa_b(c, W_I64_AND)
+      wa_b(c, W_I64_CONST)
+      wa_bs(c, shift)
+      wa_b(c, W_I64_SHL)
+      wa_bget(c, 0)
+      wa_b(c, W_I64_CONST)
+      wa_bs(c, shift)
+      wa_b(c, W_I64_SHR_U)
+      wa_b(c, W_I64_CONST)
+      wa_bs(c, mask)
+      wa_b(c, W_I64_AND)
+      wa_b(c, W_I64_OR)
+      wa_bset(c, 0)
+    }
+    wa_bget(c, 0)
+    wa_b(c, W_I64_CONST)
+    wa_bs(c, 32)
+    wa_b(c, W_I64_SHL)
+    wa_bget(c, 0)
+    wa_b(c, W_I64_CONST)
+    wa_bs(c, 32)
+    wa_b(c, W_I64_SHR_U)
+    wa_b(c, W_I64_OR)
+    wa_bset(c, 0)
+    wa_bget(c, 0)
+  } : ? seq(name, "mmap") {
+    wa_mmap_code(c)
+  } : ? seq(name, "munmap") {
+    wa_munmap_code(c, wg.pages * W_PAGE)
+  } : ? seq(name, "clock") {
+    ; clock_gettime: sec and nsec from the host's ms clock, written to ts
+    wa_bu(c, 1)
+    wa_bu(c, 1)
+    wa_b(c, W_I64)
+    wa_b(c, W_CALL)
+    wa_bu(c, wa_vibe_idx(wg, "now"))
+    wa_b(c, W_F64_CONST)
+    wa_f64(c, 1000000.0)
+    wa_b(c, W_F64_MUL)
+    wa_b(c, W_PREFIX_FC)
+    wa_bu(c, W_FC_I64_TRUNC_SAT_F64_S)
+    wa_bset(c, 1)
+    wa_bget(c, 0)
+    wa_b(c, W_I32_WRAP_I64)
+    wa_bget(c, 1)
+    wa_b(c, W_I64_CONST)
+    wa_bs(c, 1000000000)
+    wa_b(c, W_I64_DIV_S)
+    wa_bmem(c, W_I64_STORE, 3, 0)
+    wa_bget(c, 0)
+    wa_b(c, W_I32_WRAP_I64)
+    wa_bget(c, 1)
+    wa_b(c, W_I64_CONST)
+    wa_bs(c, 1000000000)
+    wa_b(c, W_I64_REM_S)
+    wa_bmem(c, W_I64_STORE, 3, 8)
+    wa_b(c, W_I64_CONST)
+    wa_bs(c, 0)
+  } : {
+    ; an unknown helper is a bug in the compiler, not in the program
+    \eprint("vibec: no helper {}\n", name)
+    ex(1)
+  }
+  wa_b(c, W_END)
+  ^
+}
+
+; ---- the data (wasm.py layout) -------------------------------------------------------------------
+
+; pad buf with zeros to a multiple of al
+@ wa_pad (buf *%Buf, al s64) v {
+  * (buf.n % al) != 0 {
+    bpc(buf, 0)
+  }
+  ^
+}
+
+; a data item at the next aligned place of buf
+@ wa_place (wg *%WG, buf *%Buf, label %Str, align s64, blob %Str) v {
+  wa_pad(buf, align)
+  smset(&wg.addr, label, W_DATA_BASE + buf.n)
+  bpb(buf, blob.p, blob.n)
+  ^
+}
+
+; an i64, little endian
+@ wa_put_i64 (buf *%Buf, v s64) v {
+  * k 0 8 {
+    bpc(buf, u8((v >> (8 * k)) & 255))
+  }
+  ^
+}
+
+; the data from W_DATA_BASE: rodata, initialised globals, the argv block, then zeroed globals (no bytes
+; in the file). The shadow stack follows them.
+@ wa_layout (wg *%WG) v {
+  $ f *%Front = wg.f
+  $~ buf = bnew()
+  * k 0 f.rodata.n {
+    wa_place(wg, &buf, f.rodata.p[k].label, 8, f.rodata.p[k].data)
+  }
+  $~ pos s64 = 0
+  $~ gi s64 = onext(&f.pglobals, &pos)
+  * gi >= 0 {
+    $ pg %PGlob = oval(&f.pglobals, gi)
+    ? pg.has {
+      $~ al s64 = pg.align
+      ? al < 1 {
+        al = 1
+      }
+      wa_pad(&buf, al)
+      smset(&wg.addr, okey(&f.pglobals, gi), W_DATA_BASE + buf.n)
+      bpb(&buf, pg.init.p, pg.init.n)
+      $ il s64 = pg.init.n
+      * k il pg.size {
+        bpc(&buf, 0)
+      }
+    }
+    gi = onext(&f.pglobals, &pos)
+  }
+  ; kernel-style start block for __sp: argc=1, argv[0], NULL, empty envp
+  wa_pad(&buf, 8)
+  $ argv s64 = W_DATA_BASE + buf.n
+  wg.argv_addr = argv
+  smset(&wg.addr, "$argv", argv)
+  wa_put_i64(&buf, 1)
+  wa_put_i64(&buf, argv + 32)
+  wa_put_i64(&buf, 0)
+  wa_put_i64(&buf, 0)
+  bps(&buf, "vibe")
+  bpc(&buf, 0)
+  $~ end s64 = buf.n
+  pos = 0
+  gi = onext(&f.pglobals, &pos)
+  * gi >= 0 {
+    $ pg %PGlob = oval(&f.pglobals, gi)
+    ? !pg.has {
+      $~ al s64 = pg.align
+      ? al < 1 {
+        al = 1
+      }
+      * (end % al) != 0 {
+        end += 1
+      }
+      smset(&wg.addr, okey(&f.pglobals, gi), W_DATA_BASE + end)
+      end += pg.size
+    }
+    gi = onext(&f.pglobals, &pos)
+  }
+  wg.data = buf
+  wg.dlen = buf.n
+  * (wg.dlen > 0) && (buf.p[wg.dlen - 1] == 0) {
+    wg.dlen -= 1
+  }
+  wg.stack_limit = (((W_DATA_BASE + end) + 15) / 16) * 16
+  wg.stack_top = wg.stack_limit + W_STACK_SIZE
+  wg.pages = ((wg.stack_top + W_PAGE) - 1) / W_PAGE
+  ? wg.pages < 2 {
+    wg.pages = 2
+  }
+  ^
+}
+
+; ---- the start function, the generation and the sections (wasm.py start_body, generate, assemble) --
+
+; the start function: the __sp global set to the argv block, then the entry point, then the i32
+@ wa_start_body (wg *%WG) %Buf {
+  $~ b = bnew()
+  wa_bu(&b, 0)
+  ? smhas(&wg.addr, "$g___sp") {
+    wa_b(&b, W_I32_CONST)
+    wa_bs(&b, smget(&wg.addr, "$g___sp", 0))
+    wa_b(&b, W_I64_CONST)
+    wa_bs(&b, wg.argv_addr)
+    wa_bmem(&b, W_I64_STORE, 3, 0)
+  }
+  wa_b(&b, W_CALL)
+  wa_bu(&b, wa_func_idx(wg, "@!"))
+  wa_b(&b, W_I32_WRAP_I64)
+  wa_b(&b, W_END)
+  ^ b
+}
+
+; the module with the host imports in names, in VIBE_IMPORTS order (wasm.py generate)
+@ wa_generate (wg *%WG, names *%Vec<%Str>) v {
+  $ f *%Front = wg.f
+  wg.types = vnew()
+  wg.helpers = vnew()
+  wg.vlist = vnew()
+  wg.vseen = vnew()
+  wg.table = vnew()
+  wg.imports = vnew()
+  wg.codes = vnew()
+  * k 0 names.n {
+    vpush(&wg.vlist, names.p[k])
+  }
+  * k 0 WA_NVIBE {
+    $ vn %Str = wa_vibe_name(k)
+    ? wa_str_index(names, vn) >= 0 {
+      $ vp %Vec<s64> = wa_vibe_pars(k)
+      $ vr %Vec<s64> = wa_vibe_ress(k)
+      $ vt s64 = wa_type_idx(wg, &vp, &vr)
+      vpush(&wg.imports, %WImp{imod: "vibe", ifld: vn, tid: vt})
+    }
+  }
+  * k 0 wg.ext.n {
+    $ xn %Str = wg.ext.p[k]
+    $ xi s64 = omfind(&f.externs, xn)
+    $ xt %Ext = oval(&f.externs, xi)
+    $~ pt %Vec<s64> = vnew()
+    * j 0 xt.ps.n {
+      vpush(&pt, wa_ext_type(f, xt.ps.p[j]))
+    }
+    $~ rt %Vec<s64> = vnew()
+    ? wa_kind(f, xt.rt) != TY_VOID {
+      vpush(&rt, wa_ext_type(f, xt.rt))
+    }
+    $ xtid s64 = wa_type_idx(wg, &pt, &rt)
+    vpush(&wg.imports, %WImp{imod: xt.lib, ifld: xt.csym, tid: xtid})
+  }
+  wg.base = wg.imports.n
+  wg.fpos = smnew()
+  * k 0 f.funcs.n {
+    smset(&wg.fpos, f.funcs.p[k].name, k)
+  }
+  ? !smhas(&wg.fpos, "@!") {
+    \eprint("vibec: no entry point @!\n")
+    ex(1)
+  }
+  wg.start_index = wg.base + f.funcs.n
+  wg.helper_base = wg.start_index + 1
+  * k 0 f.funcs.n {
+    $ i0 s64 = f.funcs.p[k].i0
+    $ i1 s64 = f.funcs.p[k].i1
+    * j i0 i1 {
+      ? seq(f.ins.p[j].op, "leaf") {
+        $ tix s64 = wa_table_idx(wg, cb_str(f, f.ins.p[j].o2))
+      }
+    }
+  }
+  * k 0 f.funcs.n {
+    $~ fg %WF
+    wa_fg_init(&fg, wg, f, k)
+    $ pk %Vec<s64> = wa_param_kinds(&fg)
+    $ rs %Vec<s64> = wa_results(&fg)
+    $ ftid s64 = wa_type_idx(wg, &pk, &rs)
+    $~ code = bnew()
+    wa_lower(&fg, &code)
+    vpush(&wg.codes, %WCode{tid: ftid, body: code})
+  }
+  $~ e0 %Vec<s64> = vnew()
+  $~ e1 %Vec<s64> = vnew()
+  vpush(&e1, W_I32)
+  $ stid s64 = wa_type_idx(wg, &e0, &e1)
+  $ sb = wa_start_body(wg)
+  vpush(&wg.codes, %WCode{tid: stid, body: sb})
+  $~ hk s64 = 0
+  * hk < wg.helpers.n {
+    $ hn %Str = wg.helpers.p[hk]
+    $ hp %Vec<s64> = wa_helper_pars(hn)
+    $ hr %Vec<s64> = wa_helper_ress(hn)
+    $ htid s64 = wa_type_idx(wg, &hp, &hr)
+    $~ hc = bnew()
+    wa_helper_code(wg, hn, &hc)
+    vpush(&wg.codes, %WCode{tid: htid, body: hc})
+    hk += 1
+  }
+  ^
+}
+
+; a vector of value types: its count, then the types
+@ wa_vtypes (b *%Buf, v *%Vec<s64>) v {
+  wa_bu(b, v.n)
+  * k 0 v.n {
+    wa_b(b, v.p[k])
+  }
+  ^
+}
+
+; the module bytes (wasm.py assemble): the sections in order, the names last
+@ wa_assemble (wg *%WG) %Buf {
+  $~ out = bnew()
+  bpc(&out, 0x00)
+  bpc(&out, 0x61)
+  bpc(&out, 0x73)
+  bpc(&out, 0x6D)
+  bpc(&out, 0x01)
+  bpc(&out, 0x00)
+  bpc(&out, 0x00)
+  bpc(&out, 0x00)
+  $~ pl = bnew()
+  wa_bu(&pl, wg.types.n)
+  * k 0 wg.types.n {
+    $ tk %WTy = wg.types.p[k]
+    wa_b(&pl, 0x60)
+    wa_vtypes(&pl, &tk.pa)
+    wa_vtypes(&pl, &tk.ra)
+  }
+  wa_section(&out, 1, &pl)
+  $~ pl2 = bnew()
+  wa_bu(&pl2, wg.imports.n)
+  * k 0 wg.imports.n {
+    $ im %WImp = wg.imports.p[k]
+    wa_name(&pl2, im.imod)
+    wa_name(&pl2, im.ifld)
+    wa_b(&pl2, 0x00)
+    wa_bu(&pl2, im.tid)
+  }
+  wa_section(&out, 2, &pl2)
+  $~ pl3 = bnew()
+  wa_bu(&pl3, wg.codes.n)
+  * k 0 wg.codes.n {
+    wa_bu(&pl3, wg.codes.p[k].tid)
+  }
+  wa_section(&out, 3, &pl3)
+  $~ pl4 = bnew()
+  wa_bu(&pl4, 1)
+  wa_b(&pl4, W_FUNCREF)
+  wa_b(&pl4, 0x00)
+  wa_bu(&pl4, wg.table.n + 1)
+  wa_section(&out, 4, &pl4)
+  $~ pl5 = bnew()
+  wa_bu(&pl5, 1)
+  wa_b(&pl5, 0x00)
+  wa_bu(&pl5, wg.pages)
+  wa_section(&out, 5, &pl5)
+  $~ pl6 = bnew()
+  $ mem b = (wa_str_index(&wg.helpers, "mmap") >= 0) || (wa_str_index(&wg.helpers, "munmap") >= 0)
+  ? mem {
+    wa_bu(&pl6, 2)
+  } : {
+    wa_bu(&pl6, 1)
+  }
+  wa_b(&pl6, W_I32)
+  wa_b(&pl6, 0x01)
+  wa_b(&pl6, W_I32_CONST)
+  wa_sleb(&pl6, wg.stack_top)
+  wa_b(&pl6, W_END)
+  ? mem {
+    ; WA_FREE, the first free range of the memory helpers: none yet
+    wa_b(&pl6, W_I64)
+    wa_b(&pl6, 0x01)
+    wa_bc(&pl6, 0)
+    wa_b(&pl6, W_END)
+  }
+  wa_section(&out, 6, &pl6)
+  $~ pl7 = bnew()
+  wa_bu(&pl7, 3)
+  wa_name(&pl7, "memory")
+  wa_b(&pl7, 0x02)
+  wa_b(&pl7, 0x00)
+  wa_name(&pl7, "_start")
+  wa_b(&pl7, 0x00)
+  wa_bu(&pl7, wg.start_index)
+  wa_name(&pl7, "__indirect_function_table")
+  wa_b(&pl7, 0x01)
+  wa_b(&pl7, 0x00)
+  wa_section(&out, 7, &pl7)
+  ? wg.table.n > 0 {
+    $~ pl9 = bnew()
+    wa_bu(&pl9, 1)
+    wa_b(&pl9, 0x00)
+    wa_b(&pl9, W_I32_CONST)
+    wa_sleb(&pl9, 1)
+    wa_b(&pl9, W_END)
+    wa_bu(&pl9, wg.table.n)
+    * k 0 wg.table.n {
+      wa_bu(&pl9, wa_func_idx(wg, wg.table.p[k]))
+    }
+    wa_section(&out, 9, &pl9)
+  }
+  $~ pl10 = bnew()
+  wa_bu(&pl10, wg.codes.n)
+  * k 0 wg.codes.n {
+    wa_bu(&pl10, wg.codes.p[k].body.n)
+    bpb(&pl10, wg.codes.p[k].body.p, wg.codes.p[k].body.n)
+  }
+  wa_section(&out, 10, &pl10)
+  ? wg.dlen > 0 {
+    $~ pl11 = bnew()
+    wa_bu(&pl11, 1)
+    wa_b(&pl11, 0x00)
+    wa_b(&pl11, W_I32_CONST)
+    wa_sleb(&pl11, W_DATA_BASE)
+    wa_b(&pl11, W_END)
+    wa_bu(&pl11, wg.dlen)
+    bpb(&pl11, wg.data.p, wg.dlen)
+    wa_section(&out, 11, &pl11)
+  }
+  ; the names: the imports, the functions, the start function, the helpers
+  $~ nb = bnew()
+  wa_bu(&nb, wg.imports.n + wg.f.funcs.n + 1 + wg.helpers.n)
+  * k 0 wg.imports.n {
+    wa_bu(&nb, k)
+    wa_name(&nb, wg.imports.p[k].ifld)
+  }
+  * k 0 wg.f.funcs.n {
+    wa_bu(&nb, wg.base + k)
+    wa_name(&nb, wg.f.funcs.p[k].name)
+  }
+  wa_bu(&nb, wg.start_index)
+  wa_name(&nb, "_start")
+  * k 0 wg.helpers.n {
+    wa_bu(&nb, wg.helper_base + k)
+    wa_name(&nb, \fmt("${}", wg.helpers.p[k]))
+  }
+  $~ nm = bnew()
+  wa_name(&nm, "name")
+  wa_b(&nm, 1)
+  wa_bu(&nm, nb.n)
+  bpb(&nm, nb.p, nb.n)
+  wa_section(&out, 0, &nm)
+  ^ out
+}
+
+; the module of the program prog (wasm.py WasmGen.run): twice when some host import is unused
+@ wa_run (wg *%WG) %Buf {
+  $ f *%Front = wg.f
+  wa_layout(wg)
+  $~ called %SMap<s64> = smnew()
+  * k 0 f.funcs.n {
+    $ i0 s64 = f.funcs.p[k].i0
+    $ i1 s64 = f.funcs.p[k].i1
+    * j i0 i1 {
+      ? seq(f.ins.p[j].op, "call") {
+        smset(&called, cb_str(f, f.ins.p[j].o2), 1)
+      }
+    }
+  }
+  wg.ext = vnew()
+  $~ pos s64 = 0
+  $~ gi s64 = onext(&f.externs, &pos)
+  * gi >= 0 {
+    $ en %Str = okey(&f.externs, gi)
+    ? smhas(&called, en) {
+      vpush(&wg.ext, en)
+    }
+    gi = onext(&f.externs, &pos)
+  }
+  $~ every %Vec<%Str> = vnew()
+  * k 0 WA_NVIBE {
+    vpush(&every, wa_vibe_name(k))
+  }
+  wa_generate(wg, &every)
+  ? wg.vseen.n != WA_NVIBE {
+    $~ only %Vec<%Str> = vnew()
+    * k 0 WA_NVIBE {
+      $ vn %Str = wa_vibe_name(k)
+      ? wa_str_index(&wg.vseen, vn) >= 0 {
+        vpush(&only, vn)
+      }
+    }
+    wa_generate(wg, &only)
+  }
+  ^ wa_assemble(wg)
+}
+
+; the wasm module of the program f, as bytes (wasm.py compile_program_wasm): the same passes as the
+; native build (prune, then optimise when opt)
+@ wa_compile (f *%Front, opt b) %Buf {
+  prune_all(f)
+  ? opt {
+    opt_all(f, 0)
+  }
+  $~ wg %WG
+  wg.f = f
+  wg.addr = smnew()
+  wg.fpos = smnew()
+  wg.ext = vnew()
+  ^ wa_run(&wg)
+}

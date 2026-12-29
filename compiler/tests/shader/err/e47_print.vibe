@@ -1,0 +1,10 @@
+; err: e47_print.vibe:5:3: shader 'fs': shader code can't use \print (a CPU intrinsic)
+; exit: 1
+<<"heap.vibe"
+@\fragment fs (o f32 \loc(0)) vec4 {
+  \print("x")
+  ^ vec4(o)
+}
+@! () s64 {
+  ^ 0
+}

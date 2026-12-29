@@ -1,0 +1,26 @@
+<<"std.vibe"
+
+; a defer in an arm with a binding, and a return from that arm
+%| P {
+  |One(s64)
+  |Zero
+}
+@ f (p %P) s64 {
+  $~ acc s64 = 0
+  ?? p {
+    |One(v) {
+      ~ acc += v
+      ? v > 3 {
+        ^ acc
+      }
+      acc += 1
+    }
+    |Zero {
+      ~ acc += 50
+    }
+  }
+  ^ acc + 1000
+}
+@! () s64 {
+  ^ f(%P|One(7)) + f(%P|One(2)) + f(%P|Zero)
+}

@@ -1,0 +1,5 @@
+; flags: --dump=ast
+$$ GROUP s64 = 8
+@\compute(8, GROUP, 1) bake (gid uvec3 \global_id, lid uvec3 \local_id) v {
+  ^
+}

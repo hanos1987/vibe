@@ -1,0 +1,4 @@
+; the generic at the top of the include diamond
+@ hg<T> (x T) T {
+  ^ x
+}

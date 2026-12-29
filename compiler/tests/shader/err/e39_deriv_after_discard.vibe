@@ -1,0 +1,11 @@
+; err: e39_deriv_after_discard.vibe:7:10: \dpdy needs uniform control flow: the '\discard()' at line 5 is under non-uniform control: the '?' at line 4 depends on 'o.x' (fragment input)
+; exit: 1
+@\fragment fs (o vec2 \loc(0)) vec4 {
+  ? o.x < 0.5 {
+    \discard()
+  }
+  ^ vec4(\dpdy(o).x)
+}
+@! () s64 {
+  ^ 0
+}

@@ -1,0 +1,490 @@
+; tools/wasmrun.vibe: runs VIBE wasm programs in headless Chrome, through cdp.vibe. It is the browser
+; twin of tools/wasmrun.mjs, which runs them in Node.
+;
+;   vibec tools/wasmrun.vibe -o wasmrun
+;   wasmrun prog.wasm                 stdout and stderr go to this process; exit code = the program's & 0xff
+;   wasmrun --batch [--timeout ms]    reads .wasm paths, one per line, from stdin, and runs them all in
+;                                     Chrome, one after another. One JSON line per program on stdout:
+;                                     {"path":..,"code":..,"out":..,"err":..,"ms":..,"timeout":true|false}
+;                                     A timed-out program has code -1 and empty out and err. Default
+;                                     timeout 60000 ms.
+;
+; A host failure prints "wasmrun: <message>" on stderr and exits 1 (in batch mode it goes to "err").
+; The programs run on the page's main thread through vibelang/web/vibe.js (read at run time), as Node
+; runs them: a Web Worker's stack is about 60% of Node's, which is too small for tests/t58. The page
+; is served from 127.0.0.1 (a blob: module needs an http origin). A program that runs past its limit
+; cannot be stopped inside the page, so wasmrun closes that Chrome and opens a new one for the next
+; program. Output comes back when a program ends: single mode prints stdout, then stderr, each whole.
+; Chrome is the headless shell at $VIBE_CHROME, else the one browser_hello.vibe uses, with
+; --disable-gpu (CPU only) and --js-flags=--stack-size=984 (Node's default stack). The repo is
+; $VIBE_ROOT, else the nearest folder above this one that holds vibelang/web/vibe.js.
+
+<<"cdp.vibe"
+<<"base64.vibe"
+<<"thread.vibe"
+
+; the page script: the module is imported once, and each program runs with run() from it
+$ WR_PAGE [14]%Str = [
+  "window.vrRun = async (b64) => {",
+  "  const out = [];",
+  "  const err = [];",
+  "  const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));",
+  "  let code = -1;",
+  "  let error = '';",
+  "  try {",
+  "    code = (await window.vibe.run(bytes, { stdout: (t) => out.push(t), stderr: (t) => err.push(t) })).code;",
+  "  } catch (x) {",
+  "    error = String((x && x.message) || x);",
+  "  }",
+  "  return JSON.stringify({ code: code, error: error, out: out.join(''), err: err.join('') });",
+  "};",
+  "window.vrModule = () => import(window.vrUrl).then((m) => { window.vibe = m; return true; });"
+]
+
+; the folder that holds vibelang/web/vibe.js: $VIBE_ROOT, or the nearest one above this folder
+@ wr_root () %Str {
+  $~ r %Str = env("VIBE_ROOT")
+  ? r.n > 0 {
+    ^ r
+  }
+  $~ d %Str = cdp_abs(".")
+  * 1 {
+    ? exists(pjoin(d, "vibelang/web/vibe.js")) {
+      ^ d
+    }
+    ? d.n <= 1 {
+      *<
+    }
+    d = dirname(d)
+  }
+  ^ %Str{ p: *u8(0), n: 0 }
+}
+
+; ---- the page's origin --------------------------------------------------------------------
+; A blob: module needs an http origin: a blank or file:// page cannot import one. So the page is
+; served on 127.0.0.1 by a server that answers every request with the same empty page.
+
+; true when the n bytes at buf end the request head (a blank line)
+@ wr_has_end (buf *u8, n s64) b {
+  * i 0 (n - 3) {
+    ? (buf[i] == 13) && (buf[i + 1] == 10) && (buf[i + 2] == 13) && (buf[i + 3] == 10) {
+      ^ 1
+    }
+  }
+  ^ 0
+}
+
+; the request head into buf, up to cap bytes: its length, or -1
+@ wr_head (fd s64, buf *u8, cap s64) s64 {
+  $~ n s64 = 0
+  * 1 {
+    ? n >= cap {
+      ^ -1
+    }
+    $ r %Res<s64, s64> = tcp_read(fd, &buf[n], (cap - n), 5000)
+    ?? r {
+      |Err(e) {
+        ^ -1
+      }
+      |Ok(k) {
+        ? k == 0 {
+          ^ -1
+        }
+        n += k
+      }
+    }
+    ? wr_has_end(buf, n) {
+      ^ n
+    }
+  }
+  ^ -1
+}
+
+; the whole block p (n bytes) on fd
+@ wr_send (fd s64, p *u8, n s64) v {
+  $~ at s64 = 0
+  * (at < n) {
+    $ r %Res<s64, s64> = tcp_send(fd, &p[at], (n - at), 10000)
+    ?? r {
+      |Err(e) {
+        ^
+      }
+      |Ok(k) {
+        at += k
+      }
+    }
+  }
+  ^
+}
+
+; one connection: its request head is read, the page is sent, then the socket is closed
+@ wr_conn (fd s64) v {
+  $ cap s64 = 8192
+  $ buf *u8 = new(cap)
+  $ n s64 = wr_head(fd, buf, cap)
+  $ body %Str = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body></body></html>"
+  $ hd %Str = fs_cat("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: ", fs_cat(fs_dec(body.n), "\r\n\r\n"))
+  wr_send(fd, hd.p, hd.n)
+  wr_send(fd, body.p, body.n)
+  del(buf)
+  fc(fd)
+  ^
+}
+
+; the listening loop, in its own thread: one thread per connection
+@ wr_accept (lfd s64) v {
+  * 1 {
+    $ a %Res<s64, s64> = tcp_accept(lfd, 0)
+    ?? a {
+      |Err(e) {
+        *<
+      }
+      |Ok(fd) {
+        $ t *%Thread = spawn(@wr_conn, fd)
+      }
+    }
+  }
+  ^
+}
+
+; start the server: the URL of its page
+@ wr_serve () %Res<%Str, %Str> {
+  $ lfd s64 = cdp_e(tcp_listen("127.0.0.1", 0), "listen")!
+  $ port s64 = cdp_e(tcp_port(lfd), "port")!
+  $ st *%Thread = spawn(@wr_accept, lfd)
+  ^ %Res|Ok(\fmt("http://127.0.0.1:{}/", port))
+}
+
+; ---- one Chrome, one page -----------------------------------------------------------------
+
+; the Chrome to run in: $VIBE_CHROME, else common system Chrome/Chromium paths
+@ wr_chrome () %Str {
+  $~ p %Str = env("VIBE_CHROME")
+  ? p.n == 0 {
+    ? exists("/usr/bin/chromium") {
+      p = "/usr/bin/chromium"
+    } : ? exists("/usr/bin/chromium-browser") {
+      p = "/usr/bin/chromium-browser"
+    } : ? exists("/usr/bin/google-chrome") {
+      p = "/usr/bin/google-chrome"
+    }
+  }
+  ^ cdp_abs(p)
+}
+
+; the page at url in c, with the vibe.js module of vsrc in it
+@ wr_page (c *%Cdp, url %Str, vsrc %Str) %Res<s64, %Str> {
+  $ np s64 = cdp_new_page(c, 800, 600)!
+  $ gt s64 = cdp_goto(c, url, 30000)!
+  $ e1 *%JV = cdp_eval(c, fs_cat("window.vrUrl = URL.createObjectURL(new Blob([", fs_cat(jq(vsrc), "], { type: 'text/javascript' }));")))!
+  $~ page %Buf = bnew()
+  * i 0 14 {
+    bps(&page, WR_PAGE[i])
+    bpc(&page, 10)
+  }
+  $ e2 *%JV = cdp_eval(c, bstr(&page))!
+  $ e3 *%JV = cdp_eval(c, "window.vrModule()")!
+  ^ %Res|Ok(0)
+}
+
+; Chrome into c, then its page (wr_page). A failure leaves no Chrome running.
+@ wr_launch (c *%Cdp, chrome %Str, url %Str, vsrc %Str) %Res<s64, %Str> {
+  $~ extra %Vec<%Str> = vnew<%Str>()
+  vpush(&extra, "--disable-gpu")
+  vpush(&extra, "--js-flags=--stack-size=984")
+  $ oc %Res<%Cdp, %Str> = cdp_open(chrome, extra, 60000)
+  ?? oc {
+    |Ok(x) {
+      c' = x
+    }
+    |Err(e) {
+      ^ %Res|Err(e)
+    }
+  }
+  ?? wr_page(c, url, vsrc) {
+    |Ok(x) {
+    }
+    |Err(e) {
+      cdp_close(c)
+      ^ %Res|Err(e)
+    }
+  }
+  ^ %Res|Ok(0)
+}
+
+; ---- running programs -------------------------------------------------------------------
+
+; evaluate expr in the page, with its promise awaited, and wait up to ms for the answer (0 is a
+; day). The answer's value as text. timed becomes 1 when the wait ran out: the page is then busy
+; with a program that ran past its limit, and only closing Chrome stops it.
+@ wr_call (c *%Cdp, expr %Str, ms s64, timed *b) %Res<%Str, %Str> {
+  $ id s64 = c.next
+  c.next += 1
+  $ msg %Str = \fmt("{{\"id\":{},\"method\":\"Runtime.evaluate\",\"params\":{{\"expression\":{},\"returnByValue\":true,\"awaitPromise\":true}},\"sessionId\":{}}}", id, jq(expr), jq(c.session))
+  $ sr %Res<s64, s64> = ws_send(&c.ws, WS_TEXT, msg.p, msg.n)
+  ?? sr {
+    |Err(e) {
+      ^ %Res|Err(cdp_fail("send", e))
+    }
+    |Ok(x) {
+    }
+  }
+  $~ lim s64 = ms
+  ? lim <= 0 {
+    lim = 86400000
+  }
+  $ dl s64 = now_ns() + (lim * 1000000)
+  * 1 {
+    $ left s64 = (dl - now_ns()) / 1000000
+    ? left <= 0 {
+      timed' = 1
+      ^ %Res|Err("timed out")
+    }
+    $ r %Res<*%JV, s64> = cdp_next(c, left)
+    ?? r {
+      |Err(e) {
+        ? e != NET_ETIME {
+          ^ %Res|Err(cdp_fail("wait", e))
+        }
+      }
+      |Ok(v) {
+        ? v != *%JV(0) {
+          $ iv *%JV = cdp_get(v, "id")
+          ? (iv != *%JV(0)) && (jnum(iv) == f64(id)) {
+            $ er *%JV = cdp_get(v, "error")
+            ? er != *%JV(0) {
+              ^ %Res|Err(cdp_text(cdp_get(er, "message")))
+            }
+            $ res *%JV = cdp_get(v, "result")
+            $ exd *%JV = cdp_get(res, "exceptionDetails")
+            ? exd != *%JV(0) {
+              ^ %Res|Err(cdp_text(cdp_get(cdp_get(exd, "exception"), "description")))
+            }
+            ^ %Res|Ok(cdp_text(cdp_get(cdp_get(res, "result"), "value")))
+          }
+        }
+      }
+    }
+  }
+  ^ %Res|Err("unreachable")
+}
+
+; a text to the output fd, or to the buffer b when echo is 0
+@ wr_put (b *%Buf, fd s64, echo b, s %Str) v {
+  ? s.n == 0 {
+    ^
+  }
+  ? echo {
+    $ w %Res<s64, s64> = write_all(fd, s.p, s.n)
+  } : {
+    bps(b, s)
+  }
+  ^
+}
+
+; one program. ms is its limit (0 for none). With echo, its output goes to fds 1 and 2; else it is
+; kept in ob and eb. code gets its exit code (-1 when it timed out), and timed becomes 1 when the
+; limit ran out. A host failure goes to eb (or fd 2) and gives code 1. Returns 1 when the page can
+; go on, 0 when Chrome must be replaced before the next program (a timeout or a lost connection).
+@ wr_one (c *%Cdp, wasm %Str, ms s64, echo b, ob *%Buf, eb *%Buf, code *s64, timed *b) b {
+  $ b64 %Str = b64_enc(wasm)
+  $~ tm b = 0
+  $ rs %Res<%Str, %Str> = wr_call(c, fs_cat("window.vrRun(", fs_cat(jq(b64), ")")), ms, &tm)
+  timed' = tm
+  ?? rs {
+    |Err(e) {
+      ? tm {
+        code' = -1
+      } : {
+        code' = 1
+        wr_put(eb, 2, echo, fs_cat("wasmrun: ", fs_cat(e, "\n")))
+      }
+      ^ b(0)
+    }
+    |Ok(txt) {
+      $ pj %Res<*%JV, %Str> = cdp_json(txt)
+      ?? pj {
+        |Err(e) {
+          code' = 1
+          wr_put(eb, 2, echo, fs_cat("wasmrun: ", fs_cat(e, "\n")))
+          ^ b(1)
+        }
+        |Ok(t) {
+          wr_put(ob, 1, echo, cdp_text(cdp_get(t, "out")))
+          wr_put(eb, 2, echo, cdp_text(cdp_get(t, "err")))
+          $ ec %Str = cdp_text(cdp_get(t, "error"))
+          ? ec.n > 0 {
+            code' = 1
+            wr_put(eb, 2, echo, fs_cat("wasmrun: ", fs_cat(ec, "\n")))
+          } : {
+            code' = s64(jnum(cdp_get(t, "code")))
+          }
+        }
+      }
+    }
+  }
+  ^ b(1)
+}
+
+; the JSON line of one program in batch mode: its path, the result and the time it took. alive
+; becomes 0 when Chrome must be replaced before the next program.
+@ wr_job (c *%Cdp, path %Str, ms s64, alive *b) %Str {
+  $~ ob %Buf = bnew()
+  $~ eb %Buf = bnew()
+  $~ code s64 = 0
+  $~ timed b = 0
+  $ t0 s64 = now_ns()
+  alive' = 1
+  $ rd %Res<%Str, %Str> = cdp_e(read_file(path), fs_cat("read ", path))
+  ?? rd {
+    |Ok(wasm) {
+      alive' = wr_one(c, wasm, ms, 0, &ob, &eb, &code, &timed)
+    }
+    |Err(e) {
+      code = 1
+      bps(&eb, "wasmrun: ")
+      bps(&eb, e)
+      bpc(&eb, 10)
+    }
+  }
+  $ el s64 = (now_ns() - t0) / 1000000
+  $~ tf %Str = "false"
+  ? timed {
+    tf = "true"
+  }
+  $ line %Str = \fmt("{{\"path\":{},\"code\":{},\"out\":{},\"err\":{},\"ms\":{},\"timeout\":{}}}", jq(path), code, jq(bstr(&ob)), jq(bstr(&eb)), el, tf)
+  bfree(&ob)
+  bfree(&eb)
+  ^ line
+}
+
+@ wr_main () s64 {
+  $~ batch b = 0
+  $~ ms s64 = 60000
+  $~ file %Str = ""
+  $~ i s64 = 1
+  * i < argc() {
+    $ a %Str = arg(i)
+    ? seq(a, "--batch") {
+      batch = 1
+      i += 1
+    } : ? seq(a, "--timeout") && ((i + 1) < argc()) {
+      ms = sint(arg(i + 1))
+      i += 2
+    } : {
+      file = a
+      i += 1
+    }
+  }
+  ? (batch && (file.n > 0)) || (!batch && (file.n == 0)) {
+    eprint("usage: wasmrun prog.wasm | wasmrun --batch [--timeout ms] < list\n")
+    ^ 2
+  }
+  $ root %Str = wr_root()
+  ? root.n == 0 {
+    eprint("wasmrun: no folder above this one holds vibelang/web/vibe.js; set VIBE_ROOT\n")
+    ^ 1
+  }
+  $ vr %Res<%Str, %Str> = cdp_e(read_file(pjoin(root, "vibelang/web/vibe.js")), "read vibe.js")
+  $~ vsrc %Str = ""
+  ?? vr {
+    |Ok(x) {
+      vsrc = x
+    }
+    |Err(e) {
+      eprint(fs_cat("wasmrun: ", fs_cat(e, "\n")))
+      ^ 1
+    }
+  }
+
+  $ sv %Res<%Str, %Str> = wr_serve()
+  $~ url %Str = ""
+  ?? sv {
+    |Ok(x) {
+      url = x
+    }
+    |Err(e) {
+      eprint(fs_cat("wasmrun: ", fs_cat(e, "\n")))
+      ^ 1
+    }
+  }
+
+  $~ chrome %Str = wr_chrome()
+  $~ c %Cdp
+  $ lr %Res<s64, %Str> = wr_launch(&c, chrome, url, vsrc)
+  ?? lr {
+    |Ok(x) {
+    }
+    |Err(e) {
+      eprint(fs_cat("wasmrun: ", fs_cat(e, "\n")))
+      ^ 1
+    }
+  }
+  ~ cdp_close(&c)
+
+  ? !batch {
+    $ wasm %Res<%Str, %Str> = cdp_e(read_file(file), fs_cat("read ", file))
+    $~ wbytes %Str = ""
+    ?? wasm {
+      |Ok(x) {
+        wbytes = x
+      }
+      |Err(e) {
+        eprint(fs_cat("wasmrun: ", fs_cat(e, "\n")))
+        ^ 1
+      }
+    }
+    $~ ob %Buf = bnew()
+    $~ eb %Buf = bnew()
+    $~ code s64 = 0
+    $~ timed b = 0
+    $ ok b = wr_one(&c, wbytes, 0, 1, &ob, &eb, &code, &timed)
+    ^ code
+  }
+
+  $ inp %Res<%Str, s64> = read_all(0)
+  $~ input %Str = ""
+  ?? inp {
+    |Ok(x) {
+      input = x
+    }
+    |Err(e) {
+      eprint("wasmrun: cannot read the list on stdin\n")
+      ^ 1
+    }
+  }
+  $~ rest %Str = input
+  * rest.n > 0 {
+    $~ k s64 = sidx(rest, 10)
+    $~ path %Str = rest
+    ? k >= 0 {
+      path = ssub(rest, 0, k)
+      rest = ssub(rest, k + 1, rest.n)
+    } : {
+      rest = ssub(rest, rest.n, rest.n)
+    }
+    path = strim(path)
+    ? path.n > 0 {
+      $~ alive b = 1
+      $ line %Str = fs_cat(wr_job(&c, path, ms, &alive), "\n")
+      $ lw %Res<s64, s64> = write_all(1, line.p, line.n)
+      ? !alive {
+        cdp_close(&c)
+        $ rl %Res<s64, %Str> = wr_launch(&c, chrome, url, vsrc)
+        ?? rl {
+          |Ok(x) {
+          }
+          |Err(e) {
+            eprint(fs_cat("wasmrun: cannot start Chrome again: ", fs_cat(e, "\n")))
+            ^ 1
+          }
+        }
+      }
+    }
+  }
+  ^ 0
+}
+
+@! () s64 {
+  ^ wr_main()
+}

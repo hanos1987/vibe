@@ -1,0 +1,45 @@
+; floats through the C backend: literals in hex form (0.1, 5e-324, 1e308), -0.0, NaN and the
+; infinities, f32 rounding, float compares and conversions, out of range to int
+<<"std.vibe"
+
+@! () s64 {
+  $ a f64 = 0.1
+  $ b f64 = -0.0
+  $ c f64 = 5e-324
+  $ d f64 = 1e308
+  $ e f32 = 0.1
+  $ big f64 = 1e308
+  $ inf f64 = big * 10.0
+  $ nan f64 = inf - inf
+  $ one f64 = 1.0
+  pnl(s64(\bits(a)))
+  pnl(s64(\bits(b)))
+  pnl(s64(\bits(c)))
+  pnl(s64(\bits(d)))
+  pnl(s64(\bits(inf)))
+  pnl(s64(\bits(-inf)))
+  pnl(s64(\bits(nan)))
+  pnl(s64(\bits(f64(e))))
+  pnl(s64(\bits(one / 3.0)))
+  pnl(s64(inf))
+  pnl(s64(-inf))
+  pnl(s64(nan))
+  pnl(s64(1e19))
+  pnl(s64(u64(1e19)))
+  pnl(s64(f32(d)))
+  $ x f32 = 1.5
+  $ y f32 = (x * 2.25) + 0.1
+  pnl(s64(\bits(f64(y))))
+  ? a < d {
+    pn(1)
+  }
+  ? nan == nan {
+    pn(2)
+  }
+  ? !(nan < one) {
+    pn(3)
+  }
+  pc(` )
+  pnl(s64(\bits(-a)))
+  ^ 0
+}

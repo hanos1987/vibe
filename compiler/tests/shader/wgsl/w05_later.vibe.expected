@@ -1,0 +1,8 @@
+@fragment
+fn shade() -> @location(0) vec4<f32> {
+  var color: vec4<f32>;
+  if true {
+    color = vec4<f32>(1.0f);
+  }
+  return color;
+}

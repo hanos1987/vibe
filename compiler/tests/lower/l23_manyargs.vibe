@@ -1,0 +1,9 @@
+%Quad { a s64, b s64, c s64, d s64 }
+@ many (a s64, b s64, c s64, d s64, e s64, f s64, g s64, h s64, x f64, q Quad, r s8) s64 {
+  $ t f64 = x * 2.0
+  ^ a + b + c + d + e + f + g + h + s64(t) + q.d + s64(r)
+}
+@! () s64 {
+  $ q %Quad = %Quad{ a: 1, b: 2, c: 3, d: 4 }
+  ^ many(1, 2, 3, 4, 5, 6, 7, 8, 2.5, q, -1)
+}

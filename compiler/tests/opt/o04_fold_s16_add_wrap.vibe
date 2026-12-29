@@ -1,0 +1,15 @@
+; edge case: s16 add at the top of the range wraps to the bottom
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  chk(s64(s16(32767) + s16(1)), -32768)
+  chk(s64(s16(-32768) - s16(1)), 32767)
+  ^ 0
+}

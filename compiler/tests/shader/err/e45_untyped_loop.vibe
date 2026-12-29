@@ -1,0 +1,12 @@
+; err: e45_untyped_loop.vibe:5:3: shader 'fs': shader code has no s64: write '* i 0 s32(4)' or use an s32 bound
+; exit: 1
+@\fragment fs (o f32 \loc(0)) vec4 {
+  $~ acc f32 = 0.0
+  * i 0 4 {
+    acc = acc + o
+  }
+  ^ vec4(acc)
+}
+@! () s64 {
+  ^ 0
+}

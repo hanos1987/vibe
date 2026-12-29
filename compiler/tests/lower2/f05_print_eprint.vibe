@@ -1,0 +1,7 @@
+<<"heap.vibe"
+@! () s64 {
+  \print("out {}\n", 1)
+  \eprint("err {}\n", 2)
+  \print("plain\n")
+  ^ 0
+}

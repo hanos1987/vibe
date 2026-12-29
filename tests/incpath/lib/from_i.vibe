@@ -1,0 +1,4 @@
+; lib/from_i.vibe: found only through -I or VIBE_PATH lib
+@ from_i_value () s64 {
+  ^ 4
+}

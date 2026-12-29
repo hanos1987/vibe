@@ -1,0 +1,7 @@
+; the CLI parity programs: hello prints a line and exits 0
+<<"std.vibe"
+
+@! () s64 {
+  ps("hello from vibec\n")
+  ^ 0
+}

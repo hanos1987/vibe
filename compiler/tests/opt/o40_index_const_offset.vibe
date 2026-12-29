@@ -1,0 +1,21 @@
+; edge case: array indexes with constant offsets
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  $~ a [6]s64 = [1, 2, 3, 4, 5, 6]
+  $~ i s64 = 0
+  $~ s s64 = 0
+  * (i < 4) {
+    s = (s + a[(i + 2)])
+    i = (i + 1)
+  }
+  chk(s, 3 + 4 + 5 + 6)
+  ^ 0
+}

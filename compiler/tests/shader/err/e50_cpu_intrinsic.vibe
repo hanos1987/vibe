@@ -1,0 +1,9 @@
+; err: e50_cpu_intrinsic.vibe:4:3: shader 'fs': shader code can't use \pause (a CPU intrinsic)
+; exit: 1
+@\fragment fs (o f32 \loc(0)) vec4 {
+  \pause()
+  ^ vec4(o)
+}
+@! () s64 {
+  ^ 0
+}

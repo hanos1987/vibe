@@ -1,0 +1,4 @@
+; lib/shadow.vibe: the copy that loses to the includer's own folder
+@ shadow_value () s64 {
+  ^ 4
+}

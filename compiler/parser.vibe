@@ -1,0 +1,1936 @@
+; parser.vibe: the VIBE parser, written in VIBE. The port of vibelang/parser.py: the same
+; structure, the same error messages and the same token positions.
+; It builds the tree of ast.vibe. Include it yourself: <<"parser.vibe".
+;
+;   pa_parse(a, toks, file, basedir, gen, json) s64
+;       the top-level nodes, as a list val of a. toks is the lexer's output (lex_all); file
+;       is the base name for messages; basedir is the folder \embed names are read from; gen
+;       is the %SMap of generic names (scan.vibe). On a parse error it prints the message
+;       (or the --json list) and exits 1, as cli.py does.
+;
+; Operators have no precedence (see parser.py). A parse error exits at once. The one place
+; the Python parser recovers from an error is try_call_targs. There the Vibe port runs a
+; validator (sp_...) that makes the same decision and undoes its token changes first, and
+; only then parses for real, so nothing fails in the real parse.
+
+<<"heap.vibe"
+<<"lexer.vibe"
+<<"ast.vibe"
+
+; the parser state. split: the token indexes narrowed from >> to > by parse_targs. lt: the
+; type arguments that try_call_targs accepted (parser.py's last_targs).
+%Ps { toks %Vec<%Tok>, i s64, file %Str, basedir %Str, gen %SMap<s64>, split %Vec<s64>, lt s64, a *%Ast, json s64 }
+
+$ PRIM_NAMES %Str = "s8 s16 s32 s64 u8 u16 u32 u64 f32 f64 b v f32x4 f32x8 f64x2 f64x4 s32x4 s32x8"
+; the shader type names: built-in type names, so no declaration takes one
+$ SH_NAMES %Str = "vec2 vec3 vec4 ivec2 ivec3 ivec4 uvec2 uvec3 uvec4 bvec2 bvec3 bvec4 mat2 mat3 mat4 tex2d tex2d_array tex3d texcube texdepth2d itex2d utex2d image2d image2d_array image3d sampler"
+$ BIN_OPS %Str = "+ - * / % & | ^ << >> == != < > <= >= && ||"
+$ CMP_OPS %Str = "== != < > <= >="
+$ CHAINABLE %Str = "+ * & | ^ && ||"
+$ COMPOUND %Str = "+= -= *= /= %= &= |= ^= <<= >>="
+
+; is w one of the space-separated words of set
+@ word_in (w %Str, set %Str) b {
+  $~ st s64 = 0
+  $~ j s64 = 0
+  * j <= set.n {
+    ? (j == set.n) || (set.p[j] == 0x20) {
+      ? (j - st) == w.n {
+        ? beq(set.p + st, w.p, w.n) {
+          ^ 1
+        }
+      }
+      st = j + 1
+    }
+    j += 1
+  }
+  ^ 0
+}
+
+; ---- the float and bytes text of an error message ----------------------------------
+
+; the Python repr of a bytes value (a STR token shows that way in a message)
+@ pa_repr_bytes (o *%Buf, s %Str) v {
+  $~ q u8 = 0x27
+  $~ has_sq b = 0
+  $~ has_dq b = 0
+  * i 0 s.n {
+    ? s.p[i] == 0x27 {
+      has_sq = 1
+    }
+    ? s.p[i] == 0x22 {
+      has_dq = 1
+    }
+  }
+  ? has_sq && (!has_dq) {
+    q = 0x22
+  }
+  bpc(o, q)
+  * i 0 s.n {
+    $ c u8 = s.p[i]
+    ? (c == 0x5c) || (c == q) {
+      bpc(o, 0x5c)
+      bpc(o, c)
+    } : ? c == 0x09 {
+      bps(o, "\\t")
+    } : ? c == 0x0a {
+      bps(o, "\\n")
+    } : ? c == 0x0d {
+      bps(o, "\\r")
+    } : ? (c < 0x20) || (c >= 0x7f) {
+      bps(o, "\\x")
+      bphex(o, u64(c), 2)
+    } : {
+      bpc(o, c)
+    }
+  }
+  bpc(o, q)
+  ^
+}
+
+; a = a / d for a small d; returns the remainder. a stays trimmed.
+@ fp_divsm (a *%FpBig, d u32) u32 {
+  $~ rem u64 = 0
+  $~ i s64 = a.n - 1
+  * i >= 0 {
+    $ cur u64 = (rem << 32) | u64(a.w[i])
+    a.w[i] = u32(cur / u64(d))
+    rem = cur % u64(d)
+    i -= 1
+  }
+  fp_trim(a)
+  ^ u32(rem)
+}
+
+; the exact decimal digits of the integer m * 2^e2 (e2 >= 0), or of m * 5^(-e2), which is
+; m / 2^(-e2) with -e2 decimal places after the point. dig gets them, most significant
+; first. Returns the digit count.
+@ pa_exact_digits (m u64, e2 s64, dig *u8) s64 {
+  $~ big %FpBig
+  fp_setu(&big, u32(m >> 32))
+  fp_shl(&big, 32)
+  fp_mulsm(&big, 1, u32(m & 0xffffffff))
+  ? e2 >= 0 {
+    fp_shl(&big, e2)
+  } : {
+    $~ r s64 = -e2
+    * r >= 13 {
+      fp_mulsm(&big, 1220703125, 0)
+      r -= 13
+    }
+    $~ f u32 = 1
+    * r > 0 {
+      f *= 5
+      r -= 1
+    }
+    fp_mulsm(&big, f, 0)
+  }
+  $~ chunks [100]u32
+  $~ nc s64 = 0
+  * big.n > 0 {
+    chunks[nc] = fp_divsm(&big, 1000000000)
+    nc += 1
+  }
+  $~ nd s64 = 0
+  $~ top s64 = nc - 1
+  * top >= 0 {
+    $~ c u32 = chunks[top]
+    $~ tmp [9]u8
+    $~ w s64 = 9
+    * w > 0 {
+      w -= 1
+      tmp[w] = u8((c % 10) + 0x30)
+      c /= 10
+    }
+    $~ z s64 = 0
+    ? top == (nc - 1) {
+      * (z < 8) && (tmp[z] == 0x30) {
+        z += 1
+      }
+    }
+    * z < 9 {
+      dig[nd] = tmp[z]
+      nd += 1
+      z += 1
+    }
+    top -= 1
+  }
+  ? nd == 0 {
+    dig[0] = 0x30
+    nd = 1
+  }
+  ^ nd
+}
+
+; does the decimal 0.r * 10^cdp, r holding len digits, read back as x
+@ pa_reads_back (r *u8, len s64, cdp s64, x f64, as_f32 b) b {
+  $~ b2 = bnew()
+  bpb(&b2, r, len)
+  bps(&b2, "e")
+  bpn(&b2, cdp - len)
+  $~ back f64 = fparse(bstr(&b2))
+  ? as_f32 {
+    back = f64(f32(back))
+  }
+  ^ f64bits(back) == f64bits(x)
+}
+
+; the shortest digits of x (x > 0, finite): into dig, and the result is the digit count nd and
+; dp, so that x = 0.dig * 10^dp. Tries 1 to 17 significant digits, each rounded half to even,
+; and keeps the first one that reads back to the same bits.
+%Short { nd s64, dp s64 }
+
+@ pa_shortest (x f64, dig *u8, as_f32 b) %Short {
+  $ bits u64 = f64bits(x)
+  $ be s64 = s64((bits >> 52) & 0x7ff)
+  $ mant u64 = bits & 0xfffffffffffff
+  $~ m u64 = mant
+  $~ e2 s64 = -1074
+  ? be != 0 {
+    m = mant | 0x10000000000000
+    e2 = be - 1075
+  }
+  $~ full [800]u8
+  $ n s64 = pa_exact_digits(m, e2, &full[0])
+  $~ kk s64 = 0
+  ? e2 < 0 {
+    kk = -e2
+  }
+  $ point s64 = n - kk
+  $~ p s64 = 1
+  * p <= 17 {
+    $~ r [18]u8
+    * i 0 p {
+      r[i] = full[i]
+    }
+    $~ up b = 0
+    ? p < n {
+      ? full[p] > 0x35 {
+        up = 1
+      } : ? full[p] == 0x35 {
+        $~ more b = 0
+        $ from s64 = p + 1
+        * j from n {
+          ? full[j] != 0x30 {
+            more = 1
+            *<
+          }
+        }
+        ? more || (((r[p - 1] - 0x30) % 2) == 1) {
+          up = 1
+        }
+      }
+    }
+    $~ cdp s64 = point
+    $~ len s64 = p
+    ? up {
+      $~ j s64 = p - 1
+      $~ carry b = 1
+      * (j >= 0) && carry {
+        ? r[j] == 0x39 {
+          r[j] = 0x30
+          j -= 1
+        } : {
+          r[j] += 1
+          carry = 0
+        }
+      }
+      ? carry {
+        r[0] = 0x31
+        len = 1
+        cdp += 1
+      }
+    }
+    * (len > 1) && (r[len - 1] == 0x30) {
+      len -= 1
+    }
+    ? pa_reads_back(&r[0], len, cdp, x, as_f32) {
+      * j 0 len {
+        dig[j] = r[j]
+      }
+      ^ %Short{ nd: len, dp: cdp }
+    }
+    p += 1
+  }
+  ^ %Short{ nd: 0, dp: 0 }
+}
+
+; the Python repr of a float: fixed notation for 1e-4 up to 1e16, else d.ddde+XX
+@ pa_repr_flt (o *%Buf, x f64) v {
+  pa_repr_float(o, x, b(0))
+  ^
+}
+
+@ pa_repr_float (o *%Buf, x f64, as_f32 b) v {
+  $ bits u64 = f64bits(x)
+  ? ((bits >> 52) & 0x7ff) == 0x7ff {
+    ? (bits & 0xfffffffffffff) == 0 {
+      bps(o, "inf")
+    } : {
+      bps(o, "nan")
+    }
+    ^
+  }
+  ? x == 0.0 {
+    bps(o, "0.0")
+    ^
+  }
+  $~ ax f64 = x
+  ? x < 0.0 {
+    bpc(o, 0x2d)
+    ax = -x
+  }
+  $~ dig [800]u8
+  $ sh %Short = pa_shortest(ax, &dig[0], as_f32)
+  $ nd s64 = sh.nd
+  $ dp s64 = sh.dp
+  ? (dp > -4) && (dp <= 16) {
+    ? dp <= 0 {
+      bps(o, "0.")
+      * i 0 (-dp) {
+        bpc(o, 0x30)
+      }
+      bpb(o, &dig[0], nd)
+    } : ? dp >= nd {
+      bpb(o, &dig[0], nd)
+      * i 0 (dp - nd) {
+        bpc(o, 0x30)
+      }
+      bps(o, ".0")
+    } : {
+      bpb(o, &dig[0], dp)
+      bpc(o, 0x2e)
+      bpb(o, &dig[dp], nd - dp)
+    }
+  } : {
+    bpc(o, dig[0])
+    ? nd > 1 {
+      bpc(o, 0x2e)
+      bpb(o, &dig[1], nd - 1)
+    }
+    bpc(o, 0x65)
+    $~ xe s64 = dp - 1
+    ? xe < 0 {
+      bpc(o, 0x2d)
+      xe = -xe
+    } : {
+      bpc(o, 0x2b)
+    }
+    ? xe < 10 {
+      bpc(o, 0x30)
+    }
+    bpn(o, xe)
+  }
+  ^
+}
+
+; the value of a token as a message shows it: its text, or the Python repr of its value
+@ pa_tokval (o *%Buf, t %Tok) v {
+  ? t.kind == TK_FLT {
+    pa_repr_flt(o, t.flt)
+  } : ? t.kind == TK_STR {
+    bpc(o, 0x62)
+    pa_repr_bytes(o, t.txt)
+  } : ? t.kind == TK_NL {
+    bpc(o, 0x0a)
+  } : {
+    bps(o, t.txt)
+  }
+  ^
+}
+
+; ---- errors ---------------------------------------------------------------------
+
+; one line of a message as a JSON entry: {"file": .., "line": .., "col": .., "message": ..}
+; for "file:line:col: message", else {"message": ..}. The comma goes before it unless it is
+; the first. An empty line gives nothing. Returns 1 when it wrote an entry.
+@ pa_report_line (o *%Buf, line %Str, first b) b {
+  $~ q s64 = 0
+  * q < line.n {
+    ? line.p[q] == 0x3a {
+      $~ l1 s64 = q + 1
+      * (l1 < line.n) && is_digit(line.p[l1]) {
+        l1 += 1
+      }
+      ? (l1 > (q + 1)) && (l1 < line.n) && (line.p[l1] == 0x3a) {
+        $~ c1 s64 = l1 + 1
+        $~ c2 s64 = c1
+        * (c2 < line.n) && is_digit(line.p[c2]) {
+          c2 += 1
+        }
+        ? (c2 > c1) && (c2 < line.n) && (line.p[c2] == 0x3a) && ((c2 + 1) < line.n) && (line.p[c2 + 1] == 0x20) {
+          ? !first {
+            bps(o, ", ")
+          }
+          bps(o, "{\"file\": ")
+          jstr(o, %Str{ p: line.p, n: q })
+          bps(o, ", \"line\": ")
+          bps(o, %Str{ p: line.p + (q + 1), n: (l1 - (q + 1)) })
+          bps(o, ", \"col\": ")
+          bps(o, %Str{ p: line.p + c1, n: (c2 - c1) })
+          bps(o, ", \"message\": ")
+          jstr(o, %Str{ p: line.p + (c2 + 2), n: (line.n - (c2 + 2)) })
+          bpc(o, 0x7d)
+          ^ 1
+        }
+      }
+    }
+    q += 1
+  }
+  ? line.n == 0 {
+    ^ 0
+  }
+  ? !first {
+    bps(o, ", ")
+  }
+  bps(o, "{\"message\": ")
+  jstr(o, line)
+  bpc(o, 0x7d)
+  ^ 1
+}
+
+; print the message the way cli.py's report_error does, and exit 1. text is the whole message;
+; it may hold newlines (a NL token shows as one). In JSON mode the list goes to stdout.
+@ pa_report (text *%Buf, json s64) v {
+  ? json == 0 {
+    bpc(text, 0x0a)
+    out_buf(2, text)
+    ex(1)
+  }
+  $~ o = bnew()
+  bpc(&o, 0x5b)
+  $~ first b = 1
+  $~ st s64 = 0
+  $~ j s64 = 0
+  * j <= text.n {
+    ? (j == text.n) || (text.p[j] == 0x0a) {
+      $ line %Str = %Str{ p: text.p + st, n: (j - st) }
+      ? pa_report_line(&o, line, first) {
+        first = 0
+      }
+      st = j + 1
+    }
+    j += 1
+  }
+  bps(&o, "]\n")
+  out_buf(1, &o)
+  ex(1)
+}
+
+; the parse error at token ti: "file:line:col: msg (at value)", then exit 1. Returns 0 (it
+; never returns; the value keeps the callers' returns simple).
+@ pa_fail (p *%Ps, msg %Str, ti s64) s64 {
+  $~ o = bnew()
+  $ t %Tok = p.toks.p[ti]
+  bps(&o, p.file)
+  bpc(&o, 0x3a)
+  bpn(&o, t.line)
+  bpc(&o, 0x3a)
+  bpn(&o, t.col)
+  bps(&o, ": ")
+  bps(&o, msg)
+  bps(&o, " (at ")
+  ? t.kind == TK_EOF {
+    bps(&o, "end of file")
+  } : {
+    pa_tokval(&o, t)
+  }
+  bpc(&o, 0x29)
+  pa_report(&o, p.json)
+  ^ 0
+}
+
+; the error at the current token
+@ pa_err (p *%Ps, msg %Str) s64 {
+  ^ pa_fail(p, msg, p.i)
+}
+
+; ---- token helpers --------------------------------------------------------------
+
+; the index of the token k places past the current one (peek(k)); the last one at the end
+@ pa_ix (p *%Ps, k s64) s64 {
+  $ j s64 = p.i + k
+  ? j < p.toks.n {
+    ^ j
+  }
+  ^ (p.toks.n - 1)
+}
+
+; consume the current token and return its index (the end of file is never consumed)
+@ pa_next (p *%Ps) s64 {
+  $ j s64 = p.i
+  ? p.toks.p[j].kind != TK_EOF {
+    p.i += 1
+  }
+  ^ j
+}
+
+; is token ti a P token whose text is one of the words in set
+@ pa_isp (p *%Ps, ti s64, set %Str) b {
+  ? p.toks.p[ti].kind != TK_P {
+    ^ 0
+  }
+  ^ word_in(p.toks.p[ti].txt, set)
+}
+
+; the current token is one of the punctuation words in set (space-separated)
+@ pa_at (p *%Ps, set %Str) b {
+  ^ pa_isp(p, p.i, set)
+}
+
+@ pa_eat (p *%Ps, set %Str) b {
+  ? pa_at(p, set) {
+    pa_next(p)
+    ^ 1
+  }
+  ^ 0
+}
+
+; the current token must be the punctuation val; what names the place, "" for none
+@ pa_expect (p *%Ps, val %Str, what %Str) s64 {
+  ? !pa_at(p, val) {
+    $~ m %Str = fs_cat(fs_cat("expected '", val), "'")
+    ? what.n > 0 {
+      m = fs_cat(fs_cat(m, " "), what)
+    }
+    ^ pa_err(p, m)
+  }
+  ^ pa_next(p)
+}
+
+; an identifier: consumed, and its text returned
+@ pa_expect_id (p *%Ps, what %Str) %Str {
+  ? p.toks.p[p.i].kind != TK_ID {
+    pa_err(p, fs_cat("expected ", what))
+    ^ nul_str()
+  }
+  $ j s64 = pa_next(p)
+  ^ p.toks.p[j].txt
+}
+
+@ pa_skip_nl (p *%Ps) v {
+  * p.toks.p[p.i].kind == TK_NL {
+    pa_next(p)
+  }
+  ^
+}
+
+; the end of a statement: a newline, or nothing more before } or the end of file
+@ pa_end_stmt (p *%Ps) v {
+  ? p.toks.p[p.i].kind == TK_NL {
+    pa_next(p)
+    ^
+  }
+  ? pa_at(p, "}") || (p.toks.p[p.i].kind == TK_EOF) {
+    ^
+  }
+  pa_err(p, "expected end of line")
+  ^
+}
+
+; ---- node helpers ---------------------------------------------------------------
+
+; a new node of kind k at the token ti
+@ pa_new (p *%Ps, k s64, ti s64) s64 {
+  $ t %Tok = p.toks.p[ti]
+  ^ nd_new(p.a, k, t.line, t.col)
+}
+
+; a field set to the node c; a negative c is None (the field stays V_NONE)
+@ pa_pn (p *%Ps, n s64, name %Str, c s64) v {
+  ? c >= 0 {
+    nd_put(p.a, n, name, v_node(p.a, c))
+  }
+  ^
+}
+
+; a field set to a string
+@ pa_ps (p *%Ps, n s64, name %Str, s %Str) v {
+  nd_put(p.a, n, name, v_str(p.a, s))
+  ^
+}
+
+; append the node c to a list val
+@ pa_addn (p *%Ps, lst s64, c s64) v {
+  v_add(p.a, lst, v_node(p.a, c))
+  ^
+}
+
+; the node a val holds (the val is V_NODE)
+@ pa_nodeof (p *%Ps, v s64) s64 {
+  ^ p.a.vals.p[v].n
+}
+
+; the -text of a decimal literal
+@ pa_negtext (s %Str) %Str {
+  ? (s.n == 1) && (s.p[0] == 0x30) {
+    ^ s
+  }
+  ^ fs_cat("-", s)
+}
+
+; a decimal text that is 0 to 255
+@ pa_byte_ok (s %Str) b {
+  ? s.n > 3 {
+    ^ 0
+  }
+  $~ v s64 = 0
+  * i 0 s.n {
+    v = (v * 10) + (s64(s.p[i]) - 0x30)
+  }
+  ^ v <= 255
+}
+
+; ---- the unit and the declarations ----------------------------------------------
+
+@ pa_parse (a *%Ast, toks %Vec<%Tok>, file %Str, basedir %Str, gen %SMap<s64>, json s64) s64 {
+  $~ p %Ps = %Ps{ toks: toks, i: 0, file: file, basedir: basedir, gen: gen, split: %Vec<s64>{ p: *s64(0), n: 0, cap: 0 }, lt: 0, a: a, json: json }
+  ^ pa_unit(&p)
+}
+
+@ pa_unit (p *%Ps) s64 {
+  $ decls s64 = v_seq(p.a, 0)
+  pa_skip_nl(p)
+  * p.toks.p[p.i].kind != TK_EOF {
+    pa_addn(p, decls, pa_decl(p))
+    pa_skip_nl(p)
+  }
+  ^ decls
+}
+
+; a user declaration named with a shader type name is an error; ti is the name's token
+@ pa_user_name (p *%Ps, name %Str, ti s64) v {
+  ? word_in(name, SH_NAMES) {
+    pa_fail(p, \fmt("'{}' is a built-in type name now; rename it", name), ti)
+  }
+  ^
+}
+
+@ pa_decl (p *%Ps) s64 {
+  $ t %Tok = p.toks.p[p.i]
+  ? pa_at(p, "<<") {
+    pa_next(p)
+    ? p.toks.p[p.i].kind != TK_STR {
+      ^ pa_err(p, "expected \"path\" after <<")
+    }
+    $ path %Str = p.toks.p[pa_next(p)].txt
+    $~ ns %Str = nul_str()
+    $~ has_ns b = 0
+    ? p.toks.p[p.i].kind == TK_ID {
+      ns = p.toks.p[pa_next(p)].txt
+      has_ns = 1
+    }
+    pa_end_stmt(p)
+    $ n s64 = nd_new(p.a, K_INCLUDE, t.line, t.col)
+    pa_ps(p, n, "path", path)
+    ? has_ns {
+      pa_ps(p, n, "ns", ns)
+    }
+    ^ n
+  }
+  ? pa_at(p, "@") && pa_isp(p, pa_ix(p, 1), "\\") {
+    ^ pa_entry(p)
+  }
+  ? pa_at(p, "@<") {
+    ^ pa_extern(p)
+  }
+  ? pa_at(p, "@ @!") {
+    ^ pa_fn(p)
+  }
+  ? pa_at(p, "%|") {
+    ^ pa_sum(p)
+  }
+  ? pa_at(p, "%") {
+    ^ pa_struct(p)
+  }
+  ? pa_at(p, "$ $~ $$") {
+    ^ pa_global(p)
+  }
+  ? pa_at(p, "\\") {
+    ^ pa_binding(p)
+  }
+  ^ pa_err(p, "expected a declaration sigil (@ %% $ <<)")
+}
+
+; @< "lib" name (T, ...) R, with an optional = csym
+@ pa_extern (p *%Ps) s64 {
+  $ t %Tok = p.toks.p[p.i]
+  pa_next(p)
+  ? p.toks.p[p.i].kind != TK_STR {
+    ^ pa_err(p, "expected the library name, e.g. @< \"c\" puts (*u8) s32")
+  }
+  $ lib %Str = p.toks.p[pa_next(p)].txt
+  $ name %Str = pa_expect_id(p, "function name")
+  $~ csym %Str = name
+  ? pa_eat(p, "=") {
+    csym = pa_expect_id(p, "C symbol name")
+  }
+  pa_expect(p, "(", "to open the parameter list")
+  $ params s64 = v_seq(p.a, 0)
+  $~ variadic b = 0
+  * !pa_at(p, ")") {
+    ? pa_eat(p, "...") {
+      variadic = 1
+      *<
+    }
+    ? (p.toks.p[p.i].kind == TK_ID) && (!word_in(p.toks.p[p.i].txt, PRIM_NAMES)) {
+      pa_next(p)
+    }
+    pa_addn(p, params, pa_type(p))
+    ? !pa_eat(p, ",") {
+      *<
+    }
+  }
+  pa_expect(p, ")", "to close the parameter list")
+  $ ret s64 = pa_type(p)
+  pa_end_stmt(p)
+  $ n s64 = nd_new(p.a, K_EXTERN, t.line, t.col)
+  pa_ps(p, n, "lib", lib)
+  pa_ps(p, n, "name", name)
+  nd_put(p.a, n, "params", params)
+  pa_pn(p, n, "ret", ret)
+  nd_put(p.a, n, "variadic", v_bool(p.a, variadic))
+  pa_ps(p, n, "csym", csym)
+  ^ n
+}
+
+; @ name<T> (p T, ...) R { body }, and the entry point @! () R { body }
+@ pa_fn (p *%Ps) s64 {
+  $ t %Tok = p.toks.p[p.i]
+  pa_next(p)
+  $ entry b = seq(t.txt, "@!")
+  $~ name %Str = "@!"
+  $~ tparams s64 = 0
+  ? !entry {
+    $ fni s64 = p.i
+    name = pa_expect_id(p, "function name")
+    pa_user_name(p, name, fni)
+    tparams = pa_tparams(p)
+  }
+  pa_expect(p, "(", "to open the parameter list")
+  $ params s64 = v_seq(p.a, 0)
+  ? !pa_at(p, ")") {
+    * (1 == 1) {
+      $ pni s64 = p.i
+      $ pn %Str = pa_expect_id(p, "parameter name")
+      pa_user_name(p, pn, pni)
+      $ pt s64 = pa_type(p)
+      ? pa_at(p, "\\") {
+        ^ pa_err(p, "a mark goes on a shader entry's parameter only (@\\vertex, @\\fragment, @\\compute)")
+      }
+      $ tup s64 = v_seq(p.a, 1)
+      v_add(p.a, tup, v_str(p.a, pn))
+      v_add(p.a, tup, v_node(p.a, pt))
+      v_add(p.a, params, tup)
+      ? !pa_eat(p, ",") {
+        *<
+      }
+    }
+  }
+  pa_expect(p, ")", "to close the parameter list")
+  $ ret s64 = pa_type(p)
+  $ body s64 = pa_block(p)
+  pa_end_stmt(p)
+  $ n s64 = nd_new(p.a, K_FN, t.line, t.col)
+  pa_ps(p, n, "name", name)
+  nd_put(p.a, n, "params", params)
+  pa_pn(p, n, "ret", ret)
+  nd_put(p.a, n, "body", body)
+  nd_put(p.a, n, "entry", v_bool(p.a, entry))
+  nd_put(p.a, n, "pub", v_bool(p.a, 1))
+  nd_put(p.a, n, "tparams", tparams)
+  ^ n
+}
+
+; %Name<T> { field type, ... }
+@ pa_struct (p *%Ps) s64 {
+  $ t %Tok = p.toks.p[p.i]
+  pa_expect(p, "%", "")
+  $ sni s64 = p.i
+  $ name %Str = pa_expect_id(p, "struct name")
+  pa_user_name(p, name, sni)
+  $ tparams s64 = pa_tparams(p)
+  pa_expect(p, "{", "to open the struct body")
+  pa_skip_nl(p)
+  $ fields s64 = v_seq(p.a, 0)
+  * !pa_at(p, "}") {
+    $ fni s64 = p.i
+    $ fn %Str = pa_expect_id(p, "field name")
+    pa_user_name(p, fn, fni)
+    $ ft s64 = pa_type(p)
+    $ fm s64 = pa_opt_mark(p)
+    $ tup s64 = v_seq(p.a, 1)
+    v_add(p.a, tup, v_str(p.a, fn))
+    v_add(p.a, tup, v_node(p.a, ft))
+    ? fm >= 0 {
+      v_add(p.a, tup, v_node(p.a, fm))
+    }
+    v_add(p.a, fields, tup)
+    pa_eat(p, ",")
+    pa_skip_nl(p)
+  }
+  pa_expect(p, "}", "")
+  pa_end_stmt(p)
+  $ n s64 = nd_new(p.a, K_STRUCT, t.line, t.col)
+  pa_ps(p, n, "name", name)
+  nd_put(p.a, n, "fields", fields)
+  nd_put(p.a, n, "tparams", tparams)
+  ^ n
+}
+
+; %|Name<T> { |Variant(type, ...) ... }
+@ pa_sum (p *%Ps) s64 {
+  $ t %Tok = p.toks.p[p.i]
+  pa_expect(p, "%|", "")
+  $ sumi s64 = p.i
+  $ name %Str = pa_expect_id(p, "sum type name")
+  pa_user_name(p, name, sumi)
+  $ tparams s64 = pa_tparams(p)
+  pa_expect(p, "{", "to open the sum body")
+  pa_skip_nl(p)
+  $ variants s64 = v_seq(p.a, 0)
+  * !pa_at(p, "}") {
+    pa_expect(p, "|", "before a variant name")
+    $ vn %Str = pa_expect_id(p, "variant name")
+    $ vts s64 = v_seq(p.a, 0)
+    ? pa_eat(p, "(") {
+      ? !pa_at(p, ")") {
+        * (1 == 1) {
+          pa_addn(p, vts, pa_type(p))
+          ? !pa_eat(p, ",") {
+            *<
+          }
+        }
+      }
+      pa_expect(p, ")", "")
+    }
+    $ tup s64 = v_seq(p.a, 1)
+    v_add(p.a, tup, v_str(p.a, vn))
+    v_add(p.a, tup, vts)
+    v_add(p.a, variants, tup)
+    pa_eat(p, ",")
+    pa_skip_nl(p)
+  }
+  pa_expect(p, "}", "")
+  pa_end_stmt(p)
+  $ n s64 = nd_new(p.a, K_SUM, t.line, t.col)
+  pa_ps(p, n, "name", name)
+  nd_put(p.a, n, "variants", variants)
+  nd_put(p.a, n, "tparams", tparams)
+  ^ n
+}
+
+; $ name type = init, $~ (mutable), $$ (constant); the type of a plain number is inferred
+@ pa_global (p *%Ps) s64 {
+  $ t %Tok = p.toks.p[p.i]
+  pa_next(p)
+  $ isconst b = seq(t.txt, "$$")
+  $ ismut b = seq(t.txt, "$~")
+  $ gni s64 = p.i
+  $ name %Str = pa_expect_id(p, "name")
+  pa_user_name(p, name, gni)
+  $~ ty s64 = -1
+  ? !pa_at(p, "=") {
+    ty = pa_type(p)
+  }
+  $~ init s64 = -1
+  ? pa_eat(p, "=") {
+    init = pa_expr(p)
+  } : ? ty < 0 {
+    ^ pa_err(p, "a global needs a type, a value, or both")
+  }
+  pa_end_stmt(p)
+  ? ty < 0 {
+    $~ lit s64 = init
+    ? p.a.nodes.p[init].kind == K_UN {
+      lit = pa_nodeof(p, nd_val(p.a, init, "a"))
+    }
+    ? p.a.nodes.p[lit].kind == K_FLTLIT {
+      ty = nd_new(p.a, K_TNAME, t.line, t.col)
+      pa_ps(p, ty, "name", "f64")
+    } : ? p.a.nodes.p[lit].kind == K_INTLIT {
+      ty = nd_new(p.a, K_TNAME, t.line, t.col)
+      pa_ps(p, ty, "name", "s64")
+    } : {
+      ^ pa_err(p, "a global initialised with an expression needs its type written out")
+    }
+  }
+  $ n s64 = nd_new(p.a, K_GLOBAL, t.line, t.col)
+  pa_ps(p, n, "name", name)
+  pa_pn(p, n, "ty", ty)
+  pa_pn(p, n, "init", init)
+  nd_put(p.a, n, "mut", v_bool(p.a, ismut))
+  nd_put(p.a, n, "const", v_bool(p.a, isconst))
+  ^ n
+}
+
+; ---- shader productions ------------------------------------
+
+; an integer literal, as the text of the token, for a binding number or a group number
+@ pa_int_arg (p *%Ps, what %Str) %Str {
+  ? p.toks.p[p.i].kind != TK_INT {
+    pa_err(p, fs_cat("expected ", what))
+    ^ nul_str()
+  }
+  $ j s64 = pa_next(p)
+  ^ p.toks.p[j].txt
+}
+
+; a mark: \name, or \name(arg, ...) with integer and name arguments, as \loc(0, flat)
+@ pa_mark (p *%Ps) s64 {
+  $ t %Tok = p.toks.p[p.i]
+  pa_next(p)
+  $ mni s64 = p.i
+  $ mname %Str = pa_expect_id(p, "mark name")
+  $ mn s64 = nd_new(p.a, K_MARK, t.line, t.col)
+  pa_ps(p, mn, "name", mname)
+  $ margs s64 = v_seq(p.a, 0)
+  ? pa_eat(p, "(") {
+    * (1 == 1) {
+      ? p.toks.p[p.i].kind == TK_INT {
+        $ mi s64 = pa_next(p)
+        v_add(p.a, margs, v_int(p.a, p.toks.p[mi].txt))
+      } : ? p.toks.p[p.i].kind == TK_ID {
+        $ mj s64 = pa_next(p)
+        v_add(p.a, margs, v_str(p.a, p.toks.p[mj].txt))
+      } : {
+        ^ pa_err(p, "a mark argument is an integer or a name, e.g. \\loc(0, flat)")
+      }
+      ? !pa_eat(p, ",") {
+        *<
+      }
+    }
+    pa_expect(p, ")", "to close the mark")
+  }
+  nd_put(p.a, mn, "args", margs)
+  ^ mn
+}
+
+; an optional mark after a type: -1 when there is none
+@ pa_opt_mark (p *%Ps) s64 {
+  ? pa_at(p, "\\") && (p.toks.p[pa_ix(p, 1)].kind == TK_ID) {
+    ^ pa_mark(p)
+  }
+  ^ -1
+}
+
+; @\vertex name (params) ret [mark] { }, @\fragment ..., @\compute(x, y, z) name (params) ret { }
+; a parameter is name type [mark]; the unit of the body is a block, as in a function
+@ pa_entry (p *%Ps) s64 {
+  $ t %Tok = p.toks.p[p.i]
+  pa_next(p)
+  pa_next(p)
+  ? !((p.toks.p[p.i].kind == TK_ID) && word_in(p.toks.p[p.i].txt, "vertex fragment compute")) {
+    ^ pa_err(p, "expected a shader stage: vertex, fragment or compute")
+  }
+  $ stage %Str = p.toks.p[pa_next(p)].txt
+  $~ wsize s64 = -1
+  ? seq(stage, "compute") {
+    pa_expect(p, "(", "for the workgroup size, e.g. \\compute(8, 8, 1)")
+    wsize = v_seq(p.a, 0)
+    $~ wi s64 = 0
+    * wi < 3 {
+      ? wi > 0 {
+        pa_expect(p, ",", "between the workgroup sizes")
+      }
+      $ wt %Tok = p.toks.p[p.i]
+      ? wt.kind == TK_INT {
+        pa_next(p)
+        $ wl s64 = nd_new(p.a, K_INTLIT, wt.line, wt.col)
+        nd_put(p.a, wl, "v", v_int(p.a, wt.txt))
+        pa_addn(p, wsize, wl)
+      } : ? wt.kind == TK_ID {
+        pa_next(p)
+        $ wd s64 = nd_new(p.a, K_IDENT, wt.line, wt.col)
+        pa_ps(p, wd, "name", wt.txt)
+        pa_addn(p, wsize, wd)
+      } : {
+        ^ pa_err(p, "a workgroup size is an integer or a $$ constant name")
+      }
+      wi += 1
+    }
+    pa_expect(p, ")", "to close the workgroup size")
+  }
+  $ eni s64 = p.i
+  $ name %Str = pa_expect_id(p, "entry function name")
+  pa_user_name(p, name, eni)
+  pa_expect(p, "(", "to open the parameter list")
+  $ params s64 = v_seq(p.a, 0)
+  ? !pa_at(p, ")") {
+    * (1 == 1) {
+      $ pni s64 = p.i
+      $ pn %Str = pa_expect_id(p, "parameter name")
+      pa_user_name(p, pn, pni)
+      $ pt s64 = pa_type(p)
+      $ ptup s64 = v_seq(p.a, 1)
+      v_add(p.a, ptup, v_str(p.a, pn))
+      v_add(p.a, ptup, v_node(p.a, pt))
+      $ pm s64 = pa_opt_mark(p)
+      ? pm >= 0 {
+        v_add(p.a, ptup, v_node(p.a, pm))
+      }
+      v_add(p.a, params, ptup)
+      ? !pa_eat(p, ",") {
+        *<
+      }
+    }
+  }
+  pa_expect(p, ")", "to close the parameter list")
+  $ ret s64 = pa_type(p)
+  $ rmark s64 = pa_opt_mark(p)
+  $ body s64 = pa_block(p)
+  pa_end_stmt(p)
+  $ n s64 = nd_new(p.a, K_ENTRY, t.line, t.col)
+  pa_ps(p, n, "stage", stage)
+  pa_ps(p, n, "name", name)
+  ? wsize >= 0 {
+    nd_put(p.a, n, "wsize", wsize)
+  }
+  nd_put(p.a, n, "params", params)
+  pa_pn(p, n, "ret", ret)
+  pa_pn(p, n, "rmark", rmark)
+  nd_put(p.a, n, "body", body)
+  ^ n
+}
+
+; \uniform(g, b) name %T, \storage(g, b, rw) name %T, \texture(g, b) name tex2d,
+; \image(g, b, rgba8unorm) name image2d: a resource binding, one per line
+@ pa_binding (p *%Ps) s64 {
+  $ t %Tok = p.toks.p[p.i]
+  pa_next(p)
+  ? !((p.toks.p[p.i].kind == TK_ID) && word_in(p.toks.p[p.i].txt, "uniform storage texture sampler image")) {
+    ^ pa_err(p, "expected a binding kind: uniform, storage, texture, sampler or image")
+  }
+  $ bkind %Str = p.toks.p[pa_next(p)].txt
+  pa_expect(p, "(", "to open the binding numbers")
+  $ grp %Str = pa_int_arg(p, "the group number")
+  pa_expect(p, ",", "between the group and binding numbers")
+  $ bnd %Str = pa_int_arg(p, "the binding number")
+  $~ barg %Str = nul_str()
+  $~ hasarg b = 0
+  ? pa_eat(p, ",") {
+    ? p.toks.p[p.i].kind != TK_ID {
+      ^ pa_err(p, "expected the access or format name")
+    }
+    barg = p.toks.p[pa_next(p)].txt
+    hasarg = 1
+  }
+  pa_expect(p, ")", "to close the binding numbers")
+  $ bni s64 = p.i
+  $ name %Str = pa_expect_id(p, "binding name")
+  pa_user_name(p, name, bni)
+  $ bty s64 = pa_type(p)
+  pa_end_stmt(p)
+  $ n s64 = nd_new(p.a, K_BINDING, t.line, t.col)
+  pa_ps(p, n, "kind", bkind)
+  nd_put(p.a, n, "group", v_int(p.a, grp))
+  nd_put(p.a, n, "bind", v_int(p.a, bnd))
+  ? hasarg {
+    pa_ps(p, n, "arg", barg)
+  }
+  pa_ps(p, n, "name", name)
+  pa_pn(p, n, "ty", bty)
+  ^ n
+}
+
+; ---- types ----------------------------------------------------------------------
+
+; <T, U> after a declared name: a list of names, or 0 (None)
+@ pa_tparams (p *%Ps) s64 {
+  ? !pa_at(p, "<") {
+    ^ 0
+  }
+  pa_next(p)
+  $ out s64 = v_seq(p.a, 0)
+  * (1 == 1) {
+    $ nm %Str = pa_expect_id(p, "type parameter name")
+    v_add(p.a, out, v_str(p.a, nm))
+    ? !pa_eat(p, ",") {
+      *<
+    }
+  }
+  pa_expect(p, ">", "to close the type parameter list")
+  ^ out
+}
+
+; <type, ...> after a generic name: a list of types, or 0 (None). A closing >> is split.
+@ pa_targs (p *%Ps) s64 {
+  ? !pa_at(p, "<") {
+    ^ 0
+  }
+  pa_next(p)
+  $ out s64 = v_seq(p.a, 0)
+  * (1 == 1) {
+    pa_addn(p, out, pa_type(p))
+    ? !pa_eat(p, ",") {
+      *<
+    }
+  }
+  ? pa_at(p, ">>") {
+    pa_split(p)
+  } : {
+    pa_expect(p, ">", "to close the type argument list")
+  }
+  ^ out
+}
+
+; the >> at the current token is read as one >: this token becomes > and the outer list
+; closes with it. Remembered in split, so a failed try can put it back.
+@ pa_split (p *%Ps) v {
+  vpush(&p.split, p.i)
+  p.toks.p[p.i].txt = ">"
+  ^
+}
+
+; a name with a dot in it: a or a.b
+@ pa_dotted (p *%Ps, what %Str) %Str {
+  $~ name %Str = pa_expect_id(p, what)
+  ? pa_at(p, ".") && (p.toks.p[pa_ix(p, 1)].kind == TK_ID) {
+    pa_next(p)
+    $ second %Str = p.toks.p[pa_next(p)].txt
+    name = fs_cat(fs_cat(name, "."), second)
+  }
+  ^ name
+}
+
+@ pa_type (p *%Ps) s64 {
+  $ t %Tok = p.toks.p[p.i]
+  ? pa_at(p, "@") {
+    pa_next(p)
+    pa_expect(p, "(", "to open a function type")
+    $ ps s64 = v_seq(p.a, 0)
+    ? !pa_at(p, ")") {
+      * (1 == 1) {
+        pa_addn(p, ps, pa_type(p))
+        ? !pa_eat(p, ",") {
+          *<
+        }
+      }
+    }
+    pa_expect(p, ")", "")
+    $ fnt s64 = nd_new(p.a, K_TFN, t.line, t.col)
+    nd_put(p.a, fnt, "params", ps)
+    pa_pn(p, fnt, "ret", pa_type(p))
+    ^ fnt
+  }
+  ? pa_at(p, "*") {
+    pa_next(p)
+    $ pt s64 = nd_new(p.a, K_TPTR, t.line, t.col)
+    pa_pn(p, pt, "to", pa_type(p))
+    ^ pt
+  }
+  ? pa_at(p, "[") {
+    pa_next(p)
+    $~ alen s64 = 0
+    ? p.toks.p[p.i].kind == TK_INT {
+      alen = v_int(p.a, p.toks.p[pa_next(p)].txt)
+    } : ? p.toks.p[p.i].kind == TK_ID {
+      alen = v_str(p.a, p.toks.p[pa_next(p)].txt)
+    } : {
+      ^ pa_err(p, "array length must be an integer or a $$ constant")
+    }
+    pa_expect(p, "]", "")
+    $ at s64 = nd_new(p.a, K_TARR, t.line, t.col)
+    nd_put(p.a, at, "n", alen)
+    pa_pn(p, at, "elem", pa_type(p))
+    ^ at
+  }
+  ? pa_at(p, "%") {
+    pa_next(p)
+    $ tname %Str = pa_dotted(p, "type name")
+    $ targs s64 = pa_targs(p)
+    $ tn s64 = nd_new(p.a, K_TNAMED, t.line, t.col)
+    pa_ps(p, tn, "name", tname)
+    nd_put(p.a, tn, "targs", targs)
+    ^ tn
+  }
+  ? t.kind == TK_ID {
+    pa_next(p)
+    $ tn2 s64 = nd_new(p.a, K_TNAME, t.line, t.col)
+    pa_ps(p, tn2, "name", t.txt)
+    ^ tn2
+  }
+  ^ pa_err(p, "expected a type")
+}
+
+; ---- the type-argument check of try_call_targs (no changes that stay) --------------------
+
+; undo the >> splits made since nsplit, and go back to token save
+@ pa_undo (p *%Ps, save s64, nsplit s64) v {
+  * j nsplit p.split.n {
+    p.toks.p[p.split.p[j]].txt = ">>"
+  }
+  p.split.n = nsplit
+  p.i = save
+  ^
+}
+
+; is the text at the current position a type-argument list (types, with an optional
+; split >>), leaving the tokens as they were. Mirrors parse_type and parse_targs.
+@ sp_type (p *%Ps) b {
+  ? pa_at(p, "@") {
+    pa_next(p)
+    ? !pa_at(p, "(") {
+      ^ 0
+    }
+    pa_next(p)
+    ? !pa_at(p, ")") {
+      * (1 == 1) {
+        ? !sp_type(p) {
+          ^ 0
+        }
+        ? !pa_eat(p, ",") {
+          *<
+        }
+      }
+    }
+    ? !pa_at(p, ")") {
+      ^ 0
+    }
+    pa_next(p)
+    ^ sp_type(p)
+  }
+  ? pa_at(p, "*") {
+    pa_next(p)
+    ^ sp_type(p)
+  }
+  ? pa_at(p, "[") {
+    pa_next(p)
+    ? (p.toks.p[p.i].kind != TK_INT) && (p.toks.p[p.i].kind != TK_ID) {
+      ^ 0
+    }
+    pa_next(p)
+    ? !pa_at(p, "]") {
+      ^ 0
+    }
+    pa_next(p)
+    ^ sp_type(p)
+  }
+  ? pa_at(p, "%") {
+    pa_next(p)
+    ? p.toks.p[p.i].kind != TK_ID {
+      ^ 0
+    }
+    pa_next(p)
+    ? pa_at(p, ".") && (p.toks.p[pa_ix(p, 1)].kind == TK_ID) {
+      pa_next(p)
+      pa_next(p)
+    }
+    ^ sp_targs(p)
+  }
+  ? p.toks.p[p.i].kind == TK_ID {
+    pa_next(p)
+    ^ 1
+  }
+  ^ 0
+}
+
+; <types> if present (an absent list is fine), as parse_targs reads it
+@ sp_targs (p *%Ps) b {
+  ? !pa_at(p, "<") {
+    ^ 1
+  }
+  pa_next(p)
+  * (1 == 1) {
+    ? !sp_type(p) {
+      ^ 0
+    }
+    ? !pa_eat(p, ",") {
+      *<
+    }
+  }
+  ? pa_at(p, ">>") {
+    pa_split(p)
+    ^ 1
+  }
+  ? !pa_at(p, ">") {
+    ^ 0
+  }
+  pa_next(p)
+  ^ 1
+}
+
+; try_call_targs: at a < after a generic name. When the types and a ( follow, the type
+; arguments are kept in p.lt and the parse goes on past them. Otherwise nothing changes.
+@ pa_try_targs (p *%Ps) b {
+  $ save s64 = p.i
+  $ nsplit s64 = p.split.n
+  $~ ok b = sp_targs(p)
+  $~ paren b = 0
+  ? ok {
+    paren = pa_at(p, "(")
+  }
+  pa_undo(p, save, nsplit)
+  ? !paren {
+    ^ 0
+  }
+  p.lt = pa_targs(p)
+  ^ 1
+}
+
+; at < after a plain name that is a declared generic, with type arguments and a ( after them
+@ pa_gen_call (p *%Ps, e s64) b {
+  ? !pa_at(p, "<") {
+    ^ 0
+  }
+  ? p.a.nodes.p[e].kind != K_IDENT {
+    ^ 0
+  }
+  $ name %Str = p.a.vals.p[nd_val(p.a, e, "name")].t
+  ? !smhas(&p.gen, name) {
+    ^ 0
+  }
+  ^ pa_try_targs(p)
+}
+
+; ---- statements -----------------------------------------------------------------
+
+; { statements }: a list val of statement nodes
+@ pa_block (p *%Ps) s64 {
+  pa_expect(p, "{", "to open a block")
+  pa_skip_nl(p)
+  $ stmts s64 = v_seq(p.a, 0)
+  * !pa_at(p, "}") {
+    ? p.toks.p[p.i].kind == TK_EOF {
+      ^ pa_err(p, "unterminated block")
+    }
+    pa_addn(p, stmts, pa_stmt(p))
+    pa_skip_nl(p)
+  }
+  pa_expect(p, "}", "")
+  ^ stmts
+}
+
+; does the expression n contain a call (it does not look inside lists, as parser.py)
+@ pa_has_call (p *%Ps, n s64) b {
+  $ k s64 = p.a.nodes.p[n].kind
+  ? (k == K_CALL) || (k == K_CALLP) || (k == K_SYSCALL) || (k == K_INTRINSIC) {
+    ^ 1
+  }
+  $ fvs *%Vec<s64> = &p.a.nodes.p[n].fv
+  * i 0 fvs.n {
+    $ v s64 = fvs.p[i]
+    ? p.a.vals.p[v].k == V_NODE {
+      ? pa_has_call(p, p.a.vals.p[v].n) {
+        ^ 1
+      }
+    }
+  }
+  ^ 0
+}
+
+; at a statement-leading *: is it a pointer cast, *T(p) ... (not a loop)?
+@ pa_star_is_cast (p *%Ps) b {
+  $~ depth s64 = 0
+  $~ j s64 = 1
+  * (1 == 1) {
+    $ tk s64 = pa_ix(p, j)
+    ? (p.toks.p[tk].kind == TK_NL) || (p.toks.p[tk].kind == TK_EOF) {
+      ^ 0
+    }
+    ? p.toks.p[tk].kind == TK_P {
+      $ tv %Str = p.toks.p[tk].txt
+      ? word_in(tv, "( [") {
+        depth += 1
+      } : ? word_in(tv, ") ]") {
+        depth -= 1
+      } : ? (depth == 0) && seq(tv, "{") {
+        ^ 0
+      } : ? (depth == 0) && (seq(tv, "=") || word_in(tv, COMPOUND)) {
+        *<
+      }
+    }
+    j += 1
+  }
+  $~ k s64 = 1
+  * pa_isp(p, pa_ix(p, k), "*") {
+    k += 1
+  }
+  $ a s64 = pa_ix(p, k)
+  $ b2 s64 = pa_ix(p, k + 1)
+  ? p.toks.p[a].kind == TK_P {
+    ? seq(p.toks.p[a].txt, "%") {
+      $ a2 s64 = pa_ix(p, k + 1)
+      $ b3 s64 = pa_ix(p, k + 2)
+      ^ (p.toks.p[a2].kind == TK_ID) && pa_isp(p, b3, "(")
+    }
+  }
+  ? (p.toks.p[a].kind == TK_ID) && word_in(p.toks.p[a].txt, PRIM_NAMES) && (!seq(p.toks.p[a].txt, "b")) && pa_isp(p, b2, "(") {
+    ^ 1
+  }
+  ^ 0
+}
+
+; one statement
+@ pa_stmt (p *%Ps) s64 {
+  $ t0 s64 = p.i
+  $ t %Tok = p.toks.p[p.i]
+  ? pa_at(p, "$ $~") {
+    pa_next(p)
+    $ mutl b = seq(t.txt, "$~")
+    $ lni s64 = p.i
+    $ name %Str = pa_expect_id(p, "name")
+    pa_user_name(p, name, lni)
+    $~ ty s64 = -1
+    $~ init s64 = -1
+    ? !pa_at(p, "=") {
+      ty = pa_type(p)
+    }
+    ? pa_eat(p, "=") {
+      init = pa_expr(p)
+    } : ? ty < 0 {
+      ^ pa_err(p, "a binding needs a type, a value, or both")
+    }
+    pa_end_stmt(p)
+    $ n s64 = nd_new(p.a, K_LET, t.line, t.col)
+    pa_ps(p, n, "name", name)
+    pa_pn(p, n, "ty", ty)
+    pa_pn(p, n, "init", init)
+    nd_put(p.a, n, "mut", v_bool(p.a, mutl))
+    ^ n
+  }
+  ? pa_at(p, "~") {
+    pa_next(p)
+    ? pa_at(p, "~ $ $~ ^ *< *>") {
+      ^ pa_err(p, "~ defers a call or an assignment")
+    }
+    $ inner s64 = pa_stmt(p)
+    $ dn s64 = nd_new(p.a, K_DEFER, t.line, t.col)
+    pa_pn(p, dn, "stmt", inner)
+    ^ dn
+  }
+  ? pa_at(p, "^") {
+    pa_next(p)
+    $~ rv s64 = -1
+    ? (p.toks.p[p.i].kind != TK_NL) && (!pa_at(p, "}")) {
+      rv = pa_expr(p)
+    }
+    pa_end_stmt(p)
+    $ rn s64 = nd_new(p.a, K_RETURN, t.line, t.col)
+    ? rv >= 0 {
+      pa_pn(p, rn, "value", rv)
+    }
+    ^ rn
+  }
+  ? pa_at(p, "?") {
+    pa_next(p)
+    $ cond s64 = pa_expr(p)
+    $ thn s64 = pa_block(p)
+    $~ els s64 = 0
+    $~ k s64 = 0
+    * p.toks.p[pa_ix(p, k)].kind == TK_NL {
+      k += 1
+    }
+    ? (k > 0) && pa_isp(p, pa_ix(p, k), ":") {
+      pa_skip_nl(p)
+    }
+    ? pa_at(p, ":") {
+      pa_next(p)
+      ? pa_at(p, "?") {
+        $ elist s64 = v_seq(p.a, 0)
+        pa_addn(p, elist, pa_stmt(p))
+        $ ifn s64 = nd_new(p.a, K_IF, t.line, t.col)
+        pa_pn(p, ifn, "cond", cond)
+        nd_put(p.a, ifn, "then", thn)
+        nd_put(p.a, ifn, "els", elist)
+        ^ ifn
+      }
+      els = pa_block(p)
+    }
+    pa_end_stmt(p)
+    $ ifs s64 = nd_new(p.a, K_IF, t.line, t.col)
+    pa_pn(p, ifs, "cond", cond)
+    nd_put(p.a, ifs, "then", thn)
+    nd_put(p.a, ifs, "els", els)
+    ^ ifs
+  }
+  ? pa_at(p, "*") && pa_star_is_cast(p) {
+    ; a pointer cast statement: an expression, below
+  } : ? pa_at(p, "*") {
+    pa_next(p)
+    $ nxk s64 = p.toks.p[pa_ix(p, 1)].kind
+    $ neg b = pa_isp(p, pa_ix(p, 1), "-") && (p.toks.p[pa_ix(p, 2)].kind == TK_INT) && ((p.toks.p[pa_ix(p, 3)].kind == TK_ID) || (p.toks.p[pa_ix(p, 3)].kind == TK_INT) || pa_isp(p, pa_ix(p, 3), "( -"))
+    ? (p.toks.p[p.i].kind == TK_ID) && ((nxk == TK_ID) || (nxk == TK_INT) || neg) {
+      $ lnj s64 = pa_next(p)
+      $ lname %Str = p.toks.p[lnj].txt
+      pa_user_name(p, lname, lnj)
+      ? neg {
+        pa_next(p)
+      }
+      $ lt s64 = pa_next(p)
+      $~ lo s64 = 0
+      ? p.toks.p[lt].kind == TK_INT {
+        $~ lit %Str = p.toks.p[lt].txt
+        ? neg {
+          lit = pa_negtext(lit)
+        }
+        lo = nd_new(p.a, K_INTLIT, p.toks.p[lt].line, p.toks.p[lt].col)
+        nd_put(p.a, lo, "v", v_int(p.a, lit))
+      } : {
+        lo = nd_new(p.a, K_IDENT, p.toks.p[lt].line, p.toks.p[lt].col)
+        pa_ps(p, lo, "name", p.toks.p[lt].txt)
+      }
+      $ hi s64 = pa_unary(p)
+      $ fbody s64 = pa_block(p)
+      pa_end_stmt(p)
+      $ fn2 s64 = nd_new(p.a, K_FOR, t.line, t.col)
+      pa_ps(p, fn2, "name", lname)
+      pa_pn(p, fn2, "lo", lo)
+      pa_pn(p, fn2, "hi", hi)
+      nd_put(p.a, fn2, "body", fbody)
+      ^ fn2
+    }
+    $ wcond s64 = pa_expr(p)
+    $ wbody s64 = pa_block(p)
+    pa_end_stmt(p)
+    $ wn s64 = nd_new(p.a, K_WHILE, t.line, t.col)
+    pa_pn(p, wn, "cond", wcond)
+    nd_put(p.a, wn, "body", wbody)
+    ^ wn
+  }
+  ? pa_at(p, "*<") {
+    pa_next(p)
+    pa_end_stmt(p)
+    ^ nd_new(p.a, K_BREAK, t.line, t.col)
+  }
+  ? pa_at(p, "*>") {
+    pa_next(p)
+    pa_end_stmt(p)
+    ^ nd_new(p.a, K_CONTINUE, t.line, t.col)
+  }
+  ? pa_at(p, "??") {
+    pa_next(p)
+    $ subj s64 = pa_expr(p)
+    pa_expect(p, "{", "to open the match body")
+    pa_skip_nl(p)
+    $ arms s64 = v_seq(p.a, 0)
+    * !pa_at(p, "}") {
+      pa_expect(p, "|", "before a match arm")
+      $~ pat s64 = -1
+      ? pa_at(p, "_") || ((p.toks.p[p.i].kind == TK_ID) && seq(p.toks.p[p.i].txt, "_")) {
+        pa_next(p)
+        pat = nd_new(p.a, K_PWILD, t.line, t.col)
+      } : {
+        $ vn %Str = pa_expect_id(p, "variant name")
+        $ binds s64 = v_seq(p.a, 0)
+        ? pa_eat(p, "(") {
+          ? !pa_at(p, ")") {
+            * (1 == 1) {
+              v_add(p.a, binds, v_str(p.a, pa_expect_id(p, "binding name")))
+              ? !pa_eat(p, ",") {
+                *<
+              }
+            }
+          }
+          pa_expect(p, ")", "")
+        }
+        pat = nd_new(p.a, K_PVAR, t.line, t.col)
+        pa_ps(p, pat, "variant", vn)
+        nd_put(p.a, pat, "binds", binds)
+      }
+      $ abody s64 = pa_block(p)
+      $ arm s64 = v_seq(p.a, 1)
+      v_add(p.a, arm, v_node(p.a, pat))
+      v_add(p.a, arm, abody)
+      v_add(p.a, arms, arm)
+      pa_skip_nl(p)
+    }
+    pa_expect(p, "}", "")
+    pa_end_stmt(p)
+    $ mn s64 = nd_new(p.a, K_MATCH, t.line, t.col)
+    pa_pn(p, mn, "subject", subj)
+    nd_put(p.a, mn, "arms", arms)
+    ^ mn
+  }
+  ? pa_at(p, "\\\\") {
+    pa_next(p)
+    pa_expect(p, "[", "to open an inline byte block")
+    $ bvals s64 = v_seq(p.a, 0)
+    * !pa_at(p, "]") {
+      ? p.toks.p[p.i].kind != TK_INT {
+        ^ pa_err(p, "inline machine code takes integer byte values")
+      }
+      $ bv %Str = p.toks.p[pa_next(p)].txt
+      ? !pa_byte_ok(bv) {
+        ^ pa_err(p, "byte value out of range")
+      }
+      v_add(p.a, bvals, v_int(p.a, bv))
+      ? !pa_eat(p, ",") {
+        *<
+      }
+    }
+    pa_expect(p, "]", "")
+    pa_end_stmt(p)
+    $ an s64 = nd_new(p.a, K_ASMBYTES, t.line, t.col)
+    nd_put(p.a, an, "values", bvals)
+    ^ an
+  }
+  ; an expression statement, or an assignment
+  $ e s64 = pa_expr(p)
+  ? (p.toks.p[p.i].kind == TK_P) && word_in(p.toks.p[p.i].txt, COMPOUND) {
+    $ cop %Str = p.toks.p[p.i].txt
+    $ op %Str = %Str{ p: cop.p, n: (cop.n - 1) }
+    pa_next(p)
+    $ cval s64 = pa_expr(p)
+    pa_end_stmt(p)
+    ? pa_has_call(p, e) {
+      ^ pa_fail(p, fs_cat(fs_cat(fs_cat("the target of ", op), "= is evaluated twice, so it may not contain a call"), ""), t0)
+    }
+    $ bn s64 = nd_new(p.a, K_BIN, t.line, t.col)
+    pa_ps(p, bn, "op", op)
+    pa_pn(p, bn, "a", e)
+    pa_pn(p, bn, "b", cval)
+    $ an2 s64 = nd_new(p.a, K_ASSIGN, t.line, t.col)
+    pa_pn(p, an2, "target", e)
+    pa_pn(p, an2, "value", bn)
+    ^ an2
+  }
+  ? pa_at(p, "=") {
+    pa_next(p)
+    $ aval s64 = pa_expr(p)
+    pa_end_stmt(p)
+    $ an3 s64 = nd_new(p.a, K_ASSIGN, t.line, t.col)
+    pa_pn(p, an3, "target", e)
+    pa_pn(p, an3, "value", aval)
+    ^ an3
+  }
+  pa_end_stmt(p)
+  $ xn s64 = nd_new(p.a, K_EXPRSTMT, t.line, t.col)
+  pa_pn(p, xn, "expr", e)
+  ^ xn
+}
+
+; ---- expressions ----------------------------------------------------------------
+
+; a binary operator node at the token ti
+@ pa_bin (p *%Ps, op %Str, l s64, r s64, ti s64) s64 {
+  $ bn s64 = pa_new(p, K_BIN, ti)
+  pa_ps(p, bn, "op", op)
+  pa_pn(p, bn, "a", l)
+  pa_pn(p, bn, "b", r)
+  ^ bn
+}
+
+; no precedence: one operator, then only more of the same chainable one
+@ pa_expr (p *%Ps) s64 {
+  $ first s64 = pa_unary(p)
+  ? !pa_isp(p, p.i, BIN_OPS) {
+    ^ first
+  }
+  $ opi s64 = p.i
+  $ op %Str = p.toks.p[opi].txt
+  pa_next(p)
+  $ rhs s64 = pa_unary(p)
+  $~ node s64 = pa_bin(p, op, first, rhs, opi)
+  * pa_isp(p, p.i, BIN_OPS) {
+    $ nti s64 = p.i
+    $ nop %Str = p.toks.p[nti].txt
+    ? !seq(nop, op) {
+      ^ pa_fail(p, fs_cat(fs_cat(fs_cat(fs_cat("mixed operators '", op), "' and '"), nop), "' need parentheses; VIBE has no operator precedence"), nti)
+    }
+    ? word_in(op, CMP_OPS) || (!word_in(op, CHAINABLE)) {
+      ^ pa_fail(p, fs_cat(fs_cat(fs_cat("operator '", op), "' does not chain"), "; use parentheses"), nti)
+    }
+    pa_next(p)
+    $ rhs2 s64 = pa_unary(p)
+    node = pa_bin(p, op, node, rhs2, nti)
+  }
+  ^ node
+}
+
+@ pa_unary (p *%Ps) s64 {
+  $ t %Tok = p.toks.p[p.i]
+  ? pa_at(p, "-") {
+    pa_next(p)
+    $ un s64 = nd_new(p.a, K_UN, t.line, t.col)
+    pa_ps(p, un, "op", "-")
+    pa_pn(p, un, "a", pa_unary(p))
+    ^ un
+  }
+  ? pa_at(p, "!") {
+    pa_next(p)
+    $ un2 s64 = nd_new(p.a, K_UN, t.line, t.col)
+    pa_ps(p, un2, "op", "!")
+    pa_pn(p, un2, "a", pa_unary(p))
+    ^ un2
+  }
+  ? pa_at(p, "~") {
+    pa_next(p)
+    $ un3 s64 = nd_new(p.a, K_UN, t.line, t.col)
+    pa_ps(p, un3, "op", "~")
+    pa_pn(p, un3, "a", pa_unary(p))
+    ^ un3
+  }
+  ? pa_at(p, "&") {
+    pa_next(p)
+    $ ad s64 = nd_new(p.a, K_ADDR, t.line, t.col)
+    pa_pn(p, ad, "e", pa_unary(p))
+    ^ ad
+  }
+  ? pa_at(p, "#") {
+    pa_next(p)
+    $ sz s64 = nd_new(p.a, K_SIZEOF, t.line, t.col)
+    pa_pn(p, sz, "ty", pa_type(p))
+    ^ sz
+  }
+  ^ pa_postfix(p)
+}
+
+; the postfix forms: ' ! . [ ] a generic call and ( )
+@ pa_postfix (p *%Ps) s64 {
+  $~ e s64 = pa_primary(p)
+  * (1 == 1) {
+    $ t %Tok = p.toks.p[p.i]
+    ? pa_at(p, "'") {
+      pa_next(p)
+      $ dr s64 = nd_new(p.a, K_DEREF, t.line, t.col)
+      pa_pn(p, dr, "p", e)
+      e = dr
+    } : ? pa_at(p, "!") {
+      pa_next(p)
+      $ tr s64 = nd_new(p.a, K_TRY, t.line, t.col)
+      pa_pn(p, tr, "e", e)
+      e = tr
+    } : ? pa_at(p, ".") {
+      pa_next(p)
+      $ fname %Str = pa_expect_id(p, "field name")
+      $ fl s64 = nd_new(p.a, K_FIELD, t.line, t.col)
+      pa_pn(p, fl, "base", e)
+      pa_ps(p, fl, "name", fname)
+      e = fl
+    } : ? pa_at(p, "[") {
+      pa_next(p)
+      $ idx s64 = pa_expr(p)
+      pa_expect(p, "]", "")
+      $ ix s64 = nd_new(p.a, K_INDEX, t.line, t.col)
+      pa_pn(p, ix, "base", e)
+      pa_pn(p, ix, "idx", idx)
+      e = ix
+    } : ? pa_gen_call(p, e) {
+      $ gtargs s64 = p.lt
+      pa_next(p)
+      $ gargs s64 = pa_args(p)
+      $ gc s64 = nd_new(p.a, K_CALL, t.line, t.col)
+      pa_ps(p, gc, "name", p.a.vals.p[nd_val(p.a, e, "name")].t)
+      nd_put(p.a, gc, "args", gargs)
+      nd_put(p.a, gc, "targs", gtargs)
+      e = gc
+    } : ? pa_at(p, "(") {
+      pa_next(p)
+      $ cargs s64 = pa_args(p)
+      $~ cn s64 = 0
+      ? p.a.nodes.p[e].kind == K_IDENT {
+        cn = nd_new(p.a, K_CALL, t.line, t.col)
+        pa_ps(p, cn, "name", p.a.vals.p[nd_val(p.a, e, "name")].t)
+        nd_put(p.a, cn, "args", cargs)
+      } : {
+        cn = nd_new(p.a, K_CALLP, t.line, t.col)
+        pa_pn(p, cn, "callee", e)
+        nd_put(p.a, cn, "args", cargs)
+      }
+      e = cn
+    } : {
+      ^ e
+    }
+  }
+  ^ e
+}
+
+; the arguments of a call, up to and including the ): a list val
+@ pa_args (p *%Ps) s64 {
+  $ lst s64 = v_seq(p.a, 0)
+  ? !pa_at(p, ")") {
+    * (1 == 1) {
+      pa_addn(p, lst, pa_expr(p))
+      ? !pa_eat(p, ",") {
+        *<
+      }
+    }
+  }
+  pa_expect(p, ")", "to close the argument list")
+  ^ lst
+}
+
+@ pa_primary (p *%Ps) s64 {
+  $ t %Tok = p.toks.p[p.i]
+  ? t.kind == TK_INT {
+    pa_next(p)
+    $ il s64 = nd_new(p.a, K_INTLIT, t.line, t.col)
+    nd_put(p.a, il, "v", v_int(p.a, t.txt))
+    ^ il
+  }
+  ? t.kind == TK_FLT {
+    pa_next(p)
+    $ fl2 s64 = nd_new(p.a, K_FLTLIT, t.line, t.col)
+    nd_put(p.a, fl2, "v", v_flt(p.a, t.flt))
+    ^ fl2
+  }
+  ? t.kind == TK_STR {
+    pa_next(p)
+    $ sl s64 = nd_new(p.a, K_STRLIT, t.line, t.col)
+    nd_put(p.a, sl, "v", v_bytes(p.a, t.txt))
+    ^ sl
+  }
+  ? pa_at(p, "(") {
+    pa_next(p)
+    $ inner s64 = pa_expr(p)
+    pa_expect(p, ")", "")
+    ^ inner
+  }
+  ? pa_at(p, "*") {
+    $ cty s64 = pa_type(p)
+    pa_expect(p, "(", "to open a cast")
+    $ cexp s64 = pa_expr(p)
+    pa_expect(p, ")", "")
+    $ cn2 s64 = nd_new(p.a, K_CAST, t.line, t.col)
+    pa_pn(p, cn2, "ty", cty)
+    pa_pn(p, cn2, "e", cexp)
+    ^ cn2
+  }
+  ? pa_at(p, "[") {
+    pa_next(p)
+    $ items s64 = v_seq(p.a, 0)
+    pa_skip_nl(p)
+    * !pa_at(p, "]") {
+      pa_addn(p, items, pa_expr(p))
+      pa_eat(p, ",")
+      pa_skip_nl(p)
+    }
+    pa_expect(p, "]", "")
+    $ al s64 = nd_new(p.a, K_ARRLIT, t.line, t.col)
+    nd_put(p.a, al, "items", items)
+    ^ al
+  }
+  ? pa_at(p, "\\") {
+    pa_next(p)
+    ? p.toks.p[p.i].kind == TK_ID {
+      $ iname %Str = p.toks.p[pa_next(p)].txt
+      ? pa_at(p, "<") {
+        pa_next(p)
+        $ ity s64 = pa_type(p)
+        pa_expect(p, ">", "to close the type argument of the intrinsic")
+        pa_expect(p, "(", "to open the intrinsic argument list")
+        $ targs2 s64 = pa_args(p)
+        $ itn s64 = nd_new(p.a, K_INTRT, t.line, t.col)
+        pa_ps(p, itn, "name", iname)
+        pa_pn(p, itn, "targ", ity)
+        nd_put(p.a, itn, "args", targs2)
+        ^ itn
+      }
+      pa_expect(p, "(", "to open the intrinsic argument list")
+      ? word_in(iname, "embed wgsl") {
+        ? p.toks.p[p.i].kind != TK_STR {
+          ^ pa_err(p, \fmt("\\{} takes a file name in quotes", iname))
+        }
+        $ epath %Str = p.toks.p[pa_next(p)].txt
+        pa_expect(p, ")", \fmt("to close \\{}", iname))
+        $~ kind s64 = K_EMBED
+        ? seq(iname, "wgsl") {
+          kind = K_WGSL
+        }
+        $ en s64 = nd_new(p.a, kind, t.line, t.col)
+        pa_ps(p, en, "path", epath)
+        pa_ps(p, en, "base", p.basedir)
+        ^ en
+      }
+      $ iargs s64 = pa_args(p)
+      $ intr s64 = nd_new(p.a, K_INTRINSIC, t.line, t.col)
+      pa_ps(p, intr, "name", iname)
+      nd_put(p.a, intr, "args", iargs)
+      ^ intr
+    }
+    ? p.toks.p[p.i].kind != TK_INT {
+      ^ pa_err(p, "\\ takes a syscall number or an intrinsic name, e.g. \\1(...) or \\sqrt(x)")
+    }
+    $ snum %Str = p.toks.p[pa_next(p)].txt
+    pa_expect(p, "(", "to open the syscall argument list")
+    $ sargs s64 = pa_args(p)
+    $ sc2 s64 = nd_new(p.a, K_SYSCALL, t.line, t.col)
+    nd_put(p.a, sc2, "num", v_int(p.a, snum))
+    nd_put(p.a, sc2, "args", sargs)
+    ^ sc2
+  }
+  ? pa_at(p, "@") {
+    pa_next(p)
+    $ fnm %Str = pa_dotted(p, "function name")
+    $ fr s64 = nd_new(p.a, K_FNREF, t.line, t.col)
+    pa_ps(p, fr, "name", fnm)
+    ^ fr
+  }
+  ? pa_at(p, "%") {
+    pa_next(p)
+    $ sname %Str = pa_dotted(p, "type name")
+    $ stargs s64 = pa_targs(p)
+    ? pa_at(p, "|") {
+      pa_next(p)
+      $ svn %Str = pa_expect_id(p, "variant name")
+      $~ sargs2 s64 = v_seq(p.a, 0)
+      ? pa_eat(p, "(") {
+        sargs2 = pa_args(p)
+      }
+      $ sl2 s64 = nd_new(p.a, K_SUMLIT, t.line, t.col)
+      pa_ps(p, sl2, "tyname", sname)
+      pa_ps(p, sl2, "variant", svn)
+      nd_put(p.a, sl2, "args", sargs2)
+      nd_put(p.a, sl2, "targs", stargs)
+      ^ sl2
+    }
+    pa_expect(p, "{", "to open a struct literal")
+    pa_skip_nl(p)
+    $ inits s64 = v_seq(p.a, 0)
+    * !pa_at(p, "}") {
+      $ ifn %Str = pa_expect_id(p, "field name")
+      pa_expect(p, ":", "after a field name")
+      $ ival s64 = pa_expr(p)
+      $ itup s64 = v_seq(p.a, 1)
+      v_add(p.a, itup, v_str(p.a, ifn))
+      v_add(p.a, itup, v_node(p.a, ival))
+      v_add(p.a, inits, itup)
+      pa_eat(p, ",")
+      pa_skip_nl(p)
+    }
+    pa_expect(p, "}", "")
+    $ stl s64 = nd_new(p.a, K_STRUCTLIT, t.line, t.col)
+    pa_ps(p, stl, "tyname", sname)
+    nd_put(p.a, stl, "inits", inits)
+    nd_put(p.a, stl, "targs", stargs)
+    ^ stl
+  }
+  ? t.kind == TK_ID {
+    ? (word_in(t.txt, PRIM_NAMES) || word_in(t.txt, SH_NAMES)) && pa_isp(p, pa_ix(p, 1), "(") {
+      pa_next(p)
+      pa_next(p)
+      $ ce s64 = pa_expr(p)
+      ? word_in(t.txt, SH_NAMES) && pa_at(p, ",") {
+        ; several arguments: a vector or matrix constructor (G1a parses it, G1b types it)
+        $ cargs2 s64 = v_seq(p.a, 0)
+        pa_addn(p, cargs2, ce)
+        * (1 == 1) {
+          ? !pa_eat(p, ",") {
+            *<
+          }
+          pa_addn(p, cargs2, pa_expr(p))
+        }
+        pa_expect(p, ")", "")
+        $ cty3 s64 = nd_new(p.a, K_TNAME, t.line, t.col)
+        pa_ps(p, cty3, "name", t.txt)
+        $ cn5 s64 = nd_new(p.a, K_CASTN, t.line, t.col)
+        pa_pn(p, cn5, "ty", cty3)
+        nd_put(p.a, cn5, "args", cargs2)
+        ^ cn5
+      }
+      pa_expect(p, ")", "")
+      $ cty2 s64 = nd_new(p.a, K_TNAME, t.line, t.col)
+      pa_ps(p, cty2, "name", t.txt)
+      $ cn3 s64 = nd_new(p.a, K_CAST, t.line, t.col)
+      pa_pn(p, cn3, "ty", cty2)
+      pa_pn(p, cn3, "e", ce)
+      ^ cn3
+    }
+    pa_next(p)
+    $ idn s64 = nd_new(p.a, K_IDENT, t.line, t.col)
+    pa_ps(p, idn, "name", t.txt)
+    ^ idn
+  }
+  ^ pa_err(p, "expected an expression")
+}

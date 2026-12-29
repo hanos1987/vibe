@@ -1,0 +1,47 @@
+StructDecl 2:1
+  name: "Marks"
+  fields:
+    [6]
+    - [3]
+      - "a"
+      - TName 2:12
+        name: "f32"
+      - Mark 2:16
+        name: "position"
+        args: []
+    - [3]
+      - "b"
+      - TName 2:29
+        name: "vec3"
+      - Mark 2:34
+        name: "loc"
+        args: [0]
+    - [3]
+      - "c"
+      - TName 2:45
+        name: "u32"
+      - Mark 2:49
+        name: "loc"
+        args: [1, "flat"]
+    - [3]
+      - "d"
+      - TName 2:66
+        name: "vec2"
+      - Mark 2:71
+        name: "loc"
+        args: [2, "noperspective"]
+    - [3]
+      - "e"
+      - TName 2:97
+        name: "b"
+      - Mark 2:99
+        name: "front_facing"
+        args: []
+    - [3]
+      - "f"
+      - TName 2:116
+        name: "u32"
+      - Mark 2:120
+        name: "sample_index"
+        args: []
+  tparams: _

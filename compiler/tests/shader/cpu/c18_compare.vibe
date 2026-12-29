@@ -1,0 +1,58 @@
+; c18_compare.vibe: row 12 of the operator table: \eq \ne \lt \le \gt \ge give a bvec, \all and \any reduce it,
+; and \select picks by a bool, in a vertex entry. a = (1, 2, 3), b = (1, 5, 2). The bvecs, printed as
+; 1 or 0 per lane: eq (1, 0, 0), ne (0, 1, 1), lt (0, 1, 0), le (1, 1, 0), gt (0, 0, 1), ge (1, 0, 1).
+; all(eq) is 0 and any(eq) is 1. The scalar \select with a true condition gives 20.
+; run:
+; out: eq 1 0 0
+; out: ne 0 1 1
+; out: lt 0 1 0
+; out: le 1 1 0
+; out: gt 0 0 1
+; out: ge 1 0 1
+; out: all 0 any 1 sel 20
+<<"heap.vibe"
+
+%PIn { a vec3 \loc(0), b vec3 \loc(1) }
+%POut { pos vec4 \position, eq ivec3 \loc(0, flat), ne ivec3 \loc(1, flat), lt ivec3 \loc(2, flat),
+  le ivec3 \loc(3, flat), gt ivec3 \loc(4, flat), ge ivec3 \loc(5, flat), r ivec3 \loc(6, flat) }
+
+@\vertex probe (i %PIn) %POut {
+  $~ o %POut
+  o.pos = vec4(0.0, 0.0, 0.0, 1.0)
+  $ z ivec3 = ivec3(0, 0, 0)
+  $ w ivec3 = ivec3(1, 1, 1)
+  o.eq = \select(z, w, \eq(i.a, i.b))
+  o.ne = \select(z, w, \ne(i.a, i.b))
+  o.lt = \select(z, w, \lt(i.a, i.b))
+  o.le = \select(z, w, \le(i.a, i.b))
+  o.gt = \select(z, w, \gt(i.a, i.b))
+  o.ge = \select(z, w, \ge(i.a, i.b))
+  $~ allv s32 = 0
+  ? \all(\eq(i.a, i.b)) {
+    allv = 1
+  }
+  $~ anyv s32 = 0
+  ? \any(\eq(i.a, i.b)) {
+    anyv = 1
+  }
+  $ lo f32 = 10.0
+  $ hi f32 = 20.0
+  $ pick f32 = \select(lo, hi, \all(\eq(i.a, i.a)))
+  o.r = ivec3(allv, anyv, s32(pick))
+  ^ o
+}
+
+@! () s64 {
+  $~ i %PIn
+  i.a = vec3(1.0, 2.0, 3.0)
+  i.b = vec3(1.0, 5.0, 2.0)
+  $ o %POut = probe(i)
+  \print("eq {} {} {}\n", o.eq.x, o.eq.y, o.eq.z)
+  \print("ne {} {} {}\n", o.ne.x, o.ne.y, o.ne.z)
+  \print("lt {} {} {}\n", o.lt.x, o.lt.y, o.lt.z)
+  \print("le {} {} {}\n", o.le.x, o.le.y, o.le.z)
+  \print("gt {} {} {}\n", o.gt.x, o.gt.y, o.gt.z)
+  \print("ge {} {} {}\n", o.ge.x, o.ge.y, o.ge.z)
+  \print("all {} any {} sel {}\n", o.r.x, o.r.y, o.r.z)
+  ^ 0
+}

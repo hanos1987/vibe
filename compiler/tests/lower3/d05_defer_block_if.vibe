@@ -1,0 +1,14 @@
+<<"std.vibe"
+
+; the deferred statement is an if with its own block
+@ f (c b) s64 {
+  $~ acc s64 = 1
+  ~ ? c {
+    acc += 5
+  }
+  ~ acc += 2
+  ^ acc
+}
+@! () s64 {
+  ^ f(1 == 1) + f(1 == 0)
+}

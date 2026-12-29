@@ -1,0 +1,8 @@
+%Box<T> { v T, n s8 }
+%Pair<A, B> { a A, b B }
+$ g %Box<%Box<s64>>
+$ h %Pair<%Box<[3]s16>, *%Box<s8>>
+
+@! () s64 {
+  ^ 0
+}

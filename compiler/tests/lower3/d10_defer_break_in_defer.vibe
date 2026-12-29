@@ -1,0 +1,18 @@
+<<"std.vibe"
+
+; a deferred loop with a break, inside a loop that also breaks
+@ f () s64 {
+  $~ acc s64 = 0
+  * i 0 3 {
+    $~ j s64 = 0
+    ~ * j < 10 {
+      acc += 1
+      *<
+    }
+    acc += 100
+  }
+  ^ acc
+}
+@! () s64 {
+  ^ f()
+}

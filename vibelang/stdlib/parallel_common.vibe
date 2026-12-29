@@ -1,0 +1,16 @@
+<<"std.vibe"
+
+$$ PARALLEL_DEFAULT_WORKERS s64 = 4
+$$ PARALLEL_MAX_WORKERS s64 = 64
+$$ PARALLEL_INVALID s64 = -1
+$$ PARALLEL_WORKER_STOPPED s64 = -2
+
+@ parallel_serial (count s64, context s64, work @(s64, s64, s64) b) s64 {
+  $~ failed s64 = 0
+  * block 0 count {
+    ? !work(context, block, 0) && (failed == 0) {
+      failed = block + 1
+    }
+  }
+  ^ failed
+}

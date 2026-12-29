@@ -1,0 +1,8 @@
+$$ PATCH_R1 mat2 = mat2(0.6, 0.8, -0.8, 0.6)
+$$ PATCH_R2 mat2 = mat2(0.28, 0.96, -0.96, 0.28)
+@ rot (p vec2) vec2 {
+  ^ PATCH_R1 * (PATCH_R2 * p)
+}
+@! () s64 {
+  ^ 0
+}

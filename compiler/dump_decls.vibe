@@ -1,0 +1,497 @@
+; dump_decls.vibe: the --dump=decls check, in VIBE. An internal mode, not part of the public
+; dumps (docs/plans/dump-format.md): it prints what collect() leaves behind, line for line as
+; tools/front_ref.py prints it. The format is documented there.
+;
+;   dd_run(src, incs, json, o)   loads src and collects; the dump goes to o. A CheckError or a
+;                                parse error exits 1 with the text a normal compile prints.
+
+<<"front.vibe"
+
+; the text of a str, as fmt() writes it: "..." with the dump escapes
+@ dd_q (o *%Buf, s %Str) v {
+  bpc(o, `")
+  bstr_esc(o, s)
+  bpc(o, `")
+  ^
+}
+
+; the text of bytes, as fmt() writes it: b"..."
+@ dd_b (o *%Buf, s %Str) v {
+  bps(o, "b\"")
+  bbytes_esc(o, s)
+  bpc(o, `")
+  ^
+}
+
+; a list of str, as fmt() writes it: ["a", "b"]
+@ dd_qlist (o *%Buf, l *%Vec<%Str>) v {
+  bpc(o, `[)
+  * i 0 l.n {
+    ? i > 0 {
+      bps(o, ", ")
+    }
+    dd_q(o, l.p[i])
+  }
+  bpc(o, `])
+  ^
+}
+
+; a list of types, as fmt() writes it: [s64, *u8]
+@ dd_tlist (o *%Buf, f *%Front, l *%Vec<s64>) v {
+  bpc(o, `[)
+  * i 0 l.n {
+    ? i > 0 {
+      bps(o, ", ")
+    }
+    bps(o, f.tys.p[l.p[i]].s)
+  }
+  bpc(o, `])
+  ^
+}
+
+; a list of ints, as fmt() writes it: [8, 16]
+@ dd_ilist (o *%Buf, l *%Vec<s64>) v {
+  bpc(o, `[)
+  * i 0 l.n {
+    ? i > 0 {
+      bps(o, ", ")
+    }
+    bpn(o, l.p[i])
+  }
+  bpc(o, `])
+  ^
+}
+
+; the class name of a decl node, as the Python AST names it
+@ dd_class (k s64) %Str {
+  ? k == K_FN {
+    ^ "FnDecl"
+  } : ? k == K_EXTERN {
+    ^ "ExternDecl"
+  } : ? k == K_STRUCT {
+    ^ "StructDecl"
+  } : ? k == K_SUM {
+    ^ "SumDecl"
+  } : ? k == K_ENTRY {
+    ^ "EntryDecl"
+  } : ? k == K_BINDING {
+    ^ "BindingDecl"
+  }
+  ^ "GlobalDecl"
+}
+
+; a mark as the dump shows it: \name, or \name(arg, arg), with - for no mark
+@ dd_mark (f *%Front, n s64, o *%Buf) v {
+  $ a *%Ast = f.ast
+  ? n < 0 {
+    bpc(o, `-)
+    ^
+  }
+  bpc(o, 0x5c)
+  bps(o, fstr(a, n, "name"))
+  $ margs *%Vec<s64> = v_items(a, nd_val(a, n, "args"))
+  ? margs.n > 0 {
+    bpc(o, `()
+    * i 0 margs.n {
+      ? i > 0 {
+        bps(o, ", ")
+      }
+      bps(o, a.vals.p[margs.p[i]].t)
+    }
+    bpc(o, `))
+  }
+  ^
+}
+
+; a shader entry: "entry" name stage workgroup return-type return-mark, then one "param" line
+; per parameter (name type mark), with the workgroup size as 8x8x1 or - for none
+@ dd_entry (f *%Front, d s64, o *%Buf) v {
+  $ a *%Ast = f.ast
+  bps(o, "entry ")
+  dd_q(o, fstr(a, d, "name"))
+  bpc(o, 0x20)
+  bps(o, fstr(a, d, "stage"))
+  bpc(o, 0x20)
+  $ wsz s64 = nd_val(a, d, "wsize")
+  ? a.vals.p[wsz].k == V_NONE {
+    bpc(o, `-)
+  } : {
+    $ wi *%Vec<s64> = v_items(a, wsz)
+    * i 0 wi.n {
+      ? i > 0 {
+        bpc(o, 0x78)
+      }
+      $ wn s64 = a.vals.p[wi.p[i]].n
+      ? a.nodes.p[wn].kind == K_INTLIT {
+        bps(o, a.vals.p[nd_val(a, wn, "v")].t)
+      } : {
+        $ cn %Str = fstr(a, wn, "name")
+        ? omhas(&f.constants, cn) {
+          $ cvv %Const = omget(&f.constants, cn, %Const{ ty: -1, isf: 0, iv: bg_zero(), fv: 0.0 })
+          bps(o, bg_dec_text(&cvv.iv))
+        } : {
+          bps(o, \fmt("$${}", cn))
+        }
+      }
+    }
+  }
+  bpc(o, 0x20)
+  bps(o, f.tys.p[fe_resolve(f, fnode(a, d, "ret"))].s)
+  bpc(o, 0x20)
+  dd_mark(f, fnode_opt(a, d, "rmark"), o)
+  bpc(o, 0x0a)
+  $ pitems %Vec<s64> = items_of(a, nd_val(a, d, "params"))
+  * i 0 pitems.n {
+    bps(o, "param ")
+    dd_q(o, fstr(a, d, "name"))
+    bpc(o, 0x20)
+    bpn(o, i)
+    bpc(o, 0x20)
+    dd_q(o, a.vals.p[tup_item(a, pitems.p[i], 0)].t)
+    bpc(o, 0x20)
+    bps(o, f.tys.p[fe_resolve(f, a.vals.p[tup_item(a, pitems.p[i], 1)].n)].s)
+    bpc(o, 0x20)
+    $ ptup *%Vec<s64> = v_items(a, pitems.p[i])
+    ? ptup.n > 2 {
+      dd_mark(f, a.vals.p[ptup.p[2]].n, o)
+    } : {
+      bpc(o, `-)
+    }
+    bpc(o, 0x0a)
+  }
+  ^
+}
+
+; a resource binding: "binding" name kind group binding access-or-format type
+@ dd_binding (f *%Front, d s64, o *%Buf) v {
+  $ a *%Ast = f.ast
+  bps(o, "binding ")
+  dd_q(o, fstr(a, d, "name"))
+  bpc(o, 0x20)
+  bps(o, fstr(a, d, "kind"))
+  bpc(o, 0x20)
+  bps(o, a.vals.p[nd_val(a, d, "group")].t)
+  bpc(o, 0x20)
+  bps(o, a.vals.p[nd_val(a, d, "bind")].t)
+  bpc(o, 0x20)
+  $ bav s64 = nd_val(a, d, "arg")
+  ? a.vals.p[bav].k == V_STR {
+    dd_q(o, a.vals.p[bav].t)
+  } : {
+    bpc(o, `-)
+  }
+  bpc(o, 0x20)
+  bps(o, f.tys.p[fe_resolve(f, fnode(a, d, "ty"))].s)
+  bpc(o, 0x0a)
+  ^
+}
+
+; the dump of the state after collect(), in the order tools/front_ref.py prints
+@ dd_decls (f *%Front, o *%Buf) v {
+  $ a *%Ast = f.ast
+  ; namespaces, sorted
+  $~ nss %Vec<%Str> = vnew<%Str>()
+  $~ pos s64 = 0
+  $~ e s64 = onext(&f.namespaces.o, &pos)
+  * e >= 0 {
+    vpush(&nss, okey(&f.namespaces.o, e))
+    e = onext(&f.namespaces.o, &pos)
+  }
+  sort_str(&nss)
+  * i 0 nss.n {
+    bps(o, "namespace ")
+    dd_q(o, nss.p[i])
+    bpc(o, 0x0a)
+  }
+  ; types, in insertion order
+  pos = 0
+  e = onext(&f.types, &pos)
+  * e >= 0 {
+    $ key %Str = okey(&f.types, e)
+    $ t s64 = oval(&f.types, e)
+    $ k s64 = f.tys.p[t].k
+    bps(o, "type ")
+    dd_q(o, key)
+    ? k == TY_STRUCT {
+      bps(o, " struct ")
+    } : {
+      bps(o, " sum ")
+    }
+    bpn(o, f.tys.p[t].size)
+    bpc(o, 0x20)
+    bpn(o, f.tys.p[t].align)
+    ? f.tys.p[t].complete == 1 {
+      bps(o, " T\n")
+    } : {
+      bps(o, " F\n")
+    }
+    ? f.tys.p[t].has_tmpl {
+      bps(o, "template ")
+      dd_q(o, f.tys.p[t].tmpl)
+      bpc(o, 0x20)
+      $~ targ_s %Vec<%Str> = vnew<%Str>()
+      * j 0 f.tys.p[t].targs.n {
+        vpush(&targ_s, f.tys.p[f.tys.p[t].targs.p[j]].s)
+      }
+      dd_qlist(o, &targ_s)
+      bpc(o, 0x0a)
+    }
+    ? k == TY_STRUCT {
+      * i 0 f.tys.p[t].fields.n {
+        bps(o, "field ")
+        dd_q(o, f.tys.p[t].fields.p[i].name)
+        bpc(o, 0x20)
+        bps(o, f.tys.p[f.tys.p[t].fields.p[i].ty].s)
+        bpc(o, 0x20)
+        bpn(o, f.tys.p[t].fields.p[i].off)
+        bpc(o, 0x0a)
+      }
+      ; a GPU struct: each member's offset, size and align
+      ? ty_is_gpu(&f.tys, t) {
+        * i 0 f.tys.p[t].fields.n {
+          $ gft s64 = f.tys.p[t].fields.p[i].ty
+          bps(o, "gpu ")
+          dd_q(o, f.tys.p[t].fields.p[i].name)
+          bpc(o, 0x20)
+          bpn(o, f.tys.p[t].fields.p[i].off)
+          bpc(o, 0x20)
+          bpn(o, ty_size(&f.tys, gft))
+          bpc(o, 0x20)
+          bpn(o, ty_align(&f.tys, gft))
+          bpc(o, 0x0a)
+        }
+      }
+    } : {
+      * i 0 f.tys.p[t].vars.n {
+        bps(o, "variant ")
+        dd_q(o, f.tys.p[t].vars.p[i].name)
+        bpc(o, 0x20)
+        dd_tlist(o, f, &f.tys.p[t].vars.p[i].tys)
+        bpc(o, 0x20)
+        dd_ilist(o, &f.tys.p[t].vars.p[i].offs)
+        bpc(o, 0x0a)
+      }
+    }
+    e = onext(&f.types, &pos)
+  }
+  ; generic templates
+  pos = 0
+  e = onext(&f.ttypes, &pos)
+  * e >= 0 {
+    $ name %Str = okey(&f.ttypes, e)
+    $ dc %Decl = oval(&f.ttypes, e)
+    bps(o, "tmpl ")
+    dd_q(o, name)
+    bpc(o, 0x20)
+    dd_q(o, dc.file)
+    bpc(o, 0x20)
+    ? a.nodes.p[dc.node].kind == K_STRUCT {
+      bps(o, "struct")
+    } : {
+      bps(o, "sum")
+    }
+    bpc(o, 0x20)
+    $ tp %Vec<%Str> = tparams_of(a, dc.node)
+    dd_qlist(o, &tp)
+    bpc(o, 0x0a)
+    e = onext(&f.ttypes, &pos)
+  }
+  pos = 0
+  e = onext(&f.tfns, &pos)
+  * e >= 0 {
+    $ name %Str = okey(&f.tfns, e)
+    $ dc %Decl = oval(&f.tfns, e)
+    bps(o, "tfn ")
+    dd_q(o, name)
+    bpc(o, 0x20)
+    dd_q(o, dc.file)
+    bpc(o, 0x20)
+    $ tp %Vec<%Str> = tparams_of(a, dc.node)
+    dd_qlist(o, &tp)
+    bpc(o, 0x0a)
+    e = onext(&f.tfns, &pos)
+  }
+  ; function signatures
+  pos = 0
+  e = onext(&f.fns, &pos)
+  * e >= 0 {
+    $ name %Str = okey(&f.fns, e)
+    $ ft s64 = oval(&f.fns, e)
+    bps(o, "fn ")
+    dd_q(o, name)
+    bpc(o, 0x20)
+    dd_tlist(o, f, &f.tys.p[ft].params)
+    bpc(o, 0x20)
+    bps(o, f.tys.p[f.tys.p[ft].ret].s)
+    bpc(o, 0x0a)
+    e = onext(&f.fns, &pos)
+  }
+  ; externs
+  pos = 0
+  e = onext(&f.externs, &pos)
+  * e >= 0 {
+    $ name %Str = okey(&f.externs, e)
+    $ x %Ext = oval(&f.externs, e)
+    bps(o, "extern ")
+    dd_q(o, name)
+    bpc(o, 0x20)
+    ? x.haslib {
+      dd_q(o, x.lib)
+    } : {
+      bpc(o, `_)
+    }
+    bpc(o, 0x20)
+    dd_tlist(o, f, &x.ps)
+    bpc(o, 0x20)
+    bps(o, f.tys.p[x.rt].s)
+    ? x.variadic {
+      bps(o, " T ")
+    } : {
+      bps(o, " F ")
+    }
+    ? x.hascsym {
+      dd_q(o, x.csym)
+    } : {
+      bpc(o, `_)
+    }
+    bpc(o, 0x0a)
+    e = onext(&f.externs, &pos)
+  }
+  ; globals, the builtin __sp first
+  pos = 0
+  e = onext(&f.globals, &pos)
+  * e >= 0 {
+    $ name %Str = okey(&f.globals, e)
+    $ g %Glob = oval(&f.globals, e)
+    bps(o, "global ")
+    dd_q(o, name)
+    bpc(o, 0x20)
+    bps(o, f.tys.p[g.ty].s)
+    bpc(o, 0x20)
+    dd_q(o, g.label)
+    ? g.mut {
+      bps(o, " T\n")
+    } : {
+      bps(o, " F\n")
+    }
+    e = onext(&f.globals, &pos)
+  }
+  ; the data of the globals
+  pos = 0
+  e = onext(&f.pglobals, &pos)
+  * e >= 0 {
+    $ label %Str = okey(&f.pglobals, e)
+    $ pg %PGlob = oval(&f.pglobals, e)
+    bps(o, "gdata ")
+    dd_q(o, label)
+    bpc(o, 0x20)
+    bpn(o, pg.size)
+    bpc(o, 0x20)
+    bpn(o, pg.align)
+    bpc(o, 0x20)
+    ? pg.has {
+      dd_b(o, pg.init)
+    } : {
+      bpc(o, `_)
+    }
+    bpc(o, 0x0a)
+    e = onext(&f.pglobals, &pos)
+  }
+  ; $$ constants
+  pos = 0
+  e = onext(&f.constants, &pos)
+  * e >= 0 {
+    $ name %Str = okey(&f.constants, e)
+    $ c %Const = oval(&f.constants, e)
+    bps(o, "const ")
+    dd_q(o, name)
+    bpc(o, 0x20)
+    bps(o, f.tys.p[c.ty].s)
+    ? omhas(&f.shc, name) {
+      ; a vector, matrix or array constant: its lanes in memory order (a float as %g, an integer in decimal)
+      $ lanes %ShC = omget(&f.shc, name, %ShC{ ls: vnew<%CV>() })
+      * j 0 lanes.ls.n {
+        $ ln %CV = lanes.ls.p[j]
+        bpc(o, 0x20)
+        ? ln.isf {
+          bps(o, fmt_g(ln.fv))
+        } : {
+          bps(o, bg_dec_text(&ln.v))
+        }
+      }
+    } : ? c.isf {
+      bpc(o, 0x20)
+      bps(o, f64_bits_hex(c.fv))
+    } : {
+      bpc(o, 0x20)
+      bps(o, bg_dec_text(&c.iv))
+    }
+    bpc(o, 0x0a)
+    e = onext(&f.constants, &pos)
+  }
+  pos = 0
+  e = onext(&f.fconsts, &pos)
+  * e >= 0 {
+    $ name %Str = okey(&f.fconsts, e)
+    bps(o, "fconst ")
+    dd_q(o, name)
+    bpc(o, 0x20)
+    bps(o, f64_bits_hex(oval(&f.fconsts, e)))
+    bpc(o, 0x0a)
+    e = onext(&f.fconsts, &pos)
+  }
+  ; the startup fix-ups
+  * i 0 f.startup.n {
+    $ r %Reloc = f.startup.p[i]
+    bps(o, "reloc ")
+    dd_q(o, r.label)
+    bpc(o, 0x20)
+    bpn(o, r.at)
+    bpc(o, 0x20)
+    bps(o, r.kind)
+    bpc(o, 0x20)
+    dd_q(o, r.what)
+    bpc(o, 0x0a)
+  }
+  ; rodata, in order
+  * i 0 f.rodata.n {
+    bps(o, "rodata ")
+    dd_q(o, f.rodata.p[i].label)
+    bpc(o, 0x20)
+    dd_b(o, f.rodata.p[i].data)
+    bpc(o, 0x0a)
+  }
+  ; the shader entries and bindings (G1a), in source order
+  * i 0 f.decls.n {
+    $ sd s64 = f.decls.p[i].node
+    ? a.nodes.p[sd].kind == K_ENTRY {
+      dd_entry(f, sd, o)
+    } : ? a.nodes.p[sd].kind == K_BINDING {
+      dd_binding(f, sd, o)
+    }
+  }
+  ; the decls left after collect
+  * i 0 f.decls.n {
+    $ dc %Decl = f.decls.p[i]
+    bps(o, "decl ")
+    dd_q(o, dc.file)
+    bpc(o, 0x20)
+    bps(o, dd_class(a.nodes.p[dc.node].kind))
+    bpc(o, 0x20)
+    dd_q(o, a.vals.p[nd_val(a, dc.node, "name")].t)
+    bpc(o, 0x0a)
+  }
+  ^
+}
+
+; the decls dump of the file src, with the search folders incs (absolute), into o
+@ dd_run (src %Str, incs %Vec<%Str>, json s64, o *%Buf) v {
+  $~ ast %Ast = ast_new()
+  $ root %Str = sc_abs(src)
+  $~ f %Front = fe_new(&ast, incs, root, json)
+  $~ grp %Vec<%Decl> = vnew<%Decl>()
+  fe_load(&f, root, "", 0, &grp, 0)
+  fe_collect(&f)
+  dd_decls(&f, o)
+  ^
+}

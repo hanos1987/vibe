@@ -1,0 +1,3 @@
+@ f (g @(s64, *u8) @(s64) s64, arr [8]s64, k [C]u8, p *%Pt, q %n.Res, r %Box<%Box<s64>>) [4]*%Pt {
+  ^ 0
+}

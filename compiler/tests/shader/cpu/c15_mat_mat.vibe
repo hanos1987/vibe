@@ -1,0 +1,31 @@
+; c15_mat_mat.vibe: row 8 of the operator table: mat2 * mat2, in a vertex entry. a has columns (1, 2)
+; and (3, 4). b has columns (0, 1) and (1, 0). Column c of a * b is a times column c of b: (3, 4) and
+; (1, 2). Printed column by column: 3 4 1 2.
+; run:
+; out: mm 3 4 1 2
+<<"heap.vibe"
+
+%PIn { a0 vec2 \loc(0), a1 vec2 \loc(1), b0 vec2 \loc(2), b1 vec2 \loc(3) }
+%POut { pos vec4 \position, c0 vec2 \loc(0), c1 vec2 \loc(1) }
+
+@\vertex probe (i %PIn) %POut {
+  $~ o %POut
+  o.pos = vec4(0.0, 0.0, 0.0, 1.0)
+  $ a mat2 = mat2(i.a0, i.a1)
+  $ b mat2 = mat2(i.b0, i.b1)
+  $ c mat2 = a * b
+  o.c0 = c[0]
+  o.c1 = c[1]
+  ^ o
+}
+
+@! () s64 {
+  $~ i %PIn
+  i.a0 = vec2(1.0, 2.0)
+  i.a1 = vec2(3.0, 4.0)
+  i.b0 = vec2(0.0, 1.0)
+  i.b1 = vec2(1.0, 0.0)
+  $ o %POut = probe(i)
+  \print("mm {} {} {} {}\n", s32(o.c0.x), s32(o.c0.y), s32(o.c1.x), s32(o.c1.y))
+  ^ 0
+}

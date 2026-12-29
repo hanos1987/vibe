@@ -1,0 +1,48 @@
+; c16_mat_scalar.vibe: rows 9 and 10 of the operator table: mat2 * f32, f32 * mat2, and mat2 + and - mat2,
+; in a vertex entry. a has columns (1, 2) and (3, 4); b has columns (0, 1) and (1, 0).
+; a * 2 is (2, 4), (6, 8). 0.5 * a is (0.5, 1), (1.5, 2), printed times 16 as 8 16 24 32.
+; a + b is (1, 3), (4, 4). a - b is (1, 1), (2, 4).
+; run:
+; out: ms 2 4 6 8
+; out: sm 8 16 24 32
+; out: madd 1 3 4 4
+; out: msub 1 1 2 4
+<<"heap.vibe"
+
+%PIn { a0 vec2 \loc(0), a1 vec2 \loc(1), b0 vec2 \loc(2), b1 vec2 \loc(3) }
+%POut { pos vec4 \position, ms0 vec2 \loc(0), ms1 vec2 \loc(1), sm0 vec2 \loc(2), sm1 vec2 \loc(3),
+  ad0 vec2 \loc(4), ad1 vec2 \loc(5), sb0 vec2 \loc(6), sb1 vec2 \loc(7) }
+
+@\vertex probe (i %PIn) %POut {
+  $~ o %POut
+  o.pos = vec4(0.0, 0.0, 0.0, 1.0)
+  $ a mat2 = mat2(i.a0, i.a1)
+  $ b mat2 = mat2(i.b0, i.b1)
+  $ ms mat2 = a * 2.0
+  $ sm mat2 = 0.5 * a
+  $ ad mat2 = a + b
+  $ sb mat2 = a - b
+  o.ms0 = ms[0]
+  o.ms1 = ms[1]
+  o.sm0 = sm[0]
+  o.sm1 = sm[1]
+  o.ad0 = ad[0]
+  o.ad1 = ad[1]
+  o.sb0 = sb[0]
+  o.sb1 = sb[1]
+  ^ o
+}
+
+@! () s64 {
+  $~ i %PIn
+  i.a0 = vec2(1.0, 2.0)
+  i.a1 = vec2(3.0, 4.0)
+  i.b0 = vec2(0.0, 1.0)
+  i.b1 = vec2(1.0, 0.0)
+  $ o %POut = probe(i)
+  \print("ms {} {} {} {}\n", s32(o.ms0.x), s32(o.ms0.y), s32(o.ms1.x), s32(o.ms1.y))
+  \print("sm {} {} {} {}\n", s32(o.sm0.x * 16.0), s32(o.sm0.y * 16.0), s32(o.sm1.x * 16.0), s32(o.sm1.y * 16.0))
+  \print("madd {} {} {} {}\n", s32(o.ad0.x), s32(o.ad0.y), s32(o.ad1.x), s32(o.ad1.y))
+  \print("msub {} {} {} {}\n", s32(o.sb0.x), s32(o.sb0.y), s32(o.sb1.x), s32(o.sb1.y))
+  ^ 0
+}

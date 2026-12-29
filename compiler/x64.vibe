@@ -1,0 +1,1215 @@
+; x64.vibe: the x86-64 machine code encoder, in VIBE. The port
+; of vibelang/x64.py: the registers and condition codes, the memory operands, the code buffer with
+; its labels and fixups, and every encoding. Each one emits the same bytes as its Python method,
+; with the same choices: short or long forms, REX, the rsp and r12 base, the rbp and r13 base, imm8
+; or imm32, rip-relative and label fixups.
+;
+;   a_new() %Asm                          an empty assembler
+;   mem_base(base, disp) %Mem             [base + disp]
+;   mem_index(base, disp, index, scale) %Mem    [base + index * scale + disp]; index -1 is none
+;   mem_rip(label) %Mem                   [rip + label]
+;   a_b(a, c), a_raw(a, s), a_d32(a, x), a_d64(a, x)   bytes, little endian
+;   a_pos(a), a_label(a, name), a_align(a, n, limit)
+;   a_<name>(a, ...)                      one per Python method, with the same arguments
+;   a_<name>_r(a, ...), a_<name>_m(a, ...)  where Python takes a register or a memory operand:
+;                                         the _r form takes a register, the _m form a %Mem
+;                                         (a_mov_rr with a memory source is a_mov_rm: the same bytes)
+;   RAX..R15 (0..15, x86 numbering; xmm registers are the same numbers 0..15),
+;   CC_O..CC_G (x64.py's CC), cc_signed(op), cc_unsigned(op), cc_invert(cc), reg_name(r)
+;
+; %Asm holds buf (the code bytes), labels (an %OMap<s64>, in insertion order) and fixups (a
+; %Vec<%Fix>: off, kind, target, addend). kind is "rip" (a rip-relative field) or "rel" (a jump or
+; call field). A fixup field is 4 bytes. Every addend is 0 here, as in x64.py.
+;
+; Not done here: the fixups are not resolved (that is the linker's job). Arguments are not checked
+; the way Python checks them: a bad scale, ALU op, shift, bit count, vector op or condition stops
+; the compiler with exit 1 (Python raises KeyError). An immediate that does not fit in 32 bits keeps
+; its low 32 bits (Python raises). A Mem with no base and no rip is not valid. An empty rip label
+; means no rip, so the label "" cannot be used.
+
+<<"std.vibe"
+<<"heap.vibe"
+<<"coll.vibe"
+
+; ---- registers, condition codes ---------------------------------------------
+
+$$ RAX s64 = 0
+$$ RCX s64 = 1
+$$ RDX s64 = 2
+$$ RBX s64 = 3
+$$ RSP s64 = 4
+$$ RBP s64 = 5
+$$ RSI s64 = 6
+$$ RDI s64 = 7
+$$ R8 s64 = 8
+$$ R9 s64 = 9
+$$ R10 s64 = 10
+$$ R11 s64 = 11
+$$ R12 s64 = 12
+$$ R13 s64 = 13
+$$ R14 s64 = 14
+$$ R15 s64 = 15
+
+$$ CC_O s64 = 0
+$$ CC_NO s64 = 1
+$$ CC_B s64 = 2
+$$ CC_AE s64 = 3
+$$ CC_E s64 = 4
+$$ CC_NE s64 = 5
+$$ CC_BE s64 = 6
+$$ CC_A s64 = 7
+$$ CC_S s64 = 8
+$$ CC_NS s64 = 9
+$$ CC_P s64 = 10
+$$ CC_NP s64 = 11
+$$ CC_L s64 = 12
+$$ CC_GE s64 = 13
+$$ CC_LE s64 = 14
+$$ CC_G s64 = 15
+
+$ x_gp [16]%Str = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
+
+@ reg_name (r s64) %Str {
+  ^ x_gp[r]
+}
+
+; the condition for a comparison operator, signed or unsigned (x64.py's SIGNED_CC, UNSIGNED_CC)
+@ cc_signed (op %Str) s64 {
+  ? op == "==" {
+    ^ CC_E
+  }
+  ? op == "!=" {
+    ^ CC_NE
+  }
+  ? op == "<" {
+    ^ CC_L
+  }
+  ? op == "<=" {
+    ^ CC_LE
+  }
+  ? op == ">" {
+    ^ CC_G
+  }
+  ? op == ">=" {
+    ^ CC_GE
+  }
+  x_die("cc_signed: no such operator")
+  ^ 0
+}
+
+@ cc_unsigned (op %Str) s64 {
+  ? op == "==" {
+    ^ CC_E
+  }
+  ? op == "!=" {
+    ^ CC_NE
+  }
+  ? op == "<" {
+    ^ CC_B
+  }
+  ? op == "<=" {
+    ^ CC_BE
+  }
+  ? op == ">" {
+    ^ CC_A
+  }
+  ? op == ">=" {
+    ^ CC_AE
+  }
+  x_die("cc_unsigned: no such operator")
+  ^ 0
+}
+
+; the opposite of e, ne, l, ge, le, g, b, ae, be, a (x64.py's INVERT_CC; the others are an error)
+@ cc_invert (cc s64) s64 {
+  ? ((cc >= 2) && (cc <= 7)) || (cc >= 12) {
+    ^ (cc ^ 1)
+  }
+  x_die("cc_invert: no such condition")
+  ^ 0
+}
+
+; ---- memory operands ----------------------------------------------------------
+
+%Mem { base s64, disp s64, index s64, scale s64, rip %Str }
+
+@ mem_base (base s64, disp s64) %Mem {
+  ^ %Mem{ base: base, disp: disp, index: -1, scale: 1, rip: "" }
+}
+
+@ mem_index (base s64, disp s64, index s64, scale s64) %Mem {
+  ^ %Mem{ base: base, disp: disp, index: index, scale: scale, rip: "" }
+}
+
+@ mem_rip (label %Str) %Mem {
+  ^ %Mem{ base: 0, disp: 0, index: -1, scale: 1, rip: label }
+}
+
+; ---- the code buffer ----------------------------------------------------------
+
+%Fix { off s64, kind %Str, target %Str, addend s64 }
+
+%Asm { buf %Buf, labels %OMap<s64>, fixups %Vec<%Fix> }
+
+@ a_new () %Asm {
+  ^ %Asm{ buf: bnew(), labels: omnew<s64>(), fixups: vnew<%Fix>() }
+}
+
+; one byte (the low 8 bits of c)
+@ a_b (a *%Asm, c s64) v {
+  bpc(&a.buf, u8(c & 255))
+  ^
+}
+
+@ a_raw (a *%Asm, s %Str) v {
+  bpb(&a.buf, s.p, s.n)
+  ^
+}
+
+; a 32-bit little endian value
+@ a_d32 (a *%Asm, x s64) v {
+  * i 0 4 {
+    a_b(a, (x >> (i * 8)))
+  }
+  ^
+}
+
+; a 64-bit little endian value
+@ a_d64 (a *%Asm, x s64) v {
+  * i 0 8 {
+    a_b(a, (x >> (i * 8)))
+  }
+  ^
+}
+
+@ a_pos (a *%Asm) s64 {
+  ^ a.buf.n
+}
+
+; the label is the current offset; a second definition moves it and keeps its place in the order
+@ a_label (a *%Asm, name %Str) v {
+  omset(&a.labels, name, a.buf.n)
+  ^
+}
+
+; the NOP bytes of length k start at k * (k - 1) / 2 in x_nops (x64.py's NOPS[k])
+$ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 102, 15, 31, 68, 0, 0, 15, 31, 128, 0, 0, 0, 0, 15, 31, 132, 0, 0, 0, 0, 0, 102, 15, 31, 132, 0, 0, 0, 0, 0]
+
+@ x_nop (a *%Asm, k s64) v {
+  * i 0 k {
+    a_b(a, x_nops[((k * (k - 1)) / 2) + i])
+  }
+  ^
+}
+
+; pad with NOPs to an n-byte boundary, unless that needs more than limit bytes
+@ a_align (a *%Asm, n s64, limit s64) v {
+  $~ pad s64 = ((n - (a.buf.n % n)) % n)
+  ? (pad > 0) && (pad <= limit) {
+    * pad > 0 {
+      $ k s64 = min(pad, 9)
+      x_nop(a, k)
+      pad -= k
+    }
+  }
+  ^
+}
+
+@ x_die (msg %Str) v {
+  eprint(msg)
+  exit(1)
+  ^
+}
+
+; a fixup: the offset of the 4 bytes after this call, then the 4 bytes (zero for now)
+@ x_fix (a *%Asm, kind %Str, target %Str, addend s64) v {
+  vpush(&a.fixups, %Fix{ off: a.buf.n, kind: scopy(kind), target: scopy(target), addend: addend })
+  a_d32(a, 0)
+  ^
+}
+
+; ---- encoding primitives ----------------------------------------------------------
+
+; REX: 0100WRXB. Nothing is emitted when it would be 0x40, unless force is set.
+@ x_rex (a *%Asm, w s64, reg s64, base s64, idx s64, force b) v {
+  $~ r s64 = 0
+  ? reg >= 8 {
+    r = 1
+  }
+  $~ x s64 = 0
+  ? idx >= 8 {
+    x = 1
+  }
+  $~ bb s64 = 0
+  ? base >= 8 {
+    bb = 1
+  }
+  $ val s64 = (0x40 | (w << 3) | (r << 2) | (x << 1) | bb)
+  ? (val != 0x40) || force {
+    a_b(a, val)
+  }
+  ^
+}
+
+@ x_modrm_rr (a *%Asm, reg s64, rm s64) v {
+  a_b(a, (0xC0 | ((reg & 7) << 3) | (rm & 7)))
+  ^
+}
+
+; ModRM and SIB for a memory operand, and its displacement. A rip operand is a 5 with a fixup.
+@ x_modrm_m (a *%Asm, reg s64, m %Mem) v {
+  ? m.rip.n != 0 {
+    a_b(a, (((reg & 7) << 3) | 5))
+    x_fix(a, "rip", m.rip, 0)
+    ^
+  }
+  $ base s64 = m.base
+  $ disp s64 = m.disp
+  $~ mod s64 = 2
+  ? (disp == 0) && ((base & 7) != 5) {
+    mod = 0
+  } : ? (disp >= -128) && (disp <= 127) {
+    mod = 1
+  }
+  ? m.index != -1 {
+    $ sb s64 = x_scale_bits(m.scale)
+    a_b(a, ((mod << 6) | ((reg & 7) << 3) | 4))
+    a_b(a, ((sb << 6) | ((m.index & 7) << 3) | (base & 7)))
+  } : {
+    a_b(a, ((mod << 6) | ((reg & 7) << 3) | (base & 7)))
+    ? (base & 7) == 4 {
+      a_b(a, 0x24)
+    }
+  }
+  ? mod == 1 {
+    a_b(a, disp)
+  } : ? mod == 2 {
+    a_d32(a, disp)
+  }
+  ^
+}
+
+@ x_scale_bits (s s64) s64 {
+  ? s == 1 {
+    ^ 0
+  }
+  ? s == 2 {
+    ^ 1
+  }
+  ? s == 4 {
+    ^ 2
+  }
+  ? s == 8 {
+    ^ 3
+  }
+  x_die("bad scale: index needs 1, 2, 4 or 8")
+  ^ 0
+}
+
+; opc, with the prefix pfx (0 for none), a REX with w, then reg and a register rm
+@ x_op_r (a *%Asm, opc s64, w s64, reg s64, rm s64, pfx s64, esc b, force b) v {
+  ? pfx != 0 {
+    a_b(a, pfx)
+  }
+  x_rex(a, w, reg, rm, 0, force)
+  ? esc {
+    a_b(a, 0x0F)
+  }
+  a_b(a, opc)
+  x_modrm_rr(a, reg, rm)
+  ^
+}
+
+@ x_op_m (a *%Asm, opc s64, w s64, reg s64, m %Mem, pfx s64, esc b, force b) v {
+  ? pfx != 0 {
+    a_b(a, pfx)
+  }
+  $~ base s64 = 0
+  ? m.rip.n == 0 {
+    base = m.base
+  }
+  x_rex(a, w, reg, base, m.index, force)
+  ? esc {
+    a_b(a, 0x0F)
+  }
+  a_b(a, opc)
+  x_modrm_m(a, reg, m)
+  ^
+}
+
+; SSE: prefix, 0F, opcode, then ModRM; w is REX.W
+@ x_sse_r (a *%Asm, pfx s64, opc s64, reg s64, rm s64, w s64) v {
+  ? pfx != 0 {
+    a_b(a, pfx)
+  }
+  x_rex(a, w, reg, rm, 0, 0)
+  a_b(a, 0x0F)
+  a_b(a, opc)
+  x_modrm_rr(a, reg, rm)
+  ^
+}
+
+@ x_sse_m (a *%Asm, pfx s64, opc s64, reg s64, m %Mem, w s64) v {
+  ? pfx != 0 {
+    a_b(a, pfx)
+  }
+  $~ base s64 = 0
+  ? m.rip.n == 0 {
+    base = m.base
+  }
+  x_rex(a, w, reg, base, m.index, 0)
+  a_b(a, 0x0F)
+  a_b(a, opc)
+  x_modrm_m(a, reg, m)
+  ^
+}
+
+; three-byte opcode 0F 38 xx, with REX.W clear
+@ x_sse38_r (a *%Asm, pfx s64, opc s64, reg s64, rm s64) v {
+  ? pfx != 0 {
+    a_b(a, pfx)
+  }
+  x_rex(a, 0, reg, rm, 0, 0)
+  a_b(a, 0x0F)
+  a_b(a, 0x38)
+  a_b(a, opc)
+  x_modrm_rr(a, reg, rm)
+  ^
+}
+
+@ x_sse38_m (a *%Asm, pfx s64, opc s64, reg s64, m %Mem) v {
+  ? pfx != 0 {
+    a_b(a, pfx)
+  }
+  $~ base s64 = 0
+  ? m.rip.n == 0 {
+    base = m.base
+  }
+  x_rex(a, 0, reg, base, m.index, 0)
+  a_b(a, 0x0F)
+  a_b(a, 0x38)
+  a_b(a, opc)
+  x_modrm_m(a, reg, m)
+  ^
+}
+
+; ---- table lookups (x64.py's dicts) ------------------------------------------------
+
+; ALU_MR: the r/m64, r64 opcode of an ALU operator
+@ x_alu_mr (op %Str) s64 {
+  ? op == "+" {
+    ^ 0x01
+  }
+  ? op == "|" {
+    ^ 0x09
+  }
+  ? op == "&" {
+    ^ 0x21
+  }
+  ? op == "-" {
+    ^ 0x29
+  }
+  ? op == "^" {
+    ^ 0x31
+  }
+  ? op == "cmp" {
+    ^ 0x39
+  }
+  x_die("no such ALU operator")
+  ^ 0
+}
+
+; ALU_DIGIT: the /digit of the immediate form
+@ x_alu_digit (op %Str) s64 {
+  ? op == "+" {
+    ^ 0
+  }
+  ? op == "|" {
+    ^ 1
+  }
+  ? op == "&" {
+    ^ 4
+  }
+  ? op == "-" {
+    ^ 5
+  }
+  ? op == "^" {
+    ^ 6
+  }
+  ? op == "cmp" {
+    ^ 7
+  }
+  x_die("no such ALU operator")
+  ^ 0
+}
+
+@ x_shift_digit (kind %Str) s64 {
+  ? kind == "<<" {
+    ^ 4
+  }
+  ? kind == ">>u" {
+    ^ 5
+  }
+  ? kind == ">>" {
+    ^ 7
+  }
+  x_die("no such shift")
+  ^ 0
+}
+
+; the SSE prefix of a 64-bit (F2) or 32-bit (F3) scalar operation
+@ x_pf_sd (bits s64) s64 {
+  ? bits == 64 {
+    ^ 0xF2
+  }
+  ^ 0xF3
+}
+
+@ x_pf_ucomis (bits s64) s64 {
+  ? bits == 64 {
+    ^ 0x66
+  }
+  ^ 0
+}
+
+@ x_fbin (op %Str) s64 {
+  ? op == "+" {
+    ^ 0x58
+  }
+  ? op == "-" {
+    ^ 0x5C
+  }
+  ? op == "*" {
+    ^ 0x59
+  }
+  ? op == "/" {
+    ^ 0x5E
+  }
+  x_die("no such float operator")
+  ^ 0
+}
+
+@ x_bc (kind %Str) s64 {
+  ? kind == "popcnt" {
+    ^ 0xB8
+  }
+  ? kind == "clz" {
+    ^ 0xBD
+  }
+  ? kind == "ctz" {
+    ^ 0xBC
+  }
+  x_die("no such bit count")
+  ^ 0
+}
+
+; the two-byte packed integer opcodes of vop with kind "d" (0 when the op is not one of them)
+@ x_vop_two (name %Str) s64 {
+  ? name == "+" {
+    ^ 0xFE
+  }
+  ? name == "-" {
+    ^ 0xFA
+  }
+  ? name == "&" {
+    ^ 0xDB
+  }
+  ? name == "|" {
+    ^ 0xEB
+  }
+  ? name == "^" {
+    ^ 0xEF
+  }
+  ^ 0
+}
+
+; the three-byte (0F 38) opcodes of vop with kind "d"
+@ x_vop_three (name %Str) s64 {
+  ? name == "*" {
+    ^ 0x40
+  }
+  ? name == "min" {
+    ^ 0x39
+  }
+  ? name == "max" {
+    ^ 0x3D
+  }
+  x_die("no such integer vector operator")
+  ^ 0
+}
+
+@ x_vop_ps (name %Str) s64 {
+  ? name == "+" {
+    ^ 0x58
+  }
+  ? name == "-" {
+    ^ 0x5C
+  }
+  ? name == "*" {
+    ^ 0x59
+  }
+  ? name == "/" {
+    ^ 0x5E
+  }
+  ? name == "min" {
+    ^ 0x5D
+  }
+  ? name == "max" {
+    ^ 0x5F
+  }
+  ? name == "sqrt" {
+    ^ 0x51
+  }
+  ? name == "&" {
+    ^ 0x54
+  }
+  ? name == "|" {
+    ^ 0x56
+  }
+  ? name == "^" {
+    ^ 0x57
+  }
+  x_die("no such vector operator")
+  ^ 0
+}
+
+; ---- moves ------------------------------------------------------------------------
+
+; dst <- src (a 64-bit move, or 32-bit when w is 0). A move to itself is nothing.
+@ a_mov_rr (a *%Asm, dst s64, src s64, w s64) v {
+  ? (dst == src) && (w == 1) {
+    ^
+  }
+  x_op_r(a, 0x8B, w, dst, src, 0, 0, 0)
+  ^
+}
+
+@ a_mov_rm (a *%Asm, dst s64, m %Mem, w s64) v {
+  x_op_m(a, 0x8B, w, dst, m, 0, 0, 0)
+  ^
+}
+
+@ a_mov_mr (a *%Asm, m %Mem, src s64, w s64) v {
+  x_op_m(a, 0x89, w, src, m, 0, 0, 0)
+  ^
+}
+
+; a constant in the shortest form: xor, mov r32, mov r/m64 imm32, or mov r64 imm64
+@ a_mov_ri (a *%Asm, dst s64, imm s64) v {
+  ? imm == 0 {
+    x_op_r(a, 0x31, 1, dst, dst, 0, 0, 0)
+    ^
+  }
+  ? (imm > 0) && (imm <= 0x7FFFFFFF) {
+    x_rex(a, 0, 0, dst, 0, 0)
+    a_b(a, (0xB8 + (dst & 7)))
+    a_d32(a, imm)
+    ^
+  }
+  ? (imm >= -0x80000000) && (imm <= 0x7FFFFFFF) {
+    x_rex(a, 1, 0, dst, 0, 0)
+    a_b(a, 0xC7)
+    x_modrm_rr(a, 0, dst)
+    a_d32(a, imm)
+    ^
+  }
+  x_rex(a, 1, 0, dst, 0, 0)
+  a_b(a, (0xB8 + (dst & 7)))
+  a_d64(a, imm)
+  ^
+}
+
+; a 32-bit sign-extended immediate stored to a 64-bit location
+@ a_mov_mi32 (a *%Asm, m %Mem, imm s64) v {
+  x_op_m(a, 0xC7, 1, 0, m, 0, 0, 0)
+  a_d32(a, imm)
+  ^
+}
+
+; zero extension: size 1 and 2 use movzx, size 4 a 32-bit move
+@ a_movzx_r (a *%Asm, dst s64, src s64, size s64) v {
+  ? size == 1 {
+    x_op_r(a, 0xB6, 1, dst, src, 0, 1, 0)
+  } : ? size == 2 {
+    x_op_r(a, 0xB7, 1, dst, src, 0, 1, 0)
+  } : ? size == 4 {
+    x_op_r(a, 0x8B, 0, dst, src, 0, 0, 0)
+  } : {
+    x_op_r(a, 0x8B, 1, dst, src, 0, 0, 0)
+  }
+  ^
+}
+
+@ a_movzx_m (a *%Asm, dst s64, m %Mem, size s64) v {
+  ? size == 1 {
+    x_op_m(a, 0xB6, 1, dst, m, 0, 1, 0)
+  } : ? size == 2 {
+    x_op_m(a, 0xB7, 1, dst, m, 0, 1, 0)
+  } : ? size == 4 {
+    x_op_m(a, 0x8B, 0, dst, m, 0, 0, 0)
+  } : {
+    x_op_m(a, 0x8B, 1, dst, m, 0, 0, 0)
+  }
+  ^
+}
+
+; sign extension: size 4 is movsxd
+@ a_movsx_r (a *%Asm, dst s64, src s64, size s64) v {
+  ? size == 1 {
+    x_op_r(a, 0xBE, 1, dst, src, 0, 1, 0)
+  } : ? size == 2 {
+    x_op_r(a, 0xBF, 1, dst, src, 0, 1, 0)
+  } : ? size == 4 {
+    x_op_r(a, 0x63, 1, dst, src, 0, 0, 0)
+  } : {
+    x_op_r(a, 0x8B, 1, dst, src, 0, 0, 0)
+  }
+  ^
+}
+
+@ a_movsx_m (a *%Asm, dst s64, m %Mem, size s64) v {
+  ? size == 1 {
+    x_op_m(a, 0xBE, 1, dst, m, 0, 1, 0)
+  } : ? size == 2 {
+    x_op_m(a, 0xBF, 1, dst, m, 0, 1, 0)
+  } : ? size == 4 {
+    x_op_m(a, 0x63, 1, dst, m, 0, 0, 0)
+  } : {
+    x_op_m(a, 0x8B, 1, dst, m, 0, 0, 0)
+  }
+  ^
+}
+
+; store the low size bytes of src (size 1, 2, 4 or 8); a byte store from spl..dil needs a REX
+@ a_store_sized (a *%Asm, m %Mem, src s64, size s64) v {
+  ? size == 1 {
+    x_op_m(a, 0x88, 0, src, m, 0, 0, src >= 4)
+  } : ? size == 2 {
+    x_op_m(a, 0x89, 0, src, m, 0x66, 0, 0)
+  } : ? size == 4 {
+    x_op_m(a, 0x89, 0, src, m, 0, 0, 0)
+  } : {
+    x_op_m(a, 0x89, 1, src, m, 0, 0, 0)
+  }
+  ^
+}
+
+@ a_lea (a *%Asm, dst s64, m %Mem) v {
+  x_op_m(a, 0x8D, 1, dst, m, 0, 0, 0)
+  ^
+}
+
+; ---- arithmetic -------------------------------------------------------------------
+
+; op is "+", "|", "&", "-", "^" or "cmp". dst is the r/m operand.
+@ a_alu_rr_r (a *%Asm, op %Str, dst s64, src s64) v {
+  x_op_r(a, x_alu_mr(op), 1, src, dst, 0, 0, 0)
+  ^
+}
+
+@ a_alu_rr_m (a *%Asm, op %Str, m %Mem, src s64) v {
+  x_op_m(a, x_alu_mr(op), 1, src, m, 0, 0, 0)
+  ^
+}
+
+@ a_alu_rm (a *%Asm, op %Str, dst s64, m %Mem) v {
+  x_op_m(a, (x_alu_mr(op) + 2), 1, dst, m, 0, 0, 0)
+  ^
+}
+
+; the imm8 form when the value fits in a signed byte, else imm32
+@ a_alu_ri (a *%Asm, op %Str, dst s64, imm s64) v {
+  $ d s64 = x_alu_digit(op)
+  ? (imm >= -128) && (imm <= 127) {
+    x_rex(a, 1, 0, dst, 0, 0)
+    a_b(a, 0x83)
+    x_modrm_rr(a, d, dst)
+    a_b(a, imm)
+  } : {
+    x_rex(a, 1, 0, dst, 0, 0)
+    a_b(a, 0x81)
+    x_modrm_rr(a, d, dst)
+    a_d32(a, imm)
+  }
+  ^
+}
+
+@ a_cmp_ri (a *%Asm, r s64, imm s64) v {
+  a_alu_ri(a, "cmp", r, imm)
+  ^
+}
+
+@ a_imul_rr_r (a *%Asm, dst s64, src s64) v {
+  x_op_r(a, 0xAF, 1, dst, src, 0, 1, 0)
+  ^
+}
+
+@ a_imul_rr_m (a *%Asm, dst s64, m %Mem) v {
+  x_op_m(a, 0xAF, 1, dst, m, 0, 1, 0)
+  ^
+}
+
+@ a_imul_ri (a *%Asm, dst s64, src s64, imm s64) v {
+  x_rex(a, 1, dst, src, 0, 0)
+  a_b(a, 0x69)
+  x_modrm_rr(a, dst, src)
+  a_d32(a, imm)
+  ^
+}
+
+; the F7 group: /2 not, /3 neg, /6 div, /7 idiv
+@ x_grp3 (a *%Asm, digit s64, r s64) v {
+  x_rex(a, 1, 0, r, 0, 0)
+  a_b(a, 0xF7)
+  x_modrm_rr(a, digit, r)
+  ^
+}
+
+@ a_neg (a *%Asm, r s64) v {
+  x_grp3(a, 3, r)
+  ^
+}
+
+@ a_not_ (a *%Asm, r s64) v {
+  x_grp3(a, 2, r)
+  ^
+}
+
+@ a_div (a *%Asm, r s64) v {
+  x_grp3(a, 6, r)
+  ^
+}
+
+@ a_idiv (a *%Asm, r s64) v {
+  x_grp3(a, 7, r)
+  ^
+}
+
+@ a_cqo (a *%Asm) v {
+  a_b(a, 0x48)
+  a_b(a, 0x99)
+  ^
+}
+
+; kind is "<<", ">>u" (logical) or ">>" (arithmetic); the count is in cl
+@ a_shift_cl (a *%Asm, kind %Str, r s64) v {
+  $ d s64 = x_shift_digit(kind)
+  x_rex(a, 1, 0, r, 0, 0)
+  a_b(a, 0xD3)
+  x_modrm_rr(a, d, r)
+  ^
+}
+
+@ a_shift_imm (a *%Asm, kind %Str, r s64, imm s64) v {
+  $ d s64 = x_shift_digit(kind)
+  x_rex(a, 1, 0, r, 0, 0)
+  a_b(a, 0xC1)
+  x_modrm_rr(a, d, r)
+  a_b(a, (imm & 0x3F))
+  ^
+}
+
+; test a, b: the r/m operand is a (x, the register; m, the memory), b is the register
+@ a_test_rr_r (a *%Asm, x s64, y s64) v {
+  x_op_r(a, 0x85, 1, y, x, 0, 0, 0)
+  ^
+}
+
+@ a_test_rr_m (a *%Asm, m %Mem, y s64) v {
+  x_op_m(a, 0x85, 1, y, m, 0, 0, 0)
+  ^
+}
+
+@ a_setcc (a *%Asm, cc s64, r s64) v {
+  x_rex(a, 0, 0, r, 0, (r >= 4))
+  a_b(a, 0x0F)
+  a_b(a, (0x90 + cc))
+  x_modrm_rr(a, 0, r)
+  ^
+}
+
+; ---- control flow -----------------------------------------------------------------
+
+; a jump or call to a label: the 4-byte field is a fixup, "rel"
+@ a_jmp (a *%Asm, target %Str) v {
+  a_b(a, 0xE9)
+  x_fix(a, "rel", target, 0)
+  ^
+}
+
+@ a_jcc (a *%Asm, cc s64, target %Str) v {
+  a_b(a, 0x0F)
+  a_b(a, (0x80 + cc))
+  x_fix(a, "rel", target, 0)
+  ^
+}
+
+@ a_call (a *%Asm, target %Str) v {
+  a_b(a, 0xE8)
+  x_fix(a, "rel", target, 0)
+  ^
+}
+
+@ a_call_r (a *%Asm, r s64) v {
+  x_rex(a, 0, 0, r, 0, 0)
+  a_b(a, 0xFF)
+  x_modrm_rr(a, 2, r)
+  ^
+}
+
+@ a_ret (a *%Asm) v {
+  a_b(a, 0xC3)
+  ^
+}
+
+@ a_push (a *%Asm, r s64) v {
+  x_rex(a, 0, 0, r, 0, 0)
+  a_b(a, (0x50 + (r & 7)))
+  ^
+}
+
+@ a_pop (a *%Asm, r s64) v {
+  x_rex(a, 0, 0, r, 0, 0)
+  a_b(a, (0x58 + (r & 7)))
+  ^
+}
+
+@ a_syscall (a *%Asm) v {
+  a_b(a, 0x0F)
+  a_b(a, 0x05)
+  ^
+}
+
+@ a_ud2 (a *%Asm) v {
+  a_b(a, 0x0F)
+  a_b(a, 0x0B)
+  ^
+}
+
+@ a_rep_movsb (a *%Asm) v {
+  a_b(a, 0xF3)
+  a_b(a, 0xA4)
+  ^
+}
+
+@ a_rep_stosb (a *%Asm) v {
+  a_b(a, 0xF3)
+  a_b(a, 0xAA)
+  ^
+}
+
+@ a_cld (a *%Asm) v {
+  a_b(a, 0xFC)
+  ^
+}
+
+; ---- bit operations, misc ---------------------------------------------------------
+
+; popcnt, clz (lzcnt, F3 0F BD) or ctz (tzcnt, F3 0F BC), 64-bit
+@ a_bitcount_r (a *%Asm, kind %Str, dst s64, src s64) v {
+  x_op_r(a, x_bc(kind), 1, dst, src, 0xF3, 1, 0)
+  ^
+}
+
+@ a_bitcount_m (a *%Asm, kind %Str, dst s64, m %Mem) v {
+  x_op_m(a, x_bc(kind), 1, dst, m, 0xF3, 1, 0)
+  ^
+}
+
+@ a_bswap (a *%Asm, r s64) v {
+  x_rex(a, 1, 0, r, 0, 0)
+  a_b(a, 0x0F)
+  a_b(a, (0xC8 + (r & 7)))
+  ^
+}
+
+@ a_rdtsc (a *%Asm) v {
+  a_b(a, 0x0F)
+  a_b(a, 0x31)
+  ^
+}
+
+@ a_pause (a *%Asm) v {
+  a_b(a, 0xF3)
+  a_b(a, 0x90)
+  ^
+}
+
+@ a_lock_cmpxchg (a *%Asm, m %Mem, src s64) v {
+  x_op_m(a, 0xB1, 1, src, m, 0xF0, 1, 0)
+  ^
+}
+
+@ a_lock_xadd (a *%Asm, m %Mem, src s64) v {
+  x_op_m(a, 0xC1, 1, src, m, 0xF0, 1, 0)
+  ^
+}
+
+; ---- SSE --------------------------------------------------------------------------
+
+@ a_movsd_load_r (a *%Asm, xmm s64, r s64, bits s64) v {
+  x_sse_r(a, x_pf_sd(bits), 0x10, xmm, r, 0)
+  ^
+}
+
+@ a_movsd_load_m (a *%Asm, xmm s64, m %Mem, bits s64) v {
+  x_sse_m(a, x_pf_sd(bits), 0x10, xmm, m, 0)
+  ^
+}
+
+@ a_movsd_store_r (a *%Asm, r s64, xmm s64, bits s64) v {
+  x_sse_r(a, x_pf_sd(bits), 0x11, xmm, r, 0)
+  ^
+}
+
+@ a_movsd_store_m (a *%Asm, m %Mem, xmm s64, bits s64) v {
+  x_sse_m(a, x_pf_sd(bits), 0x11, xmm, m, 0)
+  ^
+}
+
+@ a_movaps_r (a *%Asm, dst s64, src s64) v {
+  x_sse_r(a, 0, 0x28, dst, src, 0)
+  ^
+}
+
+@ a_movaps_m (a *%Asm, dst s64, m %Mem) v {
+  x_sse_m(a, 0, 0x28, dst, m, 0)
+  ^
+}
+
+@ a_movups_load (a *%Asm, xmm s64, m %Mem) v {
+  x_sse_m(a, 0, 0x10, xmm, m, 0)
+  ^
+}
+
+@ a_movups_store (a *%Asm, m %Mem, xmm s64) v {
+  x_sse_m(a, 0, 0x11, xmm, m, 0)
+  ^
+}
+
+; dst = dst <name> src, lane by lane. kind: "ps", "pd" or "d" (integer lanes)
+@ a_vop_r (a *%Asm, name %Str, kind %Str, dst s64, src s64) v {
+  ? kind == "d" {
+    $ two s64 = x_vop_two(name)
+    ? two != 0 {
+      x_sse_r(a, 0x66, two, dst, src, 0)
+    } : {
+      x_sse38_r(a, 0x66, x_vop_three(name), dst, src)
+    }
+  } : {
+    x_sse_r(a, x_vop_pfx(kind), x_vop_ps(name), dst, src, 0)
+  }
+  ^
+}
+
+@ a_vop_m (a *%Asm, name %Str, kind %Str, dst s64, m %Mem) v {
+  ? kind == "d" {
+    $ two s64 = x_vop_two(name)
+    ? two != 0 {
+      x_sse_m(a, 0x66, two, dst, m, 0)
+    } : {
+      x_sse38_m(a, 0x66, x_vop_three(name), dst, m)
+    }
+  } : {
+    x_sse_m(a, x_vop_pfx(kind), x_vop_ps(name), dst, m, 0)
+  }
+  ^
+}
+
+@ x_vop_pfx (kind %Str) s64 {
+  ? kind == "pd" {
+    ^ 0x66
+  }
+  ^ 0
+}
+
+; horizontal add: "ps" haddps, "pd" haddpd, anything else phaddd
+@ a_hadd_r (a *%Asm, kind %Str, dst s64, src s64) v {
+  ? kind == "ps" {
+    x_sse_r(a, 0xF2, 0x7C, dst, src, 0)
+  } : ? kind == "pd" {
+    x_sse_r(a, 0x66, 0x7C, dst, src, 0)
+  } : {
+    x_sse38_r(a, 0x66, 0x02, dst, src)
+  }
+  ^
+}
+
+@ a_hadd_m (a *%Asm, kind %Str, dst s64, m %Mem) v {
+  ? kind == "ps" {
+    x_sse_m(a, 0xF2, 0x7C, dst, m, 0)
+  } : ? kind == "pd" {
+    x_sse_m(a, 0x66, 0x7C, dst, m, 0)
+  } : {
+    x_sse38_m(a, 0x66, 0x02, dst, m)
+  }
+  ^
+}
+
+@ a_pshufd_r (a *%Asm, dst s64, src s64, imm s64) v {
+  x_sse_r(a, 0x66, 0x70, dst, src, 0)
+  a_b(a, (imm & 0xFF))
+  ^
+}
+
+@ a_pshufd_m (a *%Asm, dst s64, m %Mem, imm s64) v {
+  x_sse_m(a, 0x66, 0x70, dst, m, 0)
+  a_b(a, (imm & 0xFF))
+  ^
+}
+
+@ a_shufps_r (a *%Asm, dst s64, src s64, imm s64) v {
+  x_sse_r(a, 0, 0xC6, dst, src, 0)
+  a_b(a, (imm & 0xFF))
+  ^
+}
+
+@ a_shufps_m (a *%Asm, dst s64, m %Mem, imm s64) v {
+  x_sse_m(a, 0, 0xC6, dst, m, 0)
+  a_b(a, (imm & 0xFF))
+  ^
+}
+
+@ a_unpcklpd_r (a *%Asm, dst s64, src s64) v {
+  x_sse_r(a, 0x66, 0x14, dst, src, 0)
+  ^
+}
+
+@ a_unpcklpd_m (a *%Asm, dst s64, m %Mem) v {
+  x_sse_m(a, 0x66, 0x14, dst, m, 0)
+  ^
+}
+
+@ a_unpckhpd_r (a *%Asm, dst s64, src s64) v {
+  x_sse_r(a, 0x66, 0x15, dst, src, 0)
+  ^
+}
+
+@ a_unpckhpd_m (a *%Asm, dst s64, m %Mem) v {
+  x_sse_m(a, 0x66, 0x15, dst, m, 0)
+  ^
+}
+
+; movd xmm, r32 and movd r32, xmm
+@ a_movd_xr_r (a *%Asm, xmm s64, r s64) v {
+  x_sse_r(a, 0x66, 0x6E, xmm, r, 0)
+  ^
+}
+
+@ a_movd_xr_m (a *%Asm, xmm s64, m %Mem) v {
+  x_sse_m(a, 0x66, 0x6E, xmm, m, 0)
+  ^
+}
+
+@ a_movd_rx_r (a *%Asm, r s64, xmm s64) v {
+  x_sse_r(a, 0x66, 0x7E, xmm, r, 0)
+  ^
+}
+
+@ a_movd_rx_m (a *%Asm, m %Mem, xmm s64) v {
+  x_sse_m(a, 0x66, 0x7E, xmm, m, 0)
+  ^
+}
+
+; movq xmm, r64 and movq r64, xmm
+@ a_movq_xr_r (a *%Asm, xmm s64, r s64) v {
+  x_sse_r(a, 0x66, 0x6E, xmm, r, 1)
+  ^
+}
+
+@ a_movq_xr_m (a *%Asm, xmm s64, m %Mem) v {
+  x_sse_m(a, 0x66, 0x6E, xmm, m, 1)
+  ^
+}
+
+@ a_movq_rx_r (a *%Asm, r s64, xmm s64) v {
+  x_sse_r(a, 0x66, 0x7E, xmm, r, 1)
+  ^
+}
+
+@ a_movq_rx_m (a *%Asm, m %Mem, xmm s64) v {
+  x_sse_m(a, 0x66, 0x7E, xmm, m, 1)
+  ^
+}
+
+; op is "+", "-", "*" or "/"
+@ a_fbin_r (a *%Asm, op %Str, xmm s64, r s64, bits s64) v {
+  x_sse_r(a, x_pf_sd(bits), x_fbin(op), xmm, r, 0)
+  ^
+}
+
+@ a_fbin_m (a *%Asm, op %Str, xmm s64, m %Mem, bits s64) v {
+  x_sse_m(a, x_pf_sd(bits), x_fbin(op), xmm, m, 0)
+  ^
+}
+
+@ a_ucomis_r (a *%Asm, xmm s64, r s64, bits s64) v {
+  x_sse_r(a, x_pf_ucomis(bits), 0x2E, xmm, r, 0)
+  ^
+}
+
+@ a_ucomis_m (a *%Asm, xmm s64, m %Mem, bits s64) v {
+  x_sse_m(a, x_pf_ucomis(bits), 0x2E, xmm, m, 0)
+  ^
+}
+
+@ a_sqrts_r (a *%Asm, xmm s64, r s64, bits s64) v {
+  x_sse_r(a, x_pf_sd(bits), 0x51, xmm, r, 0)
+  ^
+}
+
+@ a_sqrts_m (a *%Asm, xmm s64, m %Mem, bits s64) v {
+  x_sse_m(a, x_pf_sd(bits), 0x51, xmm, m, 0)
+  ^
+}
+
+@ a_xorps_r (a *%Asm, xmm s64, r s64) v {
+  x_sse_r(a, 0, 0x57, xmm, r, 0)
+  ^
+}
+
+@ a_xorps_m (a *%Asm, xmm s64, m %Mem) v {
+  x_sse_m(a, 0, 0x57, xmm, m, 0)
+  ^
+}
+
+; cvtsi2sd (bits 64: REX.W with F2; bits 32: F3, still REX.W, as in x64.py)
+@ a_cvtsi2sd_r (a *%Asm, xmm s64, r s64, bits s64) v {
+  x_sse_r(a, x_pf_sd(bits), 0x2A, xmm, r, 1)
+  ^
+}
+
+@ a_cvtsi2sd_m (a *%Asm, xmm s64, m %Mem, bits s64) v {
+  x_sse_m(a, x_pf_sd(bits), 0x2A, xmm, m, 1)
+  ^
+}
+
+@ a_cvttsd2si_r (a *%Asm, r s64, xmm s64, bits s64) v {
+  x_sse_r(a, x_pf_sd(bits), 0x2C, r, xmm, 1)
+  ^
+}
+
+@ a_cvttsd2si_m (a *%Asm, r s64, m %Mem, bits s64) v {
+  x_sse_m(a, x_pf_sd(bits), 0x2C, r, m, 1)
+  ^
+}
+
+@ a_cvtsd2ss_r (a *%Asm, dst s64, src s64) v {
+  x_sse_r(a, 0xF2, 0x5A, dst, src, 0)
+  ^
+}
+
+@ a_cvtsd2ss_m (a *%Asm, dst s64, m %Mem) v {
+  x_sse_m(a, 0xF2, 0x5A, dst, m, 0)
+  ^
+}
+
+@ a_cvtss2sd_r (a *%Asm, dst s64, src s64) v {
+  x_sse_r(a, 0xF3, 0x5A, dst, src, 0)
+  ^
+}
+
+@ a_cvtss2sd_m (a *%Asm, dst s64, m %Mem) v {
+  x_sse_m(a, 0xF3, 0x5A, dst, m, 0)
+  ^
+}

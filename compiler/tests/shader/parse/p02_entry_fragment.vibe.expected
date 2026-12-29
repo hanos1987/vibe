@@ -1,0 +1,60 @@
+StructDecl 2:1
+  name: "FOut"
+  fields:
+    [3]
+    - [3]
+      - "c"
+      - TName 2:11
+        name: "vec4"
+      - Mark 2:16
+        name: "loc"
+        args: [0]
+    - [3]
+      - "d"
+      - TName 2:27
+        name: "vec4"
+      - Mark 2:32
+        name: "loc"
+        args: [1]
+    - [3]
+      - "z"
+      - TName 2:43
+        name: "f32"
+      - Mark 2:47
+        name: "frag_depth"
+        args: []
+  tparams: _
+Entry 3:1
+  stage: "fragment"
+  name: "fs"
+  wsize: _
+  params:
+    [2]
+    - [3]
+      - "uv"
+      - TName 3:19
+        name: "vec2"
+      - Mark 3:24
+        name: "loc"
+        args: [0, "flat"]
+    - [2]
+      - "o"
+      - TNamed 3:41
+        name: "FOut"
+        targs: _
+  ret:
+    TName 3:48
+      name: "vec4"
+  rmark:
+    Mark 3:53
+      name: "loc"
+      args: [1]
+  body:
+    [1]
+    - Return 4:3
+      value:
+        Field 4:6
+          base:
+            Ident 4:5
+              name: "o"
+          name: "c"

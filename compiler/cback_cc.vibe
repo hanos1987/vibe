@@ -1,0 +1,225 @@
+; cback_cc.vibe: the C compiler driver of the C backend, in VIBE (cback.vibe includes it): the port of
+; find_cc and compile_program_c in vibelang/cback.py.
+
+; ---- the C compiler -------------------------------------------------------------------
+
+; the folders of PATH (os.defpath when PATH is not set)
+@ cb_path () %Str {
+  $ pth %Str = env("PATH")
+  ? pth.n == 0 {
+    ^ "/bin:/usr/bin"
+  }
+  ^ pth
+}
+
+; shutil.which for a compiler name: 1 when PATH has it
+@ cb_which (name %Str, pth %Str) b {
+  ; a name with a folder is checked as it is (shutil.which checks the execute bit)
+  $~ slash b = 0
+  * k 0 name.n {
+    ? name.p[k] == `/ {
+      slash = 1
+    }
+  }
+  ? slash {
+    ^ \21(fs_cstr(name), 1) == 0
+  }
+  $~ ok b = 0
+  $ r %Res<%Str, s64> = pr_find(name, pth)
+  ?? r {
+    |Ok(x) {
+      ok = 1
+    }
+    |Err(e) {
+    }
+  }
+  ^ ok
+}
+
+; the compiler: VIBE_CC when it is set and found, then gcc, clang and cc (cback.py find_cc);
+; an empty name when none is found
+@ cb_find_cc () %Str {
+  $ pth %Str = cb_path()
+  $ vc %Str = env("VIBE_CC")
+  ? (vc.n > 0) && cb_which(vc, pth) {
+    ^ vc
+  }
+  ? cb_which("gcc", pth) {
+    ^ "gcc"
+  }
+  ? cb_which("clang", pth) {
+    ^ "clang"
+  }
+  ? cb_which("cc", pth) {
+    ^ "cc"
+  }
+  ^ ""
+}
+
+; a new folder for the C file and the program: under TMPDIR (or /tmp), named vibe-c-...
+; (tempfile.mkdtemp); exits 1 when none can be made
+@ cb_tmpdir () %Str {
+  $~ base %Str = env("TMPDIR")
+  ? base.n == 0 {
+    base = "/tmp"
+  }
+  $~ t s64 = 0
+  * t < 100 {
+    fs_seq += 1
+    $ name %Str = fs_cat(fs_cat(base, "/vibe-c-"), fs_cat(fs_cat(fs_dec(pid()), "-"), fs_cat(fs_dec(now_ns()), fs_cat("-", fs_dec(fs_seq)))))
+    $ r s64 = \83(fs_cstr(name), 448)
+    ? r == 0 {
+      ^ name
+    }
+    ? r != EEXIST {
+      \eprint("vibec: cannot make a folder for the C build: {}\n", name)
+      ex(1)
+    }
+    t += 1
+  }
+  \eprint("vibec: cannot make a folder for the C build\n")
+  ex(1)
+  ^ ""
+}
+
+; the flags of the C compiler (cback.py CFLAGS), the -mavx2 of 256-bit vectors, and without
+; the static and freestanding flags when the program has C functions to link
+@ cb_flags (f *%Front, flags *%Vec<%Str>) v {
+  $ cf = cb_strvec()
+  vpush(&cf, "-O3")
+  vpush(&cf, "-fno-math-errno")
+  vpush(&cf, "-mpopcnt")
+  vpush(&cf, "-static")
+  vpush(&cf, "-nostdlib")
+  vpush(&cf, "-ffreestanding")
+  vpush(&cf, "-fno-stack-protector")
+  vpush(&cf, "-fno-strict-aliasing")
+  vpush(&cf, "-fwrapv")
+  vpush(&cf, "-fno-tree-loop-distribute-patterns")
+  vpush(&cf, "-fno-pie")
+  vpush(&cf, "-no-pie")
+  vpush(&cf, "-fno-asynchronous-unwind-tables")
+  vpush(&cf, "-w")
+  vpush(&cf, "-s")
+  vpush(&cf, "-Wl,--build-id=none")
+  ? f.wide {
+    vpush(&cf, "-mavx2")
+  }
+  $ hosted b = omlen(&f.externs) > 0
+  * k 0 cf.n {
+    $ x %Str = cf.p[k]
+    $~ drop b = 0
+    ? hosted {
+      ? seq(x, "-static") || seq(x, "-nostdlib") || seq(x, "-ffreestanding") || seq(x, "-fno-pie") || seq(x, "-no-pie") {
+        drop = 1
+      }
+    }
+    ? drop == 0 {
+      vpush(flags, x)
+    }
+  }
+}
+
+; the -l flags of the C functions' libraries, in declaration order, without "c" and ""
+@ cb_libs (f *%Front, libs *%Vec<%Str>) v {
+  $~ pos s64 = 0
+  $~ ei s64 = onext(&f.externs, &pos)
+  * ei >= 0 {
+    $ ext %Ext = oval(&f.externs, ei)
+    ? (seq(ext.lib, "c") == 0) && (ext.lib.n > 0) {
+      $ lf %Str = fs_cat("-l", ext.lib)
+      $~ seen b = 0
+      * k 0 libs.n {
+        ? seq(libs.p[k], lf) {
+          seen = 1
+        }
+      }
+      ? seen == 0 {
+        vpush(libs, lf)
+      }
+    }
+    ei = onext(&f.externs, &pos)
+  }
+}
+
+; the executable bytes of the program, built through the C compiler (cback.py
+; compile_program_c): the C text in a new folder, cc with the flags, VIBE_CFLAGS and the
+; libraries, then the program's bytes. Exits 1 on a missing compiler or a failed build.
+@ cb_compile (f *%Front) %Str {
+  $~ src = bnew()
+  cb_emit(f, &src)
+  $ cc %Str = cb_find_cc()
+  ? cc.n == 0 {
+    \eprint("vibec: the C backend needs gcc or clang on PATH (or set VIBE_CC)\n")
+    ex(1)
+  }
+  $ tmp %Str = cb_tmpdir()
+  $ cpath %Str = pjoin(tmp, "out.c")
+  $ bpath %Str = pjoin(tmp, "out")
+  $ wr %Res<s64, s64> = write_file(cpath, bstr(&src))
+  ?? wr {
+    |Ok(n) {
+    }
+    |Err(e) {
+      \eprint("vibec: cannot write: {}\n", cpath)
+      ex(1)
+    }
+  }
+  $~ flags = cb_strvec()
+  cb_flags(f, &flags)
+  $~ libs = cb_strvec()
+  cb_libs(f, &libs)
+  $~ av = cb_strvec()
+  vpush(&av, cc)
+  * k 0 flags.n {
+    vpush(&av, flags.p[k])
+  }
+  $~ xs %Str = env("VIBE_CFLAGS")
+  $~ st s64 = 0
+  * st < xs.n {
+    * (st < xs.n) && sspace(xs.p[st]) {
+      st += 1
+    }
+    $~ en s64 = st
+    * (en < xs.n) && (sspace(xs.p[en]) == 0) {
+      en += 1
+    }
+    ? en > st {
+      vpush(&av, %Str{ p: &xs.p[st], n: (en - st) })
+    }
+    st = en
+  }
+  vpush(&av, cpath)
+  vpush(&av, "-o")
+  vpush(&av, bpath)
+  * k 0 libs.n {
+    vpush(&av, libs.p[k])
+  }
+  $~ bin %Str = ""
+  ?? run(av.p, av.n, 0) {
+    |Ok(res) {
+      ? (res.code != 0) || (res.sig != 0) {
+        \eprint("vibec: C compiler failed:\n{}\n", res.err)
+        rmtree(tmp)
+        ex(1)
+      }
+    }
+    |Err(e) {
+      \eprint("vibec: cannot run {}\n", cc)
+      rmtree(tmp)
+      ex(1)
+    }
+  }
+  ?? read_file(bpath) {
+    |Ok(data) {
+      bin = data
+    }
+    |Err(e) {
+      \eprint("vibec: cannot read the C build\n")
+      rmtree(tmp)
+      ex(1)
+    }
+  }
+  rmtree(tmp)
+  ^ bin
+}

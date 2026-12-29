@@ -1,0 +1,8 @@
+; err: e08_bvec_and_length.vibe:4:7: '&&' needs two bvecs of the same length, got bvec3 and bvec2
+; exit: 1
+@ f (a bvec3, b bvec2) bvec3 {
+  ^ a && b
+}
+@! () s64 {
+  ^ 0
+}

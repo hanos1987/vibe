@@ -1,0 +1,88 @@
+; Run indexed work synchronously. Context and results must live until return.
+<<"thread.vibe"
+<<"parallel_common.vibe"
+
+$$ PARALLEL_CHUNK s64 = 4
+
+%ParallelQueue { next s64, count s64, context s64, work @(s64, s64, s64) b }
+%ParallelWorker { queue *%ParallelQueue, index s64, failed s64, finished s64 }
+
+@ parallel_worker_count (count s64, limit s64) s64 {
+  ? (count <= 0) || (limit < 0) {
+    ^ 0
+  }
+  $~ n s64 = limit
+  ? n == 0 {
+    n = PARALLEL_DEFAULT_WORKERS
+  }
+  ^ min(count, min(n, PARALLEL_MAX_WORKERS))
+}
+
+@ parallel_drain (arg s64) v {
+  $ worker *%ParallelWorker = *%ParallelWorker(arg)
+  $ queue *%ParallelQueue = worker.queue
+  * 1 {
+    $ start s64 = \load(&queue.next)
+    ? start >= queue.count {
+      *<
+    }
+    $ end s64 = start + min(PARALLEL_CHUNK, queue.count - start)
+    ? !\cas(&queue.next, start, end) {
+      *>
+    }
+    * block start end {
+      ? !queue.work(queue.context, block, worker.index) && (worker.failed == 0) {
+        worker.failed = block + 1
+      }
+    }
+  }
+  \store(&worker.finished, 1)
+  ^
+}
+
+; start is supplied separately so a failed start can be tested without exhausting resources.
+@ parallel_run (count s64, limit s64, context s64, work @(s64, s64, s64) b, start @(@(s64) v, s64) *%Thread) s64 {
+  ? (count < 0) || (limit < 0) {
+    ^ PARALLEL_INVALID
+  }
+  $ workers s64 = parallel_worker_count(count, limit)
+  ? workers <= 1 {
+    ^ parallel_serial(count, context, work)
+  }
+  $~ queue %ParallelQueue = %ParallelQueue{ next: 0, count: count, context: context, work: work }
+  $~ slots [PARALLEL_MAX_WORKERS]%ParallelWorker
+  $~ handles [PARALLEL_MAX_WORKERS]*%Thread
+  $~ started s64 = 1
+  slots[0] = %ParallelWorker{ queue: &queue, index: 0, failed: 0, finished: 0 }
+  * i 1 workers {
+    slots[i] = %ParallelWorker{ queue: &queue, index: i, failed: 0, finished: 0 }
+    $ handle *%Thread = start(@parallel_drain, s64(&slots[i]))
+    ? handle == *%Thread(0) {
+      *<
+    }
+    handles[i] = handle
+    started += 1
+  }
+  parallel_drain(s64(&slots[0]))
+  $~ failed s64 = slots[0].failed
+  $~ stopped b = 0
+  * i 1 started {
+    join(handles[i])
+    ? \load(&slots[i].finished) == 0 {
+      stopped = 1
+    }
+    $ block s64 = slots[i].failed
+    ? (block != 0) && ((failed == 0) || (block < failed)) {
+      failed = block
+    }
+  }
+  ? stopped {
+    ^ PARALLEL_WORKER_STOPPED
+  }
+  ^ failed
+}
+
+; The callback returns true on success. A false result is reported as its block plus one.
+@ parallel_blocks (count s64, limit s64, context s64, work @(s64, s64, s64) b) s64 {
+  ^ parallel_run(count, limit, context, work, @spawn)
+}

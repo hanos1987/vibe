@@ -1,0 +1,13 @@
+<<"std.vibe"
+
+; a void function's end runs its defers, after its last statement
+@ f (p *s64) v {
+  $~ q s64 = 0
+  ~ q = 3
+  p[0] = p[0] + 1
+}
+@! () s64 {
+  $~ x s64 = 0
+  f(&x)
+  ^ x
+}

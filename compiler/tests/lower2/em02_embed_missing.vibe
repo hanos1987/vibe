@@ -1,0 +1,4 @@
+@! () s64 {
+  $ d %Str = \embed("no_such_file.txt")
+  ^ d.n
+}

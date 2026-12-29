@@ -1,0 +1,13 @@
+; sha256 of one million 'a' bytes (NIST), in its own test because it is the slow one
+; out: cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0
+<<"sha256.vibe"
+
+@! () s64 {
+  $~ buf *u8 = new(1000000)
+  set(buf, `a, 1000000)
+  $ h %Str = sha256_hex(%Str{ p: buf, n: 1000000 })
+  ps(h)
+  nl()
+  del(h.p)
+  ^ 0
+}

@@ -1,0 +1,12 @@
+fn bufferLength_v(x: f32) -> f32 {
+  return x;
+}
+
+@fragment
+fn shade() -> @location(0) vec4<f32> {
+  let debugger_v: f32 = 0.25f;
+  let instanceof_v: f32 = 0.5f;
+  let non_coherent_v: f32 = 0.75f;
+  let noncoherent_v: f32 = bufferLength_v(1.0f);
+  return vec4<f32>(debugger_v, instanceof_v, non_coherent_v, noncoherent_v);
+}

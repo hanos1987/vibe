@@ -1,0 +1,1414 @@
+; shader_pass.vibe: the shader pass after type checking.
+; lower_all runs it on a shader program whose functions all type checked. It makes no code. It
+; checks, in order: the bindings (section 5), each entry's marks and return (section 4), the
+; functions reached from the entries (section 6: the subset, the recursion, the stage rules of
+; derivatives and \discard) and the uniformity of derivatives (section 7). A function that nothing
+; reaches from an entry is not a shader function, so it is not checked. Errors go into f.errs as
+; file:line:col: message. A subset error carries the call path: shader 'fs' -> 'soil_eval' -> 'f'.
+;
+; The records: one %SRec per shader function, made on first use (a call made by a checked body, or
+; an entry). Its own check (sh_own) is the first violation of its own body, the calls it makes to
+; other user functions, and its derivative and discard nodes. A callee whose own body breaks on a
+; pointer or the heap is not a shader function, so the call is the caller's violation. Reach
+; (sh_reach) marks the stages each function runs in. The uniformity pass (sh_uni_rec) runs to a
+; fixed point, because a helper's parameters are non-uniform when a caller passes one.
+
+<<"heap.vibe"
+<<"coll.vibe"
+
+%SRec { name %Str, node s64, file %Str, isent b, bad %Str, badn s64, badk b, calls %Vec<s64>, cnodes %Vec<s64>, dops %Vec<s64>, dus b, srcnu b, pn %Vec<%Str>, pnu %Vec<s64>, rch b, stg s64, par s64, color s64 }
+
+; a value's uniformity: nu, the text of the leaf that makes it non-uniform, and what kind of leaf
+%Nu { nu b, text %Str, kind %Str }
+
+; the pass state: the records, their names, the function and struct declarations (by decl index),
+; the entries, the binding kinds by name, and whether a parameter's uniformity changed
+%SP { recs %Vec<%SRec>, rmap %SMap<s64>, fnn %SMap<s64>, sts %SMap<s64>, ents %Vec<s64>, bk %SMap<%Str>, pchg b }
+
+; the uniformity walk: rep (report the errors), chg (a variable became non-uniform), failed (one
+; error per function), cause (the stickies: a jump under non-uniform control, for the rest of its loop
+; or function)
+%UW { rep b, chg b, failed b, cause %Str, lsk %Str, stk %Str }
+
+; ---- messages and places ------------------------------------------------------------
+
+; the error at node n: file:line:col: msg (the node's own file when it has one, as front_at)
+@ sh_err (f *%Front, file %Str, n s64, msg %Str) v {
+  $ a *%Ast = f.ast
+  $~ fl %Str = file
+  ? a.nodes.p[n].hasfile == 1 {
+    fl = a.nodes.p[n].file
+  }
+  vpush(&f.errs, \fmt("{}:{}:{}: {}", fl, a.nodes.p[n].line, a.nodes.p[n].col, msg))
+  ^
+}
+
+; the call path from an entry to record r: shader 'fs' -> 'soil_eval' -> 'f' (no colon)
+@ sh_path (p *%SP, r s64) %Str {
+  $~ names %Vec<%Str> = vnew<%Str>()
+  $~ cur s64 = r
+  * cur >= 0 {
+    vpush(&names, p.recs.p[cur].name)
+    cur = p.recs.p[cur].par
+  }
+  $~ out %Str = ""
+  $~ i s64 = names.n - 1
+  * i >= 0 {
+    ? i < (names.n - 1) {
+      out = fs_cat(out, " -> ")
+    }
+    out = fs_cat(out, fs_cat(fs_cat("'", names.p[i]), "'"))
+    i -= 1
+  }
+  ^ \fmt("shader {}", out)
+}
+
+; a violation of record r's own body at node n. The first one is kept. ptr says the violation is a
+; direct pointer or heap use, which makes r not a shader function for its callers
+@ sh_fail (r *%SRec, n s64, msg %Str, ptr b) v {
+  ? r.bad.n == 0 {
+    r.bad = msg
+    r.badn = n
+    r.badk = ptr
+  }
+  ^
+}
+
+; a type that can't be used in shader code (section 6), or "" for one that can. Scalars are 32-bit;
+; a struct is fine when its fields are.
+@ sh_bad_ty (f *%Front, t s64) %Str {
+  $ tys *%Vec<%Ty> = &f.tys
+  $ k s64 = tys.p[t].k
+  $ nm %Str = tys.p[t].s
+  ? k == TY_INT {
+    ? tys.p[t].bits == 32 {
+      ^ ""
+    }
+    ^ \fmt("shader code can't use the type '{}' (no 8, 16 or 64-bit integers)", nm)
+  }
+  ? k == TY_FLOAT {
+    ? tys.p[t].bits == 32 {
+      ^ ""
+    }
+    ^ \fmt("shader code can't use the type '{}' (f32 only)", nm)
+  }
+  ? k == TY_PTR {
+    ^ \fmt("shader code can't use pointers or the heap ('{}' type)", nm)
+  }
+  ? k == TY_ARR {
+    ^ sh_bad_ty(f, tys.p[t].to)
+  }
+  ? k == TY_STRUCT {
+    ? seq(nm, "%Str") {
+      ^ "shader code can't use the type '%Str' (strings are CPU only)"
+    }
+    * i 0 tys.p[t].fields.n {
+      $ m %Str = sh_bad_ty(f, tys.p[t].fields.p[i].ty)
+      ? m.n > 0 {
+        ^ m
+      }
+    }
+    ^ ""
+  }
+  ? k == TY_SUM {
+    ^ \fmt("shader code can't use sum types ('{}')", nm)
+  }
+  ? k == TY_FN {
+    ^ "shader code can't use function pointers"
+  }
+  ? k == TY_VEC {
+    ^ \fmt("shader code can't use the SIMD type '{}' (use vec4)", nm)
+  }
+  ^ ""
+}
+
+; the check of a type at node n of record r
+@ sh_ty_at (f *%Front, r *%SRec, n s64, t s64) v {
+  $ m %Str = sh_bad_ty(f, t)
+  ? m.n > 0 {
+    sh_fail(r, n, m, b(0))
+  }
+  ^
+}
+
+; a parameter or return type of a function: its check, and a pointer there makes the function
+; not a shader function for its callers (kind 1)
+@ sh_sig_ty (f *%Front, r *%SRec, n s64, t s64) v {
+  $ m %Str = sh_bad_ty(f, t)
+  ? m.n > 0 {
+    sh_fail(r, n, m, sstarts(m, "shader code can't use pointers"))
+  }
+  ^
+}
+
+; the text of a literal: an integer, a float, or a minus sign and one of those; "" for others
+@ sh_lit_text (a *%Ast, e s64) %Str {
+  $ k s64 = a.nodes.p[e].kind
+  ? k == K_INTLIT {
+    ^ a.vals.p[nd_val(a, e, "v")].t
+  }
+  ? k == K_FLTLIT {
+    ^ sh_flt_text(a.vals.p[nd_val(a, e, "v")].f)
+  }
+  ? (k == K_UN) && seq(fstr(a, e, "op"), "-") {
+    $ inner %Str = sh_lit_text(a, fnode(a, e, "a"))
+    ? inner.n > 0 {
+      ^ fs_cat("-", inner)
+    }
+  }
+  ^ ""
+}
+
+; a float as a short decimal (up to six digits after the point), for the fix text of a message
+@ sh_flt_text (x f64) %Str {
+  $~ v f64 = x
+  $~ neg %Str = ""
+  ? v < 0.0 {
+    neg = "-"
+    v = 0.0 - v
+  }
+  $~ ip s64 = s64(v)
+  $~ sc s64 = s64(((v - f64(ip)) * 1000000.0) + 0.5)
+  ? sc >= 1000000 {
+    ip += 1
+    sc -= 1000000
+  }
+  $~ ds %Str = ""
+  $~ j s64 = 0
+  * j < 6 {
+    ds = fs_cat(\fmt("{}", sc % 10), ds)
+    sc = sc / 10
+    j += 1
+  }
+  * (ds.n > 1) && (ds.p[ds.n - 1] == `0) {
+    ds = ssub(ds, 0, ds.n - 1)
+  }
+  ^ \fmt("{}{}.{}", neg, ip, ds)
+}
+
+; an untyped literal initialiser (section 6): the 64-bit default is refused, with the fix
+@ sh_untyped (f *%Front, r *%SRec, n s64, iv s64) v {
+  $ a *%Ast = f.ast
+  $~ lk s64 = iv
+  ? a.nodes.p[lk].kind == K_UN {
+    lk = fnode(a, lk, "a")
+  }
+  $ lit %Str = sh_lit_text(a, iv)
+  ? lit.n == 0 {
+    ^
+  }
+  $~ mut %Str = "$"
+  ? fbool(a, n, "mut") {
+    mut = "$~"
+  }
+  $ name %Str = fstr(a, n, "name")
+  ? a.nodes.p[lk].kind == K_FLTLIT {
+    sh_fail(r, n, \fmt("shader code has no f64: write '{} {} f32 = {}'", mut, name, lit), b(0))
+  } : ? a.nodes.p[lk].kind == K_INTLIT {
+    sh_fail(r, n, \fmt("shader code has no s64: write '{} {} s32 = {}'", mut, name, lit), b(0))
+  }
+  ^
+}
+
+; a let: its type (or its untyped initialiser), and no textures or samplers in a local
+@ sh_let (f *%Front, r *%SRec, n s64) v {
+  $ a *%Ast = f.ast
+  $ tn s64 = fnode_opt(a, n, "ty")
+  $ iv s64 = fnode_opt(a, n, "init")
+  ? tn >= 0 {
+    $ t s64 = fe_resolve(f, tn)
+    ? f.tys.p[t].k == TY_RES {
+      sh_fail(r, n, \fmt("shader code can't use the texture or sampler type '{}' in a local (bindings and parameters only)", f.tys.p[t].s), b(0))
+    } : {
+      sh_ty_at(f, r, n, t)
+    }
+  } : ? iv >= 0 {
+    sh_untyped(f, r, n, iv)
+  }
+  ^
+}
+
+; a for loop whose bounds are both untyped literals: the counter would be s64
+@ sh_for_lit (f *%Front, r *%SRec, n s64) v {
+  $ a *%Ast = f.ast
+  $ lt %Str = sh_lit_text(a, fnode(a, n, "lo"))
+  $ ht %Str = sh_lit_text(a, fnode(a, n, "hi"))
+  ? (lt.n > 0) && (ht.n > 0) {
+    sh_fail(r, n, \fmt("shader code has no s64: write '* {} {} s32({})' or use an s32 bound", fstr(a, n, "name"), lt, ht), b(0))
+  }
+  ^
+}
+
+; the derivatives, and the implicit-derivative sampling: the fragment stage only, and uniform control
+@ sh_deriv (name %Str) b {
+  ^ word_in(name, "dpdx dpdy fwidth dpdxFine dpdyFine dpdxCoarse dpdyCoarse fwidthFine fwidthCoarse textureSample")
+}
+
+; an intrinsic: the shader ones pass (sqrt too, which is a shader intrinsic as a vector form);
+; the derivative and discard nodes are noted for the stage and uniformity checks
+@ sh_intr (f *%Front, p *%SP, r *%SRec, n s64) v {
+  $ a *%Ast = f.ast
+  $ name %Str = fstr(a, n, "name")
+  ? sh_deriv(name) || seq(name, "discard") {
+    vpush(&r.dops, n)
+  }
+  ? sh_deriv(name) {
+    r.dus = b(1)
+  }
+  ? word_in(name, "textureLoad textureSample textureSampleLevel") {
+    r.srcnu = b(1)
+  }
+  ? sh_intr_known(name) || seq(name, "sqrt") {
+    ^
+  }
+  sh_fail(r, n, \fmt("shader code can't use \\{} (a CPU intrinsic)", name), b(0))
+  ^
+}
+
+; a call: a generic, C or entry callee fails; a user function is a callee record, unless its own
+; body is a pointer or heap use (then the call is the violation)
+@ sh_call (f *%Front, p *%SP, r *%SRec, n s64) v {
+  $ a *%Ast = f.ast
+  $ name %Str = fstr(a, n, "name")
+  ? (a.vals.p[nd_val(a, n, "targs")].k != V_NONE) || omhas(&f.tfns, name) {
+    sh_fail(r, n, \fmt("shader code can't use pointers or the heap ('{}' allocates)", name), b(0))
+    ^
+  }
+  ? omhas(&f.externs, name) {
+    sh_fail(r, n, \fmt("shader code can't call the C function '{}'", name), b(0))
+    ^
+  }
+  ? omhas(&f.fns, \fmt("@{}", name)) {
+    sh_fail(r, n, \fmt("shader code can't call the entry '{}': entries run on the GPU", name), b(0))
+    ^
+  }
+  ? !smhas(&p.fnn, name) {
+    ^
+  }
+  $ ci s64 = sh_rec_of(f, p, name)
+  ? p.recs.p[ci].badk {
+    sh_fail(r, n, \fmt("shader code can't use pointers or the heap ('{}' allocates)", name), b(0))
+    ^
+  }
+  vpush(&r.calls, ci)
+  vpush(&r.cnodes, n)
+  ^
+}
+
+; a variable or constant: a $$ constant of a type that can't be used is refused
+@ sh_ident (f *%Front, r *%SRec, n s64) v {
+  $ a *%Ast = f.ast
+  $ name %Str = fstr(a, n, "name")
+  ? omhas(&f.constants, name) {
+    $~ c %Const = omget(&f.constants, name, %Const{ ty: -1, isf: b(0), iv: bg_zero(), fv: 0.0 })
+    ? c.ty >= 0 {
+      sh_ty_at(f, r, n, c.ty)
+    }
+  }
+  ^
+}
+
+; the own check of one node and all below it (sh_val reaches the children)
+; a let or for loop named name anywhere under value v (the body of a shader record): a local that
+; hides a binding of that name
+@ sh_declares (a *%Ast, v s64, name %Str) b {
+  $ x %Val = a.vals.p[v]
+  ? x.k == V_NODE {
+    $ n s64 = x.n
+    $ nk s64 = a.nodes.p[n].kind
+    ? ((nk == K_LET) || (nk == K_FOR)) && seq(fstr(a, n, "name"), name) {
+      ^ b(1)
+    }
+    $ fv *%Vec<s64> = &a.nodes.p[n].fv
+    * i 0 fv.n {
+      ? sh_declares(a, fv.p[i], name) {
+        ^ b(1)
+      }
+    }
+  } : ? (x.k == V_LIST) || (x.k == V_TUP) {
+    $ its *%Vec<s64> = v_items(a, v)
+    * i 0 its.n {
+      ? sh_declares(a, its.p[i], name) {
+        ^ b(1)
+      }
+    }
+  }
+  ^ b(0)
+}
+
+; a write to a uniform binding, or to a read-only storage binding, from shader code: an error
+@ sh_ro_write (f *%Front, p *%SP, r *%SRec, n s64) v {
+  $ a *%Ast = f.ast
+  $ rn %Str = sh_root(a, fnode(a, n, "target"))
+  $ kind %Str = smget(&p.bk, rn, "")
+  $ ro b = seq(kind, "uniform") || (seq(kind, "storage") && (!seq(omget(&f.bfmt, rn, ""), "rw")))
+  $~ hid b = b(0)
+  ? rn.n > 0 {
+    hid = sh_declares(a, r.node, rn)
+    * i 0 r.pn.n {
+      ? seq(r.pn.p[i], rn) {
+        hid = b(1)
+      }
+    }
+  }
+  ? ro && (!hid) {
+    $~ what %Str = "the uniform"
+    ? seq(kind, "storage") {
+      what = "the read-only storage"
+    }
+    sh_err(f, r.file, n, \fmt("shader code can't write {} '{}'", what, rn))
+  }
+  ^
+}
+
+@ sh_own (f *%Front, p *%SP, r *%SRec, n s64) v {
+  $ a *%Ast = f.ast
+  $ k s64 = a.nodes.p[n].kind
+  ? k == K_LET {
+    sh_let(f, r, n)
+    sh_val(f, p, r, nd_val(a, n, "init"))
+  } : ? k == K_FOR {
+    sh_for_lit(f, r, n)
+    sh_kids(f, p, r, n)
+  } : ? k == K_CALL {
+    sh_call(f, p, r, n)
+    sh_kids(f, p, r, n)
+  } : ? k == K_INTRINSIC {
+    sh_intr(f, p, r, n)
+    sh_kids(f, p, r, n)
+  } : ? (k == K_CAST) || (k == K_CASTN) {
+    sh_ty_at(f, r, n, fe_resolve(f, fnode(a, n, "ty")))
+    sh_kids(f, p, r, n)
+  } : ? k == K_ASSIGN {
+    sh_ro_write(f, p, r, n)
+    sh_kids(f, p, r, n)
+  } : ? k == K_IDENT {
+    sh_ident(f, r, n)
+  } : ? k == K_ADDR {
+    sh_fail(r, n, "shader code can't use pointers or the heap (an address with &)", b(0))
+    sh_kids(f, p, r, n)
+  } : ? k == K_DEREF {
+    sh_fail(r, n, "shader code can't use pointers or the heap (a dereference with ')", b(0))
+    sh_kids(f, p, r, n)
+  } : ? k == K_DEFER {
+    sh_fail(r, n, "shader code can't use '~' (defer is CPU only)", b(0))
+    sh_kids(f, p, r, n)
+  } : ? k == K_MATCH {
+    sh_fail(r, n, "shader code can't use '??' (sum types are CPU only)", b(0))
+    sh_kids(f, p, r, n)
+  } : ? k == K_TRY {
+    sh_fail(r, n, "shader code can't use '!' (the Res and Opt sums are CPU only)", b(0))
+    sh_kids(f, p, r, n)
+  } : ? k == K_SIZEOF {
+    sh_fail(r, n, "shader code can't use #T (the CPU layout of a type)", b(0))
+  } : ? k == K_STRLIT {
+    sh_fail(r, n, "shader code can't use strings (%Str is CPU only)", b(0))
+  } : ? k == K_ASMBYTES {
+    sh_fail(r, n, "shader code can't use machine bytes", b(0))
+    sh_kids(f, p, r, n)
+  } : ? k == K_EMBED {
+    sh_fail(r, n, "shader code can't use \\embed", b(0))
+  } : ? k == K_WGSL {
+    sh_fail(r, n, "shader code can't use \\wgsl", b(0))
+  } : ? k == K_SYSCALL {
+    sh_fail(r, n, "shader code can't use a syscall", b(0))
+    sh_kids(f, p, r, n)
+  } : ? k == K_CALLP {
+    sh_fail(r, n, "shader code can't call through a function value", b(0))
+    sh_kids(f, p, r, n)
+  } : ? k == K_FNREF {
+    sh_fail(r, n, "shader code can't use function pointers", b(0))
+  } : ? k == K_SUMLIT {
+    sh_fail(r, n, "shader code can't use sum types", b(0))
+    sh_kids(f, p, r, n)
+  } : {
+    sh_kids(f, p, r, n)
+  }
+  ^
+}
+
+; the children of node n, in field order
+@ sh_kids (f *%Front, p *%SP, r *%SRec, n s64) v {
+  $ a *%Ast = f.ast
+  $ fv *%Vec<s64> = &a.nodes.p[n].fv
+  * i 0 fv.n {
+    sh_val(f, p, r, fv.p[i])
+  }
+  ^
+}
+
+; a value (a node, or a list or tuple of them) under the own check
+@ sh_val (f *%Front, p *%SP, r *%SRec, v s64) v {
+  $ a *%Ast = f.ast
+  $ x %Val = a.vals.p[v]
+  ? x.k == V_NODE {
+    sh_own(f, p, r, x.n)
+  } : ? (x.k == V_LIST) || (x.k == V_TUP) {
+    $ its *%Vec<s64> = v_items(a, v)
+    * i 0 its.n {
+      sh_val(f, p, r, its.p[i])
+    }
+  }
+  ^
+}
+
+; the record of a user function by name: made (and its own check run) on first use
+@ sh_rec_of (f *%Front, p *%SP, name %Str) s64 {
+  ? smhas(&p.rmap, name) {
+    ^ smget(&p.rmap, name, -1)
+  }
+  ^ sh_build(f, p, name, smget(&p.fnn, name, -1), b(0))
+}
+
+; the record of a declaration (decl index di) under key (the f.fns key: name, or @name for an
+; entry): its parameters, its types, and its body's own check
+@ sh_build (f *%Front, p *%SP, key %Str, di s64, isent b) s64 {
+  $ a *%Ast = f.ast
+  $ d %Decl = f.decls.p[di]
+  $~ r %SRec = %SRec{ name: dn(a, d.node), node: d.node, file: d.file, isent: isent, bad: "", badn: d.node, badk: b(0), calls: vnew<s64>(), cnodes: vnew<s64>(), dops: vnew<s64>(), dus: b(0), srcnu: b(0), pn: vnew<%Str>(), pnu: vnew<s64>(), rch: b(0), stg: 0, par: -1, color: 0 }
+  $ ci s64 = p.recs.n
+  vpush(&p.recs, r)
+  smset(&p.rmap, key, ci)
+  $ sig s64 = omget(&f.fns, key, -1)
+  $ its %Vec<s64> = items_of(a, nd_val(a, d.node, "params"))
+  * i 0 its.n {
+    vpush(&r.pn, a.vals.p[tup_item(a, its.p[i], 0)].t)
+    $~ pu s64 = 0
+    ? isent {
+      pu = 1
+    }
+    vpush(&r.pnu, pu)
+    sh_sig_ty(f, &r, d.node, f.tys.p[sig].params.p[i])
+  }
+  sh_sig_ty(f, &r, d.node, f.tys.p[sig].ret)
+  sh_val(f, p, &r, nd_val(a, d.node, "body"))
+  p.recs.p[ci] = r
+  ^ ci
+}
+
+; ---- the reach, the recursion, the stages ----------------------------------------
+
+; marks record ci, and the records it calls, with the stage bit (1 vertex, 2 fragment, 4 compute).
+; par is the caller the first time it is reached (for the call path)
+@ sh_reach (f *%Front, p *%SP, ci s64, bit s64, par s64) v {
+  ? (p.recs.p[ci].stg & bit) != 0 {
+    ^
+  }
+  p.recs.p[ci].stg = p.recs.p[ci].stg | bit
+  ? !p.recs.p[ci].rch {
+    p.recs.p[ci].rch = b(1)
+    p.recs.p[ci].par = par
+  }
+  $ nc s64 = p.recs.p[ci].calls.n
+  * j 0 nc {
+    sh_reach(f, p, p.recs.p[ci].calls.p[j], bit, ci)
+  }
+  ^
+}
+
+; a cycle among the shader functions: the closing call is at cnodes[j] of ci, cj is on the stack
+@ sh_cycle_err (f *%Front, p *%SP, ci s64, j s64, cj s64, stack *%Vec<s64>) v {
+  $~ st s64 = 0
+  * (stack.p[st] != cj) {
+    st += 1
+  }
+  $~ txt %Str = ""
+  * st < stack.n {
+    $ nm %Str = p.recs.p[stack.p[st]].name
+    ? txt.n > 0 {
+      txt = fs_cat(txt, " -> ")
+    }
+    txt = fs_cat(txt, fs_cat(fs_cat("'", nm), "'"))
+    st += 1
+  }
+  txt = fs_cat(txt, fs_cat(" -> '", fs_cat(p.recs.p[cj].name, "'")))
+  sh_err(f, p.recs.p[ci].file, p.recs.p[ci].cnodes.p[j], \fmt("shader functions can't recurse ({})", txt))
+  ^
+}
+
+; the depth-first walk of the call graph: a call to a function on the stack is a cycle
+@ sh_cyc (f *%Front, p *%SP, ci s64, stack *%Vec<s64>) v {
+  p.recs.p[ci].color = 1
+  vpush(stack, ci)
+  * j 0 p.recs.p[ci].calls.n {
+    $ cj s64 = p.recs.p[ci].calls.p[j]
+    $ cc s64 = p.recs.p[cj].color
+    ? cc == 1 {
+      sh_cycle_err(f, p, ci, j, cj, stack)
+    } : ? cc == 0 {
+      sh_cyc(f, p, cj, stack)
+    }
+  }
+  p.recs.p[ci].color = 2
+  stack.n -= 1
+  ^
+}
+
+; the derivative and srcnu flags move up the call graph until nothing changes
+@ sh_prop (p *%SP) v {
+  $~ ch b = b(1)
+  * ch {
+    ch = b(0)
+    * i 0 p.recs.n {
+      * j 0 p.recs.p[i].calls.n {
+        $ cj s64 = p.recs.p[i].calls.p[j]
+        ? p.recs.p[cj].dus && (!p.recs.p[i].dus) {
+          p.recs.p[i].dus = b(1)
+          ch = b(1)
+        }
+        ? p.recs.p[cj].srcnu && (!p.recs.p[i].srcnu) {
+          p.recs.p[i].srcnu = b(1)
+          ch = b(1)
+        }
+      }
+    }
+  }
+  ^
+}
+
+; the stages a function may run in: a derivative or a discard only in fragment code
+@ sh_stage_errs (f *%Front, p *%SP) v {
+  $ a *%Ast = f.ast
+  * i 0 p.recs.n {
+    ? p.recs.p[i].rch && ((p.recs.p[i].stg & 5) != 0) {
+      * j 0 p.recs.p[i].dops.n {
+        $ dn1 s64 = p.recs.p[i].dops.p[j]
+        $ nm %Str = fstr(a, dn1, "name")
+        ? sh_deriv(nm) || seq(nm, "discard") {
+          $~ label %Str = \fmt("\\{}", nm)
+          ? seq(nm, "discard") {
+            label = "\\discard()"
+          }
+          $~ where %Str = "a compute shader"
+          ? (p.recs.p[i].stg & 1) != 0 {
+            where = "a vertex shader"
+          }
+          sh_err(f, p.recs.p[i].file, dn1, \fmt("{} is for fragment shaders only: '{}' is {}", label, p.recs.p[i].name, where))
+          *<
+        }
+      }
+    }
+  }
+  ^
+}
+
+; ---- the entries: marks (section 4) ----------------------------------------------
+
+; the site bits: 1 vertex input, 2 vertex output, 4 fragment input, 8 fragment output, 16 compute input
+@ sh_site (stage %Str, dir_in b) s64 {
+  ? seq(stage, "vertex") {
+    ? dir_in {
+      ^ 1
+    }
+    ^ 2
+  }
+  ? seq(stage, "fragment") {
+    ? dir_in {
+      ^ 4
+    }
+    ^ 8
+  }
+  ^ 16
+}
+
+@ sh_site_name (s s64) %Str {
+  ? s == 1 {
+    ^ "a vertex input"
+  }
+  ? s == 2 {
+    ^ "a vertex output"
+  }
+  ? s == 4 {
+    ^ "a fragment input"
+  }
+  ? s == 8 {
+    ^ "a fragment output"
+  }
+  ^ "a compute input"
+}
+
+; two site names joined with " or ", for each bit of mask
+@ sh_or (out %Str, piece %Str) %Str {
+  ? out.n == 0 {
+    ^ piece
+  }
+  ^ fs_cat(fs_cat(out, " or "), piece)
+}
+
+@ sh_sites_text (mask s64) %Str {
+  $~ out %Str = ""
+  $~ bit s64 = 1
+  * bit <= 16 {
+    ? (mask & bit) != 0 {
+      out = sh_or(out, sh_site_name(bit))
+    }
+    bit = bit * 2
+  }
+  ^ out
+}
+
+; the sites a mark may be used at (0 for an unknown mark)
+@ sh_mark_sites (m %Str) s64 {
+  ? seq(m, "loc") {
+    ^ 15
+  }
+  ? seq(m, "position") {
+    ^ 6
+  }
+  ? seq(m, "vertex_index") || seq(m, "instance_index") {
+    ^ 1
+  }
+  ? seq(m, "front_facing") || seq(m, "sample_index") {
+    ^ 4
+  }
+  ? seq(m, "frag_depth") {
+    ^ 8
+  }
+  ? seq(m, "global_id") || seq(m, "local_id") || seq(m, "workgroup_id") || seq(m, "num_workgroups") || seq(m, "local_index") {
+    ^ 16
+  }
+  ^ 0
+}
+
+; the type a mark needs, as text, for its message
+@ sh_mark_want (m %Str) %Str {
+  ? seq(m, "loc") {
+    ^ "an f32, s32 or u32 scalar or vector"
+  }
+  ? seq(m, "position") {
+    ^ "vec4"
+  }
+  ? seq(m, "front_facing") {
+    ^ "b"
+  }
+  ? seq(m, "frag_depth") {
+    ^ "f32"
+  }
+  ? seq(m, "global_id") || seq(m, "local_id") || seq(m, "workgroup_id") || seq(m, "num_workgroups") {
+    ^ "uvec3"
+  }
+  ^ "u32"
+}
+
+@ sh_mark_type_ok (f *%Front, m %Str, t s64) b {
+  $ nm %Str = f.tys.p[t].s
+  ? seq(m, "loc") {
+    ^ word_in(nm, "f32 s32 u32 vec2 vec3 vec4 ivec2 ivec3 ivec4 uvec2 uvec3 uvec4")
+  }
+  ? seq(m, "position") {
+    ^ seq(nm, "vec4")
+  }
+  ? seq(m, "front_facing") {
+    ^ seq(nm, "b")
+  }
+  ? seq(m, "frag_depth") {
+    ^ seq(nm, "f32")
+  }
+  ? seq(m, "global_id") || seq(m, "local_id") || seq(m, "workgroup_id") || seq(m, "num_workgroups") {
+    ^ seq(nm, "uvec3")
+  }
+  ^ seq(nm, "u32")
+}
+
+; the location number of a \loc(n, ...) mark, or -1
+@ sh_mark_loc (a *%Ast, m s64) s64 {
+  $ its *%Vec<s64> = v_items(a, nd_val(a, m, "args"))
+  * i 0 its.n {
+    $ x %Val = a.vals.p[its.p[i]]
+    ? x.k == V_INT {
+      ^ sint(x.t)
+    }
+  }
+  ^ -1
+}
+
+; the mark is flat (\loc(n, flat))
+@ sh_mark_flat (a *%Ast, m s64) b {
+  $ its *%Vec<s64> = v_items(a, nd_val(a, m, "args"))
+  * i 0 its.n {
+    $ x %Val = a.vals.p[its.p[i]]
+    ? (x.k == V_STR) && seq(x.t, "flat") {
+      ^ b(1)
+    }
+  }
+  ^ b(0)
+}
+
+; one mark m of a value of type t at the site: its place, its type, an integer \loc crossing from
+; vertex to fragment must be flat, and a location number is used once per direction of an entry
+@ sh_io_mark (f *%Front, file %Str, m s64, t s64, site s64, locs *%SMap<s64>, ent %Str) v {
+  $ a *%Ast = f.ast
+  $ mn %Str = fstr(a, m, "name")
+  $ allowed s64 = sh_mark_sites(mn)
+  ? allowed == 0 {
+    sh_err(f, file, m, \fmt("unknown mark \\{}", mn))
+    ^
+  }
+  ? (allowed & site) == 0 {
+    sh_err(f, file, m, \fmt("\\{} is for {}, not {}", mn, sh_sites_text(allowed), sh_site_name(site)))
+    ^
+  }
+  ? !sh_mark_type_ok(f, mn, t) {
+    sh_err(f, file, m, \fmt("\\{} needs {}, got {}", mn, sh_mark_want(mn), f.tys.p[t].s))
+    ^
+  }
+  ? seq(mn, "loc") {
+    $ lnum s64 = sh_mark_loc(a, m)
+    $ isint b = word_in(f.tys.p[t].s, "s32 u32 ivec2 ivec3 ivec4 uvec2 uvec3 uvec4")
+    ? isint && ((site == 2) || (site == 4)) && (!sh_mark_flat(a, m)) {
+      sh_err(f, file, m, \fmt("an integer \\loc between vertex and fragment must be flat: write \\loc({}, flat)", lnum))
+    }
+    $~ dir %Str = "out"
+    ? (site & 21) != 0 {
+      dir = "in"
+    }
+    $ key %Str = \fmt("{}{}", dir, lnum)
+    ? smhas(locs, key) {
+      sh_err(f, file, m, \fmt("location {} is used twice in the {}puts of '{}'", lnum, dir, ent))
+    } : {
+      smset(locs, key, 1)
+    }
+  }
+  ^
+}
+
+; an IO struct at a site: each field carries a mark
+@ sh_io_struct (f *%Front, p *%SP, file %Str, sd s64, t s64, site s64, locs *%SMap<s64>, ent %Str) v {
+  $ a *%Ast = f.ast
+  $ decl %Decl = f.decls.p[sd]
+  $ its %Vec<s64> = items_of(a, nd_val(a, decl.node, "fields"))
+  * j 0 its.n {
+    $ ft s64 = its.p[j]
+    $ fname %Str = a.vals.p[tup_item(a, ft, 0)].t
+    ? items_of(a, ft).n > 2 {
+      sh_io_mark(f, decl.file, a.vals.p[tup_item(a, ft, 2)].n, f.tys.p[t].fields.p[j].ty, site, locs, ent)
+    } : {
+      sh_err(f, decl.file, decl.node, \fmt("field '{}' of '{}' needs a mark: \\loc(n) or a builtin", fname, dn(a, decl.node)))
+    }
+  }
+  ^
+}
+
+; how many fields of the IO struct at decl sd carry the mark m
+@ sh_count_mark (f *%Front, sd s64, m %Str) s64 {
+  $ a *%Ast = f.ast
+  $ decl %Decl = f.decls.p[sd]
+  $~ cnt s64 = 0
+  $ its %Vec<s64> = items_of(a, nd_val(a, decl.node, "fields"))
+  * j 0 its.n {
+    $ ft s64 = its.p[j]
+    ? items_of(a, ft).n > 2 {
+      ? seq(fstr(a, a.vals.p[tup_item(a, ft, 2)].n, "name"), m) {
+        cnt += 1
+      }
+    }
+  }
+  ^ cnt
+}
+
+; the size of a workgroup size: an integer or a $$ constant, or -1
+@ sh_size_val (f *%Front, w s64) s64 {
+  $ a *%Ast = f.ast
+  ? a.nodes.p[w].kind == K_INTLIT {
+    ^ sint(a.vals.p[nd_val(a, w, "v")].t)
+  }
+  ? a.nodes.p[w].kind == K_IDENT {
+    $ nm %Str = fstr(a, w, "name")
+    ? omhas(&f.constants, nm) {
+      $~ c %Const = omget(&f.constants, nm, %Const{ ty: -1, isf: b(0), iv: bg_zero(), fv: 0.0 })
+      ^ s64(bg_low64(&c.iv))
+    }
+  }
+  ^ -1
+}
+
+; the parameters, the return and the workgroup size of an entry (decl index di)
+@ sh_entry_io (f *%Front, p *%SP, di s64) v {
+  $ a *%Ast = f.ast
+  $ d %Decl = f.decls.p[di]
+  $ en %Str = dn(a, d.node)
+  $ stage %Str = fstr(a, d.node, "stage")
+  $ sig s64 = omget(&f.fns, \fmt("@{}", en), -1)
+  $~ locs %SMap<s64> = smnew<s64>()
+  $ its %Vec<s64> = items_of(a, nd_val(a, d.node, "params"))
+  * i 0 its.n {
+    $ it s64 = its.p[i]
+    $ pname %Str = a.vals.p[tup_item(a, it, 0)].t
+    $ pt s64 = f.tys.p[sig].params.p[i]
+    $ site s64 = sh_site(stage, b(1))
+    ? items_of(a, it).n > 2 {
+      sh_io_mark(f, d.file, a.vals.p[tup_item(a, it, 2)].n, pt, site, &locs, en)
+    } : ? (f.tys.p[pt].k == TY_STRUCT) && smhas(&p.sts, f.tys.p[pt].s) {
+      sh_io_struct(f, p, d.file, smget(&p.sts, f.tys.p[pt].s, -1), pt, site, &locs, en)
+    } : {
+      sh_err(f, d.file, d.node, \fmt("entry parameter '{}' needs a mark: \\loc(n) or a builtin", pname))
+    }
+  }
+  $ rt s64 = f.tys.p[sig].ret
+  $ rm s64 = fnode_opt(a, d.node, "rmark")
+  $ rsite s64 = sh_site(stage, b(0))
+  $ isvec4 b = seq(f.tys.p[rt].s, "vec4")
+  ? (f.tys.p[rt].k == TY_STRUCT) && smhas(&p.sts, f.tys.p[rt].s) {
+    $ sd s64 = smget(&p.sts, f.tys.p[rt].s, -1)
+    sh_io_struct(f, p, d.file, sd, rt, rsite, &locs, en)
+    ? seq(stage, "vertex") && (sh_count_mark(f, sd, "position") != 1) {
+      sh_err(f, d.file, d.node, \fmt("a vertex entry returns one \\position field, here {}", sh_count_mark(f, sd, "position")))
+    }
+    ? seq(stage, "fragment") && (sh_count_mark(f, sd, "frag_depth") > 1) {
+      sh_err(f, d.file, d.node, "a fragment entry has at most one \\frag_depth")
+    }
+  } : ? seq(stage, "vertex") {
+    ? (rm >= 0) && seq(fstr(a, rm, "name"), "position") {
+      sh_io_mark(f, d.file, rm, rt, rsite, &locs, en)
+    } : {
+      sh_err(f, d.file, d.node, "a vertex entry returns an IO struct with one \\position field, or a bare vec4 \\position")
+    }
+  } : ? seq(stage, "fragment") {
+    ? rm >= 0 {
+      sh_io_mark(f, d.file, rm, rt, rsite, &locs, en)
+    } : ? isvec4 {
+      smset(&locs, "out0", 1)
+    } : ? f.tys.p[rt].k != TY_VOID {
+      sh_err(f, d.file, d.node, "a fragment entry returns a vec4 with a mark, an IO struct, or v")
+    }
+  } : ? f.tys.p[rt].k != TY_VOID {
+    sh_err(f, d.file, d.node, "a compute entry returns v")
+  }
+  ? seq(stage, "compute") {
+    $~ prod s64 = 1
+    $ ws %Vec<s64> = node_items(a, nd_val(a, d.node, "wsize"))
+    * i 0 ws.n {
+      $ sz s64 = sh_size_val(f, ws.p[i])
+      ? sz < 1 {
+        sh_err(f, d.file, ws.p[i], "a workgroup size is an integer of at least 1, or a $$ constant")
+      } : {
+        prod = prod * sz
+      }
+    }
+    ? prod > 256 {
+      sh_err(f, d.file, d.node, \fmt("the workgroup has {} invocations, the limit is 256", prod))
+    }
+  }
+  ^
+}
+
+; the bindings (section 5): each group and binding pair once, host-shareable types, a storage image
+; format from the list
+@ sh_bindings (f *%Front, p *%SP) v {
+  $ a *%Ast = f.ast
+  $~ used %SMap<%Str> = smnew<%Str>()
+  * i 0 f.decls.n {
+    $ d %Decl = f.decls.p[i]
+    ? a.nodes.p[d.node].kind == K_BINDING {
+      $ name %Str = dn(a, d.node)
+      $ kind %Str = fstr(a, d.node, "kind")
+      $ gt %Str = a.vals.p[nd_val(a, d.node, "group")].t
+      $ bd %Str = a.vals.p[nd_val(a, d.node, "bind")].t
+      $ gk %Str = \fmt("{},{}", gt, bd)
+      ? smhas(&used, gk) {
+        sh_err(f, d.file, d.node, \fmt("group {} binding {} is already used by '{}'", gt, bd, smget(&used, gk, "")))
+      } : {
+        smset(&used, gk, name)
+      }
+      smset(&p.bk, name, kind)
+      $ bt s64 = omget(&f.binds, name, -1)
+      ? seq(kind, "uniform") {
+        $ m %Str = sh_host(f, bt, \fmt("uniform '{}'", name), "", b(1))
+        ? m.n > 0 {
+          sh_err(f, d.file, d.node, m)
+        }
+      } : ? seq(kind, "storage") {
+        $ m %Str = sh_host(f, bt, \fmt("storage '{}'", name), "", b(0))
+        ? m.n > 0 {
+          sh_err(f, d.file, d.node, m)
+        }
+      } : ? seq(kind, "image") {
+        $ fm %Str = omget(&f.bfmt, name, "")
+        ? (fm.n > 0) && (!word_in(fm, "rgba8unorm rgba16float rgba32float r32float r32uint rg32float")) {
+          sh_err(f, d.file, d.node, \fmt("a storage image format is rgba8unorm, rgba16float, rgba32float, r32float, r32uint or rg32float, got {}", fm))
+        }
+      }
+    }
+  }
+  ^
+}
+
+; the host-shareable check of a binding's type (uniform or storage): no bool, no 8, 16 or 64-bit
+; scalars, no pointers, strings, sums, function pointers or SIMD types; in a uniform, every array's
+; elements and every nested struct are multiples of 16 bytes (WGSL). path names the field, "" the type.
+@ sh_host (f *%Front, t s64, what %Str, path %Str, uni b) %Str {
+  $ tys *%Vec<%Ty> = &f.tys
+  $ k s64 = tys.p[t].k
+  $ nm %Str = tys.p[t].s
+  $~ where %Str = "the type"
+  ? path.n > 0 {
+    where = \fmt("field '{}'", path)
+  }
+  ? (k == TY_BOOL) || ((k == TY_SHVEC) && sstarts(nm, "bvec")) {
+    ^ \fmt("{} can't hold b in {}: use u32 for a flag", what, where)
+  }
+  ? (k == TY_INT) && (tys.p[t].bits != 32) {
+    ^ \fmt("{} can't hold '{}' in {}: buffers take 32-bit scalars and vectors only", what, nm, where)
+  }
+  ? (k == TY_FLOAT) && (tys.p[t].bits != 32) {
+    ^ \fmt("{} can't hold '{}' in {}: buffers take 32-bit scalars and vectors only", what, nm, where)
+  }
+  ? k == TY_PTR {
+    ^ \fmt("{} can't hold '{}' in {}: no pointers or heap data", what, nm, where)
+  }
+  ? (k == TY_SUM) || (k == TY_FN) || (k == TY_VEC) || seq(nm, "%Str") {
+    ^ \fmt("{} can't hold '{}' in {}: no sum types, strings, function pointers or SIMD types", what, nm, where)
+  }
+  ? k == TY_RES {
+    ^ \fmt("{} can't hold a texture or sampler in {}", what, where)
+  }
+  ? k == TY_ARR {
+    ? uni && ((ty_stride(tys, tys.p[t].to) % 16) != 0) {
+      ^ \fmt("{} has {} in {}: its elements are {} bytes apart, use 16-byte elements such as vec4", what, nm, where, ty_stride(tys, tys.p[t].to))
+    }
+    ^ sh_host(f, tys.p[t].to, what, path, uni)
+  }
+  ? k == TY_STRUCT {
+    * j 0 tys.p[t].fields.n {
+      $ fl %Fld = tys.p[t].fields.p[j]
+      $~ cp %Str = fl.name
+      ? path.n > 0 {
+        cp = \fmt("{}.{}", path, fl.name)
+      }
+      $ m %Str = sh_host(f, fl.ty, what, cp, uni)
+      ? m.n > 0 {
+        ^ m
+      }
+      $ fk s64 = tys.p[fl.ty].k
+      ? uni && ((fk == TY_STRUCT) || (fk == TY_ARR)) && ((fl.off % 16) != 0) {
+        ^ \fmt("{} has field '{}' at byte {}: uniform arrays and structs start at multiples of 16", what, cp, fl.off)
+      }
+    }
+    ? uni && (path.n > 0) && ((tys.p[t].size % 16) != 0) {
+      ^ \fmt("{} has a struct of {} bytes in {}: pad it to a multiple of 16", what, tys.p[t].size, where)
+    }
+  }
+  ^ ""
+}
+
+; ---- the uniformity of derivatives (section 7) -----------------------------------
+
+; the text of an expression for a message: a name, a field chain, a call
+@ sh_etext (a *%Ast, n s64) %Str {
+  $ k s64 = a.nodes.p[n].kind
+  ? k == K_IDENT {
+    ^ fstr(a, n, "name")
+  }
+  ? k == K_FIELD {
+    ^ \fmt("{}.{}", sh_etext(a, fnode(a, n, "base")), fstr(a, n, "name"))
+  }
+  ? k == K_INDEX {
+    ^ \fmt("{}[...]", sh_etext(a, fnode(a, n, "base")))
+  }
+  ? k == K_CALL {
+    ^ \fmt("{}(...)", fstr(a, n, "name"))
+  }
+  ? k == K_INTRINSIC {
+    ^ \fmt("\\{}(...)", fstr(a, n, "name"))
+  }
+  ^ "an expression"
+}
+
+; the variable a left side writes to: a name, or the name under a field or index
+@ sh_root (a *%Ast, n s64) %Str {
+  $ k s64 = a.nodes.p[n].kind
+  ? k == K_IDENT {
+    ^ fstr(a, n, "name")
+  }
+  ? (k == K_FIELD) || (k == K_INDEX) {
+    ^ sh_root(a, fnode(a, n, "base"))
+  }
+  ^ ""
+}
+
+; the uniformity of the value at val v (a node, or a list of them): the first non-uniform leaf
+@ sh_nu_val (f *%Front, p *%SP, ci s64, m *%SMap<%Nu>, v s64) %Nu {
+  $ a *%Ast = f.ast
+  $ x %Val = a.vals.p[v]
+  ? x.k == V_NODE {
+    ^ sh_nu(f, p, ci, m, x.n)
+  } : ? (x.k == V_LIST) || (x.k == V_TUP) {
+    $ its *%Vec<s64> = v_items(a, v)
+    * i 0 its.n {
+      $ c %Nu = sh_nu_val(f, p, ci, m, its.p[i])
+      ? c.nu {
+        ^ c
+      }
+    }
+  }
+  ^ %Nu{ nu: b(0), text: "", kind: "" }
+}
+
+; the uniformity of node n: a parameter of an entry is an input, a storage read, a texture result
+; and a value made from one of them are not uniform; a call is when an argument or the callee is
+@ sh_nu (f *%Front, p *%SP, ci s64, m *%SMap<%Nu>, n s64) %Nu {
+  $ a *%Ast = f.ast
+  $ k s64 = a.nodes.p[n].kind
+  ? k == K_IDENT {
+    $ name %Str = fstr(a, n, "name")
+    ? smhas(m, name) {
+      ^ smget(m, name, %Nu{ nu: b(0), text: "", kind: "" })
+    }
+    ? seq(smget(&p.bk, name, ""), "storage") {
+      ^ %Nu{ nu: b(1), text: name, kind: "storage buffer" }
+    }
+    ^ %Nu{ nu: b(0), text: "", kind: "" }
+  }
+  ? (k == K_FIELD) || (k == K_INDEX) {
+    $~ bx %Nu = sh_nu(f, p, ci, m, fnode(a, n, "base"))
+    ? (!bx.nu) && (k == K_INDEX) {
+      bx = sh_nu_val(f, p, ci, m, nd_val(a, n, "idx"))
+    }
+    ? bx.nu {
+      ^ %Nu{ nu: b(1), text: sh_etext(a, n), kind: bx.kind }
+    }
+    ^ %Nu{ nu: b(0), text: "", kind: "" }
+  }
+  ? k == K_INTRINSIC {
+    $ name %Str = fstr(a, n, "name")
+    ? word_in(name, "textureLoad textureSample textureSampleLevel") {
+      ^ %Nu{ nu: b(1), text: \fmt("\\{}(...)", name), kind: "texture result" }
+    }
+    ^ sh_nu_val(f, p, ci, m, nd_val(a, n, "args"))
+  }
+  ? k == K_CALL {
+    $ ax %Nu = sh_nu_val(f, p, ci, m, nd_val(a, n, "args"))
+    ? ax.nu {
+      ^ ax
+    }
+    $ cj s64 = smget(&p.rmap, fstr(a, n, "name"), -1)
+    ? (cj >= 0) && p.recs.p[cj].srcnu {
+      ^ %Nu{ nu: b(1), text: \fmt("{}(...)", fstr(a, n, "name")), kind: "call result" }
+    }
+    ^ %Nu{ nu: b(0), text: "", kind: "" }
+  }
+  ? (k == K_BIN) || (k == K_UN) || (k == K_CAST) || (k == K_CASTN) || (k == K_INTRT) || (k == K_STRUCTLIT) || (k == K_ARRLIT) {
+    $ fv *%Vec<s64> = &a.nodes.p[n].fv
+    * i 0 fv.n {
+      $ c %Nu = sh_nu_val(f, p, ci, m, fv.p[i])
+      ? c.nu {
+        ^ c
+      }
+    }
+  }
+  ^ %Nu{ nu: b(0), text: "", kind: "" }
+}
+
+; a variable becomes non-uniform once, and the walk is told
+@ sh_mark_var (m *%SMap<%Nu>, w *%UW, name %Str, x %Nu) v {
+  $ old %Nu = smget(m, name, %Nu{ nu: b(0), text: "", kind: "" })
+  ? x.nu && (!old.nu) {
+    smset(m, name, x)
+    w.chg = b(1)
+  }
+  ^
+}
+
+; the cause text of a control or a jump: the symbol, its line, and the reason
+@ sh_cause_nu (a *%Ast, sym %Str, n s64, c %Nu) %Str {
+  ^ \fmt("the '{}' at line {} depends on '{}' ({})", sym, a.nodes.p[n].line, c.text, c.kind)
+}
+
+@ sh_cause_under (a *%Ast, sym %Str, n s64, eff %Str) %Str {
+  ^ \fmt("the '{}' at line {} is under non-uniform control: {}", sym, a.nodes.p[n].line, eff)
+}
+
+; the expression at val v under control eff ("" when uniform): a derivative in non-uniform control,
+; and a call to a function that uses derivatives, are errors; a call passes its non-uniform
+; arguments to the callee's parameters
+@ sh_uexpr (f *%Front, p *%SP, ci s64, m *%SMap<%Nu>, w *%UW, v s64, eff %Str) v {
+  $ a *%Ast = f.ast
+  $ x %Val = a.vals.p[v]
+  ? (x.k == V_LIST) || (x.k == V_TUP) {
+    $ its *%Vec<s64> = v_items(a, v)
+    * i 0 its.n {
+      sh_uexpr(f, p, ci, m, w, its.p[i], eff)
+    }
+    ^
+  }
+  ? x.k != V_NODE {
+    ^
+  }
+  $ n s64 = x.n
+  $ k s64 = a.nodes.p[n].kind
+  ? (k == K_BIN) && word_in(fstr(a, n, "op"), "&& ||") && (a.nodes.p[fnode(a, n, "a")].ty == tp(f, "b")) {
+    $ left s64 = nd_val(a, n, "a")
+    sh_uexpr(f, p, ci, m, w, left, eff)
+    $ control %Nu = sh_nu_val(f, p, ci, m, left)
+    $~ right_cause %Str = eff
+    ? (eff.n == 0) && control.nu {
+      right_cause = sh_cause_nu(a, fstr(a, n, "op"), n, control)
+    }
+    sh_uexpr(f, p, ci, m, w, nd_val(a, n, "b"), right_cause)
+    ^
+  }
+  ? k == K_INTRINSIC {
+    $ name %Str = fstr(a, n, "name")
+    ? sh_deriv(name) && (eff.n > 0) && w.rep && (!w.failed) {
+      w.failed = b(1)
+      sh_err(f, p.recs.p[ci].file, n, \fmt("\\{} needs uniform control flow: {}", name, eff))
+    }
+  } : ? k == K_CALL {
+    $ name %Str = fstr(a, n, "name")
+    $ cj s64 = smget(&p.rmap, name, -1)
+    ? cj >= 0 {
+      $ ai %Vec<s64> = items_of(a, nd_val(a, n, "args"))
+      * j 0 ai.n {
+        ? (j < p.recs.p[cj].pnu.n) && (p.recs.p[cj].pnu.p[j] == 0) {
+          $ xn %Nu = sh_nu_val(f, p, ci, m, ai.p[j])
+          ? xn.nu {
+            p.recs.p[cj].pnu.p[j] = 1
+            p.pchg = b(1)
+          }
+        }
+      }
+      ? p.recs.p[cj].dus && (eff.n > 0) && w.rep && (!w.failed) {
+        w.failed = b(1)
+        sh_err(f, p.recs.p[ci].file, n, \fmt("{} -> '{}': a derivative in it needs uniform control flow: {}", sh_path(p, ci), name, eff))
+      }
+    }
+  }
+  $ fv *%Vec<s64> = &a.nodes.p[n].fv
+  * i 0 fv.n {
+    sh_uexpr(f, p, ci, m, w, fv.p[i], eff)
+  }
+  ^
+}
+
+; a statement under control: the control of ifs, loops and jumps, and the variables it writes
+@ sh_ust (f *%Front, p *%SP, ci s64, m *%SMap<%Nu>, w *%UW, n s64, cause %Str) v {
+  $ a *%Ast = f.ast
+  $ k s64 = a.nodes.p[n].kind
+  $ line s64 = a.nodes.p[n].line
+  $~ eff %Str = cause
+  ? eff.n == 0 {
+    eff = w.lsk
+  }
+  ? eff.n == 0 {
+    eff = w.stk
+  }
+  ? k == K_LET {
+    $~ x %Nu = %Nu{ nu: b(0), text: "", kind: "" }
+    $ iv s64 = fnode_opt(a, n, "init")
+    ? iv >= 0 {
+      sh_uexpr(f, p, ci, m, w, nd_val(a, n, "init"), eff)
+      x = sh_nu_val(f, p, ci, m, nd_val(a, n, "init"))
+    }
+    ? eff.n > 0 {
+      x = %Nu{ nu: b(1), text: fstr(a, n, "name"), kind: "control flow" }
+    }
+    sh_mark_var(m, w, fstr(a, n, "name"), x)
+  } : ? k == K_ASSIGN {
+    $ tg s64 = fnode(a, n, "target")
+    $ vl s64 = fnode(a, n, "value")
+    sh_uexpr(f, p, ci, m, w, nd_val(a, n, "value"), eff)
+    sh_uexpr(f, p, ci, m, w, nd_val(a, n, "target"), eff)
+    $~ x %Nu = sh_nu_val(f, p, ci, m, nd_val(a, n, "value"))
+    ? eff.n > 0 {
+      x = %Nu{ nu: b(1), text: sh_root(a, tg), kind: "control flow" }
+    }
+    $ rn %Str = sh_root(a, tg)
+    ? rn.n > 0 {
+      sh_mark_var(m, w, rn, x)
+    }
+  } : ? k == K_IF {
+    sh_uexpr(f, p, ci, m, w, nd_val(a, n, "cond"), eff)
+    $ c %Nu = sh_nu_val(f, p, ci, m, nd_val(a, n, "cond"))
+    $~ inner %Str = eff
+    ? c.nu && (eff.n == 0) {
+      inner = sh_cause_nu(a, "?", n, c)
+    }
+    sh_uval(f, p, ci, m, w, nd_val(a, n, "then"), inner)
+    sh_uval(f, p, ci, m, w, nd_val(a, n, "els"), inner)
+  } : ? k == K_WHILE {
+    sh_uexpr(f, p, ci, m, w, nd_val(a, n, "cond"), eff)
+    $ c %Nu = sh_nu_val(f, p, ci, m, nd_val(a, n, "cond"))
+    $~ inner %Str = eff
+    ? c.nu && (eff.n == 0) {
+      inner = sh_cause_nu(a, "*", n, c)
+    }
+    $ oldl %Str = w.lsk
+    w.lsk = ""
+    sh_uval(f, p, ci, m, w, nd_val(a, n, "body"), inner)
+    ? (w.lsk.n > 0) && (inner.n == 0) {
+      sh_uval(f, p, ci, m, w, nd_val(a, n, "body"), w.lsk)
+    }
+    w.lsk = oldl
+  } : ? k == K_FOR {
+    sh_uexpr(f, p, ci, m, w, nd_val(a, n, "lo"), eff)
+    sh_uexpr(f, p, ci, m, w, nd_val(a, n, "hi"), eff)
+    $~ bx %Nu = sh_nu_val(f, p, ci, m, nd_val(a, n, "lo"))
+    ? !bx.nu {
+      bx = sh_nu_val(f, p, ci, m, nd_val(a, n, "hi"))
+    }
+    ? bx.nu {
+      sh_mark_var(m, w, fstr(a, n, "name"), bx)
+    }
+    $~ inner %Str = eff
+    ? bx.nu && (eff.n == 0) {
+      inner = sh_cause_nu(a, "*", n, bx)
+    }
+    $ oldl %Str = w.lsk
+    w.lsk = ""
+    sh_uval(f, p, ci, m, w, nd_val(a, n, "body"), inner)
+    ? (w.lsk.n > 0) && (inner.n == 0) {
+      sh_uval(f, p, ci, m, w, nd_val(a, n, "body"), w.lsk)
+    }
+    w.lsk = oldl
+  } : ? (k == K_BREAK) || (k == K_CONTINUE) {
+    ? (eff.n > 0) && (w.lsk.n == 0) {
+      $~ sym %Str = "*>"
+      ? k == K_BREAK {
+        sym = "*<"
+      }
+      w.lsk = sh_cause_under(a, sym, n, eff)
+    }
+  } : ? k == K_RETURN {
+    ? (eff.n > 0) && (w.stk.n == 0) {
+      w.stk = sh_cause_under(a, "^", n, eff)
+    }
+    sh_uexpr(f, p, ci, m, w, nd_val(a, n, "value"), eff)
+  } : ? k == K_EXPRSTMT {
+    $ ex s64 = fnode(a, n, "expr")
+    sh_uexpr(f, p, ci, m, w, nd_val(a, n, "expr"), eff)
+    ? (a.nodes.p[ex].kind == K_INTRINSIC) && seq(fstr(a, ex, "name"), "discard") && (eff.n > 0) && (w.stk.n == 0) {
+      w.stk = sh_cause_under(a, "\\discard()", n, eff)
+    }
+  } : {
+    $ fv *%Vec<s64> = &a.nodes.p[n].fv
+    * i 0 fv.n {
+      sh_uexpr(f, p, ci, m, w, fv.p[i], eff)
+    }
+  }
+  ^
+}
+
+; a statement or a list of them (a block) under control
+@ sh_uval (f *%Front, p *%SP, ci s64, m *%SMap<%Nu>, w *%UW, v s64, cause %Str) v {
+  $ a *%Ast = f.ast
+  $ x %Val = a.vals.p[v]
+  ? x.k == V_NODE {
+    sh_ust(f, p, ci, m, w, x.n, cause)
+  } : ? (x.k == V_LIST) || (x.k == V_TUP) {
+    $ its *%Vec<s64> = v_items(a, v)
+    * i 0 its.n {
+      sh_uval(f, p, ci, m, w, its.p[i], cause)
+    }
+  }
+  ^
+}
+
+; the uniformity of one record: the parameters, then the body to a fixed point. The last walk
+; reports (rep)
+@ sh_uni_rec (f *%Front, p *%SP, ci s64, rep b) v {
+  $ a *%Ast = f.ast
+  $~ m %SMap<%Nu> = smnew<%Nu>()
+  $~ kind %Str = "argument"
+  ? p.recs.p[ci].isent {
+    kind = "input"
+    ? (p.recs.p[ci].stg & 2) != 0 {
+      kind = "fragment input"
+    }
+  }
+  * j 0 p.recs.p[ci].pn.n {
+    smset(&m, p.recs.p[ci].pn.p[j], %Nu{ nu: p.recs.p[ci].pnu.p[j] == 1, text: \fmt("'{}'", p.recs.p[ci].pn.p[j]), kind: kind })
+  }
+  $ body s64 = nd_val(a, p.recs.p[ci].node, "body")
+  $~ w %UW = %UW{ rep: b(0), chg: b(0), failed: b(0), cause: "", lsk: "", stk: "" }
+  $~ it s64 = 0
+  * it < 30 {
+    w.chg = b(0)
+    w.lsk = ""
+    w.stk = ""
+    sh_uval(f, p, ci, &m, &w, body, "")
+    it += 1
+    ? !w.chg {
+      *<
+    }
+  }
+  w.rep = rep
+  w.failed = b(0)
+  w.lsk = ""
+  w.stk = ""
+  sh_uval(f, p, ci, &m, &w, body, "")
+  ^
+}
+
+; all reached records: the parameter uniformity settles first (it only grows), then the reports
+@ sh_uni_all (f *%Front, p *%SP) v {
+  $~ it s64 = 0
+  * it < 30 {
+    p.pchg = b(0)
+    * i 0 p.recs.n {
+      ? p.recs.p[i].rch {
+        sh_uni_rec(f, p, i, b(0))
+      }
+    }
+    it += 1
+    ? !p.pchg {
+      *<
+    }
+  }
+  * i 0 p.recs.n {
+    ? p.recs.p[i].rch {
+      sh_uni_rec(f, p, i, b(1))
+    }
+  }
+  ^
+}
+
+; ---- the driver ----------------------------------------------------------------------
+
+; the shader pass of a program: each stage of section 4 to 7, the errors into f.errs
+@ shader_pass (f *%Front) v {
+  $ a *%Ast = f.ast
+  $~ p %SP = %SP{ recs: vnew<%SRec>(), rmap: smnew<s64>(), fnn: smnew<s64>(), sts: smnew<s64>(), ents: vnew<s64>(), bk: smnew<%Str>(), pchg: b(0) }
+  * i 0 f.decls.n {
+    $ d %Decl = f.decls.p[i]
+    $ k s64 = a.nodes.p[d.node].kind
+    ? k == K_FN {
+      ? !is_generic(a, d.node) {
+        smset(&p.fnn, dn(a, d.node), i)
+      }
+    } : ? k == K_ENTRY {
+      vpush(&p.ents, i)
+    } : ? k == K_STRUCT {
+      smset(&p.sts, \fmt("%{}", dn(a, d.node)), i)
+    }
+  }
+  sh_bindings(f, &p)
+  * j 0 p.ents.n {
+    $ di s64 = p.ents.p[j]
+    $ d %Decl = f.decls.p[di]
+    $ ci s64 = sh_build(f, &p, \fmt("@{}", dn(a, d.node)), di, b(1))
+    sh_entry_io(f, &p, di)
+    $ stage %Str = fstr(a, d.node, "stage")
+    $~ bit s64 = 1
+    ? seq(stage, "fragment") {
+      bit = 2
+    } : ? seq(stage, "compute") {
+      bit = 4
+    }
+    sh_reach(f, &p, ci, bit, -1)
+  }
+  * i 0 p.recs.n {
+    ? p.recs.p[i].rch && (p.recs.p[i].bad.n > 0) {
+      sh_err(f, p.recs.p[i].file, p.recs.p[i].badn, \fmt("{}: {}", sh_path(&p, i), p.recs.p[i].bad))
+    }
+  }
+  sh_prop(&p)
+  $~ stack %Vec<s64> = vnew<s64>()
+  * i 0 p.recs.n {
+    ? p.recs.p[i].rch && (p.recs.p[i].color == 0) {
+      sh_cyc(f, &p, i, &stack)
+    }
+  }
+  sh_stage_errs(f, &p)
+  sh_uni_all(f, &p)
+  ^
+}

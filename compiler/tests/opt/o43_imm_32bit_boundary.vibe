@@ -1,0 +1,20 @@
+; edge case: constants at the 32-bit immediate limits
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  $~ x s64 = 1
+  chk((x + 2147483647), 2147483648)
+  chk((x + 2147483648), 2147483649)
+  chk((x - 2147483648), -2147483647)
+  chk((x - 2147483649), -2147483648)
+  chk((x * 4294967295), 4294967295)
+  chk((x & 4294967295), 1)
+  ^ 0
+}

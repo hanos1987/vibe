@@ -1,0 +1,17 @@
+; prog.vibe: pulls in one include from each place. Run by test_incpath.py.
+<<"std.vibe"
+<<"heap.vibe"
+<<"own.vibe"
+<<"shadow.vibe"
+<<"both.vibe"
+<<"from_i.vibe"
+<<"from_path.vibe"
+
+@! () s64 {
+  \print("own {}\n", own_value())
+  \print("shadow {}\n", shadow_value())
+  \print("both {}\n", both_value())
+  \print("from_i {}\n", from_i_value())
+  \print("from_path {}\n", from_path_value())
+  ^ 0
+}

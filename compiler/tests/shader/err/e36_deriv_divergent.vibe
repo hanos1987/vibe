@@ -1,0 +1,12 @@
+; err: e36_deriv_divergent.vibe:6:9: \dpdy needs uniform control flow: the '?' at line 5 depends on 'o.x' (fragment input)
+; exit: 1
+@\fragment fs (o vec2 \loc(0)) vec4 {
+  $~ d vec2 = \dpdx(o)
+  ? o.x < 0.5 {
+    d = \dpdy(o)
+  }
+  ^ vec4(d.x)
+}
+@! () s64 {
+  ^ 0
+}

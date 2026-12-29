@@ -1,0 +1,2 @@
+; flags: --dump=ast
+%Marks { a f32 \position, b vec3 \loc(0), c u32 \loc(1, flat), d vec2 \loc(2, noperspective), e b \front_facing, f u32 \sample_index }

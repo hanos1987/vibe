@@ -4,6 +4,7 @@ Checking and lowering happen in one walk. Aggregate values are represented by
 their address; scalars live in virtual registers.
 """
 
+import math
 import os
 import re
 import struct
@@ -21,9 +22,48 @@ class CheckError(Exception):
     pass
 
 
+class SourceEncodingError(CheckError):
+    """A source file whose bytes are not valid UTF-8. cli.py prints it as one plain line."""
+
+
+def read_source(path):
+    """The text of a .vibe file, read as UTF-8 whatever the locale is."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read()
+    except UnicodeDecodeError:
+        raise SourceEncodingError("vibec: not valid UTF-8: %s" % os.path.abspath(path))
+
+
 def isfp(t):
     """Does a value of this type travel in an xmm register?"""
     return t.kind in ("float", "vec")
+
+
+def f32_fits(v):
+    """Does v fit an f32? Past its range (or inf) it does not: a literal that
+    big is an error, while a cast of one rounds to inf (see round32)."""
+    try:
+        struct.pack("<f", v)
+    except OverflowError:
+        return False
+    return math.isfinite(v)
+
+
+def round32(v):
+    """v rounded to f32. Past the f32 range it is inf, as a run-time cast gives."""
+    try:
+        return struct.unpack("<f", struct.pack("<f", v))[0]
+    except OverflowError:
+        return float("inf") if v > 0 else float("-inf")
+
+
+def int_float(v):
+    """float(v) for an int constant. Too big for a float it is inf, as a cast gives."""
+    try:
+        return float(v)
+    except OverflowError:
+        return float("inf") if v > 0 else float("-inf")
 
 
 def has_side_effects(e):
@@ -69,6 +109,7 @@ class Front:
         self.globals = {}        # name -> (Type, label, mutable)
         self.constants = {}      # name -> (Type, int)  -- $$ comptime values
         self.include_dirs = list(include_dirs)
+        self.root = None         # the program's own file, set by build()
         self.seen_files = set()
         self.gcache = {}
         self.namespaces = set()
@@ -133,6 +174,19 @@ class Front:
             (getattr(node, "_file", None) or self.file), node.line, node.col, msg))
 
     # -- loading -------------------------------------------------------------
+    def search_dirs(self, here):
+        """The folders an include is looked up in, in order: the including
+        file's own folder, then the include folders."""
+        return [here] + [os.path.abspath(x) for x in self.include_dirs]
+
+    def include_path(self, here, inc):
+        """The file an include name finds, or None."""
+        for d in self.search_dirs(here):
+            c = os.path.join(d, inc)
+            if os.path.exists(c):
+                return c
+        return None
+
     def scan_generics(self, path, seen):
         """Names declared `@ name<...>` in a file or anything it includes.
         The parser needs them up front: only after such a name does `<`
@@ -141,61 +195,65 @@ class Front:
         if path in seen or not os.path.exists(path):
             return set()
         seen.add(path)
-        if path in self.gcache:
-            return self.gcache[path]
-        with open(path, "r") as fh:
-            src = fh.read()
-        out = set(re.findall(r"(?m)^[ \t]*@[ \t]*(\w+)[ \t]*<", src))
-        here = os.path.dirname(path)
-        for inc in re.findall(r'(?m)^[ \t]*<<[ \t]*"([^"]+)"', src):
-            for c in [os.path.join(here, inc)] + [
-                    os.path.join(x, inc) for x in self.include_dirs]:
-                if os.path.exists(c):
-                    out |= self.scan_generics(c, seen)
-                    break
-        self.gcache[path] = out
+        own, incs = self.scan_file(path)
+        out = set(own)
+        for c in incs:
+            out |= self.scan_generics(c, seen)
         return out
+
+    def scan_file(self, path):
+        """The generic names a file declares itself, and the files it
+        includes. Cached per file: `seen` is per call, so a cached result
+        for the whole closure would depend on the call that filled it."""
+        if path not in self.gcache:
+            src = read_source(path)
+            own = set(re.findall(r"(?m)^[ \t]*@[ \t]*(\w+)[ \t]*<", src))
+            here = os.path.dirname(path)
+            incs = []
+            for inc in re.findall(r'(?m)^[ \t]*<<[ \t]*"([^"]+)"', src):
+                c = self.include_path(here, inc)
+                if c is not None:
+                    incs.append(c)
+            self.gcache[path] = (own, incs)
+        return self.gcache[path]
 
     def load(self, path, ns=None, group=None):
         path = os.path.abspath(path)
         if (path, ns) in self.seen_files:
             return
         self.seen_files.add((path, ns))
-        with open(path, "r") as fh:
-            src = fh.read()
-        decls = parse(src, os.path.basename(path),
-                      self.scan_generics(path, set()))
+        src = read_source(path)
         here = os.path.dirname(path)
-        std = any(path.startswith(os.path.abspath(x) + os.sep)
-                  for x in self.include_dirs)
+        decls = parse(src, os.path.basename(path),
+                      self.scan_generics(path, set()), here)
+        # the program's own file is never a library file, even when it sits in an include folder
+        std = path != self.root and any(path.startswith(os.path.abspath(x) + os.sep)
+                                        for x in self.include_dirs)
         for d in decls:
             d._file = os.path.basename(path)
             d._std = std
         for d in decls:
             if isinstance(d, A.Include):
-                cand = [os.path.join(here, d.path)]
-                cand += [os.path.join(x, d.path) for x in self.include_dirs]
-                for c in cand:
-                    if os.path.exists(c):
-                        if d.ns is not None and ns is None:
-                            # a namespaced include: load its whole tree,
-                            # then rename it in one go
-                            if d.ns in self.namespaces:
-                                raise CheckError(
-                                    "%s:%d: namespace %r is already in use"
-                                    % (os.path.basename(path), d.line, d.ns))
-                            self.namespaces.add(d.ns)
-                            grp = []
-                            self.load(c, d.ns, grp)
-                            only = [x for (_, x) in grp]
-                            names.prefix(only, d.ns, names.declared(only))
-                            self.decls.extend(grp)
-                        else:
-                            self.load(c, ns, group)
-                        break
+                c = self.include_path(here, d.path)
+                if c is None:
+                    raise CheckError("%s:%d: cannot find include %r; searched %s" %
+                                     (os.path.basename(path), d.line, d.path,
+                                      ", ".join(self.search_dirs(here))))
+                if d.ns is not None and ns is None:
+                    # a namespaced include: load its whole tree,
+                    # then rename it in one go
+                    if d.ns in self.namespaces:
+                        raise CheckError(
+                            "%s:%d: namespace %r is already in use"
+                            % (os.path.basename(path), d.line, d.ns))
+                    self.namespaces.add(d.ns)
+                    grp = []
+                    self.load(c, d.ns, grp)
+                    only = [x for (_, x) in grp]
+                    names.prefix(only, d.ns, names.declared(only))
+                    self.decls.extend(grp)
                 else:
-                    raise CheckError("%s:%d: cannot find include %r" %
-                                     (os.path.basename(path), d.line, d.path))
+                    self.load(c, ns, group)
             elif group is not None:
                 group.append((os.path.basename(path), d))
             else:
@@ -222,6 +280,10 @@ class Front:
                 n = c[1]
             if n <= 0:
                 self.err(t, "array length must be positive")
+            if isinstance(n, float):
+                self.err(t, "array length must be an integer constant")
+            if n > (1 << 63) - 1:
+                self.err(t, "array length %d is too big" % n)
             return ArrT(self.resolve(t.elem), n)
         if isinstance(t, A.TNamed):
             if t.targs:
@@ -465,6 +527,8 @@ class Front:
                     fv = self.const_float(d.init)
                     if fv is None:
                         self.err(d, "$$ %s needs a constant float value" % d.name)
+                    if ty.bits == 32 and not f32_fits(fv):
+                        self.err(d, "%g does not fit in f32" % fv)
                     self.fconstants[d.name] = fv
                     self.constants[d.name] = (ty, fv)
                     progress = True
@@ -539,6 +603,9 @@ class Front:
             if isinstance(d, A.FnDecl):
                 if d.name in self.fns:
                     self.err(d, "function %r declared twice" % d.name)
+                if d.name == "b":
+                    self.err(d, "a function cannot be named b: b(...) is the "
+                                "bool cast; `b` is the bool type, pick another name")
                 ps = [self.resolve(t) for (_, t) in d.params]
                 rt = self.resolve(d.ret)
                 if d.entry:
@@ -554,10 +621,11 @@ class Front:
     def const_bytes(self, d, e, ty, at=0):
         """The bytes of a compile-time value of type ty: scalars, and arrays
         and structs built from them."""
-        if ty == self.str_t and isinstance(e, A.StrLit):
+        if ty == self.str_t and isinstance(e, (A.StrLit, A.Embed)):
             # the pointer is filled in at startup; see lower_fn
-            self.relocs.append((at, "ro", self.prog.add_ro(e.v + b"\0")))
-            return bytes(8) + len(e.v).to_bytes(8, "little")
+            data = e.v if isinstance(e, A.StrLit) else self.embed_bytes(e)
+            self.relocs.append((at, "ro", self.prog.add_ro(data + b"\0")))
+            return bytes(8) + len(data).to_bytes(8, "little")
         if ty.kind == "fn" and isinstance(e, A.FnRef):
             self.relocs.append((at, "fn", e))
             return bytes(8)
@@ -565,13 +633,18 @@ class Front:
             fv = self.const_float(e)
             if fv is None:
                 self.err(d, "a float global needs a literal value")
+            if ty.bits == 32 and not f32_fits(fv):
+                self.err(d, "%g does not fit in f32" % fv)
             return struct.pack("<d" if ty.bits == 64 else "<f", fv)
         if ty.kind in ("int", "bool", "ptr"):
             v = self.const_eval(e)
             if v is None:
                 self.err(d, "global initialiser must be a constant")
             bits = 8 * ty.size
-            if not (-(1 << (bits - 1)) <= int(v) < (1 << bits)):
+            # only a signed int stops at 2^(bits-1) - 1; bool and pointers keep the old bound
+            hi = (1 << (bits - 1)) - 1 if ty.kind == "int" and ty.signed \
+                else (1 << bits) - 1
+            if not (-(1 << (bits - 1)) <= int(v) <= hi):
                 self.err(d, "%d does not fit in %s" % (v, ty))
             return (int(v) & ((1 << bits) - 1)).to_bytes(ty.size, "little")
         if ty.kind == "arr" and isinstance(e, A.ArrLit):
@@ -600,7 +673,10 @@ class Front:
         if isinstance(e, A.FltLit):
             return e.v
         if isinstance(e, A.IntLit):
-            return float(e.v)
+            try:
+                return float(e.v)
+            except OverflowError:
+                return float("inf")
         if isinstance(e, A.Un) and e.op == "-":
             inner = self.const_float(e.a)
             return None if inner is None else -inner
@@ -611,14 +687,14 @@ class Front:
                 inner = self.const_float(e.e)
                 if inner is None:
                     v = self.const_eval(e.e)
-                    inner = None if v is None else float(v)
+                    inner = None if v is None else int_float(v)
                 if inner is not None and t.bits == 32:
-                    inner = struct.unpack("<f", struct.pack("<f", inner))[0]
+                    inner = round32(inner)
                 return inner
         if isinstance(e, A.Ident) and e.name in self.fconstants:
             return self.fconstants[e.name]
         if isinstance(e, A.Ident) and e.name in self.constants:
-            return float(self.constants[e.name][1])
+            return int_float(self.constants[e.name][1])
         if isinstance(e, A.Bin) and e.op in ("+", "-", "*", "/"):
             x, y = self.const_float(e.a), self.const_float(e.b)
             if x is None or y is None or (e.op == "/" and y == 0):
@@ -662,7 +738,7 @@ class Front:
                     "<": lambda: int(a < b), ">": lambda: int(a > b),
                     "<=": lambda: int(a <= b), ">=": lambda: int(a >= b),
                 }[e.op]()
-            except (KeyError, ZeroDivisionError):
+            except (KeyError, ZeroDivisionError, ValueError):
                 return None
         return None
 
@@ -1295,11 +1371,13 @@ class Front:
         enclosing function; on a %Opt<T> yields the T or returns None."""
         f = self.f
         v, ty = self.rval(e.e, None)
+        # a namespaced include renames its copy of Res to ns.Res: the bare name decides
         tmpl = getattr(ty, "template", None)
+        tmpl = tmpl and tmpl.split(".")[-1]
         if tmpl not in ("Res", "Opt"):
             self.err(e, "! applies to a %%Res or %%Opt value, not %s" % ty)
         rt = self.cur_ret
-        if getattr(rt, "template", None) != tmpl:
+        if (getattr(rt, "template", None) or "").split(".")[-1] != tmpl:
             self.err(e, "! returns a %s failure, but this function returns %s"
                      % (ty, rt))
         if tmpl == "Res" and rt.targs[1] != ty.targs[1]:
@@ -1346,11 +1424,90 @@ class Front:
         r = self.ld(pa, pt)
         return r, pt
 
+    def splat_const(self, e, vec, named=False):
+        """A splat of a literal, or with named a $$ constant of the lane type, as
+        the rodata label of one 16-byte constant. None when it is not such a
+        splat: the caller then lowers it as before, and reports any type error."""
+        if vec.size != 16 or vec.kind != "vec":
+            return None
+        if isinstance(e, A.Ident):
+            if not named or e.name not in self.constants \
+                    or self.constants[e.name][0] != vec.elem:
+                return None
+        elif not self.is_lit(e):
+            return None
+        elem = vec.elem
+        v = self.const_float(e) if elem.kind == "float" else None
+        if v is None:
+            v = self.const_eval(e)
+        if v is None:
+            return None
+        try:
+            if elem.kind == "float":
+                # not a constant f32 when it is out of range: the caller lowers
+                # it, which reports a literal or rounds a cast to inf
+                if elem.bits == 32 and not f32_fits(float(v)):
+                    return None
+                lane = struct.pack("<d" if elem.bits == 64 else "<f", float(v))
+            else:
+                bits = 8 * elem.size
+                hi = (1 << (bits - 1)) - 1 if elem.kind == "int" and elem.signed \
+                    else (1 << bits) - 1
+                if not -(1 << (bits - 1)) <= int(v) <= hi:
+                    return None
+                lane = (int(v) & ((1 << bits) - 1)).to_bytes(elem.size, "little")
+        except (OverflowError, struct.error):
+            return None
+        return self.prog.add_ro(lane * vec.n)
+
+    def no_bool_call(self, e):
+        """b(x) is the bool cast, never a call. So a function or a function
+        pointer named b cannot be called: say so, rather than fail on a cast."""
+        ent = self.scope.get("b") if self.scope is not None else None
+        if (ent is not None and ent[2].kind == "fn") or "b" in self.fns:
+            self.err(e, "`b(...)` is the bool cast, so the function or function "
+                        "pointer named b cannot be called here; "
+                        "`b` is the bool type, pick another name")
+
+    def str_value(self, lbl, n):
+        """A %Str on the stack that points at read-only bytes lbl, n long."""
+        f = self.f
+        s = f.slot(self.str_t.size, self.str_t.align, "str")
+        base = f.vreg()
+        f.emit("lea", base, s)
+        p = f.vreg()
+        f.emit("leas", p, lbl)
+        f.emit("store", base, p, 8, False)
+        off = f.vreg()
+        f.emit("const", off, 8)
+        a2 = f.vreg()
+        f.emit("bin", a2, "+", base, off, U64)
+        nv = f.vreg()
+        f.emit("const", nv, n)
+        f.emit("store", a2, nv, 8, False)
+        return base, self.str_t
+
+    def embed_bytes(self, e):
+        """The bytes of the file named by \\embed, read now, at compile time.
+        The name is relative to the source file that holds the \\embed."""
+        path = os.path.join(e.base, e.path)
+        if not os.path.isfile(path):
+            self.err(e, "\\embed: cannot find %r (looked for %s)"
+                     % (e.path, path))
+        with open(path, "rb") as fh:
+            return fh.read()
+
     # -- rvalues -------------------------------------------------------------
     def rval(self, e, want):
         f = self.f
         e = self.ns_fold(e)
 
+        if want is not None and want.kind == "vec":
+            lbl = self.splat_const(e, want)
+            if lbl is not None:
+                d = self.newv(want)
+                f.emit("intr", d, "vconst", [], lbl, want)
+                return d, want
         if want is not None and want.kind == "vec" and self.is_lit(e):
             v, vt = self.rval(e, want.elem)
             d = self.newv(want)
@@ -1359,8 +1516,14 @@ class Front:
 
         if isinstance(e, A.IntLit) and want is not None \
                 and want.kind == "float":
+            try:
+                fv = float(e.v)
+            except OverflowError:
+                fv = float("inf")
+            if want.bits == 32 and not f32_fits(fv):
+                self.err(e, "%d does not fit in %s" % (e.v, want))
             v = f.vreg(True)
-            f.emit("fconst", v, float(e.v), want.bits)
+            f.emit("fconst", v, fv, want.bits)
             return v, want
 
         if isinstance(e, A.IntLit):
@@ -1369,7 +1532,7 @@ class Front:
                 ty = S64
             if ty.kind == "int" and ty.size < 8:
                 bits = ty.size * 8
-                top = (1 << (bits - 1)) if ty.signed else (1 << bits) - 1
+                top = (1 << (bits - 1)) - 1 if ty.signed else (1 << bits) - 1
                 if e.v > top:
                     self.err(e, "%d does not fit in %s" % (e.v, ty))
             elif ty.kind == "int" and ty.signed and e.v > (1 << 63):
@@ -1385,26 +1548,18 @@ class Front:
 
         if isinstance(e, A.FltLit):
             ty = want if (want is not None and want.kind == "float") else F64
+            if ty.bits == 32 and not f32_fits(e.v):
+                self.err(e, "%g does not fit in %s" % (e.v, ty))
             v = f.vreg(True)
             f.emit("fconst", v, e.v, ty.bits)
             return v, ty
 
         if isinstance(e, A.StrLit):
-            lbl = self.prog.add_ro(e.v + b"\0")
-            s = f.slot(self.str_t.size, self.str_t.align, "str")
-            base = f.vreg()
-            f.emit("lea", base, s)
-            p = f.vreg()
-            f.emit("leas", p, lbl)
-            f.emit("store", base, p, 8, False)
-            off = f.vreg()
-            f.emit("const", off, 8)
-            a2 = f.vreg()
-            f.emit("bin", a2, "+", base, off, U64)
-            n = f.vreg()
-            f.emit("const", n, len(e.v))
-            f.emit("store", a2, n, 8, False)
-            return base, self.str_t
+            return self.str_value(self.prog.add_ro(e.v + b"\0"), len(e.v))
+
+        if isinstance(e, A.Embed):
+            data = self.embed_bytes(e)
+            return self.str_value(self.prog.add_ro(data + b"\0"), len(data))
 
         if isinstance(e, A.SizeOf):
             v = f.vreg()
@@ -1740,7 +1895,9 @@ class Front:
                      "bstr", "bfree", "wr", "bpu", "bpcs"):
             if need not in self.fns:
                 self.err(e, "\\%s needs <<\"heap.vibe\"" % e.name)
-        buf_t = self.types["Buf"]
+        buf_t = self.types.get("Buf")
+        if buf_t is None:
+            self.err(e, "\\%s needs <<\"heap.vibe\"" % e.name)
         text = e.args[0].v.decode("utf-8")
         args = list(e.args[1:])
         # the buffer
@@ -1798,8 +1955,15 @@ class Front:
             if spec.startswith("."):
                 if t.kind != "float":
                     self.err(e, "{%s} needs a float, got %s" % (spec, t))
+                # the decimals: an optional sign, then digits, and nothing else
+                dec = 6
+                if spec[1:]:
+                    digits = spec[2:] if spec[1:2] in ("+", "-") else spec[1:]
+                    if not digits or any(c not in "0123456789" for c in digits):
+                        self.err(e, "unknown format {%s}" % spec)
+                    dec = int(spec[1:])
                 dp = f.vreg()
-                f.emit("const", dp, int(spec[1:] or 6))
+                f.emit("const", dp, dec)
                 if t.bits == 32:
                     w = f.vreg(True)
                     f.emit("cvt", w, v, t, F64)
@@ -1861,9 +2025,16 @@ class Front:
 
     def lower_cast(self, e, want):
         f = self.f
+        if isinstance(e.ty, A.TName) and e.ty.name == "b":
+            self.no_bool_call(e)
         to = self.resolve(e.ty)
         if to.kind == "vec":
-            # f32x4(x): every lane gets x
+            # f32x4(x): every lane gets x; a constant x is one constant in rodata
+            lbl = self.splat_const(e.e, to, named=True)
+            if lbl is not None:
+                d = self.newv(to)
+                f.emit("intr", d, "vconst", [], lbl, to)
+                return d, to
             v, vt = self.rval(e.e, to.elem)
             if vt == to:
                 return v, to
@@ -1894,6 +2065,12 @@ class Front:
     # -- unary ---------------------------------------------------------------
     def lower_un(self, e, want):
         f = self.f
+        if e.op == "-" and isinstance(e.a, A.IntLit) and want is not None \
+                and want.kind == "int" and want.signed and want.size < 8 \
+                and e.a.v == 1 << (want.size * 8 - 1):
+            v = f.vreg()
+            f.emit("const", v, -e.a.v)
+            return v, want
         if e.op == "!":
             v, ty = self.rval(e.a, BOOL)
             if ty != BOOL:
@@ -2235,9 +2412,16 @@ class Front:
         return d, sig.ret
 
 
-def build(path, include_dirs=(), check=False):
+def build_front(path, include_dirs=(), check=False):
+    """The steps of build(), kept apart so the dump can also read the front end's
+    global types. Returns (front end, program)."""
     fe = Front(include_dirs)
     fe.check = check
+    fe.root = os.path.abspath(path)
     fe.load(path)
     fe.collect()
-    return fe.lower_all()
+    return fe, fe.lower_all()
+
+
+def build(path, include_dirs=(), check=False):
+    return build_front(path, include_dirs, check)[1]

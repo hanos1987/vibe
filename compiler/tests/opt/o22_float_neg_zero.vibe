@@ -1,0 +1,20 @@
+; edge case: -0.0 equals 0.0 but its reciprocal is -inf
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  $ pz f64 = 0.0
+  $ nz f64 = (pz * -1.0)
+  ? (nz != pz) { ^ 1 }
+  $ inv f64 = (1.0 / nz)
+  ? (inv > -1000000000000000000000000.0) { ^ 2 }
+  $ inv2 f64 = (1.0 / pz)
+  ? (inv2 < 1000000000000000000000000.0) { ^ 3 }
+  ^ 0
+}

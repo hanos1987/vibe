@@ -1,0 +1,16 @@
+<<"std.vibe"
+
+; defer runs at each return and at the end of the function
+@ f (x s64) s64 {
+  $~ acc s64 = 0
+  ~ acc += 1
+  ? x > 0 {
+    ~ acc += 10
+    ^ acc
+  }
+  ~ acc += 100
+  ^ acc
+}
+@! () s64 {
+  ^ f(1) + f(0)
+}

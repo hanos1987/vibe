@@ -1,0 +1,11 @@
+; err: e52_dup_binding.vibe:4:1: group 0 binding 0 is already used by 'cam'
+; exit: 1
+\uniform(0, 0) cam %Cam
+\uniform(0, 0) lamp %Cam
+%Cam { view mat4 }
+@\fragment fs (o f32 \loc(0)) vec4 {
+  ^ vec4(o)
+}
+@! () s64 {
+  ^ 0
+}

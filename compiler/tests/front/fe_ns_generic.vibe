@@ -1,0 +1,7 @@
+<<"fe_lib_gen.vibe" g
+$ box %g.Box<s64>
+$ pr %g.Pair<s8, %g.Box<s16>>
+
+@! () s64 {
+  ^ 0
+}

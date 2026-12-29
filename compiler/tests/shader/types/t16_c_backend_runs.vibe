@@ -1,0 +1,17 @@
+; t16_c_backend_stops.vibe: a shader program built through the C backend and run.
+; It was the stop test of G2a, and now it is a run test: the runner builds it natively at -O and -O0 and
+; through --backend=c, and each run must print the same lines. The file keeps its name for now.
+; run:
+; out: 2 8 0
+; out: 10
+<<"heap.vibe"
+
+@ twice (a vec3) vec3 {
+  ^ a * 2.0
+}
+@! () s64 {
+  $ v vec3 = twice(vec3(1.0, 4.0, 0.0))
+  \print("{} {} {}\n", s32(v.x), s32(v.y), s32(v.z))
+  \print("{}\n", s32(\dot(v, vec3(1.0, 1.0, 1.0))))
+  ^ 0
+}

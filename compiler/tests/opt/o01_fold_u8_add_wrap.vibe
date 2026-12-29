@@ -1,0 +1,15 @@
+; edge case: u8 add wraps at 8 bits (folded)
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  chk(s64(u8(200) + u8(100)), 44)
+  chk(s64(u8(255) + u8(1)), 0)
+  ^ 0
+}

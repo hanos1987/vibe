@@ -1,0 +1,50 @@
+; c22_index.vibe: vector and matrix indexing and compound assignment, in a
+; vertex entry. v = (1, 2, 4): v[1] is 2, then v[1] = 8 makes v (1, 8, 4). A runtime index past the end
+; clamps to the last lane: v[7] reads v.z (4), and v[7] = 9 writes v.z, so v is (1, 8, 9). v[-1] reads
+; v.x (1). A matrix m with columns (1, 2) and (3, 4): m[1][0] is 3, and m[1] *= 2 makes column 1 (6, 8).
+; u = (1, 2, 4) plus (1, 1, 1) is (2, 3, 5), then u.x *= 3 makes (6, 3, 5).
+; run:
+; out: r 1 8 9
+; out: idx 2 4 1
+; out: mat 3 6 8
+; out: compound 6 3 5
+<<"heap.vibe"
+
+%PIn { v vec3 \loc(0), k s32 \loc(1, flat) }
+%POut { pos vec4 \position, r vec3 \loc(0), idx vec3 \loc(1), mm vec3 \loc(2), cp vec3 \loc(3) }
+
+@\vertex probe (i %PIn) %POut {
+  $~ o %POut
+  o.pos = vec4(0.0, 0.0, 0.0, 1.0)
+  $~ v vec3 = i.v
+  $ two f32 = v[1]
+  v[1] = 8.0
+  $ seven s32 = i.k + 6
+  $ far f32 = v[seven]
+  $ minus s32 = 0 - 1
+  $ firstl f32 = v[minus]
+  v[seven] = 9.0
+  o.r = v
+  o.idx = vec3(two, far, firstl)
+  $~ m mat2 = mat2(vec2(1.0, 2.0), vec2(3.0, 4.0))
+  $ c10 f32 = m[1][0]
+  m[1] *= 2.0
+  o.mm = vec3(c10, m[1][0], m[1][1])
+  $~ u vec3 = i.v
+  u += vec3(1.0, 1.0, 1.0)
+  u.x *= 3.0
+  o.cp = u
+  ^ o
+}
+
+@! () s64 {
+  $~ i %PIn
+  i.v = vec3(1.0, 2.0, 4.0)
+  i.k = 1
+  $ o %POut = probe(i)
+  \print("r {} {} {}\n", s32(o.r.x), s32(o.r.y), s32(o.r.z))
+  \print("idx {} {} {}\n", s32(o.idx.x), s32(o.idx.y), s32(o.idx.z))
+  \print("mat {} {} {}\n", s32(o.mm.x), s32(o.mm.y), s32(o.mm.z))
+  \print("compound {} {} {}\n", s32(o.cp.x), s32(o.cp.y), s32(o.cp.z))
+  ^ 0
+}

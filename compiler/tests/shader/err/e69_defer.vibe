@@ -1,0 +1,12 @@
+; err: e69_defer.vibe:4:3: shader 'fs' -> 'f': shader code can't use '~' (defer is CPU only)
+; exit: 1
+@ f (o f32) f32 {
+  ~ \discard()
+  ^ o
+}
+@\fragment fs (o f32 \loc(0)) vec4 {
+  ^ vec4(f(o))
+}
+@! () s64 {
+  ^ 0
+}

@@ -1,0 +1,8 @@
+; flags: --dump=ast
+@ casts (a vec2, b vec2, s f32) vec4 {
+  $ v vec4 = vec4(a, b)
+  $ w vec3 = vec3(a, s)
+  $ x vec4 = vec4(s)
+  $ y s32 = s32(s)
+  ^ vec4(a, b)
+}

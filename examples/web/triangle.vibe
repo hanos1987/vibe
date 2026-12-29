@@ -1,0 +1,49 @@
+; triangle.vibe: one coloured triangle through WebGPU, in the browser.
+;
+;   vibec examples/web/triangle.vibe --target=web -o triangle-web
+;   then serve triangle-web/ over HTTP and open index.html
+;
+; Three vertices, each a position and a colour (six f32, 24 bytes). The
+; frame loop clears the screen to dark blue and draws it again every frame.
+
+<<"web.vibe"
+
+; compile the Vibe shader to WGSL with the host
+$ shader_src %Str = \wgsl("../shaders/triangle.vibe")
+
+; x y z, then r g b for each corner: top, bottom left, bottom right
+$ tri_verts [18]f32 = [
+  0.0, 0.6, 0.0, 1.0, 0.0, 0.0,
+  -0.6, -0.5, 0.0, 0.0, 1.0, 0.0,
+  0.6, -0.5, 0.0, 0.0, 0.0, 1.0
+]
+
+$~ pipe s32 = 0
+$~ vbuf s32 = 0
+
+@ setup () v {
+  gsrc(shader_src)
+  $ sh s32 = gpu_shader()
+  gpu_attr(0, VF_F32X3, 0)
+  gpu_attr(1, VF_F32X3, 12)
+  gpu_vlayout(24, 0)
+  pipe = gpu_pipeline(sh, TOPO_TRI, CULL_NONE, 0)
+  vbuf = gpu_buffer(72, BUF_VERTEX)
+  gput(vbuf, 0, *u8(&tri_verts), 72)
+  ^
+}
+
+@ frame (t f64, dt f64) v {
+  gpu_frame_begin(0.04, 0.08, 0.22)
+  gpu_pipe(pipe)
+  gpu_vbuf(0, vbuf)
+  gpu_draw(3, 1)
+  gpu_frame_end()
+  ^
+}
+
+@! () s64 {
+  setup()
+  frame_loop(@frame)
+  ^ 0
+}

@@ -1,0 +1,45 @@
+GlobalDecl 2:1
+  name: "GROUP"
+  ty:
+    TName 2:10
+      name: "s64"
+  init:
+    IntLit 2:16
+      v: 8
+  mut: F
+  const: T
+Entry 3:1
+  stage: "compute"
+  name: "bake"
+  wsize:
+    [3]
+    - IntLit 3:11
+      v: 8
+    - Ident 3:14
+      name: "GROUP"
+    - IntLit 3:21
+      v: 1
+  params:
+    [2]
+    - [3]
+      - "gid"
+      - TName 3:34
+        name: "uvec3"
+      - Mark 3:40
+        name: "global_id"
+        args: []
+    - [3]
+      - "lid"
+      - TName 3:56
+        name: "uvec3"
+      - Mark 3:62
+        name: "local_id"
+        args: []
+  ret:
+    TName 3:73
+      name: "v"
+  rmark: _
+  body:
+    [1]
+    - Return 4:3
+      value: _

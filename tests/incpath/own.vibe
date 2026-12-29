@@ -1,0 +1,4 @@
+; own.vibe: found in the includer's own folder (tests/incpath/)
+@ own_value () s64 {
+  ^ 1
+}

@@ -1,0 +1,17 @@
+; flags: --emit-wgsl
+%Out { color vec4 \loc(1), depth f32 \frag_depth }
+
+@\vertex vert (id u32 \vertex_index, instance u32 \instance_index) vec4 \position {
+  ^ vec4(f32(id), f32(instance), 0.0, 1.0)
+}
+
+@\fragment frag (pos vec4 \position, front b \front_facing, ix u32 \sample_index) %Out {
+  $ uv vec2 = pos.xy
+  $ a vec2 = \dpdx(uv) + \dpdxFine(uv) + \dpdxCoarse(uv)
+  $ b0 vec2 = \dpdy(uv) + \dpdyFine(uv) + \dpdyCoarse(uv)
+  $ c vec2 = \fwidth(uv) + \fwidthFine(uv) + \fwidthCoarse(uv)
+  ? !front {
+    \discard()
+  }
+  ^ %Out{ color: vec4(a + b0 + c, f32(ix), 1.0), depth: 0.5 }
+}

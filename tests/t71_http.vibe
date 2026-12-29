@@ -1,0 +1,191 @@
+; http.vibe: a forked server on 127.0.0.1 answers five requests: a whole reply, a chunked
+; reply read three bytes at a time, a POST echo, an SSE stream read seven bytes at a
+; time (so events are split across reads everywhere), and a 404
+; out: plain 200 hello world
+; out: kind plain
+; out: chunked 200 alpha|beta-gamma|
+; out: post 200 posted body 123
+; out: sse 200 text/event-stream
+; out: E greet/1/hi
+; out: E message/1/line one|line two
+; out: E end/1/
+; out: sse done
+; out: missing 404 no
+; out: server exit 0
+; exit: 0
+<<"http.vibe"
+<<"sse.vibe"
+
+; the text of s with each LF shown as |
+@ show (s %Str) v {
+  * i 0 s.n {
+    ? s.p[i] == `\n {
+      pc(`|)
+    } : {
+      pc(s.p[i])
+    }
+  }
+  ^
+}
+
+@ show_ev (ctx *u8, e *%SseEv) v {
+  ps("E ")
+  ps(e.event)
+  ps("/")
+  ps(e.id)
+  ps("/")
+  show(e.data)
+  nl()
+  ^
+}
+
+@ code_of (r %Res<s64, s64>) s64 {
+  ?? r {
+    |Ok(v) {
+      ^ 0
+    }
+    |Err(e) {
+      ^ 1
+    }
+  }
+  ^ 1
+}
+
+; answer one request on lfd
+@ serve_one (lfd s64) %Res<s64, s64> {
+  $~ c %Conn = conn_accept(lfd, 5000)!
+  ~ conn_close(&c)
+  $~ q %Req = http_req(&c)!
+  ; read the body first: a GET has none, so this returns at once rather than waiting
+  $~ body %Str = body_all(&q.body)!
+  ? q.path == "/plain" {
+    $ w s64 = http_reply(&c, 200, "OK", "X-Kind: plain\r\n", "hello world")!
+  } : ? q.path == "/chunked" {
+    $ h s64 = http_chunk_head(&c, 200, "OK", "")!
+    $ a s64 = http_chunk(&c, "alpha\n".p, 6)!
+    $ none s64 = http_chunk(&c, "".p, 0)!
+    $ b s64 = http_chunk(&c, "beta-gamma\n".p, 11)!
+    $ z s64 = http_chunk_end(&c)!
+  } : ? q.path == "/echo" {
+    $ w s64 = http_reply(&c, 200, "OK", "", body)!
+  } : ? q.path == "/sse" {
+    $ h s64 = sse_start(&c)!
+    $ e1 s64 = sse_event(&c, "greet", "1", "hi")!
+    nap(20)
+    $ k s64 = sse_comment(&c, "keepalive")!
+    $ e2 s64 = sse_event(&c, "", "", "line one\nline two")!
+    nap(20)
+    $ e3 s64 = sse_event(&c, "end", "", "")!
+    $ z s64 = sse_end(&c)!
+  } : {
+    $ w s64 = http_reply(&c, 404, "Not Found", "", "no")!
+  }
+  ^ %Res|Ok(0)
+}
+
+@ serve_all (lfd s64) s64 {
+  * i 0 5 {
+    $ st s64 = code_of(serve_one(lfd))
+    ? st != 0 {
+      ^ 1
+    }
+  }
+  ^ 0
+}
+
+@ t71_main () %Res<s64, s64> {
+  $ l s64 = tcp_listen("127.0.0.1", 0)!
+  $ port s64 = tcp_port(l)!
+  $ pid s64 = fork()
+  ? pid == 0 {
+    ex(serve_all(l))
+  }
+  fc(l)
+
+  $ plain %Http = http_get("127.0.0.1", port, "/plain", 2000)!
+  ps("plain ")
+  pn(plain.status)
+  ps(" ")
+  ps(plain.body)
+  nl()
+  ps("kind ")
+  ps(hdr_get(plain.head, "x-kind"))
+  nl()
+
+  ; chunked, read three bytes at a time
+  $~ c2 %Conn = conn_dial("127.0.0.1", port, 2000)!
+  $ sent2 s64 = http_send(&c2, "GET", "127.0.0.1", "/chunked", "", "")!
+  $~ r2 %Resp = http_head(&c2)!
+  ps("chunked ")
+  pn(r2.status)
+  ps(" ")
+  $~ piece [3]u8
+  $~ acc [64]u8
+  $~ n2 s64 = 0
+  * 1 {
+    $ k s64 = resp_read(&r2, &piece[0], 3)!
+    ? k == 0 {
+      *<
+    }
+    cp(&acc[n2], &piece[0], k)
+    n2 += k
+  }
+  show(%Str{ p: &acc[0], n: n2 })
+  nl()
+  conn_close(&c2)
+
+  $ echoed %Http = http_post("127.0.0.1", port, "/echo", "Content-Type: text/plain\r\n", "posted body 123", 2000)!
+  ps("post ")
+  pn(echoed.status)
+  ps(" ")
+  ps(echoed.body)
+  nl()
+
+  ; SSE, read seven bytes at a time
+  $~ c3 %Conn = conn_dial("127.0.0.1", port, 2000)!
+  $ sent3 s64 = http_send(&c3, "GET", "127.0.0.1", "/sse", "", "")!
+  $~ r3 %Resp = http_head(&c3)!
+  ps("sse ")
+  pn(r3.status)
+  ps(" ")
+  ps(hdr_get(r3.head, "content-type"))
+  nl()
+  $~ st %Sse
+  $~ buf [7]u8
+  * 1 {
+    $ k s64 = resp_read(&r3, &buf[0], 7)!
+    ? k == 0 {
+      *<
+    }
+    sse_feed(&st, &buf[0], k, @show_ev, *u8(0))
+  }
+  ps("sse done")
+  nl()
+  conn_close(&c3)
+
+  $ missing %Http = http_get("127.0.0.1", port, "/nothing", 2000)!
+  ps("missing ")
+  pn(missing.status)
+  ps(" ")
+  ps(missing.body)
+  nl()
+
+  ps("server exit ")
+  pn(waitpid(pid))
+  nl()
+  ^ %Res|Ok(0)
+}
+
+@! () s64 {
+  ?? t71_main() {
+    |Ok(v) {
+      ^ 0
+    }
+    |Err(e) {
+      ps("error ")
+      pnl(e)
+      ^ 1
+    }
+  }
+  ^ 0
+}

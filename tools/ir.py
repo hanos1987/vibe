@@ -8,7 +8,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from vibelang.front import build          # noqa: E402
-from vibelang.opt import optimise         # noqa: E402
+from vibelang.opt import optimise, prune  # noqa: E402
 
 
 def main(argv):
@@ -17,6 +17,7 @@ def main(argv):
     from vibelang.cli import stdlib_dir
     libdir = stdlib_dir()
     prog = build(src, include_dirs=[libdir])
+    prune(prog)
     if "--raw" not in argv:
         optimise(prog)
     for f in prog.funcs:

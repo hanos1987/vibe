@@ -1,0 +1,18 @@
+; edge case: NaN never equals itself and fails every ordered compare
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  $ z f64 = 0.0
+  $ nan f64 = (z / z)
+  ? (nan == nan) { ^ 1 }
+  ? (nan < 1.0) { ^ 2 }
+  ? (nan > 1.0) { ^ 3 }
+  ^ 0
+}

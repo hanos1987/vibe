@@ -1,0 +1,21 @@
+; c01_triangle.vibe: the triangle's vs and fs (examples/shaders/triangle.vibe) run on the CPU, called
+; from CPU code. pos (1, 2, 4) and col (0.5, 0.25, 1) go in; vs gives pos (1, 2, 4, 1) and col
+; (0.5, 0.25, 1), and fs gives (0.5, 0.25, 1, 1). Each value is printed times 16, so each is exact.
+; run:
+; out: pos 16 32 64 16
+; out: col 8 4 16
+; out: fs 8 4 16 16
+<<"../../../../examples/shaders/triangle.vibe"
+<<"heap.vibe"
+
+@! () s64 {
+  $~ i %VIn
+  i.pos = vec3(1.0, 2.0, 4.0)
+  i.col = vec3(0.5, 0.25, 1.0)
+  $ o %VOut = vs(i)
+  \print("pos {} {} {} {}\n", s32(o.pos.x * 16.0), s32(o.pos.y * 16.0), s32(o.pos.z * 16.0), s32(o.pos.w * 16.0))
+  \print("col {} {} {}\n", s32(o.col.x * 16.0), s32(o.col.y * 16.0), s32(o.col.z * 16.0))
+  $ c vec4 = fs(o)
+  \print("fs {} {} {} {}\n", s32(c.x * 16.0), s32(c.y * 16.0), s32(c.z * 16.0), s32(c.w * 16.0))
+  ^ 0
+}

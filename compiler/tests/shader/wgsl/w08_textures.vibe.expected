@@ -1,0 +1,73 @@
+@group(1) @binding(0) var hist: texture_2d<f32>;
+
+@group(1) @binding(1) var clips: texture_2d_array<f32>;
+
+@group(1) @binding(2) var depth: texture_depth_2d;
+
+@group(1) @binding(3) var vol: texture_3d<f32>;
+
+@group(1) @binding(4) var ints: texture_2d<i32>;
+
+@group(1) @binding(5) var lin: sampler;
+
+@group(2) @binding(0) var cnt: texture_storage_2d<r32uint, write>;
+
+@group(2) @binding(1) var cache: texture_storage_2d_array<rgba16float, write>;
+
+@group(2) @binding(2) var vout: texture_storage_3d<rgba8unorm, write>;
+
+fn samp(uv: vec2<f32>, p: vec3<f32>) -> vec4<f32> {
+  let a: vec4<f32> = textureSampleLevel(hist, lin, uv, 0.0f);
+  let b: vec4<f32> = textureSampleLevel(clips, lin, uv, 1i, 0.0f);
+  let c: f32 = textureLoad(depth, vec2<i32>(1i, 2i), 0i);
+  let d: vec4<f32> = textureLoad(clips, vec2<i32>(0i, 0i), 1i, 0i);
+  let e: vec2<u32> = textureDimensions(hist, 0i);
+  let g: u32 = textureNumLayers(clips);
+  let h: vec4<f32> = textureSampleLevel(vol, lin, p, 0.0f);
+  let k: vec4<i32> = textureLoad(ints, vec2<u32>(1u, 1u), 0i);
+  let f: vec3<u32> = textureDimensions(vol);
+  textureStore(cnt, vec2<u32>(1u, 2u), vec4<u32>(7u));
+  textureStore(cache, vec2<i32>(0i, 0i), 3i, vec4<f32>(1.0f));
+  textureStore(vout, vec3<u32>(1u, 2u, 3u), vec4<f32>(c));
+  return (((((a + b) + d) + h) + vec4<f32>(c)) + vec4<f32>(vec3<f32>(f), 1.0f));
+}
+
+@group(3) @binding(0) var sky: texture_cube<f32>;
+
+@group(3) @binding(1) var uints: texture_2d<u32>;
+
+fn look_up(t: texture_2d_array<f32>, s: sampler, uv: vec2<f32>, layer: u32) -> vec4<f32> {
+  return textureSample(t, s, uv, layer);
+}
+
+@fragment
+fn shade(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+  let p: vec3<f32> = vec3<f32>(uv, 1.0f);
+  let dim: vec2<u32> = textureDimensions(sky);
+  let a: vec4<f32> = textureSampleLevel(sky, lin, p, 0.0f);
+  let b: vec4<f32> = look_up(clips, lin, uv, 1u);
+  let u: vec4<u32> = textureLoad(uints, vec2<u32>(0u), 0i);
+  return ((((samp(uv, p) + a) + b) + vec4<f32>(u)) + vec4<f32>(vec2<f32>(dim), 0.0f, 0.0f));
+}
+
+@group(4) @binding(0) var another: texture_storage_2d_array<rgba32float, write>;
+
+@compute
+@workgroup_size(1, 1, 1)
+fn paint() {
+  write_pixel_0_cache();
+  write_pixel_0_another();
+  write_uint_0_cnt();
+}
+
+fn write_pixel_0_cache() {
+  textureStore(cache, vec2<i32>(0i), 0i, vec4<f32>(1.0f));
+}
+
+fn write_pixel_0_another() {
+  textureStore(another, vec2<i32>(0i), 0i, vec4<f32>(1.0f));
+}
+
+fn write_uint_0_cnt() {
+  textureStore(cnt, vec2<i32>(0i), vec4<u32>(17u));
+}

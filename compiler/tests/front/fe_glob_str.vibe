@@ -1,0 +1,8 @@
+$ S Str = "hello"
+$ T Str = "hello"
+$ U Str = "x\0y"
+$ V Str = ""
+
+@! () s64 {
+  ^ 0
+}

@@ -1,0 +1,13 @@
+entry "@!"
+wide_vectors F
+global $g___sp *u8 _ T
+global $g_shf_discarded s32 b"\x00\x00\x00\x00" F
+global $g_cam %Cam _ T
+
+fn @!
+  ret s64
+  vregs 1
+  calls F
+  const 0 0
+  ret 0 F
+  trap

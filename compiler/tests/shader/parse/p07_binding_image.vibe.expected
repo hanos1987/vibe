@@ -1,0 +1,9 @@
+Binding 2:1
+  kind: "image"
+  group: 2
+  bind: 0
+  arg: "rgba16float"
+  name: "cache"
+  ty:
+    TName 2:33
+      name: "image2d_array"

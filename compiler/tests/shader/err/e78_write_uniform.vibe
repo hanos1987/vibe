@@ -1,0 +1,17 @@
+; err: e78_write_uniform.vibe:7:3: shader code can't write the uniform 'par'
+; exit: 1
+%Par { k f32 }
+\uniform(0, 0) par %Par
+%VOut { pos vec4 \position }
+@ f () f32 {
+  par.k = 2.0
+  ^ 1.0
+}
+@\vertex vs (i u32 \vertex_index) %VOut {
+  $~ o %VOut
+  o.pos = vec4(f(), 0.0, 0.0, 1.0)
+  ^ o
+}
+@! () s64 {
+  ^ 0
+}

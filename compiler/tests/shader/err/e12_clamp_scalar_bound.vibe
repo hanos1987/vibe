@@ -1,0 +1,8 @@
+; err: e12_clamp_scalar_bound.vibe:4:5: \clamp: expected vec3, got f32
+; exit: 1
+@ f (v vec3) vec3 {
+  ^ \clamp(v, 0.0, 1.0)
+}
+@! () s64 {
+  ^ 0
+}

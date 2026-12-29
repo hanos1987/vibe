@@ -1,0 +1,10 @@
+; err: e24_sample_depth.vibe:6:5: \textureSampleLevel needs a sampled texture (tex2d, tex3d, texcube or tex2d_array), got texdepth2d
+; exit: 1
+\texture(1, 0) dep texdepth2d
+\sampler(1, 1) lin sampler
+@ f (u vec2) vec4 {
+  ^ \textureSampleLevel(dep, lin, u, 0.0)
+}
+@! () s64 {
+  ^ 0
+}

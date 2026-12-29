@@ -1,0 +1,9 @@
+@ child (a s64) v {
+  \pause()
+}
+@! () s64 {
+  $~ stack [64]u8
+  $~ tid s64 = 0
+  $ r s64 = \clone(@child, 7, &stack[0], &tid)
+  ^ r
+}

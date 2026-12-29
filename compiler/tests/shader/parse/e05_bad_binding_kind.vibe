@@ -1,0 +1,4 @@
+; flags: --dump=ast
+; err: e05_bad_binding_kind.vibe:4:2: expected a binding kind: uniform, storage, texture, sampler or image (at buffer)
+; exit: 1
+\buffer(0, 0) cam %Cam

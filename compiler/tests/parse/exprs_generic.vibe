@@ -1,0 +1,10 @@
+@ gen<T> (x T) T {
+  ^ x
+}
+@ use () s64 {
+  $ a = gen<s64>(1)
+  $ b = gen<%Vec<%Vec<s64>>>(1)
+  $ c = (gen < 3)
+  $ d = %Vec<%Vec<s64>>{ n: 0 }
+  ^ 0
+}

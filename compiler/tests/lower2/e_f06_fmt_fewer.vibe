@@ -1,0 +1,6 @@
+<<"heap.vibe"
+@! () s64 {
+  $ n s64 = 1
+  $ t %Str = \fmt("{}", n, n)
+  ^ t.n
+}

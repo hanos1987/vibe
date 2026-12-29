@@ -1,0 +1,15 @@
+; edge case: u16 multiply wraps
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  chk(s64(u16(300) * u16(300)), 24464)
+  chk(s64(u16(65535) * u16(65535)), 1)
+  ^ 0
+}

@@ -1,0 +1,284 @@
+; scan.vibe: the generic names a parse needs, and the folders an include is looked up in, in
+; VIBE. The port of Front.scan_generics, include_path and search_dirs in vibelang/front.py, and
+; of the search order in vibelang/cli.py. Include it yourself: <<"scan.vibe".
+;
+;   sc_generics(path, search, seen, out)   the names declared `@ name<` in path and in every
+;                                          file it includes, added to the map out (seen: a new map)
+;   sc_search(incdirs) %Vec<%Str>           -I folders, then VIBE_PATH, then the stdlib folder,
+;                                          each one absolute, as cli.py builds them
+;   sc_stdlib() %Str                        the standard library folder (see compiler/README.md)
+;   sc_abs(p) %Str                          os.path.abspath: the cwd joined in, then cleaned
+;
+; The two regexes run on the raw text, so they also match inside comments and strings, as the
+; Python ones do. \w is ASCII letters, digits and _, plus every non-ASCII byte (an accepted
+; difference for non-ASCII punctuation). An include name may span lines, as [^"]+ allows.
+
+<<"fs.vibe"
+<<"heap.vibe"
+<<"lexer.vibe"
+
+; the state of one scan: the search folders, the files seen, and the names found
+%Scan { search %Vec<%Str>, seen *%SMap<s64>, out *%SMap<s64>, srcs *%SMap<%Str> }
+
+; the current directory, from the kernel
+@ sc_cwd () %Str {
+  $ buf *u8 = alloc(4096)
+  $ r s64 = \79(buf, 4096)
+  ? r <= 0 {
+    ^ "."
+  }
+  ^ %Str{ p: buf, n: cstrlen(buf) }
+}
+
+; os.path.abspath: join the cwd in, when p is relative, and clean the path
+@ sc_abs (p %Str) %Str {
+  ^ norm(pjoin(sc_cwd(), p))
+}
+
+; os.path.join(d, inc) without cleaning: an absolute inc wins, else d and inc with one "/"
+@ sc_join (d %Str, inc %Str) %Str {
+  ? (inc.n > 0) && (inc.p[0] == 0x2f) {
+    ^ inc
+  }
+  ? (d.n > 0) && (d.p[d.n - 1] == 0x2f) {
+    ^ fs_cat(d, inc)
+  }
+  ^ fs_cat(fs_cat(d, "/"), inc)
+}
+
+; is p a folder (os.path.isdir: links are followed)
+@ sc_isdir (p %Str) b {
+  ?? stat(p) {
+    |Ok(st) {
+      ? (st.mode & S_IFMT) == S_IFDIR {
+        ^ 1
+      }
+    }
+    |Err(e) {
+    }
+  }
+  ^ 0
+}
+
+; a word byte for \w: ASCII letters, digits and _, or any byte of a non-ASCII character
+@ sc_word (c u8) b {
+  ? (c >= 0x80) || (c == 0x5f) {
+    ^ 1
+  }
+  ? (c >= 0x30) && (c <= 0x39) {
+    ^ 1
+  }
+  ? (c >= 0x41) && (c <= 0x5a) {
+    ^ 1
+  }
+  ^ (c >= 0x61) && (c <= 0x7a)
+}
+
+; the match of (?m)^[ \t]*@[ \t]*(\w+)[ \t]*< at q: its name in *name, and the index after
+; the "<", or -1. q is a line start.
+@ sc_gen_at (t %Str, q s64, name *%Str) s64 {
+  $~ j s64 = q
+  * (j < t.n) && ((t.p[j] == 0x20) || (t.p[j] == 0x09)) {
+    j += 1
+  }
+  ? (j >= t.n) || (t.p[j] != 0x40) {
+    ^ -1
+  }
+  j += 1
+  * (j < t.n) && ((t.p[j] == 0x20) || (t.p[j] == 0x09)) {
+    j += 1
+  }
+  $~ st s64 = j
+  * (j < t.n) && sc_word(t.p[j]) {
+    j += 1
+  }
+  ? j == st {
+    ^ -1
+  }
+  name.p = t.p + st
+  name.n = j - st
+  * (j < t.n) && ((t.p[j] == 0x20) || (t.p[j] == 0x09)) {
+    j += 1
+  }
+  ? (j >= t.n) || (t.p[j] != 0x3c) {
+    ^ -1
+  }
+  ^ (j + 1)
+}
+
+; the match of (?m)^[ \t]*<<[ \t]*"([^"]+)" at q: its name in *name, and the index after the
+; closing quote, or -1. q is a line start. The name may hold a newline, as [^"] allows.
+@ sc_inc_at (t %Str, q s64, name *%Str) s64 {
+  $~ j s64 = q
+  * (j < t.n) && ((t.p[j] == 0x20) || (t.p[j] == 0x09)) {
+    j += 1
+  }
+  ? (j + 1) >= t.n {
+    ^ -1
+  }
+  ? (t.p[j] != 0x3c) || (t.p[j + 1] != 0x3c) {
+    ^ -1
+  }
+  j += 2
+  * (j < t.n) && ((t.p[j] == 0x20) || (t.p[j] == 0x09)) {
+    j += 1
+  }
+  ? (j >= t.n) || (t.p[j] != 0x22) {
+    ^ -1
+  }
+  j += 1
+  $~ st s64 = j
+  * (j < t.n) && (t.p[j] != 0x22) {
+    j += 1
+  }
+  ? (j == st) || (j >= t.n) {
+    ^ -1
+  }
+  name.p = t.p + st
+  name.n = j - st
+  ^ (j + 1)
+}
+
+; the first folder in which the include inc exists, joined as os.path.join gives it, or ""
+@ sc_find_inc (s *%Scan, here %Str, inc %Str) %Str {
+  $~ c %Str = sc_join(here, inc)
+  ? exists(c) {
+    ^ c
+  }
+  * i 0 s.search.n {
+    c = sc_join(s.search.p[i], inc)
+    ? exists(c) {
+      ^ c
+    }
+  }
+  ^ %Str{ p: *u8(0), n: 0 }
+}
+
+; scan one file (its text already normalised): its generic names, then its includes
+@ sc_text (s *%Scan, ap %Str, text %Str) v {
+  $ here %Str = dirname(ap)
+  $~ q s64 = 0
+  * q < text.n {
+    ? (q == 0) || (text.p[q - 1] == 0x0a) {
+      $~ nm %Str = nul_str()
+      $ e s64 = sc_gen_at(text, q, &nm)
+      ? e >= 0 {
+        smset(s.out, nm, 1)
+        q = e
+        *>
+      }
+    }
+    q += 1
+  }
+  q = 0
+  * q < text.n {
+    ? (q == 0) || (text.p[q - 1] == 0x0a) {
+      $~ inc %Str = nul_str()
+      $ e2 s64 = sc_inc_at(text, q, &inc)
+      ? e2 >= 0 {
+        $ c %Str = sc_find_inc(s, here, inc)
+        ? c.p != *u8(0) {
+          sc_walk(s, c)
+        }
+        q = e2
+        *>
+      }
+    }
+    q += 1
+  }
+  ^
+}
+
+; the names of one file and, through its includes, of every file it reaches
+@ sc_walk (s *%Scan, path %Str) v {
+  $ ap %Str = sc_abs(path)
+  ? smhas(s.seen, ap) || !exists(ap) {
+    ^
+  }
+  smset(s.seen, ap, 1)
+  ? smhas(s.srcs, ap) {
+    sc_text(s, ap, smget(s.srcs, ap, %Str{ p: *u8(0), n: 0 }))
+    ^
+  }
+  ?? read_file(ap) {
+    |Ok(raw) {
+      $ text %Str = src_norm(raw)
+      smset(s.srcs, ap, text)
+      sc_text(s, ap, text)
+    }
+    |Err(e) {
+    }
+  }
+  ^
+}
+
+; the generic names of the file at path and of everything it includes
+@ sc_generics (path %Str, search %Vec<%Str>, seen *%SMap<s64>, out *%SMap<s64>, srcs *%SMap<%Str>) v {
+  $~ s %Scan = %Scan{ search: search, seen: seen, out: out, srcs: srcs }
+  sc_walk(&s, path)
+  ^
+}
+
+; Search user include folders first, then the target's stdlib overrides and the stdlib.
+@ sc_search_for (incdirs %Vec<%Str>, target %Str) %Vec<%Str> {
+  $~ out %Vec<%Str> = %Vec<%Str>{ p: *%Str(0), n: 0, cap: 0 }
+  * i 0 incdirs.n {
+    vpush(&out, sc_abs(incdirs.p[i]))
+  }
+  $ vp %Str = env("VIBE_PATH")
+  ? vp.p != *u8(0) {
+    $~ st s64 = 0
+    $~ j s64 = 0
+    * j <= vp.n {
+      ? (j == vp.n) || (vp.p[j] == 0x3a) {
+        ? j > st {
+          vpush(&out, sc_abs(%Str{ p: vp.p + st, n: (j - st) }))
+        }
+        st = j + 1
+      }
+      j += 1
+    }
+  }
+  $ lib %Str = sc_abs(sc_stdlib())
+  ? (target == "wasm") || (target == "web") {
+    $ overrides %Str = pjoin(lib, "wasm")
+    ? sc_isdir(overrides) {
+      vpush(&out, overrides)
+    }
+  }
+  vpush(&out, lib)
+  ^ out
+}
+
+@ sc_search (incdirs %Vec<%Str>) %Vec<%Str> {
+  ^ sc_search_for(incdirs, "native")
+}
+
+; the standard library folder: VIBE_LIB when it is a folder; else the vibelang/stdlib folder
+; next to this binary (<dir of /proc/self/exe>/../vibelang/stdlib); else the checkout at
+; /opt/vibe; else the system folders. The last one is returned even when it is missing.
+@ sc_stdlib () %Str {
+  $ lib %Str = env("VIBE_LIB")
+  ? (lib.p != *u8(0)) && sc_isdir(lib) {
+    ^ lib
+  }
+  $ buf *u8 = alloc(4096)
+  $ n s64 = \89(fs_cstr("/proc/self/exe"), buf, 4096)
+  ? n > 0 {
+    $ exe %Str = %Str{ p: buf, n: n }
+    $ cand %Str = norm(pjoin(dirname(exe), "../vibelang/stdlib"))
+    ? sc_isdir(cand) {
+      ^ cand
+    }
+  }
+  ? sc_isdir("/opt/vibe/vibelang/stdlib") {
+    ^ "/opt/vibe/vibelang/stdlib"
+  }
+  ? sc_isdir("/usr/lib/vibe/lib") {
+    ^ "/usr/lib/vibe/lib"
+  }
+  ? sc_isdir("/usr/local/lib/vibe/lib") {
+    ^ "/usr/local/lib/vibe/lib"
+  }
+  ^ "/opt/vibe/vibelang/stdlib"
+}

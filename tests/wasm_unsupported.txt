@@ -1,0 +1,12 @@
+# Tests that cannot run on --target=wasm yet. Each line: name  reason
+# tests/run.py --target=wasm reports them as SKIP with the reason.
+t11_sys  fork, wait4 and file open have no browser equivalent
+t20_ffi  calls the C library (printf, pow, strlen)
+t22_threads  threads need wasm shared memory and workers; not in this round
+t33_lock  threads need wasm shared memory and workers; not in this round
+t50_fs  uses Linux file syscalls (getdents64, newfstatat, unlink, rename); no browser equivalent
+t51_spawn  uses process syscalls (fork, execve, pipe2, poll, wait4); no browser equivalent
+t70_net  uses Linux socket syscalls (socket, connect, poll); no browser equivalent
+t71_http  serves and fetches over Linux sockets in a forked child; no browser equivalent
+t73_jobs  uses process syscalls (fork, execve, pidfd, wait4); no browser equivalent
+t95_parallel_workers  exercises a Linux kernel thread exit

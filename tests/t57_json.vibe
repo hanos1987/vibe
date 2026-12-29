@@ -1,0 +1,142 @@
+; json: canonical output, escapes, number text, error offsets, jget, jnum, JSON lines
+; out: {"a":[1,2.50,"x"]}
+; out: ["\u0001\u001f\b\f\n\r\t\"\\/"]
+; out: [1E+2,-0.0e-0,1e400]
+; out: {"kéy":1,"":[{},[],{"":""}]}
+; out: err expected a value at 3
+; out: err expected , or } after an object member at 7
+; out: err expected a value at 0
+; out: err unterminated string at 4
+; out: err lone surrogate in \u escape at 8
+; out: err control character in string at 3
+; out: err invalid UTF-8 in string at 2
+; out: err garbage after the value at 4
+; out: err expected a value at 0
+; out: err expected , or ] after an array value at 2
+; out: err bad number: digit in the exponent at 5
+; out: err bad number at 2
+; out: 1
+; out: "q"
+; out: none
+; out: x exact
+; out: y exact
+; out: 3
+; out: 1
+; out: [2]
+; out: "x"
+; out: 0
+; out: err expected a value at 2
+; out: 2
+; out: 1
+; out: 2
+<<"json.vibe"
+
+@ show (s %Str) v {
+  $ r = jparse(s)
+  ?? r {
+    |Ok(v) {
+      $ t %Str = jstr(v)
+      ps(t)
+      nl()
+      del(t.p)
+      jfree(v)
+    }
+    |Err(e) {
+      ps("err ")
+      ps(e.msg)
+      ps(" at ")
+      pnl(e.at)
+    }
+  }
+}
+
+@ getshow (s %Str, key %Str) v {
+  $ r = jparse(s)
+  ?? r {
+    |Ok(v) {
+      $ m = jget(v, key)
+      ? m == *%JV(0) {
+        ps("none\n")
+      } : {
+        $ t %Str = jstr(m)
+        ps(t)
+        nl()
+        del(t.p)
+      }
+      jfree(v)
+    }
+    |Err(e) {
+      ps("err\n")
+    }
+  }
+}
+
+@ lines_show (s %Str) v {
+  $ r = jlines(s)
+  ?? r {
+    |Ok(xs) {
+      pnl(xs.n)
+      * i 0 xs.n {
+        $ t %Str = jstr(xs.p[i])
+        ps(t)
+        nl()
+        del(t.p)
+        jfree(xs.p[i])
+      }
+      vfree(&xs)
+    }
+    |Err(e) {
+      ps("err ")
+      ps(e.msg)
+      ps(" at ")
+      pnl(e.at)
+    }
+  }
+}
+
+@! () s64 {
+  show("{ \"a\" : [ 1 , 2.50 , \"x\" ] }")
+  show("[\"\\u0001\\u001f\\b\\f\\n\\r\\t\\\"\\\\\\/\"]")
+  show("[1E+2,-0.0e-0,1e400]")
+  show("{\"k\\u00e9y\":1,\"\":[{},[],{\"\":\"\"}]}")
+  show("[1,]")
+  show("{\"a\":1 \"b\":2}")
+  show("tru")
+  show("\"abc")
+  show("[\"\\uD800\"]")
+  show("[\"a\tb\"]")
+  $ bad [4]u8 = [91, 34, 255, 34]
+  show(%Str{ p: bad, n: 4 })
+  show("[1] x")
+  show("")
+  show("[01]")
+  show("[1.5e]")
+  show("[-]")
+  getshow("{\"a\":1,\"a\":2,\"b\":\"q\"}", "a")
+  getshow("{\"a\":1,\"a\":2,\"b\":\"q\"}", "b")
+  getshow("{\"a\":1,\"a\":2,\"b\":\"q\"}", "zz")
+  $ r3 = jparse("{\"x\":0.1,\"y\":-25e-1}")
+  ?? r3 {
+    |Ok(v) {
+      ? jnum(jget(v, "x")) == 0.1 {
+        ps("x exact\n")
+      } : {
+        ps("x differs\n")
+      }
+      ? jnum(jget(v, "y")) == -2.5 {
+        ps("y exact\n")
+      } : {
+        ps("y differs\n")
+      }
+      jfree(v)
+    }
+    |Err(e) {
+      ps("err\n")
+    }
+  }
+  lines_show("1\n[2]\n\"x\"\n")
+  lines_show("")
+  lines_show("1\n\n2")
+  lines_show("1\r\n2")
+  ^ 0
+}

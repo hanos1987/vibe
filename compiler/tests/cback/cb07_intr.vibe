@@ -1,0 +1,27 @@
+; scalar intrinsics through the C backend: square roots of both widths, bit counts, byte swaps,
+; bit casts, the atomics on one thread (cas, xadd, load, store) and a raw syscall (sched_yield)
+<<"std.vibe"
+
+@! () s64 {
+  pnl(\24())
+  pf(\sqrt(2.0), 6)
+  pc(` )
+  pf(f64(\sqrt(f32(2.0))), 6)
+  pc(` )
+  pnl(s64(\popcnt(0xF0F0)))
+  pnl(s64(\clz(1)))
+  pnl(s64(\ctz(8)))
+  pnl(s64(\clz(0)))
+  pnl(s64(\bswap(1)))
+  pnl(s64(\bits(1.0)))
+  pf(\fbits(4607182418800017408), 3)
+  pc(` )
+  $~ cell s64 = 5
+  pnl(s64(\cas(&cell, 5, 9)))
+  pnl(cell)
+  pnl(s64(\xadd(&cell, 3)))
+  pnl(s64(\load(&cell)))
+  \store(&cell, 42)
+  pnl(cell)
+  ^ 0
+}

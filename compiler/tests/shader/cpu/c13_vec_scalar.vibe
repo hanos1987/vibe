@@ -1,0 +1,37 @@
+; c13_vec_scalar.vibe: row 4 of the operator table: vec3 * and / by an f32 and f32 * vec3, and ivec3 *
+; and / by an s32, in a vertex entry. v = (1, 2, 4) times 0.5 is (0.5, 1, 2), and so is 0.5 times v and
+; v / 2.0. iv = (7, -9, 12): iv * 2 is (14, -18, 24), iv / 2 is (3, -4, 6) (truncated toward zero).
+; run:
+; out: vs 8 16 32
+; out: sv 8 16 32
+; out: vdiv 8 16 32
+; out: imul 14 -18 24
+; out: idiv 3 -4 6
+<<"heap.vibe"
+
+%PIn { v vec3 \loc(0), iv ivec3 \loc(1, flat) }
+%POut { pos vec4 \position, a vec3 \loc(0), b vec3 \loc(1), c vec3 \loc(2), im ivec3 \loc(3, flat), id ivec3 \loc(4, flat) }
+
+@\vertex probe (i %PIn) %POut {
+  $~ o %POut
+  o.pos = vec4(0.0, 0.0, 0.0, 1.0)
+  o.a = i.v * 0.5
+  o.b = 0.5 * i.v
+  o.c = i.v / 2.0
+  o.im = i.iv * 2
+  o.id = i.iv / 2
+  ^ o
+}
+
+@! () s64 {
+  $~ i %PIn
+  i.v = vec3(1.0, 2.0, 4.0)
+  i.iv = ivec3(7, -9, 12)
+  $ o %POut = probe(i)
+  \print("vs {} {} {}\n", s32(o.a.x * 16.0), s32(o.a.y * 16.0), s32(o.a.z * 16.0))
+  \print("sv {} {} {}\n", s32(o.b.x * 16.0), s32(o.b.y * 16.0), s32(o.b.z * 16.0))
+  \print("vdiv {} {} {}\n", s32(o.c.x * 16.0), s32(o.c.y * 16.0), s32(o.c.z * 16.0))
+  \print("imul {} {} {}\n", o.im.x, o.im.y, o.im.z)
+  \print("idiv {} {} {}\n", o.id.x, o.id.y, o.id.z)
+  ^ 0
+}

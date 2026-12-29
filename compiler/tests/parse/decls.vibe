@@ -1,0 +1,27 @@
+<<"part.vibe" ns
+<<"plain.vibe"
+@< "c" cabs = abs (s32) s32
+@< "c" printf (*u8, ...) s32
+@< "m" pow (f64, f64) f64
+@ add<T> (a T, b T) T {
+  ^ (a + b)
+}
+@! () s64 {
+  ^ 0
+}
+%Pt { x s64, y s64, }
+%Box<T> {
+  v T
+}
+%| Shape {
+  |Dot
+  |Line(s64, s64)
+  |Tag(%Pt, *u8)
+}
+$ a = 0
+$~ b = 0.5
+$$ C s64 = 64
+$ d [3]s64 = [1, 2, 3]
+$~ e %Str = "hi"
+$ f2 f64 = 1.25
+$~ z [16]u8

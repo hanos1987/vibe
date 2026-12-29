@@ -1,0 +1,723 @@
+; tests/fuzz4.vibe: differential fuzzer, written in VIBE. It is a port of tests/fuzz4.py. Each seed
+; makes one random program with the same kinds of statements, expressions and types. The program
+; is built with the compiler as a process: optimised (-O), unoptimised (-O0) and through the C
+; backend (--backend=c), and with --wasm also as WebAssembly, optimised and not (run in headless Chrome, or by node with --node). The
+; builds are run, and their output and exit status must be the same. A program that fails is kept,
+; with its builds, for replay; a program that passes is deleted (unless --keep).
+;
+;   fuzz4 A B [outdir] [--wasm] [--node] [--keep] [--vibec <cmd>] [--jobs N]
+;     A B      the seeds A up to, not including, B
+;     outdir   where the programs and their builds go (default fz4, in the current folder)
+;     --wasm   also the WebAssembly builds, run in one headless Chrome
+;     --node   run the WebAssembly builds by node, one at a time
+;     --keep   keep the programs that pass too, for reading
+;     --vibec  the compiler command (default ROOT/vibec, the repo's vibec)
+;     --jobs   how many compiles or programs run at once (default 4)
+;
+; Build it with the native compiler, then run it from the repo (ROOT is the nearest folder with
+; vibec and tests/, or VIBE_ROOT):
+;   ./vibec tests/fuzz4.vibe -o $TMPDIR/fuzz4
+;   $TMPDIR/fuzz4 0 1000 $TMPDIR/fz4 --wasm
+; The driver (batches, builds, runs, comparison) is in fuzz_common.vibe, shared with fuzz.vibe.
+; Differences from fuzz4.py: the random numbers come from a xorshift generator, so the programs
+; are not the ones Python makes for a seed; the compiler is always a process; and a build or
+; program that takes more than 120 s (builds) or 20 s (runs) is a failure.
+; The prelude (the types, sums and helpers every program starts with) is tests/fuzz4_prelude.txt.
+
+<<"fuzz_common.vibe"
+
+%Var { name %Str, ty %Str, mutable b }
+%SVar { name %Str, kind %Str }
+%Sig { rt %Str, pts %Vec<%Str> }
+%G { r *%Rng, vars %Vec<%Var>, structs %Vec<%SVar>, sigs %Vec<%Sig>, body %Buf, n s64, ind s64, depth s64, retty %Str }
+
+$ ITYPES [8]%Str = ["s64", "u64", "s32", "u32", "s16", "u16", "s8", "u8"]
+$ FTYPES [2]%Str = ["f64", "f32"]
+$ ALLT [10]%Str = ["s64", "u64", "s32", "u32", "s16", "u16", "s8", "u8", "f64", "f32"]
+$ PTYPES [11]%Str = ["s64", "u64", "s32", "u32", "s16", "u16", "s8", "u8", "f64", "f32", "P"]
+$ FCONV [7]%Str = ["s64", "s32", "u8", "s16", "u32", "f64", "f32"]
+$ CMPS [6]%Str = ["==", "!=", "<", "<=", ">", ">="]
+$ BOPS [13]%Str = ["+", "-", "*", "&", "|", "^", "<<", ">>", "/", "%", "+", "-", "*"]
+$ IOPS [9]%Str = ["+", "-", "*", "&", "|", "^", "<<", ">>", "/"]
+$ FOPS [4]%Str = ["+", "-", "*", "/"]
+$ FCOMP [3]%Str = ["+", "-", "*"]
+$ ASGN [3]%Str = ["=", "+=", "-="]
+$ BITFN [4]%Str = ["\\popcnt", "\\clz", "\\ctz", "\\bswap"]
+$ FLITS [8]%Str = ["0.0", "1.0", "0.5", "-2.25", "3.75", "1e10", "0.1", ""]
+$ NPS [6]s64 = [1, 2, 3, 7, 9, 12]
+$ PFN [4]%Str = ["a", "b", "c", "d"]
+$ PFT [4]%Str = ["s64", "u8", "f64", "s16"]
+
+; the prelude every program starts with: tests/fuzz4_prelude.txt, read at compile time
+$ PRELUDE %Str = \embed("fuzz4_prelude.txt")
+
+$ MAIN_TAIL %Str = "@! () s64 {\n  px(u64(f(3, 4000000000, 1.5, 200)))\n  nl()\n  px(u64(gh))\n  nl()\n  px(u64(f((0 - 77), 5, -0.125, 0)))\n  nl()\n  px(u64(gh))\n  nl()\n  ^ 0\n}\n"
+
+; ---- types and helpers ------------------------------------------------------------------
+
+@ is_float (t %Str) b {
+  ^ seq(t, "f64") || seq(t, "f32")
+}
+
+; the text of a literal of type t, the way fuzz4.py writes it
+@ lit (r *%Rng, t %Str) %Str {
+  ? is_float(t) {
+    $~ fv %Str = ""
+    $ fk s64 = rnd(r, 8)
+    ? fk == 7 {
+      fv = \fmt("{}.{}", rnd(r, 1000), rnd(r, 100))
+    } : {
+      fv = FLITS[fk]
+    }
+    ? seq(t, "f64") {
+      ^ fv
+    }
+    ^ \fmt("f32({})", fv)
+  }
+  ^ ilit(r, t)
+}
+
+; the index of a random variable (only mutable ones when mutable is set), or -1 when there is none
+@ pick_var (g *%G, mutable b) s64 {
+  $~ n s64 = 0
+  * i 0 g.vars.n {
+    ? (!mutable) || g.vars.p[i].mutable {
+      n += 1
+    }
+  }
+  ? n == 0 {
+    ^ -1
+  }
+  $~ pk s64 = rnd(g.r, n)
+  * i 0 g.vars.n {
+    ? (!mutable) || g.vars.p[i].mutable {
+      ? pk == 0 {
+        ^ i
+      }
+      pk -= 1
+    }
+  }
+  ^ -1
+}
+
+; a random struct name of kind P or Q in scope, or "" when there is none
+@ pick_kind (g *%G, kind %Str) %Str {
+  $~ n s64 = 0
+  * i 0 g.structs.n {
+    ? seq(g.structs.p[i].kind, kind) {
+      n += 1
+    }
+  }
+  ? n == 0 {
+    ^ %Str{ p: *u8(0), n: 0 }
+  }
+  $~ pk s64 = rnd(g.r, n)
+  * i 0 g.structs.n {
+    ? seq(g.structs.p[i].kind, kind) {
+      ? pk == 0 {
+        ^ g.structs.p[i].name
+      }
+      pk -= 1
+    }
+  }
+  ^ %Str{ p: *u8(0), n: 0 }
+}
+
+; the indexes of the helper functions that return type t
+@ sigs_of (g *%G, t %Str) %Vec<s64> {
+  $~ v %Vec<s64> = vnew<s64>()
+  * i 0 g.sigs.n {
+    ? seq(g.sigs.p[i].rt, t) {
+      vpush(&v, s64(i))
+    }
+  }
+  ^ v
+}
+
+; the parts of a list, joined with sep
+@ join_list (v *%Vec<%Str>, sep %Str) %Str {
+  $~ bf %Buf = bnew()
+  * i 0 v.n {
+    ? i > 0 {
+      bps(&bf, sep)
+    }
+    bps(&bf, v.p[i])
+  }
+  ^ bstr(&bf)
+}
+
+; a variable's value folded into the hash h
+@ hashv (v %Str, t %Str) %Str {
+  ? seq(t, "s64") {
+    ^ v
+  }
+  ? seq(t, "f64") {
+    ^ \fmt("fh({})", v)
+  }
+  ? seq(t, "f32") {
+    ^ \fmt("fh(f64({}))", v)
+  }
+  ^ \fmt("s64({})", v)
+}
+
+; ---- the generator state -----------------------------------------------------------------
+
+; a new generator state with no variables, writing into its own buffer
+@ g_new (r *%Rng) %G {
+  $~ g %G
+  g.r = r
+  g.vars = vnew<%Var>()
+  g.structs = vnew<%SVar>()
+  g.sigs = vnew<%Sig>()
+  g.body = bnew()
+  g.retty = "s64"
+  ^ g
+}
+
+; one line of the body, indented by the current depth
+@ emit (g *%G, line %Str) v {
+  $ ni s64 = g.ind
+  * ii 0 ni {
+    bps(&g.body, "  ")
+  }
+  bps(&g.body, line)
+  bpc(&g.body, `\n)
+  ^
+}
+
+@ add_var (g *%G, name %Str, ty %Str, mutable b) v {
+  vpush(&g.vars, %Var{ name: name, ty: ty, mutable: mutable })
+  ^
+}
+
+@ add_struct (g *%G, name %Str, kind %Str) v {
+  vpush(&g.structs, %SVar{ name: name, kind: kind })
+  ^
+}
+
+; an expression of type t, nested at depth d
+@ expr (g *%G, t %Str, d s64) %Str {
+  $~ cands %Vec<%Str> = vnew<%Str>()
+  * i 0 g.vars.n {
+    ? seq(g.vars.p[i].ty, t) {
+      vpush(&cands, g.vars.p[i].name)
+    }
+  }
+  $ k f64 = rfloat(g.r)
+  ? (d > 3) || (k < 0.25) {
+    ? (cands.n > 0) && (rfloat(g.r) < 0.7) {
+      ^ cands.p[rnd(g.r, cands.n)]
+    }
+    ? seq(t, "s64") && (g.structs.n > 0) && (rfloat(g.r) < 0.3) {
+      $ si s64 = rnd(g.r, g.structs.n)
+      ? seq(g.structs.p[si].kind, "P") {
+        ^ \fmt("{}.a", g.structs.p[si].name)
+      }
+      ^ \fmt("{}.p.a", g.structs.p[si].name)
+    }
+    ^ lit(g.r, t)
+  }
+  ? is_float(t) {
+    ? k < 0.35 {
+      $ t2 %Str = FCONV[rnd(g.r, 7)]
+      ? !seq(t2, t) {
+        $ e2 %Str = expr(g, t2, d + 1)
+        ^ \fmt("{}({})", t, e2)
+      }
+    }
+    ? k < 0.42 {
+      $ e3 %Str = expr(g, t, d + 1)
+      ^ \fmt("-({})", e3)
+    }
+    ? k < 0.48 {
+      $ e4 %Str = expr(g, t, d + 1)
+      ^ \fmt("\\sqrt({})", e4)
+    }
+    ? (k < 0.55) && seq(t, "f64") && (g.structs.n > 0) {
+      $ si2 s64 = rnd(g.r, g.structs.n)
+      ? seq(g.structs.p[si2].kind, "P") {
+        ^ \fmt("{}.c", g.structs.p[si2].name)
+      }
+      ^ \fmt("f64({}.f)", g.structs.p[si2].name)
+    }
+    ? k < 0.62 {
+      $ c1 %Str = cond(g, d + 1)
+      $ a1 %Str = expr(g, t, d + 1)
+      $ b1 %Str = expr(g, t, d + 1)
+      ^ \fmt("gsel<{}>({}, {}, {})", t, c1, a1, b1)
+    }
+    $~ fs %Vec<s64> = sigs_of(g, t)
+    ? (fs.n > 0) && (rfloat(g.r) < 0.3) {
+      ^ call(g, fs.p[rnd(g.r, fs.n)], d)
+    }
+    $ fop %Str = FOPS[rnd(g.r, 4)]
+    $ fa %Str = expr(g, t, d + 1)
+    $ fb %Str = expr(g, t, d + 1)
+    ^ \fmt("({} {} {})", fa, fop, fb)
+  }
+  ? k < 0.33 {
+    $ t3 %Str = ITYPES[rnd(g.r, 8)]
+    ? !seq(t3, t) {
+      $ e5 %Str = expr(g, t3, d + 1)
+      ^ \fmt("{}({})", t, e5)
+    }
+  }
+  ? k < 0.36 {
+    $ ft %Str = FTYPES[rnd(g.r, 2)]
+    $ fe %Str = expr(g, ft, d + 1)
+    ? seq(ft, "f64") {
+      ^ \fmt("{}(clamp({}))", t, fe)
+    }
+    ^ \fmt("{}(clamp(f64({})))", t, fe)
+  }
+  ? k < 0.42 {
+    $ e6 %Str = expr(g, t, d + 1)
+    ^ \fmt("-({})", e6)
+  }
+  ? k < 0.46 {
+    $ e7 %Str = expr(g, t, d + 1)
+    ^ \fmt("~({})", e7)
+  }
+  ? k < 0.50 {
+    $ c2 %Str = cond(g, d + 1)
+    ? seq(t, "s64") {
+      ^ \fmt("s64({})", c2)
+    }
+    ^ \fmt("{}(s64({}))", t, c2)
+  }
+  ? (k < 0.54) && seq(t, "s64") {
+    $ e8 %Str = expr(g, "s64", d + 1)
+    ^ \fmt("arr[({} & 15)]", e8)
+  }
+  ? (k < 0.57) && seq(t, "u64") {
+    $ bfn %Str = BITFN[rnd(g.r, 4)]
+    $ e9 %Str = expr(g, t, d + 1)
+    ^ \fmt("{}({})", bfn, e9)
+  }
+  ? k < 0.60 {
+    $ c3 %Str = cond(g, d + 1)
+    $ a3 %Str = expr(g, t, d + 1)
+    $ b3 %Str = expr(g, t, d + 1)
+    ^ \fmt("gsel<{}>({}, {}, {})", t, c3, a3, b3)
+  }
+  ? k < 0.63 {
+    $ a4 %Str = expr(g, t, d + 1)
+    $ b4 %Str = expr(g, t, d + 1)
+    $~ vw %Str = "v"
+    ? rnd(g.r, 2) == 1 {
+      vw = "w"
+    }
+    ^ \fmt("gbox<{}>({}, {}).{}", t, a4, b4, vw)
+  }
+  ? (k < 0.66) && seq(t, "s64") {
+    $ sc s64 = rnd(g.r, 5)
+    ? sc == 0 {
+      $ e10 %Str = expr(g, "s64", d + 1)
+      ^ \fmt("sums(%S|A({}))", e10)
+    }
+    ? sc == 1 {
+      $ e11 %Str = expr(g, "f64", d + 1)
+      $ e12 %Str = expr(g, "u8", d + 1)
+      ^ \fmt("sums(%S|B({}, {}))", e11, e12)
+    }
+    ? sc == 2 {
+      $ e13 %Str = expr(g, "s64", d + 1)
+      $ e14 %Str = expr(g, "u8", d + 1)
+      $ e15 %Str = expr(g, "f64", d + 1)
+      $ e16 %Str = expr(g, "s16", d + 1)
+      ^ \fmt("sums(%S|C(mkp({}, {}, {}, {})))", e13, e14, e15, e16)
+    }
+    ? sc == 3 {
+      ^ "sums(%S|D)"
+    }
+    $ e17 %Str = expr(g, "f64", d + 1)
+    ^ \fmt("fh({})", e17)
+  }
+  ? (k < 0.69) && seq(t, "s64") && (g.structs.n > 0) {
+    $ qn %Str = pick_kind(g, "Q")
+    ? qn.n > 0 {
+      ^ \fmt("sumq({})", qn)
+    }
+  }
+  $~ fs2 %Vec<s64> = sigs_of(g, t)
+  ? (fs2.n > 0) && (rfloat(g.r) < 0.3) {
+    ^ call(g, fs2.p[rnd(g.r, fs2.n)], d)
+  }
+  $ op %Str = BOPS[rnd(g.r, 13)]
+  $ ea %Str = expr(g, t, d + 1)
+  $~ eb %Str = expr(g, t, d + 1)
+  ? seq(op, "/") || seq(op, "%") {
+    eb = \fmt("(({} & 7) + 1)", eb)
+  }
+  ? seq(op, "<<") || seq(op, ">>") {
+    eb = \fmt("({} & {})", eb, bits_of(t) - 1)
+  }
+  ^ \fmt("({} {} {})", ea, op, eb)
+}
+
+; a call of helper i, with arguments of its parameter types
+@ call (g *%G, i s64, d s64) %Str {
+  $ sg %Sig = g.sigs.p[i]
+  $~ args %Vec<%Str> = vnew<%Str>()
+  * j 0 sg.pts.n {
+    $ pt %Str = sg.pts.p[j]
+    ? seq(pt, "P") {
+      $ pk %Str = pick_kind(g, "P")
+      ? (pk.n > 0) && (rfloat(g.r) < 0.5) {
+        vpush(&args, pk)
+      } : {
+        $ m1 %Str = expr(g, "s64", d + 2)
+        $ m2 %Str = expr(g, "u8", d + 2)
+        $ m3 %Str = expr(g, "f64", d + 2)
+        $ m4 %Str = expr(g, "s16", d + 2)
+        vpush(&args, \fmt("mkp({}, {}, {}, {})", m1, m2, m3, m4))
+      }
+    } : {
+      vpush(&args, expr(g, pt, d + 1))
+    }
+  }
+  $ joined %Str = join_list(&args, ", ")
+  ^ \fmt("g{}({})", i, joined)
+}
+
+; a condition: a comparison, possibly joined or negated
+@ cond (g *%G, d s64) %Str {
+  $ t %Str = ALLT[rnd(g.r, 10)]
+  $ ca %Str = expr(g, t, d + 1)
+  $ op %Str = CMPS[rnd(g.r, 6)]
+  $ cb %Str = expr(g, t, d + 1)
+  $ c %Str = \fmt("({} {} {})", ca, op, cb)
+  $ k f64 = rfloat(g.r)
+  ? (d < 2) && (k < 0.2) {
+    $ rest %Str = cond(g, d + 1)
+    ^ \fmt("({} && {})", c, rest)
+  }
+  ? (d < 2) && (k < 0.4) {
+    $ rest2 %Str = cond(g, d + 1)
+    ^ \fmt("({} || {})", c, rest2)
+  }
+  ? k < 0.5 {
+    ^ \fmt("!{}", c)
+  }
+  ^ c
+}
+
+; one new variable, or struct, at the current depth
+@ newvar (g *%G) v {
+  $ k f64 = rfloat(g.r)
+  $ nm %Str = \fmt("v{}", g.n)
+  g.n += 1
+  ? k < 0.1 {
+    $ n1 %Str = expr(g, "s64", 0)
+    $ n2 %Str = expr(g, "u8", 0)
+    $ n3 %Str = expr(g, "f64", 0)
+    $ n4 %Str = expr(g, "s16", 0)
+    emit(g, \fmt("$~ {} %P = mkp({}, {}, {}, {})", nm, n1, n2, n3, n4))
+    add_struct(g, nm, "P")
+    ^
+  }
+  ? k < 0.17 {
+    $~ pkn %Str = pick_kind(g, "P")
+    ? pkn.n == 0 {
+      pkn = "mkp(1, 2, 3.0, 4)"
+    }
+    $ q1 %Str = expr(g, "s32", 0)
+    $ q2 %Str = expr(g, "s32", 0)
+    $ q3 %Str = expr(g, "s32", 0)
+    $ q4 %Str = expr(g, "f32", 0)
+    emit(g, \fmt("$~ {} %Q = %Q{{ p: {}, arr: [{}, {}, {}], f: {} }}", nm, pkn, q1, q2, q3, q4))
+    add_struct(g, nm, "Q")
+    ^
+  }
+  $ nt %Str = ALLT[rnd(g.r, 10)]
+  $ ne %Str = expr(g, nt, 0)
+  emit(g, \fmt("$~ {} {} = {}", nm, nt, ne))
+  add_var(g, nm, nt, b(1))
+  ^
+}
+
+; one statement, at the current depth
+@ stmt (g *%G) v {
+  $ k f64 = rfloat(g.r)
+  $ mi s64 = pick_var(g, b(1))
+  ? (k < 0.2) || (mi < 0) {
+    newvar(g)
+    ^
+  }
+  ? k < 0.4 {
+    $ ta %Str = g.vars.p[mi].ty
+    emit(g, \fmt("{} = {}", g.vars.p[mi].name, expr(g, ta, 0)))
+    ^
+  }
+  ? k < 0.5 {
+    $ vt %Str = g.vars.p[mi].ty
+    $ vn %Str = g.vars.p[mi].name
+    ? is_float(vt) {
+      $ fo %Str = FCOMP[rnd(g.r, 3)]
+      emit(g, \fmt("{} {}= {}", vn, fo, expr(g, vt, 0)))
+    } : {
+      $ io %Str = IOPS[rnd(g.r, 9)]
+      $~ ie %Str = expr(g, vt, 0)
+      ? seq(io, "/") {
+        ie = \fmt("(({} & 7) + 1)", ie)
+      }
+      ? seq(io, "<<") || seq(io, ">>") {
+        ie = \fmt("({} & {})", ie, bits_of(vt) - 1)
+      }
+      emit(g, \fmt("{} {}= {}", vn, io, ie))
+    }
+    ^
+  }
+  ? k < 0.56 {
+    ? rfloat(g.r) < 0.5 {
+      $ x1 %Str = expr(g, "s64", 0)
+      $ x2 %Str = expr(g, "s64", 0)
+      emit(g, \fmt("arr[({} & 15)] = {}", x1, x2))
+    } : {
+      $~ xop %Str = "+="
+      ? rnd(g.r, 2) == 1 {
+        xop = "^="
+      }
+      $ x3 %Str = expr(g, "s64", 0)
+      emit(g, \fmt("arr[(h & 15)] {} {}", xop, x3))
+    }
+    ^
+  }
+  ? (k < 0.62) && (g.structs.n > 0) {
+    $ si s64 = rnd(g.r, g.structs.n)
+    $ sn %Str = g.structs.p[si].name
+    ? seq(g.structs.p[si].kind, "P") {
+      $ pix s64 = rnd(g.r, 4)
+      $ aop %Str = ASGN[rnd(g.r, 3)]
+      $ sv %Str = expr(g, PFT[pix], 0)
+      emit(g, \fmt("{}.{} {} {}", sn, PFN[pix], aop, sv))
+    } : {
+      $ ch f64 = rfloat(g.r)
+      ? ch < 0.4 {
+        $ y1 %Str = expr(g, "s32", 0)
+        emit(g, \fmt("{}.arr[(h & 1)] += {}", sn, y1))
+      } : ? ch < 0.7 {
+        $ y2 %Str = expr(g, "s16", 0)
+        emit(g, \fmt("{}.p.d ^= {}", sn, y2))
+      } : {
+        $ pk %Str = pick_kind(g, "P")
+        ? pk.n > 0 {
+          emit(g, \fmt("{}.p = {}", sn, pk))
+        } : {
+          $ y3 %Str = expr(g, "f32", 0)
+          emit(g, \fmt("{}.f *= {}", sn, y3))
+        }
+      }
+    }
+    ^
+  }
+  ? k < 0.68 {
+    $ hi2 s64 = pick_var(g, b(0))
+    emit(g, \fmt("h = ((h * 31) + {})", hashv(g.vars.p[hi2].name, g.vars.p[hi2].ty)))
+    ^
+  }
+  ? k < 0.72 {
+    $ gv %Str = expr(g, "s64", 0)
+    emit(g, \fmt("~ gh = ((gh * 7) + {})", gv))
+    ^
+  }
+  ? (k < 0.75) && (g.depth > 0) {
+    $ rc %Str = cond(g, 0)
+    emit(g, \fmt("? {} {{", rc))
+    $ rv %Str = expr(g, g.retty, 0)
+    emit(g, \fmt("  ^ {}", rv))
+    emit(g, "}")
+    ^
+  }
+  ? g.depth >= 3 {
+    newvar(g)
+    ^
+  }
+  $ saved_v s64 = g.vars.n
+  $ saved_s s64 = g.structs.n
+  ? k < 0.87 {
+    $ ic %Str = cond(g, 0)
+    emit(g, \fmt("? {} {{", ic))
+    g.ind += 1
+    g.depth += 1
+    $ nb s64 = rrange(g.r, 1, 4)
+    * bi 0 nb {
+      stmt(g)
+    }
+    g.ind -= 1
+    g.vars.n = saved_v
+    g.structs.n = saved_s
+    ? rfloat(g.r) < 0.5 {
+      emit(g, "}")
+      emit(g, ": {")
+      g.ind += 1
+      $ nb2 s64 = rrange(g.r, 1, 3)
+      * bj 0 nb2 {
+        stmt(g)
+      }
+      g.ind -= 1
+      g.vars.n = saved_v
+      g.structs.n = saved_s
+    }
+    emit(g, "}")
+    g.depth -= 1
+    ^
+  }
+  $ cn s64 = g.n
+  g.n += 1
+  $ cname %Str = \fmt("c{}", cn)
+  $~ ct %Str = "s64"
+  ? rfloat(g.r) < 0.5 {
+    $~ ci s64 = rnd(g.r, 4)
+    ct = "u8"
+    ? ci == 1 {
+      ct = "s32"
+    } : ? ci == 2 {
+      ct = "u16"
+    } : ? ci == 3 {
+      ct = "s64"
+    }
+    $ clo s64 = rrange(g.r, 0, 3)
+    $ chi s64 = rrange(g.r, 0, 7)
+    emit(g, \fmt("$ e{} {} = {}", cname, ct, chi))
+    emit(g, \fmt("* {} {} e{} {{", cname, clo, cname))
+    g.ind += 1
+    g.depth += 1
+  } : {
+    emit(g, \fmt("$~ {} s64 = 0", cname))
+    emit(g, \fmt("* ({} < {}) {{", cname, rrange(g.r, 1, 6)))
+    g.ind += 1
+    g.depth += 1
+    emit(g, \fmt("{} += 1", cname))
+  }
+  add_var(g, cname, ct, b(0))
+  $ nb3 s64 = rrange(g.r, 1, 5)
+  * bk 0 nb3 {
+    stmt(g)
+    ? rfloat(g.r) < 0.12 {
+      $ jc %Str = cond(g, 0)
+      emit(g, \fmt("? {} {{", jc))
+      ? rnd(g.r, 2) == 1 {
+        emit(g, "  *<")
+      } : {
+        emit(g, "  *>")
+      }
+      emit(g, "}")
+    }
+  }
+  g.ind -= 1
+  g.vars.n = saved_v
+  g.structs.n = saved_s
+  emit(g, "}")
+  g.depth -= 1
+  ^
+}
+
+; ---- the program --------------------------------------------------------------------------
+
+; the helper functions g0 to g4; their signatures are appended to sigs
+@ helpers (r *%Rng, sigs *%Vec<%Sig>) %Str {
+  $~ out %Buf = bnew()
+  * k 0 5 {
+    $ rt %Str = ALLT[rnd(r, 10)]
+    $ np s64 = NPS[rnd(r, 6)]
+    $~ pts %Vec<%Str> = vnew<%Str>()
+    * i 0 np {
+      vpush(&pts, PTYPES[rnd(r, 11)])
+    }
+    $~ g %G = g_new(r)
+    ? rfloat(r) < 0.6 {
+      * j 0 sigs.n {
+        vpush(&g.sigs, sigs.p[j])
+      }
+    }
+    g.retty = rt
+    * i 0 np {
+      $ pt %Str = pts.p[i]
+      $ an %Str = \fmt("a{}", i)
+      ? seq(pt, "P") {
+        add_struct(&g, an, "P")
+      } : {
+        add_var(&g, an, pt, b(1))
+      }
+    }
+    ? rfloat(r) < 0.5 {
+      emit(&g, "$~ loc [4]s64")
+      emit(&g, "* li 0 4 {")
+      emit(&g, "  loc[li] = (h + li)")
+      emit(&g, "}")
+      emit(&g, "h += loc[(h & 3)]")
+    }
+    $ nst s64 = rrange(r, 0, 4)
+    * j 0 nst {
+      stmt(&g)
+    }
+    $ body %Str = bstr(&g.body)
+    $~ pv %Vec<%Str> = vnew<%Str>()
+    * i 0 np {
+      $ pt2 %Str = pts.p[i]
+      $~ ptext %Str = pt2
+      ? seq(pt2, "P") {
+        ptext = "%P"
+      }
+      vpush(&pv, \fmt("a{} {}", i, ptext))
+    }
+    $ plist %Str = join_list(&pv, ", ")
+    $ rx %Str = expr(&g, rt, 0)
+    $~ hx %Str = "h"
+    ? is_float(rt) {
+      hx = \fmt("{}(h & 1023)", rt)
+    } : ? !seq(rt, "s64") {
+      hx = \fmt("{}(h)", rt)
+    }
+    ? is_float(rt) {
+      bps(&out, \fmt("@ g{} ({}) {} {{\n  $~ h s64 = 1\n{}\n  ^ ({} + {})\n}}\n", k, plist, rt, body, rx, hx))
+    } : {
+      bps(&out, \fmt("@ g{} ({}) {} {{\n  $~ h s64 = 1\n{}\n  ^ ({} ^ {})\n}}\n", k, plist, rt, body, rx, hx))
+    }
+    vpush(sigs, %Sig{ rt: rt, pts: pts })
+  }
+  ^ bstr(&out)
+}
+
+; the whole program for seed
+@ gen_prog (seed s64) %Str {
+  $~ r %Rng = rng_new(seed)
+  $~ sigs %Vec<%Sig> = vnew<%Sig>()
+  $ hs %Str = helpers(&r, &sigs)
+  $~ g %G = g_new(&r)
+  g.sigs = sigs
+  add_var(&g, "p0", "s64", b(1))
+  add_var(&g, "p1", "u32", b(1))
+  add_var(&g, "p2", "f64", b(1))
+  add_var(&g, "p3", "u8", b(1))
+  $ nst s64 = rrange(&r, 5, 25)
+  * j 0 nst {
+    stmt(&g)
+  }
+  * i 0 g.vars.n {
+    $ hv %Str = hashv(g.vars.p[i].name, g.vars.p[i].ty)
+    emit(&g, \fmt("h = ((h * 31) + {})", hv))
+  }
+  * i 0 g.structs.n {
+    $ sv2 %Str = g.structs.p[i].name
+    ? seq(g.structs.p[i].kind, "Q") {
+      emit(&g, \fmt("h = ((h * 31) + sumq({}))", sv2))
+    } : {
+      emit(&g, \fmt("h = ((h * 31) + sums(%S|C({})))", sv2))
+    }
+  }
+  $ body %Str = bstr(&g.body)
+  $~ bf %Buf = bnew()
+  bps(&bf, PRELUDE)
+  bps(&bf, hs)
+  bps(&bf, "\n@ f (p0 s64, p1 u32, p2 f64, p3 u8) s64 {\n  $~ h s64 = 7\n")
+  bps(&bf, body)
+  bps(&bf, "\n  * k 0 16 {\n    h = ((h * 31) + arr[k])\n  }\n  ^ h\n}\n")
+  bps(&bf, MAIN_TAIL)
+  ^ bstr(&bf)
+}
+
+@! () s64 {
+  ^ fuzz_cli("fuzz4", "fz4", @gen_prog, b(1))
+}

@@ -1,0 +1,6 @@
+<<"fe_lib_a.vibe"
+<<"fe_lib_b.vibe"
+
+@! () s64 {
+  ^ 0
+}

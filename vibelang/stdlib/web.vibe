@@ -1,0 +1,163 @@
+; web.vibe: WebGPU and the browser, for programs built with --target=web.
+;
+;   <<"web.vibe"
+;
+; The externs below are imports from the host: module "gpu" is vibelang/web/gpu.js,
+; module "web" is the frame loop and input block. Handles are s32 numbers, and 0 is
+; never a handle. The setup calls may allocate in the browser; the per-frame calls
+; allocate nothing of their own. Numbers here must match gpu.js.
+
+<<"texture_formats.vibe"
+
+; ---- codes ----------------------------------------------------------------
+
+; vertex attribute formats (gpu_attr)
+$$ VF_F32    s32 = 1
+$$ VF_F32X2  s32 = 2
+$$ VF_F32X3  s32 = 3
+$$ VF_F32X4  s32 = 4
+$$ VF_UN8X4  s32 = 5         ; four u8 read as 0..1, for colours
+
+; primitive topology (gpu_pipeline)
+$$ TOPO_TRI    s32 = 0
+$$ TOPO_STRIP  s32 = 1
+$$ TOPO_LINE   s32 = 2
+$$ TOPO_POINT  s32 = 3
+
+; face culling (gpu_pipeline)
+$$ CULL_NONE   s32 = 0
+$$ CULL_BACK   s32 = 1
+$$ CULL_FRONT  s32 = 2
+
+; buffer usage (gpu_buffer); every buffer can also be written
+$$ BUF_VERTEX   s32 = 1
+$$ BUF_INDEX    s32 = 2
+$$ BUF_UNIFORM  s32 = 3
+$$ BUF_STORAGE  s32 = 4
+
+$$ BUF_STORAGE_INDIRECT s32 = 5
+
+; Texture and view dimensions, and WebGPU texture usage flags.
+$$ TEX_2D s32 = 0
+$$ TEX_2D_ARRAY s32 = 1
+$$ TEX_3D s32 = 2
+$$ TEX_CUBE s32 = 3
+$$ TEX_COPY_SRC s32 = 1
+$$ TEX_COPY_DST s32 = 2
+$$ TEX_SAMPLED s32 = 4
+$$ TEX_STORAGE s32 = 8
+$$ TEX_RENDER s32 = 16
+
+$$ GPU_BIND_BUFFER s32 = 0
+$$ GPU_BIND_VIEW s32 = 1
+$$ GPU_BIND_SAMPLER s32 = 2
+%GpuBinding { binding s32, kind s32, handle s32 }
+
+; input block layout (web_input): key flags by key code, then the mouse
+$$ IN_SIZE     s64 = 288
+$$ IN_MOUSE_X  s64 = 256     ; f32, canvas pixels
+$$ IN_MOUSE_Y  s64 = 260     ; f32
+$$ IN_DX       s64 = 264     ; f32, mouse movement since the last frame
+$$ IN_DY       s64 = 268     ; f32
+$$ IN_WHEEL    s64 = 272     ; f32, wheel deltaY since the last frame
+$$ IN_BUTTONS  s64 = 276     ; s32, bit 0 is the left button
+
+$$ KEY_SPACE  s64 = 32
+$$ KEY_LEFT   s64 = 37
+$$ KEY_UP     s64 = 38
+$$ KEY_RIGHT  s64 = 39
+$$ KEY_DOWN   s64 = 40
+$$ KEY_A      s64 = 65
+$$ KEY_D      s64 = 68
+$$ KEY_S      s64 = 83
+$$ KEY_W      s64 = 87
+
+; ---- the bridge (module "gpu") --------------------------------------------
+
+; shader source: each call adds one line of WGSL to the pending source
+@< "gpu" gpu_src (p *u8, n s32) v
+@< "gpu" gpu_shader () s32
+@< "gpu" gpu_attr (loc s32, fmt s32, off s32) v
+@< "gpu" gpu_vlayout (stride s32, instanced s32) v
+@< "gpu" gpu_pipeline (shader s32, topo s32, cull s32, depth s32) s32
+@< "gpu" gpu_render_pipeline (shader s32, topo s32, cull s32, depth s32, vs *u8, vn s32, fs *u8, fn s32) s32
+@< "gpu" gpu_buffer (size s32, usage s32) s32
+@< "gpu" gpu_write (buf s32, off s32, p *u8, n s32) v
+@< "gpu" gpu_bind (pipe s32, group s32, binding s32, buf s32) s32
+@< "gpu" gpu_bind2 (pipe s32, group s32, buf0 s32, buf1 s32) s32
+
+; Pipeline entry is the name in the shader module. Compute uses gpu_pipe and
+; gpu_bindg inside a pass just like render. End the pass before readback.
+@< "gpu" gpu_compute_pipeline (shader s32, entry *u8, n s32) s32
+@< "gpu" gpu_compute_begin () v
+@< "gpu" gpu_dispatch (x s32, y s32, z s32) v
+@< "gpu" gpu_dispatch_indirect (buf s32, off s32) v
+@< "gpu" gpu_compute_end () v
+
+@< "gpu" gpu_texture (kind s32, format s32, w s32, h s32, layers s32, levels s32, usage s32) s32
+@< "gpu" gpu_view (tex s32, kind s32, mip s32, mips s32, layer s32, layers s32) s32
+@< "gpu" gpu_sampler (linear s32, repeat s32) s32
+@< "gpu" gpu_bind_resources (pipe s32, group s32, bindings *%GpuBinding, count s32) s32
+@< "gpu" gpu_write_texture (tex s32, mip s32, p *u8, n s32, row s32, rows s32, w s32, h s32, layers s32) v
+
+; Copy one mip, from layer 0, and remove WebGPU's row padding when it maps.
+; gpu_read_result returns the byte count, 0 while pending, -1 on error or
+; -2 if the output buffer is too small. A successful read consumes the result.
+@< "gpu" gpu_read_texture (tex s32, mip s32, w s32, h s32, layers s32) s32
+@< "gpu" gpu_read_buffer (buf s32, off s32, n s32) s32
+@< "gpu" gpu_read_result (readback s32, p *u8, cap s32) s32
+@< "gpu" gpu_destroy (handle s32) v
+
+@< "gpu" gpu_frame_begin (red f32, green f32, blue f32) v
+@< "gpu" gpu_pipe (h s32) v
+@< "gpu" gpu_bindg (group s32, h s32) v
+@< "gpu" gpu_vbuf (slot s32, h s32) v
+@< "gpu" gpu_ibuf (h s32) v
+@< "gpu" gpu_draw (count s32, instances s32) v
+@< "gpu" gpu_draw_idx (count s32, instances s32) v
+@< "gpu" gpu_frame_end () v
+
+; render bundles: record the draw calls once, then run the bundle each frame
+@< "gpu" gpu_bundle_begin () v
+@< "gpu" gpu_bundle_end () s32
+@< "gpu" gpu_bundle_run (h s32) v
+
+; the frame loop and input (module "web")
+@< "web" web_run (f s32) v
+@< "web" web_input (p *u8) v
+
+; ---- helpers --------------------------------------------------------------
+
+; add one line of WGSL; a %Str literal is the usual argument
+@ gsrc (s %Str) v {
+  gpu_src(s.p, s32(s.n))
+  ^
+}
+
+; copy n bytes from memory at p into a buffer, at offset off
+@ gput (buf s32, off s32, p *u8, n s32) v {
+  gpu_write(buf, off, p, n)
+  ^
+}
+
+; set the frame function: f is the name of a function @(f64, f64) v, called
+; with the time in ms and the time since the last frame in ms
+@ frame_loop (f @(f64, f64) v) v {
+  web_run(s32(f))
+  ^
+}
+
+; true while the key with this code is down (see the KEY_ constants)
+@ held (inp *u8, code s64) b {
+  ^ (inp[code] != 0)
+}
+
+; the input block's f32 field at byte offset off
+@ inp_f32 (inp *u8, off s64) f32 {
+  ^ *f32(inp + off)'
+}
+
+; the input block's s32 field at byte offset off
+@ inp_s32 (inp *u8, off s64) s32 {
+  ^ *s32(inp + off)'
+}

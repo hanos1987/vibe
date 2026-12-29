@@ -1,0 +1,2 @@
+; flags: --dump=ast
+%Types { a vec2, b vec3, c vec4, d ivec2, e ivec3, f ivec4, g uvec2, h uvec3, i uvec4, j bvec2, k bvec3, l bvec4, m mat2, n mat3, o mat4 }

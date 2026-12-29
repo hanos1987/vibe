@@ -1,0 +1,232 @@
+; wasm_enc.vibe: the WebAssembly binary encoding, in VIBE (step S9b; the port of the encoder part of
+; vibelang/wasm.py). Everything is appended to a %Buf. The LEB128 writers take s64 values and are exact
+; for all of them: wasm.py used Python ints, which never wrap, so a value that needs more than 64 bits
+; never reaches here (see wa_imm in wasm_ins.vibe).
+;
+;   wa_uleb(b, n)    unsigned LEB128, n >= 0
+;   wa_sleb(b, n)    signed LEB128 of any s64
+;   wa_name(b, s)    a name: its length, then its bytes
+;   wa_section(out, sid, payload)   a section: its id, its length, its payload
+;   wa_f64(b, x)     the 8 bytes of x (IEEE, little endian; the bits are copied, NaN payloads included)
+;   wa_f32(b, x)     the 4 bytes of x rounded to f32 (x is already an f32 value, or inf, or NaN)
+
+$$ W_I32 s64 = 0x7F
+$$ W_I64 s64 = 0x7E
+$$ W_F32 s64 = 0x7D
+$$ W_F64 s64 = 0x7C
+$$ W_V128 s64 = 0x7B
+$$ W_FUNCREF s64 = 0x70
+$$ W_EMPTY s64 = 0x40
+
+$$ W_UNREACHABLE s64 = 0x00
+$$ W_BLOCK s64 = 0x02
+$$ W_LOOP s64 = 0x03
+$$ W_IF s64 = 0x04
+$$ W_ELSE s64 = 0x05
+$$ W_END s64 = 0x0B
+$$ W_BR s64 = 0x0C
+$$ W_RETURN s64 = 0x0F
+$$ W_CALL s64 = 0x10
+$$ W_CALL_INDIRECT s64 = 0x11
+$$ W_DROP s64 = 0x1A
+$$ W_LOCAL_GET s64 = 0x20
+$$ W_LOCAL_SET s64 = 0x21
+$$ W_LOCAL_TEE s64 = 0x22
+$$ W_GLOBAL_GET s64 = 0x23
+$$ W_GLOBAL_SET s64 = 0x24
+
+$$ W_I32_LOAD s64 = 0x28
+$$ W_I64_LOAD s64 = 0x29
+$$ W_F32_LOAD s64 = 0x2A
+$$ W_F64_LOAD s64 = 0x2B
+$$ W_I32_STORE s64 = 0x36
+$$ W_I64_STORE s64 = 0x37
+$$ W_F32_STORE s64 = 0x38
+$$ W_F64_STORE s64 = 0x39
+$$ W_MEM_GROW s64 = 0x40
+$$ W_I32_CONST s64 = 0x41
+$$ W_I64_CONST s64 = 0x42
+$$ W_F32_CONST s64 = 0x43
+$$ W_F64_CONST s64 = 0x44
+
+$$ W_I32_EQ s64 = 0x46
+$$ W_I32_NE s64 = 0x47
+$$ W_I32_LT_U s64 = 0x49
+$$ W_I32_ADD s64 = 0x6A
+$$ W_I32_SUB s64 = 0x6B
+$$ W_I32_MUL s64 = 0x6C
+$$ W_I32_AND s64 = 0x71
+$$ W_I32_OR s64 = 0x72
+$$ W_I32_XOR s64 = 0x73
+
+$$ W_I64_EQ s64 = 0x51
+$$ W_I64_NE s64 = 0x52
+$$ W_I64_GT_U s64 = 0x56
+$$ W_I64_CLZ s64 = 0x79
+$$ W_I64_CTZ s64 = 0x7A
+$$ W_I64_POPCNT s64 = 0x7B
+$$ W_I64_ADD s64 = 0x7C
+$$ W_I64_SUB s64 = 0x7D
+$$ W_I64_MUL s64 = 0x7E
+$$ W_I64_DIV_S s64 = 0x7F
+$$ W_I64_DIV_U s64 = 0x80
+$$ W_I64_REM_S s64 = 0x81
+$$ W_I64_REM_U s64 = 0x82
+$$ W_I64_AND s64 = 0x83
+$$ W_I64_OR s64 = 0x84
+$$ W_I64_XOR s64 = 0x85
+$$ W_I64_SHL s64 = 0x86
+$$ W_I64_SHR_S s64 = 0x87
+$$ W_I64_SHR_U s64 = 0x88
+$$ W_I64_EXT8_S s64 = 0xC2
+$$ W_I64_EXT16_S s64 = 0xC3
+$$ W_I64_EXT32_S s64 = 0xC4
+
+$$ W_F32_SQRT s64 = 0x91
+$$ W_F32_ADD s64 = 0x92
+$$ W_F32_SUB s64 = 0x93
+$$ W_F32_MUL s64 = 0x94
+$$ W_F32_DIV s64 = 0x95
+$$ W_F32_NEG s64 = 0x8C
+$$ W_F64_NEG s64 = 0x9A
+$$ W_F64_SQRT s64 = 0x9F
+$$ W_F64_ADD s64 = 0xA0
+$$ W_F64_SUB s64 = 0xA1
+$$ W_F64_MUL s64 = 0xA2
+$$ W_F64_DIV s64 = 0xA3
+$$ W_F64_LT s64 = 0x63
+$$ W_F64_GE s64 = 0x66
+
+$$ W_I32_WRAP_I64 s64 = 0xA7
+$$ W_I64_TRUNC_F64_S s64 = 0xB0
+$$ W_I64_TRUNC_F64_U s64 = 0xB1
+$$ W_I64_EXTEND_I32_S s64 = 0xAC
+$$ W_I64_EXTEND_I32_U s64 = 0xAD
+$$ W_F32_CONVERT_I64_S s64 = 0xB4
+$$ W_F32_CONVERT_I64_U s64 = 0xB5
+$$ W_F32_DEMOTE_F64 s64 = 0xB6
+$$ W_F64_CONVERT_I64_S s64 = 0xB9
+$$ W_F64_CONVERT_I64_U s64 = 0xBA
+$$ W_F64_PROMOTE_F32 s64 = 0xBB
+$$ W_I64_REINTERPRET_F64 s64 = 0xBD
+$$ W_F64_REINTERPRET_I64 s64 = 0xBF
+
+$$ W_PREFIX_FC s64 = 0xFC
+$$ W_PREFIX_FD s64 = 0xFD
+$$ W_FC_I64_TRUNC_SAT_F64_S s64 = 0x06
+$$ W_FC_MEMORY_COPY s64 = 0x0A
+$$ W_FC_MEMORY_FILL s64 = 0x0B
+$$ W_SIMD_V128_LOAD s64 = 0x00
+$$ W_SIMD_V128_STORE s64 = 0x0B
+$$ W_SIMD_V128_CONST s64 = 0x0C
+$$ W_SIMD_BITSELECT s64 = 0x52
+
+$$ W_DATA_BASE s64 = 4096
+$$ W_STACK_SIZE s64 = 1048576
+$$ W_PAGE s64 = 65536
+
+; unsigned LEB128 of n (n >= 0)
+@ wa_uleb (b *%Buf, n s64) v {
+  $~ x s64 = n
+  $~ more b = 1
+  * more {
+    $ low s64 = x & 0x7F
+    x = x >> 7
+    ? x != 0 {
+      bpc(b, u8(low | 0x80))
+    } : {
+      bpc(b, u8(low))
+      more = 0
+    }
+  }
+  ^
+}
+
+; signed LEB128 of any s64 (the shift is arithmetic)
+@ wa_sleb (b *%Buf, n s64) v {
+  $~ x s64 = n
+  $~ more b = 1
+  * more {
+    $ low s64 = x & 0x7F
+    x = x >> 7
+    ? ((x == 0) && ((low & 0x40) == 0)) || ((x == -1) && ((low & 0x40) != 0)) {
+      bpc(b, u8(low))
+      more = 0
+    } : {
+      bpc(b, u8(low | 0x80))
+    }
+  }
+  ^
+}
+
+; a name: its byte length, then its bytes
+@ wa_name (b *%Buf, s %Str) v {
+  wa_uleb(b, s.n)
+  bpb(b, s.p, s.n)
+  ^
+}
+
+; a section: its id, its size, then the payload
+@ wa_section (out *%Buf, sid s64, payload *%Buf) v {
+  bpc(out, u8(sid))
+  wa_uleb(out, payload.n)
+  bpb(out, payload.p, payload.n)
+  ^
+}
+
+; the 8 bytes of x, little endian, from its bit pattern
+@ wa_f64 (b *%Buf, x f64) v {
+  $ bits u64 = \bits(x)
+  * k 0 8 {
+    bpc(b, u8((bits >> u64(8 * k)) & 0xFF))
+  }
+  ^
+}
+
+; the bit pattern of x as an f32, from x already rounded to f32 (or inf or NaN). A NaN keeps its
+; sign and the top 23 bits of its payload, with the quiet bit set, as the hardware conversion
+; (and struct.pack) gives them.
+@ wa_f32_bits (x f64) u64 {
+  $ bits u64 = \bits(x)
+  $ sign u64 = bits >> 63
+  $ e s64 = s64((bits >> 52) & 0x7FF)
+  $ m u64 = bits & 0xFFFFFFFFFFFFF
+  ? e == 0x7FF {
+    ? m != 0 {
+      ^ (sign << 31) | 0x7FC00000 | (m >> 29)
+    }
+    ^ (sign << 31) | 0x7F800000
+  }
+  ? (e == 0) && (m == 0) {
+    ^ sign << 31
+  }
+  ; the unbiased exponent and the 53-bit significand of a nonzero finite value
+  $~ ue s64 = e - 1023
+  $~ sig u64 = m
+  ? e == 0 {
+    ue = -1022
+    sig = m
+    * (sig & 0x10000000000000) == 0 {
+      sig = sig << 1
+      ue -= 1
+    }
+  } : {
+    sig = m | 0x10000000000000
+  }
+  ? ue >= -126 {
+    ; a normal f32: the low 29 significand bits are zero, since x is an f32 value
+    ^ (sign << 31) | (u64(ue + 127) << 23) | ((sig & 0xFFFFFFFFFFFFF) >> 29)
+  }
+  ; a subnormal f32: the value is sig * 2^(ue-52), and each unit is 2^-149
+  $~ sh s64 = (0 - (ue + 97))
+  ^ (sign << 31) | (sig >> u64(sh))
+}
+
+; the 4 bytes of the f32 bit pattern of x
+@ wa_f32 (b *%Buf, x f64) v {
+  $ bits u64 = wa_f32_bits(x)
+  * k 0 4 {
+    bpc(b, u8((bits >> u64(8 * k)) & 0xFF))
+  }
+  ^
+}

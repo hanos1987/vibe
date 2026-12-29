@@ -1,0 +1,17 @@
+; flags: --emit-wgsl
+%CpuOnly { ticks s64 }
+%Inputs { ref u32 \loc(0, flat) }
+$$ TINT vec3 = vec3(0.25, 0.5, 1.0)
+
+@ normalize (in_color vec3) vec3 {
+  ^ in_color
+}
+
+@\fragment shade (i %Inputs) vec4 {
+  $ ref f32 = f32(i.ref)
+  $~ tint vec3 = normalize(TINT)
+  $~ color vec4
+  tint = tint * ref
+  color = vec4(tint, 1.0)
+  ^ color
+}

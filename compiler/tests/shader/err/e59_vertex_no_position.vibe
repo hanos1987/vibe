@@ -1,0 +1,10 @@
+; err: e59_vertex_no_position.vibe:4:1: a vertex entry returns one \position field, here 0
+; exit: 1
+%VOut { col vec3 \loc(0) }
+@\vertex vs (vid u32 \vertex_index) VOut {
+  $~ o VOut
+  ^ o
+}
+@! () s64 {
+  ^ 0
+}

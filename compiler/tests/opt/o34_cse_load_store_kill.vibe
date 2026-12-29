@@ -1,0 +1,20 @@
+; edge case: a load must not be reused across a store to the same slot
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  $~ t [2]s64 = [0, 0]
+  t[0] = 1
+  $~ x s64 = (t[0] + 1)
+  t[0] = 5
+  $~ y s64 = (t[0] + 1)
+  chk(x, 2)
+  chk(y, 6)
+  ^ 0
+}

@@ -1,0 +1,12 @@
+; err: e28_binding_twice.vibe:5:1: binding 'cam' declared twice
+; exit: 1
+%Cam { view mat4 }
+\uniform(0, 0) cam %Cam
+\uniform(0, 1) cam %Cam
+@ f () mat4 {
+  $ m mat4 = cam.view
+  ^ m
+}
+@! () s64 {
+  ^ 0
+}

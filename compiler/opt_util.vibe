@@ -1,0 +1,421 @@
+; opt_util.vibe: the helpers of the optimiser, in VIBE. The
+; port of the small functions at the top of vibelang/opt.py and of the bookkeeping that the
+; Python passes do with dicts and lists. Included by opt.vibe.
+;
+; Operands are pool indexes (ir.vibe). A vreg, a scale or a small integer is an IV_INT whose
+; low 64 bits are read with ivn (that is opt.py's _signed). A tuple (Python's tuple in an
+; operand: a loadx index, a brc test, a labels pair) is an IV_LIST with n = 1, made with ktup,
+; and dump_ir prints it with parentheses. Pool entries are never changed in place: a changed
+; operand gets a new pool index, so an index can be shared by two instructions.
+;
+; Passes work on one function's run of instructions, a %Vec<%Ins> L, and on the function k
+; (its index in f.funcs), which owns the vregs and slots numbered from 0. A new vreg or slot is
+; appended at the end of the pool, so reloc_fn moves the function's own block there first.
+;
+;   ivn(f, i) s64              the low 64 bits of IV_INT i, signed (a vreg, or opt.py's _signed)
+;   ivbig(f, i) %Big           the integer itself
+;   ivt(f, i) %Str             the text of a str operand (an op, a label, a name)
+;   ivk(f, i) s64              the kind of operand i (IV_NONE is 0)
+;   ivty(f, i) s64             the type index of a type operand, -1 for None
+;   (these readers, and ivnum, ivfv, ivlen, ivitem, are in ir.vibe)
+;   ktup(f, items) s64         a tuple of pool indexes
+;   lget(L, k, n) s64, lset(L, k, n, v) v   operand n (1..5) of instruction k of L
+;   ov_new(f, k, flt) s64      a new vreg of function k, numbered from its nvreg
+;   os_new(f, k, size, align, name) s64   a new stack slot of function k
+;   reloc_fn(f, k) v          copy function k's vregs and slots to the end of the pools
+;   opt_defcnt(f, k, L) %Vec<s64>   how many times each vreg is defined (opt.py def_counts);
+;                                   the scratch f.osc.dc, valid until the next opt_defcnt
+;   opt_usecnt(f, L, nv) %Vec<s64>  how many times each vreg is read (the counts in fuse_branches);
+;                                   the scratch f.osc.uc, valid until the next opt_usecnt
+;   opt_consts(f, L, cnt) %Vec<s64> the pool index of the value of each vreg defined once by const
+;                                   (-1 for none), opt.py single_def_consts; the scratch f.osc.cv
+;   opt_remap(f, idx, mt) s64  an operand after a mapping mt (vreg to vreg, -1 for none)
+
+<<"ir.vibe"
+<<"heap.vibe"
+<<"coll.vibe"
+<<"fparse.vibe"
+
+$$ OPT_NOV s64 = -1
+
+@ ktup (f *%Front, items %Vec<s64>) s64 {
+  ^ iv_add(f, %IV{ k: IVS_TUP, n: lpack(f, items) })
+}
+
+@ lget (L *%Vec<%Ins>, k s64, n s64) s64 {
+  ? n == 1 {
+    ^ L.p[k].o1
+  } : ? n == 2 {
+    ^ L.p[k].o2
+  } : ? n == 3 {
+    ^ L.p[k].o3
+  } : ? n == 4 {
+    ^ L.p[k].o4
+  }
+  ^ L.p[k].o5
+}
+
+@ lset (L *%Vec<%Ins>, k s64, n s64, v s64) v {
+  ? n == 1 {
+    L.p[k].o1 = v
+  } : ? n == 2 {
+    L.p[k].o2 = v
+  } : ? n == 3 {
+    L.p[k].o3 = v
+  } : ? n == 4 {
+    L.p[k].o4 = v
+  } : {
+    L.p[k].o5 = v
+  }
+  ^
+}
+
+@ opt_or (a b, c b) b {
+  ^ a || c
+}
+
+; a new vreg of function k; the flag is 1 for a float or a vector
+@ ov_new (f *%Front, k s64, flt b) s64 {
+  $~ fl s64 = 0
+  ? flt {
+    fl = 1
+  }
+  vpush(&f.vfl, fl)
+  vpush(&f.vvt, -1)
+  f.funcs.p[k].nvreg = f.vfl.n - f.funcs.p[k].vbase
+  ^ f.funcs.p[k].nvreg - 1
+}
+
+; a new stack slot of function k (ir.py Func.slot)
+@ os_new (f *%Front, k s64, size s64, align s64, name %Str) s64 {
+  vpush(&f.slots, %ISlot{ size: size, align: align, off: 0, name: name })
+  f.funcs.p[k].nslot = f.slots.n - f.funcs.p[k].sbase
+  ^ f.funcs.p[k].nslot - 1
+}
+
+; Copy function k's vregs and slots to the end of their pools, so that its new vregs and slots
+; are numbered on from its own block. The local numbers do not change.
+@ reloc_fn (f *%Front, k s64) v {
+  $ vb s64 = f.funcs.p[k].vbase
+  $ nvr s64 = f.funcs.p[k].nvreg
+  $ nb s64 = f.vfl.n
+  * j 0 nvr {
+    vpush(&f.vfl, f.vfl.p[vb + j])
+    vpush(&f.vvt, f.vvt.p[vb + j])
+  }
+  f.funcs.p[k].vbase = nb
+  $ sb s64 = f.funcs.p[k].sbase
+  $ ns s64 = f.funcs.p[k].nslot
+  $ sn s64 = f.slots.n
+  * j 0 ns {
+    vpush(&f.slots, f.slots.p[sb + j])
+  }
+  f.funcs.p[k].sbase = sn
+  ^
+}
+
+; the scratch of the loop passes opt_strength and opt_reduce: one per function. Its arrays cover
+; the function's vregs: they are made once and grown when ov_new adds vregs (lsc_grow). dcount and
+; dpos count a span's definitions, kat is a counter's position (ctrk, ivkat), and big holds the
+; counters' steps (ctrs, ivs) as a list of the span's own values, reached through bix, so no
+; %Big is made for a vreg that is not a counter. touched lists the vregs a span defines; lsc_reset
+; puts exactly those back to their empty values before the next span, so a span costs its own
+; instructions, not nvreg.
+%LScr { dcount %Vec<s64>, dpos %Vec<s64>, kat %Vec<s64>, bix %Vec<s64>, big %Vec<%Big>, touched %Vec<s64> }
+
+@ lsc_new (f *%Front, k s64) %LScr {
+  $~ lsc %LScr = %LScr{ dcount: vnew<s64>(), dpos: vnew<s64>(), kat: vnew<s64>(), bix: vnew<s64>(), big: vnew<%Big>(), touched: vnew<s64>() }
+  $ nv s64 = f.funcs.p[k].nvreg
+  vreserve(&lsc.dcount, nv)
+  vreserve(&lsc.dpos, nv)
+  vreserve(&lsc.kat, nv)
+  vreserve(&lsc.bix, nv)
+  lsc_grow(f, k, &lsc)
+  ^ lsc
+}
+
+; the arrays of lsc reach the vregs of function k now (its new vregs start empty)
+@ lsc_grow (f *%Front, k s64, lsc *%LScr) v {
+  $ have s64 = lsc.dcount.n
+  $ want s64 = f.funcs.p[k].nvreg
+  ? want > have {
+    vreserve(&lsc.dcount, want)
+    vreserve(&lsc.dpos, want)
+    vreserve(&lsc.kat, want)
+    vreserve(&lsc.bix, want)
+    * v have want {
+      lsc.dcount.p[v] = 0
+      lsc.dpos.p[v] = -1
+      lsc.kat.p[v] = -1
+      lsc.bix.p[v] = -1
+    }
+    lsc.dcount.n = want
+    lsc.dpos.n = want
+    lsc.kat.n = want
+    lsc.bix.n = want
+  }
+  ^
+}
+
+; empty the entries of the vregs the last span defined, and the span's big list
+@ lsc_reset (lsc *%LScr) v {
+  * t 0 lsc.touched.n {
+    $ v s64 = lsc.touched.p[t]
+    lsc.dcount.p[v] = 0
+    lsc.dpos.p[v] = -1
+    lsc.kat.p[v] = -1
+    lsc.bix.p[v] = -1
+  }
+  lsc.touched.n = 0
+  lsc.big.n = 0
+  ^
+}
+
+@ lsc_free (lsc *%LScr) v {
+  vfree(&lsc.dcount)
+  vfree(&lsc.dpos)
+  vfree(&lsc.kat)
+  vfree(&lsc.bix)
+  vfree(&lsc.big)
+  vfree(&lsc.touched)
+  ^
+}
+
+@ ivec (n s64, v s64) %Vec<s64> {
+  $~ r %Vec<s64> = vnew<s64>()
+  ? n > 0 {
+    vreserve(&r, n)
+    * i 0 n {
+      r.p[i] = v
+    }
+    r.n = n
+  }
+  ^ r
+}
+
+@ optscr_new () %OptScr {
+  ^ %OptScr{ dc: vnew<s64>(), dv: vnew<s64>(), uc: vnew<s64>(), uv: vnew<s64>(), cv: vnew<s64>(), mt: vnew<s64>(), has: vnew<s64>(), dbase: vnew<s64>(), dk: vnew<s64>(), shas: vnew<s64>(), sbase: vnew<s64>(), sk: vnew<s64>(), ihas: vnew<s64>(), ibase: vnew<s64>(), ii: vnew<s64>(), ik: vnew<s64>(), avx: vnew<s64>(), head: vnew<s64>() }
+}
+
+; ivec into a scratch vector: out gets the same n values as ivec(n, v), in its own block, so no
+; call allocates once the block is big enough (the block grows when n is more than its capacity)
+@ ivec_to (out *%Vec<s64>, n s64, v s64) v {
+  out.n = 0
+  ? n > 0 {
+    vreserve(out, n)
+    * i 0 n {
+      out.p[i] = v
+    }
+    out.n = n
+  }
+  ^
+}
+
+; the vreg operand set of an instruction, with its values in dv (opt.py defs_of)
+; and the vregs it reads in uv (opt.py uses_of). The result is the scratch f.osc.dc: valid until
+; the next call of opt_defcnt
+@ opt_defcnt (f *%Front, k s64, L *%Vec<%Ins>) %Vec<s64> {
+  ivec_to(&f.osc.dc, f.funcs.p[k].nvreg, 0)
+  $~ cnt %Vec<s64> = f.osc.dc
+  * q 0 f.funcs.p[k].pars.n {
+    $ home s64 = f.funcs.p[k].pars.p[q].home
+    ? ivk(f, home) == IV_INT {
+      cnt.p[ivn(f, home)] = 1
+    }
+  }
+  * i 0 L.n {
+    f.osc.dv.n = 0
+    defs_of(f, L.p[i], &f.osc.dv)
+    * j 0 f.osc.dv.n {
+      cnt.p[f.osc.dv.p[j]] += 1
+    }
+  }
+  ^ cnt
+}
+
+; the reads of each vreg of the run L, counted in the scratch f.osc.uc: valid until the next
+; call of opt_usecnt
+@ opt_usecnt (f *%Front, L *%Vec<%Ins>, nv s64) %Vec<s64> {
+  ivec_to(&f.osc.uc, nv, 0)
+  $~ cnt %Vec<s64> = f.osc.uc
+  * i 0 L.n {
+    f.osc.uv.n = 0
+    uses_of(f, L.p[i], &f.osc.uv)
+    * j 0 f.osc.uv.n {
+      cnt.p[f.osc.uv.p[j]] += 1
+    }
+  }
+  ^ cnt
+}
+
+; the constant of each vreg defined once in L, in the scratch f.osc.cv: valid until the next call
+; of opt_consts
+@ opt_consts (f *%Front, L *%Vec<%Ins>, cnt *%Vec<s64>) %Vec<s64> {
+  ivec_to(&f.osc.cv, cnt.n, OPT_NOV)
+  $~ cv %Vec<s64> = f.osc.cv
+  * i 0 L.n {
+    ? (L.p[i].k == OP_CONST) {
+      $ d s64 = ivn(f, L.p[i].o1)
+      ? cnt.p[d] == 1 {
+        cv.p[d] = L.p[i].o2
+      }
+    }
+  }
+  ^ cv
+}
+
+; an operand read through a vreg mapping: the mapped vreg as a new operand, or idx itself
+@ opt_remap (f *%Front, idx s64, mt *%Vec<s64>) s64 {
+  ? idx == 0 {
+    ^ 0
+  }
+  $ v s64 = ivn(f, idx)
+  ? mt.p[v] == OPT_NOV {
+    ^ idx
+  }
+  ^ kint(f, mt.p[v])
+}
+
+; the same for a tuple or list of operands: a new one, its items mapped
+@ opt_remap_list (f *%Front, idx s64, mt *%Vec<s64>) s64 {
+  $~ items %Vec<s64> = vnew<s64>()
+  * q 0 ivlen(f, idx) {
+    vpush(&items, opt_remap(f, ivitem(f, idx, q), mt))
+  }
+  $~ r s64 = 0
+  ? ivnum(f, idx) == 1 {
+    r = ktup(f, items)
+  } : {
+    r = klist(f, items)
+  }
+  vfree(&items)
+  ^ r
+}
+
+; rewrite every operand of L that reads a mapped vreg (opt.py replace_uses); the chain tests
+; the op code (Ins.k), not the op text
+@ opt_replace_uses (f *%Front, L *%Vec<%Ins>, mt *%Vec<s64>) v {
+  * i 0 L.n {
+    $ kc s64 = L.p[i].k
+    ? kc == OP_MOV {
+      L.p[i].o2 = opt_remap(f, L.p[i].o2, mt)
+    } : ? (kc == OP_BIN) || (kc == OP_CMP) || (kc == OP_FCMP) || (kc == OP_FBIN) {
+      L.p[i].o3 = opt_remap(f, L.p[i].o3, mt)
+      L.p[i].o4 = opt_remap(f, L.p[i].o4, mt)
+    } : ? (kc == OP_UN) || (kc == OP_FUN) || (kc == OP_BINI) || (kc == OP_CMPI) {
+      L.p[i].o3 = opt_remap(f, L.p[i].o3, mt)
+    } : ? (kc == OP_CVT) || (kc == OP_LOAD) || (kc == OP_LOADD) {
+      L.p[i].o2 = opt_remap(f, L.p[i].o2, mt)
+    } : ? kc == OP_STORE {
+      L.p[i].o1 = opt_remap(f, L.p[i].o1, mt)
+      L.p[i].o2 = opt_remap(f, L.p[i].o2, mt)
+    } : ? kc == OP_STORED {
+      L.p[i].o1 = opt_remap(f, L.p[i].o1, mt)
+      L.p[i].o3 = opt_remap(f, L.p[i].o3, mt)
+    } : ? kc == OP_LOADX {
+      L.p[i].o2 = opt_remap(f, L.p[i].o2, mt)
+      $~ tw %Vec<s64> = opt_tup_with(f, L.p[i].o3, 0, opt_remap(f, ivitem(f, L.p[i].o3, 0), mt))
+      L.p[i].o3 = ktup(f, tw)
+      vfree(&tw)
+    } : ? kc == OP_STOREX {
+      L.p[i].o1 = opt_remap(f, L.p[i].o1, mt)
+      $~ tw %Vec<s64> = opt_tup_with(f, L.p[i].o2, 0, opt_remap(f, ivitem(f, L.p[i].o2, 0), mt))
+      L.p[i].o2 = ktup(f, tw)
+      vfree(&tw)
+      L.p[i].o3 = opt_remap(f, L.p[i].o3, mt)
+    } : ? kc == OP_LEA_IDX {
+      L.p[i].o2 = opt_remap(f, L.p[i].o2, mt)
+      L.p[i].o3 = opt_remap(f, L.p[i].o3, mt)
+    } : ? kc == OP_MEMCPY {
+      L.p[i].o1 = opt_remap(f, L.p[i].o1, mt)
+      L.p[i].o2 = opt_remap(f, L.p[i].o2, mt)
+    } : ? (kc == OP_MEMZERO) || (kc == OP_BR) || (kc == OP_RET) {
+      L.p[i].o1 = opt_remap(f, L.p[i].o1, mt)
+    } : ? (kc == OP_BRC) || (kc == OP_FBRC) {
+      L.p[i].o2 = opt_remap(f, L.p[i].o2, mt)
+      L.p[i].o3 = opt_remap(f, L.p[i].o3, mt)
+    } : ? (kc == OP_CALL) || (kc == OP_SYSCALL) || (kc == OP_INTR) {
+      L.p[i].o3 = opt_remap_list(f, L.p[i].o3, mt)
+    } : ? kc == OP_CALLI {
+      L.p[i].o2 = opt_remap(f, L.p[i].o2, mt)
+      L.p[i].o3 = opt_remap_list(f, L.p[i].o3, mt)
+    }
+  }
+  ^
+}
+
+; a copy of the tuple t with item q replaced by v (opt.py: a new tuple)
+@ opt_tup_with (f *%Front, t s64, q s64, v s64) %Vec<s64> {
+  $~ items %Vec<s64> = vnew<s64>()
+  * j 0 ivlen(f, t) {
+    ? j == q {
+      vpush(&items, v)
+    } : {
+      vpush(&items, ivitem(f, t, j))
+    }
+  }
+  ^ items
+}
+
+; the items of a tuple as a new vector
+@ opt_items (f *%Front, t s64) %Vec<s64> {
+  $~ items %Vec<s64> = vnew<s64>()
+  * j 0 ivlen(f, t) {
+    vpush(&items, ivitem(f, t, j))
+  }
+  ^ items
+}
+
+; the pure operations (opt.py PURE) by op code: a dead one is dropped
+@ opt_pure (k s64) b {
+  ^ (k == OP_CONST) || (k == OP_FCONST) || (k == OP_MOV) || (k == OP_LEA) || (k == OP_LEAG) || (k == OP_LEAS) || (k == OP_BIN) || (k == OP_UN) || (k == OP_CMP) || (k == OP_FCMP) || (k == OP_FBIN) || (k == OP_FUN) || (k == OP_LOAD) || (k == OP_LOADD) || (k == OP_LOADX) || (k == OP_CVT) || (k == OP_LEA_IDX) || (k == OP_BINI) || (k == OP_CMPI) || (k == OP_LEAF)
+}
+
+; the operations LICM may hoist (opt.py HOISTABLE) by op code
+@ opt_hoistable (k s64) b {
+  ^ (k == OP_BIN) || (k == OP_BINI) || (k == OP_UN) || (k == OP_CVT) || (k == OP_LEA) || (k == OP_LEAG) || (k == OP_LEAS) || (k == OP_FCONST) || (k == OP_FBIN) || (k == OP_CMP) || (k == OP_CMPI) || (k == OP_FCMP)
+}
+
+; the operations whose low bits depend only on their operands' low bits (opt.py LOW_ONLY)
+@ opt_low_only (op %Str) b {
+  ^ seq(op, "+") || seq(op, "-") || seq(op, "*") || seq(op, "&") || seq(op, "|") || seq(op, "^") || seq(op, "<<")
+}
+
+; _plain_int: a pointer, or a 64-bit integer, so its arithmetic is never narrowed. A missing
+; type counts as plain.
+@ opt_plain_int (f *%Front, t s64) b {
+  ? t < 0 {
+    ^ 1
+  }
+  $ k s64 = f.tys.p[t].k
+  ? k == TY_PTR {
+    ^ 1
+  }
+  ^ (k == TY_INT) && (f.tys.p[t].size == 8)
+}
+
+; True when the label named by operand idx is defined by a label instruction in L[j..i]
+@ opt_label_in (f *%Front, L *%Vec<%Ins>, j s64, i s64, name %Str) b {
+  $ e s64 = i + 1
+  * q j e {
+    ? (L.p[q].k == OP_LABEL) && seq(ivt(f, L.p[q].o1), name) {
+      ^ 1
+    }
+  }
+  ^ 0
+}
+
+; the pre-header of the loop whose header is at j: the jumps before it that enter the loop
+@ opt_preheader (f *%Front, L *%Vec<%Ins>, j s64, i s64) s64 {
+  $~ p s64 = j
+  * p > 0 {
+    ? !(L.p[p - 1].k == OP_JMP) {
+      *<
+    }
+    ? !opt_label_in(f, L, j, i, ivt(f, L.p[p - 1].o1)) {
+      *<
+    }
+    p -= 1
+  }
+  ^ p
+}

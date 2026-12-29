@@ -1,0 +1,171 @@
+; opt.vibe: the optimiser passes, in VIBE. The port of
+; vibelang/opt.py, one pass at a time. So far only prune, which runs before any code is made, at
+; -O0 as well (dump.py dump_text calls it before its dump; codegen.py, cback.py and wasm.py before
+; they make code).
+;
+; The mapping from opt.py to the front end's state (ir.vibe, front.vibe):
+;   prog.funcs       f.funcs, a %Vec<%IFn>, in the order the program gets them
+;   f.name           IFn.name
+;   f.ins            f.ins.p[i] for i from IFn.i0 up to IFn.i1 (one run per function)
+;   ins.op           Ins.op
+;   ins.b (the name of a call or leaf)  the text of the IV at Ins.o2 (a kstr, IV.t)
+;   prog.entry       f.entry, an index into f.funcs (-1 for none); it is renumbered by prune
+;
+; defs_of and uses_of (opt.py, at the end) are the vregs an instruction defines and reads: the
+; frame layout (codegen.py layout_frame) uses them. replace_uses, clean_labels and _plain_int
+; are not here yet.
+;
+;   prune_all(f *%Front) v   drop the functions that cannot be reached from @! (opt.py prune)
+;   defs_of(f, ins, out) v, uses_of(f, ins, out) v   push the vregs into out (opt.py defs_of, uses_of)
+
+<<"front.vibe"
+<<"heap.vibe"
+<<"lower.vibe"
+<<"opt_util.vibe"
+<<"opt_fold.vibe"
+<<"opt_loop.vibe"
+<<"opt_inline.vibe"
+
+; Drop the functions that cannot be reached from the entry point, so a program pays only for
+; the library functions it actually uses. A call or leaf names its target by its text; a name
+; that no function defines is ignored. The functions keep their order; f.entry is renumbered.
+@ prune_all (f *%Front) v {
+  ; the last function of each name wins, as a dict built in order does in opt.py
+  $~ byname %SMap<s64> = smnew<s64>()
+  $~ k s64 = 0
+  * k < f.funcs.n {
+    smset(&byname, f.funcs.p[k].name, k)
+    k += 1
+  }
+  $~ seen %SMap<s64> = smnew<s64>()
+  $~ stack %Vec<%Str> = vnew<%Str>()
+  vpush(&stack, "@!")
+  * stack.n > 0 {
+    $ n %Str = vpop(&stack)
+    ? !smhas(&seen, n) && smhas(&byname, n) {
+      smset(&seen, n, 1)
+      $ fi s64 = smget(&byname, n, -1)
+      $ fr %IFn = f.funcs.p[fi]
+      $ i0 s64 = fr.i0
+      $ i1 s64 = fr.i1
+      * i i0 i1 {
+        $ ins %Ins = f.ins.p[i]
+        ? (ins.k == OP_CALL) || (ins.k == OP_LEAF) {
+          vpush(&stack, ivt(f, ins.o2))
+        }
+      }
+    }
+  }
+  $~ kept %Vec<%IFn> = vnew<%IFn>()
+  $~ newe s64 = -1
+  $~ j s64 = 0
+  * j < f.funcs.n {
+    $ fr %IFn = f.funcs.p[j]
+    ? smhas(&seen, fr.name) {
+      ? j == f.entry {
+        newe = kept.n
+      }
+      vpush(&kept, fr)
+    }
+    j += 1
+  }
+  $~ old %Vec<%IFn> = f.funcs
+  f.funcs = kept
+  f.entry = newe
+  vfree(&old)
+  smfree(&seen)
+  smfree(&byname)
+  vfree(&stack)
+  ^
+}
+
+; ---- which vregs an instruction defines and uses -----------------------------------
+;
+; The vreg of an operand pool index (an IV_INT); 0 is None and is not pushed. defs_of and uses_of
+; push the vregs of opt.py's defs_of and uses_of, in the same order, into out. The list operands
+; (a call's args, a loadx's or storex's index tuple) are pool indexes of IV_LIST values.
+
+@ opt_push (f *%Front, i s64, out *%Vec<s64>) v {
+  ? i != 0 {
+    ; vpush with the room check in line: vreserve is a call, and this runs for every operand
+    ? out.n == out.cap {
+      vreserve(out, out.n + 1)
+    }
+    out.p[out.n] = ivn(f, i)
+    out.n += 1
+  }
+  ^
+}
+
+@ opt_push_items (f *%Front, i s64, out *%Vec<s64>) v {
+  * k 0 ivlen(f, i) {
+    opt_push(f, ivitem(f, i, k), out)
+  }
+  ^
+}
+
+; the op codes whose o1 defs_of pushes (1), by Ins.k: every op that defines a vreg. Rows follow
+; the OP_ numbers, OP_NONE first.
+$ OPT_DEF_O1 [38]s64 = [
+  0, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  0, 0, 0, 1, 1, 1, 1, 1, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0
+]
+
+; the operands uses_of pushes, per op code: 4 slots in push order (0 = none), rows in Ins.k order.
+; 1..4 = o1..o4, 5 = the first item of list o2, 6 = the first item of list o3, 7 = every item of
+; list o3 (opt_push_items)
+$ OPT_USE_SLOT [152]s64 = [
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 2, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  2, 3, 0, 0, 3, 4, 0, 0,
+  3, 0, 0, 0, 3, 0, 0, 0,
+  3, 4, 0, 0, 3, 0, 0, 0,
+  3, 4, 0, 0, 3, 4, 0, 0,
+  3, 0, 0, 0, 2, 0, 0, 0,
+  2, 0, 0, 0, 2, 6, 0, 0,
+  1, 2, 0, 0, 1, 3, 0, 0,
+  1, 5, 3, 0, 2, 0, 0, 0,
+  7, 0, 0, 0, 2, 7, 0, 0,
+  7, 0, 0, 0, 7, 0, 0, 0,
+  1, 2, 0, 0, 1, 0, 0, 0,
+  1, 0, 0, 0, 2, 3, 0, 0,
+  2, 3, 0, 0, 0, 0, 0, 0,
+  1, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0
+]
+
+; the vregs an instruction defines (opt.py defs_of)
+@ defs_of (f *%Front, ins %Ins, out *%Vec<s64>) v {
+  ? OPT_DEF_O1[ins.k] == 1 {
+    opt_push(f, ins.o1, out)
+  }
+  ^
+}
+
+; the vregs an instruction reads (opt.py uses_of), a call's arguments and an index included
+@ uses_of (f *%Front, ins %Ins, out *%Vec<s64>) v {
+  $ base s64 = ins.k * 4
+  * q 0 4 {
+    $ c s64 = OPT_USE_SLOT[base + q]
+    ? c == 1 {
+      opt_push(f, ins.o1, out)
+    } : ? c == 2 {
+      opt_push(f, ins.o2, out)
+    } : ? c == 3 {
+      opt_push(f, ins.o3, out)
+    } : ? c == 4 {
+      opt_push(f, ins.o4, out)
+    } : ? c == 5 {
+      opt_push(f, ivitem(f, ins.o2, 0), out)
+    } : ? c == 6 {
+      opt_push(f, ivitem(f, ins.o3, 0), out)
+    } : ? c == 7 {
+      opt_push_items(f, ins.o3, out)
+    }
+  }
+  ^
+}

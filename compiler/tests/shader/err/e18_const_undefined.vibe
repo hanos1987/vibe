@@ -1,0 +1,9 @@
+; err: e18_const_undefined.vibe:3:1: $$ constant 'B' cannot be computed at compile time
+; exit: 1
+$$ B vec3 = NOPE * 2.0
+@ f () vec3 {
+  ^ B
+}
+@! () s64 {
+  ^ 0
+}

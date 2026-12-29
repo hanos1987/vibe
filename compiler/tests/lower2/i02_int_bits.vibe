@@ -1,0 +1,9 @@
+@! () s64 {
+  $~ u u64 = 0xf0f0
+  $ s s64 = -8
+  $ a u64 = \popcnt(u)
+  $ b u64 = \clz(u)
+  $ c s64 = \ctz(s)
+  $ d u64 = \bswap(u)
+  ^ s64(a) + s64(b) + c + s64(d & 1)
+}

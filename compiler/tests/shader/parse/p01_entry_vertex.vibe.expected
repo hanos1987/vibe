@@ -1,0 +1,81 @@
+StructDecl 2:1
+  name: "VIn"
+  fields:
+    [2]
+    - [3]
+      - "pos"
+      - TName 2:12
+        name: "vec3"
+      - Mark 2:17
+        name: "loc"
+        args: [0]
+    - [3]
+      - "col"
+      - TName 2:30
+        name: "vec3"
+      - Mark 2:35
+        name: "loc"
+        args: [1]
+  tparams: _
+StructDecl 3:1
+  name: "VOut"
+  fields:
+    [2]
+    - [3]
+      - "pos"
+      - TName 3:13
+        name: "vec4"
+      - Mark 3:18
+        name: "position"
+        args: []
+    - [3]
+      - "col"
+      - TName 3:33
+        name: "vec3"
+      - Mark 3:38
+        name: "loc"
+        args: [0]
+  tparams: _
+Entry 4:1
+  stage: "vertex"
+  name: "vs"
+  wsize: _
+  params:
+    [1]
+    - [2]
+      - "i"
+      - TNamed 4:16
+        name: "VIn"
+        targs: _
+  ret:
+    TNamed 4:22
+      name: "VOut"
+      targs: _
+  rmark: _
+  body:
+    [3]
+    - Let 5:3
+      name: "o"
+      ty:
+        TNamed 5:8
+          name: "VOut"
+          targs: _
+      init: _
+      mut: T
+    - Assign 6:3
+      target:
+        Field 6:4
+          base:
+            Ident 6:3
+              name: "o"
+          name: "col"
+      value:
+        Field 6:12
+          base:
+            Ident 6:11
+              name: "i"
+          name: "col"
+    - Return 7:3
+      value:
+        Ident 7:5
+          name: "o"

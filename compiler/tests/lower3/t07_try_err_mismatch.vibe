@@ -1,0 +1,13 @@
+<<"std.vibe"
+
+; the Err type of `!` differs from the function's: an error
+@ pick () %Res<s64, %Str> {
+  ^ %Res|Ok(1)
+}
+@ use () %Res<s64, s64> {
+  $ v s64 = pick()!
+  ^ %Res|Ok(v)
+}
+@! () s64 {
+  ^ 0
+}

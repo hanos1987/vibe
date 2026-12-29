@@ -1,0 +1,17 @@
+<<"std.vibe"
+
+; the |_ arm must be the last one: an error
+%| S {
+  |A
+  |B
+}
+@ f (s %S) s64 {
+  ?? s {
+    |_ { ^ 1 }
+    |A { ^ 2 }
+  }
+  ^ 0
+}
+@! () s64 {
+  ^ 0
+}

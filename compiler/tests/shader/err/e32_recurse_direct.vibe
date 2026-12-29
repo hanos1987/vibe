@@ -1,0 +1,11 @@
+; err: e32_recurse_direct.vibe:4:6: shader functions can't recurse ('f' -> 'f')
+; exit: 1
+@ f (x f32) f32 {
+  ^ f(x)
+}
+@\fragment fs (o f32 \loc(0)) vec4 {
+  ^ vec4(f(o))
+}
+@! () s64 {
+  ^ 0
+}

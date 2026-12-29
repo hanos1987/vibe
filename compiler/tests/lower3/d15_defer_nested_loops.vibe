@@ -1,0 +1,26 @@
+<<"std.vibe"
+
+; breaks in nested loops, with defers in both loop bodies
+@ f () s64 {
+  $~ acc s64 = 0
+  * i 0 3 {
+    ~ acc += 1
+    * j 0 3 {
+      ~ acc += 10
+      ? j == 1 {
+        *>
+      }
+      ? j == 2 {
+        *<
+      }
+      acc += 100
+    }
+    ? i == 1 {
+      *<
+    }
+  }
+  ^ acc
+}
+@! () s64 {
+  ^ f()
+}

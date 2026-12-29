@@ -1,0 +1,7 @@
+%Cfg { name Str, vals [3]s16, flag b, big s64 }
+$ C %Cfg = %Cfg{ name: "cfg", vals: [1, 2], flag: 1, big: 7 }
+$ D [2]%Cfg
+
+@! () s64 {
+  ^ 0
+}

@@ -1,0 +1,21 @@
+<<"std.vibe"
+
+; break and continue run the defers inside the loop, and not the ones outside it
+@ f () s64 {
+  $~ acc s64 = 0
+  ~ acc += 1000
+  * i 0 4 {
+    ~ acc += 1
+    ? i == 1 {
+      *>
+    }
+    ? i == 3 {
+      *<
+    }
+    ~ acc += 10
+  }
+  ^ acc
+}
+@! () s64 {
+  ^ f()
+}

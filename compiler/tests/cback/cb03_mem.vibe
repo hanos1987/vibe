@@ -1,0 +1,38 @@
+; memory through the C backend: struct layout, arrays, loads and stores of every size with signs,
+; struct copies and zeroing, globals with initial values and a read-only string
+<<"std.vibe"
+
+%Pt { x s8, y s32, z f64, w u16 }
+
+$~ gcount s64 = 41
+$ gtab [4]s16 = [-1, 2, -3, 4]
+
+@! () s64 {
+  $~ p %Pt = %Pt{ x: -5, y: 70000, z: 2.5, w: 65535 }
+  $~ q %Pt = p
+  q.y += 1
+  pn(s64(p.x) + s64(q.y) + s64(p.w))
+  pc(` )
+  pn(s64(q.z * 2.0))
+  pc(` )
+  $~ buf [8]u8 = [1, 2, 3, 4, 5, 6, 7, 255]
+  $ w = *u16(&buf[0])'
+  $ dw = *s32(&buf[2])'
+  pn(s64(w) + s64(dw))
+  pc(` )
+  $~ ar [4]s32 = [0, 0, 0, 0]
+  * i 0 4 {
+    ar[i] = s32(i * i) - 3
+  }
+  pn(s64(ar[3]) + s64(gtab[2]))
+  pc(` )
+  gcount += 1
+  pnl(gcount)
+  $~ z %Pt = p
+  z = %Pt{ x: 0, y: 0, z: 0.0, w: 0 }
+  pnl(s64(z.y))
+  $~ sb [4]u8 = [0, 0, 0, 0]
+  pnl(s64(sb[3]))
+  pnl(s64("hello\x21".n))
+  ^ 0
+}

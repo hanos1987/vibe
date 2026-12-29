@@ -1,0 +1,8 @@
+@! () s64 {
+  $ x s64 = 1
+  $ a f32 = \sqrt(x)
+  $ b u64 = \bits(1.5)
+  $ c s64 = \vget(x, 0)
+  \nosuch(1)
+  ^ 0
+}

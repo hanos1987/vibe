@@ -1,0 +1,27 @@
+; a library used under a namespace: its %Res and %Opt are the namespace's copies
+<<"std.vibe"
+
+@ g () %Res<s64, s64> {
+  ^ %Res|Ok(4)
+}
+
+@ h () %Res<s64, s64> {
+  $ v s64 = g()!
+  ^ %Res|Ok(v + 1)
+}
+
+@ bad () %Res<s64, s64> {
+  ^ %Res|Err(7)
+}
+
+@ fo (x s64) %Opt<s64> {
+  ? x > 0 {
+    ^ %Opt|Some(x * 10)
+  }
+  ^ %Opt|None
+}
+
+@ ho (x s64) %Opt<s64> {
+  $ v s64 = fo(x)!
+  ^ %Opt|Some(v + 1)
+}

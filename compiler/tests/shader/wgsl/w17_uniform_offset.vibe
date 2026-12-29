@@ -1,0 +1,10 @@
+; flags: --emit-wgsl
+; exit: 1
+; err: w17_uniform_offset.vibe:7:1: uniform 'bad' has field 'inner' at byte 8: uniform arrays and structs start at multiples of 16
+
+%Inner { matrix mat2 }
+%Outer { pad f32, inner %Inner }
+\uniform(0, 0) bad %Outer
+@\compute(1, 1, 1) main () v {
+  ^
+}

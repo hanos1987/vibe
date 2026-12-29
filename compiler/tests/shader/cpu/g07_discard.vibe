@@ -1,0 +1,33 @@
+; g07_discard.vibe: derivatives are 0 on the CPU and \discard() sets shf_discarded, and a storage write
+; after it is skipped. The fragment writes cell.v = 1, takes \dpdx,
+; \fwidth and the other derivatives of uv (all 0), discards, then writes cell.v = 2, which is skipped.
+; From uv = (0.75, 0.5) the color is (0.75, 0, 0, 1). The host then reads cell.v (1) and the flag (1),
+; resets the flag, and reads it again (0).
+; run:
+; out: fs 12 0 0 16
+; out: cell 1
+; out: flag 1
+; out: flag0 0
+<<"heap.vibe"
+
+%Cell { v s32 }
+\storage(0, 0, rw) cell %Cell
+
+@\fragment fs (uv vec2 \loc(0)) vec4 {
+  cell.v = 1
+  $ dsum vec2 = \dpdx(uv) + \dpdy(uv) + \fwidth(uv) + \dpdxFine(uv) + \dpdyFine(uv) + \fwidthFine(uv) + \dpdxCoarse(uv) + \dpdyCoarse(uv) + \fwidthCoarse(uv) + \dpdx(vec2(1.0, 2.0))
+  \discard()
+  cell.v = 2
+  ^ vec4(uv.x + dsum.x, dsum.y, 0.0, 1.0)
+}
+
+@! () s64 {
+  cell.v = 0
+  $ c vec4 = fs(vec2(0.75, 0.5))
+  \print("fs {} {} {} {}\n", s32(c.x * 16.0), s32(c.y * 16.0), s32(c.z * 16.0), s32(c.w * 16.0))
+  \print("cell {}\n", cell.v)
+  \print("flag {}\n", shf_discarded)
+  shf_discarded = 0
+  \print("flag0 {}\n", shf_discarded)
+  ^ 0
+}

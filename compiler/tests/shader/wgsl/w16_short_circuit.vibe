@@ -1,0 +1,14 @@
+; flags: --emit-wgsl
+; exit: 1
+; err: w16_short_circuit.vibe:10:27: shader 'shade' -> 'has_slope': a derivative in it needs uniform control flow: the '&&' at line 10 depends on ''p'' (fragment input)
+
+@ has_slope (p f32) b {
+  ^ \dpdx(p) > 0.0
+}
+
+@\fragment shade (p f32 \loc(0)) vec4 {
+  ? (p > 0.0) && has_slope(p) {
+    ^ vec4(1.0)
+  }
+  ^ vec4(0.0)
+}

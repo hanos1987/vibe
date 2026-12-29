@@ -1,0 +1,19 @@
+; swarm.vibe: the Vibe version of tests/web/ref/swarm.wgsl. Same entry names, bindings, struct
+; layouts and locations, so the host can use it in place of the WGSL.
+%Cam { vp mat4 }
+\uniform(0, 0) cam %Cam
+
+%VIn { pos vec3 \loc(0), col vec3 \loc(1), m0 vec4 \loc(2), m1 vec4 \loc(3), m2 vec4 \loc(4), m3 vec4 \loc(5) }
+%VOut { pos vec4 \position, col vec3 \loc(0) }
+
+@\vertex vs (i %VIn) %VOut {
+  $~ o %VOut
+  $ model mat4 = mat4(i.m0, i.m1, i.m2, i.m3)
+  o.pos = cam.vp * (model * vec4(i.pos, 1.0))
+  o.col = i.col
+  ^ o
+}
+
+@\fragment fs (o %VOut) vec4 {
+  ^ vec4(o.col, 1.0)
+}

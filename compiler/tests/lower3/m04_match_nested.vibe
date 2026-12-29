@@ -1,0 +1,26 @@
+<<"std.vibe"
+
+; a match inside an arm of another match
+%| Outer {
+  |Wrap(s64)
+  |Other
+}
+%| Inner {
+  |Yes(s64)
+  |No
+}
+@ f (o %Outer, i %Inner) s64 {
+  ?? o {
+    |Wrap(n) {
+      ?? i {
+        |Yes(m) { ^ n + m }
+        |No { ^ n }
+      }
+    }
+    |Other { ^ 0 }
+  }
+  ^ 0
+}
+@! () s64 {
+  ^ f(%Outer|Wrap(3), %Inner|Yes(4)) + f(%Outer|Wrap(5), %Inner|No)
+}

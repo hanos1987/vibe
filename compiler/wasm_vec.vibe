@@ -1,0 +1,339 @@
+; wasm_vec.vibe: the vector intrinsics of the wasm backend, in VIBE (step S9b; the port of the vector part
+; of vibelang/wasm.py: vector_op, wide_op, vsum, simd_binop). A 256-bit vector is two v128 locals: lane k
+; is in the low half for k < n/2, else in the high half at lane k - n/2.
+;
+; The tag of a vector's lane type: 0 for i32 lanes, 1 for f32 lanes, 2 for f64 lanes.
+
+$$ WA_TAG_I32 s64 = 0
+$$ WA_TAG_F32 s64 = 1
+$$ WA_TAG_F64 s64 = 2
+
+; the tag of vector type t (wasm.py: "f%d" % elem bits for a float lane, else "i32")
+@ wa_tag (f *%Front, t s64) s64 {
+  $ et s64 = f.tys.p[t].to
+  ? wa_kind(f, et) == TY_FLOAT {
+    ? f.tys.p[et].bits == 32 {
+      ^ WA_TAG_F32
+    }
+    ^ WA_TAG_F64
+  }
+  ^ WA_TAG_I32
+}
+
+@ wa_simd (fg *%WF, sub s64) v {
+  bpc(&fg.out, u8(W_PREFIX_FD))
+  wa_uleb(&fg.out, sub)
+  ^
+}
+
+; the same with a lane byte
+@ wa_simd_lane (fg *%WF, sub s64, lane s64) v {
+  wa_simd(fg, sub)
+  bpc(&fg.out, u8(lane))
+  ^
+}
+
+; the SIMD opcode of a binary operator o on lanes of tag, for vector type t (wasm.py simd_binop)
+@ wa_simd_binop (fg *%WF, o %Str, tag s64, t s64) s64 {
+  $ f *%Front = fg.f
+  ? (tag == WA_TAG_I32) && seq(o, "&") {
+    ^ 0x4E
+  } : ? (tag == WA_TAG_I32) && seq(o, "|") {
+    ^ 0x50
+  } : ? (tag == WA_TAG_I32) && seq(o, "^") {
+    ^ 0x51
+  }
+  ? seq(o, "+") && (tag == WA_TAG_F32) {
+    ^ 0xE4
+  } : ? seq(o, "+") && (tag == WA_TAG_F64) {
+    ^ 0xF0
+  } : ? seq(o, "+") && (tag == WA_TAG_I32) {
+    ^ 0xAE
+  } : ? seq(o, "-") && (tag == WA_TAG_F32) {
+    ^ 0xE5
+  } : ? seq(o, "-") && (tag == WA_TAG_F64) {
+    ^ 0xF1
+  } : ? seq(o, "-") && (tag == WA_TAG_I32) {
+    ^ 0xB1
+  } : ? seq(o, "*") && (tag == WA_TAG_F32) {
+    ^ 0xE6
+  } : ? seq(o, "*") && (tag == WA_TAG_F64) {
+    ^ 0xF2
+  } : ? seq(o, "*") && (tag == WA_TAG_I32) {
+    ^ 0xB5
+  } : ? seq(o, "/") && (tag == WA_TAG_F32) {
+    ^ 0xE7
+  } : ? seq(o, "/") && (tag == WA_TAG_F64) {
+    ^ 0xF3
+  }
+  \eprint("vibec: vector operator {} is not available for {}\n", o, f.tys.p[t].s)
+  ex(1)
+  ^ 0
+}
+
+; the splat, extract, square root and compare opcodes of a tag (wasm.py SIMD_SPLAT, SIMD_EXTRACT,
+; SIMD_SQRT, SIMD_LT, SIMD_GT)
+@ wa_simd_splat (tag s64) s64 {
+  ? tag == WA_TAG_F32 {
+    ^ 0x13
+  } : ? tag == WA_TAG_F64 {
+    ^ 0x14
+  }
+  ^ 0x11
+}
+
+@ wa_simd_extract (tag s64) s64 {
+  ? tag == WA_TAG_F32 {
+    ^ 0x1F
+  } : ? tag == WA_TAG_F64 {
+    ^ 0x21
+  }
+  ^ 0x1B
+}
+
+@ wa_simd_cmp (tag s64, is_min b) s64 {
+  ? is_min {
+    ? tag == WA_TAG_F32 {
+      ^ 0x43
+    } : ? tag == WA_TAG_F64 {
+      ^ 0x49
+    }
+    ^ 0x39
+  }
+  ? tag == WA_TAG_F32 {
+    ^ 0x44
+  } : ? tag == WA_TAG_F64 {
+    ^ 0x4A
+  }
+  ^ 0x3B
+}
+
+@ wa_simd_sqrt (fg *%WF, tag s64, t s64) s64 {
+  ? tag == WA_TAG_F32 {
+    ^ 0xE3
+  } : ? tag == WA_TAG_F64 {
+    ^ 0xEF
+  }
+  \eprint("vibec: vector square root needs a float vector, got {}\n", fg.f.tys.p[t].s)
+  ex(1)
+  ^ 0
+}
+
+; the scalar add of a tag, for the sums
+@ wa_scalar_add (tag s64) s64 {
+  ? tag == WA_TAG_F32 {
+    ^ W_F32_ADD
+  } : ? tag == WA_TAG_F64 {
+    ^ W_F64_ADD
+  }
+  ^ W_I32_ADD
+}
+
+; the lane value of a splat source: an i32 lane takes the i32 of v, a float lane the float
+@ wa_splat_source (fg *%WF, v s64, tag s64) v {
+  ? tag == WA_TAG_I32 {
+    wa_get32(fg, v)
+  } : ? tag == WA_TAG_F32 {
+    wa_fpush(fg, v, 32)
+  } : {
+    wa_fpush(fg, v, 64)
+  }
+  ^
+}
+
+; the widening of a lane result to the IR type: f32 to f64, i32 to i64
+@ wa_lane_widen (fg *%WF, tag s64) v {
+  ? tag == WA_TAG_F32 {
+    wa_op(fg, W_F64_PROMOTE_F32)
+  } : ? tag == WA_TAG_I32 {
+    wa_op(fg, W_I64_EXTEND_I32_S)
+  }
+  ^
+}
+
+; the sum of lanes lo..hi of the v128 local src, in the pairwise order of cback (halves, recursively)
+@ wa_vsum (fg *%WF, src s64, tag s64, lo s64, hi s64) v {
+  ? (hi - lo) == 1 {
+    wa_local_get(fg, src)
+    wa_simd_lane(fg, wa_simd_extract(tag), lo)
+    ^
+  }
+  $ mid s64 = (lo + hi) / 2
+  wa_vsum(fg, src, tag, lo, mid)
+  wa_vsum(fg, src, tag, mid, hi)
+  wa_op(fg, wa_scalar_add(tag))
+  ^
+}
+
+; the 16 bytes of a rodata label, for v128.const (the last one with that name, as a dict keeps)
+@ wa_const16 (f *%Front, label %Str) %Str {
+  $~ found %Str = ""
+  $~ ok b = 0
+  * k 0 f.rodata.n {
+    ? seq(f.rodata.p[k].label, label) {
+      found = f.rodata.p[k].data
+      ok = 1
+    }
+  }
+  ? (!ok) || (found.n != 16) {
+    \eprint("vibec: constant {} is not 16 bytes\n", label)
+    ex(1)
+  }
+  ^ found
+}
+
+; the vector intrinsics of a program (wasm.py vector_op): one v128 vector, or a 256-bit one as
+; two halves (wasm.py wide_op)
+@ wa_vector_op (fg *%WF, i %Ins, a s64) v {
+  $ f *%Front = fg.f
+  $ t s64 = cb_ty(f, i.o5)
+  ? f.tys.p[t].size == 32 {
+    wa_wide_op(fg, i, a)
+    ^
+  }
+  $ name %Str = ivt(f, i.o2)
+  $ tag s64 = wa_tag(f, t)
+  $~ x0 s64 = -1
+  ? ivlen(f, i.o3) > 0 {
+    x0 = cb_iv(f, ivitem(f, i.o3, 0))
+  }
+  ? seq(name, "vload") {
+    $ off s64 = wa_mem_addr(fg, 0, x0, 0, 0, 0)
+    wa_simd(fg, W_SIMD_V128_LOAD)
+    wa_uleb(&fg.out, 0)
+    wa_uleb(&fg.out, off)
+    wa_put(fg, a)
+  } : ? seq(name, "vstore") {
+    $ offs s64 = wa_mem_addr(fg, 0, x0, 0, 0, 0)
+    wa_get(fg, cb_iv(f, ivitem(f, i.o3, 1)))
+    wa_simd(fg, W_SIMD_V128_STORE)
+    wa_uleb(&fg.out, 0)
+    wa_uleb(&fg.out, offs)
+  } : ? seq(name, "vsplat") {
+    wa_splat_source(fg, x0, tag)
+    wa_simd(fg, wa_simd_splat(tag))
+    wa_put(fg, a)
+  } : ? seq(name, "vconst") {
+    wa_simd(fg, W_SIMD_V128_CONST)
+    $ c %Str = wa_const16(f, cb_str(f, i.o4))
+    bpb(&fg.out, c.p, 16)
+    wa_put(fg, a)
+  } : ? seq(name, "vzero") {
+    wa_zero_of(fg, W_V128)
+    wa_put(fg, a)
+  } : ? seq(name, "vbin") {
+    wa_get(fg, x0)
+    wa_get(fg, cb_iv(f, ivitem(f, i.o3, 1)))
+    wa_simd(fg, wa_simd_binop(fg, cb_str(f, i.o4), tag, t))
+    wa_put(fg, a)
+  } : ? seq(name, "vsum") {
+    wa_vsum(fg, fg.lid.p[x0], tag, 0, f.tys.p[t].n)
+    wa_lane_widen(fg, tag)
+    wa_put(fg, a)
+  } : ? seq(name, "vget") {
+    wa_get(fg, x0)
+    wa_simd_lane(fg, wa_simd_extract(tag), cb_iv(f, i.o4))
+    wa_lane_widen(fg, tag)
+    wa_put(fg, a)
+  } : ? seq(name, "vsqrt") {
+    $ sq s64 = wa_simd_sqrt(fg, tag, t)
+    wa_get(fg, x0)
+    wa_simd(fg, sq)
+    wa_put(fg, a)
+  } : {
+    ; min: x < y ? x : y per lane, max: x > y ? x : y (NaN picks y)
+    $ cmp s64 = wa_simd_cmp(tag, seq(name, "vmin"))
+    wa_get(fg, x0)
+    wa_get(fg, cb_iv(f, ivitem(f, i.o3, 1)))
+    wa_get(fg, x0)
+    wa_get(fg, cb_iv(f, ivitem(f, i.o3, 1)))
+    wa_simd(fg, cmp)
+    wa_simd(fg, W_SIMD_BITSELECT)
+    wa_put(fg, a)
+  }
+  ^
+}
+
+; a 256-bit vector op as two v128 ops, one per half (wasm.py wide_op)
+@ wa_wide_op (fg *%WF, i %Ins, a s64) v {
+  $ f *%Front = fg.f
+  $ t s64 = cb_ty(f, i.o5)
+  $ name %Str = ivt(f, i.o2)
+  $ half s64 = f.tys.p[t].n / 2
+  $ tag s64 = wa_tag(f, t)
+  $~ x0 s64 = -1
+  $~ xa s64 = -1
+  ? ivlen(f, i.o3) > 0 {
+    x0 = cb_iv(f, ivitem(f, i.o3, 0))
+  }
+  ? ivlen(f, i.o3) > 1 {
+    xa = cb_iv(f, ivitem(f, i.o3, 1))
+  }
+  ? seq(name, "vload") {
+    * h 0 2 {
+      $ off s64 = wa_mem_addr(fg, 0, x0, 0, 0, 16 * h)
+      wa_simd(fg, W_SIMD_V128_LOAD)
+      wa_uleb(&fg.out, 0)
+      wa_uleb(&fg.out, off)
+      wa_put_half(fg, a, h)
+    }
+  } : ? seq(name, "vstore") {
+    * h 0 2 {
+      $ offh s64 = wa_mem_addr(fg, 0, x0, 0, 0, 16 * h)
+      wa_get_half(fg, xa, h)
+      wa_simd(fg, W_SIMD_V128_STORE)
+      wa_uleb(&fg.out, 0)
+      wa_uleb(&fg.out, offh)
+    }
+  } : ? seq(name, "vsplat") {
+    wa_splat_source(fg, x0, tag)
+    wa_simd(fg, wa_simd_splat(tag))
+    bpc(&fg.out, u8(W_LOCAL_TEE))
+    wa_uleb(&fg.out, fg.lid.p[a])
+    wa_put_half(fg, a, 1)
+  } : ? seq(name, "vzero") {
+    * h 0 2 {
+      wa_zero_of(fg, W_V128)
+      wa_put_half(fg, a, h)
+    }
+  } : ? seq(name, "vbin") {
+    $ op s64 = wa_simd_binop(fg, cb_str(f, i.o4), tag, t)
+    * h 0 2 {
+      wa_get_half(fg, x0, h)
+      wa_get_half(fg, xa, h)
+      wa_simd(fg, op)
+      wa_put_half(fg, a, h)
+    }
+  } : ? seq(name, "vsum") {
+    wa_vsum(fg, fg.lid.p[x0], tag, 0, half)
+    wa_vsum(fg, fg.hid.p[x0], tag, 0, half)
+    wa_op(fg, wa_scalar_add(tag))
+    wa_lane_widen(fg, tag)
+    wa_put(fg, a)
+  } : ? seq(name, "vget") {
+    $ lane s64 = cb_iv(f, i.o4)
+    wa_get_half(fg, x0, lane / half)
+    wa_simd_lane(fg, wa_simd_extract(tag), lane % half)
+    wa_lane_widen(fg, tag)
+    wa_put(fg, a)
+  } : ? seq(name, "vsqrt") {
+    $ sq s64 = wa_simd_sqrt(fg, tag, t)
+    * h 0 2 {
+      wa_get_half(fg, x0, h)
+      wa_simd(fg, sq)
+      wa_put_half(fg, a, h)
+    }
+  } : {
+    $ cmp s64 = wa_simd_cmp(tag, seq(name, "vmin"))
+    * h 0 2 {
+      wa_get_half(fg, x0, h)
+      wa_get_half(fg, xa, h)
+      wa_get_half(fg, x0, h)
+      wa_get_half(fg, xa, h)
+      wa_simd(fg, cmp)
+      wa_simd(fg, W_SIMD_BITSELECT)
+      wa_put_half(fg, a, h)
+    }
+  }
+  ^
+}

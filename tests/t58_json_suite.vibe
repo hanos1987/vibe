@@ -1,0 +1,176 @@
+; JSON over the case files in tests/json. y_ cases must parse, n_ cases must be rejected, and
+; i_ cases are the choices json.vibe documents (IW gives each one's outcome: 1 accept, 0 reject).
+; A line starting FAIL names a case that broke.
+; out: y: 23 of 23 parse, and their canonical text parses to the same text
+; out: n: 47 of 47 rejected
+; out: i: 6 of 6 as documented
+<<"json.vibe"
+
+%Case { n %Str, b %Str }
+
+$ YC [23]%Case = [
+  %Case{ n: "y_array_empty.json", b: \embed("json/y_array_empty.json") },
+  %Case{ n: "y_array_empty_space.json", b: \embed("json/y_array_empty_space.json") },
+  %Case{ n: "y_array_mixed.json", b: \embed("json/y_array_mixed.json") },
+  %Case{ n: "y_array_nested_empty.json", b: \embed("json/y_array_nested_empty.json") },
+  %Case{ n: "y_literal_null.json", b: \embed("json/y_literal_null.json") },
+  %Case{ n: "y_literal_true.json", b: \embed("json/y_literal_true.json") },
+  %Case{ n: "y_number_long_integer.json", b: \embed("json/y_number_long_integer.json") },
+  %Case{ n: "y_number_neg_zero.json", b: \embed("json/y_number_neg_zero.json") },
+  %Case{ n: "y_number_zero.json", b: \embed("json/y_number_zero.json") },
+  %Case{ n: "y_numbers_exponents.json", b: \embed("json/y_numbers_exponents.json") },
+  %Case{ n: "y_numbers_mixed.json", b: \embed("json/y_numbers_mixed.json") },
+  %Case{ n: "y_object_duplicate_keys.json", b: \embed("json/y_object_duplicate_keys.json") },
+  %Case{ n: "y_object_empty.json", b: \embed("json/y_object_empty.json") },
+  %Case{ n: "y_object_nested.json", b: \embed("json/y_object_nested.json") },
+  %Case{ n: "y_object_simple.json", b: \embed("json/y_object_simple.json") },
+  %Case{ n: "y_string_del_raw.json", b: \embed("json/y_string_del_raw.json") },
+  %Case{ n: "y_string_empty.json", b: \embed("json/y_string_empty.json") },
+  %Case{ n: "y_string_escapes.json", b: \embed("json/y_string_escapes.json") },
+  %Case{ n: "y_string_nul_escape.json", b: \embed("json/y_string_nul_escape.json") },
+  %Case{ n: "y_string_top_level.json", b: \embed("json/y_string_top_level.json") },
+  %Case{ n: "y_string_unicode_escapes.json", b: \embed("json/y_string_unicode_escapes.json") },
+  %Case{ n: "y_string_utf8_raw.json", b: \embed("json/y_string_utf8_raw.json") },
+  %Case{ n: "y_whitespace_mixed.json", b: \embed("json/y_whitespace_mixed.json") }
+]
+
+$ NC [47]%Case = [
+  %Case{ n: "n_array_double_comma.json", b: \embed("json/n_array_double_comma.json") },
+  %Case{ n: "n_array_eof_after_comma.json", b: \embed("json/n_array_eof_after_comma.json") },
+  %Case{ n: "n_array_missing_comma.json", b: \embed("json/n_array_missing_comma.json") },
+  %Case{ n: "n_array_trailing_comma.json", b: \embed("json/n_array_trailing_comma.json") },
+  %Case{ n: "n_array_unclosed.json", b: \embed("json/n_array_unclosed.json") },
+  %Case{ n: "n_bad_escape_x.json", b: \embed("json/n_bad_escape_x.json") },
+  %Case{ n: "n_block_comment.json", b: \embed("json/n_block_comment.json") },
+  %Case{ n: "n_byte_order_mark.json", b: \embed("json/n_byte_order_mark.json") },
+  %Case{ n: "n_close_only.json", b: \embed("json/n_close_only.json") },
+  %Case{ n: "n_colon_in_array.json", b: \embed("json/n_colon_in_array.json") },
+  %Case{ n: "n_colon_only.json", b: \embed("json/n_colon_only.json") },
+  %Case{ n: "n_empty_text.json", b: \embed("json/n_empty_text.json") },
+  %Case{ n: "n_exponent_no_digit.json", b: \embed("json/n_exponent_no_digit.json") },
+  %Case{ n: "n_extra_close.json", b: \embed("json/n_extra_close.json") },
+  %Case{ n: "n_garbage_after_literal.json", b: \embed("json/n_garbage_after_literal.json") },
+  %Case{ n: "n_garbage_after_value.json", b: \embed("json/n_garbage_after_value.json") },
+  %Case{ n: "n_hex_number.json", b: \embed("json/n_hex_number.json") },
+  %Case{ n: "n_infinity.json", b: \embed("json/n_infinity.json") },
+  %Case{ n: "n_line_comment.json", b: \embed("json/n_line_comment.json") },
+  %Case{ n: "n_literal_truncated.json", b: \embed("json/n_literal_truncated.json") },
+  %Case{ n: "n_minus_alone.json", b: \embed("json/n_minus_alone.json") },
+  %Case{ n: "n_minus_point.json", b: \embed("json/n_minus_point.json") },
+  %Case{ n: "n_missing_colon.json", b: \embed("json/n_missing_colon.json") },
+  %Case{ n: "n_nan.json", b: \embed("json/n_nan.json") },
+  %Case{ n: "n_neg_infinity.json", b: \embed("json/n_neg_infinity.json") },
+  %Case{ n: "n_nested_unclosed.json", b: \embed("json/n_nested_unclosed.json") },
+  %Case{ n: "n_nul_after_value.json", b: \embed("json/n_nul_after_value.json") },
+  %Case{ n: "n_null_upper.json", b: \embed("json/n_null_upper.json") },
+  %Case{ n: "n_number_key.json", b: \embed("json/n_number_key.json") },
+  %Case{ n: "n_number_leading_zero.json", b: \embed("json/n_number_leading_zero.json") },
+  %Case{ n: "n_number_leading_zero_neg.json", b: \embed("json/n_number_leading_zero_neg.json") },
+  %Case{ n: "n_object_missing_comma.json", b: \embed("json/n_object_missing_comma.json") },
+  %Case{ n: "n_object_trailing_comma.json", b: \embed("json/n_object_trailing_comma.json") },
+  %Case{ n: "n_object_unclosed.json", b: \embed("json/n_object_unclosed.json") },
+  %Case{ n: "n_only_white_space.json", b: \embed("json/n_only_white_space.json") },
+  %Case{ n: "n_plus_sign.json", b: \embed("json/n_plus_sign.json") },
+  %Case{ n: "n_point_first.json", b: \embed("json/n_point_first.json") },
+  %Case{ n: "n_point_no_digit.json", b: \embed("json/n_point_no_digit.json") },
+  %Case{ n: "n_single_quotes.json", b: \embed("json/n_single_quotes.json") },
+  %Case{ n: "n_string_high_then_plain.json", b: \embed("json/n_string_high_then_plain.json") },
+  %Case{ n: "n_string_lone_high_surrogate.json", b: \embed("json/n_string_lone_high_surrogate.json") },
+  %Case{ n: "n_string_lone_low_surrogate.json", b: \embed("json/n_string_lone_low_surrogate.json") },
+  %Case{ n: "n_string_raw_newline.json", b: \embed("json/n_string_raw_newline.json") },
+  %Case{ n: "n_string_raw_tab.json", b: \embed("json/n_string_raw_tab.json") },
+  %Case{ n: "n_string_reversed_pair.json", b: \embed("json/n_string_reversed_pair.json") },
+  %Case{ n: "n_string_unclosed.json", b: \embed("json/n_string_unclosed.json") },
+  %Case{ n: "n_unquoted_key.json", b: \embed("json/n_unquoted_key.json") }
+]
+
+$ IC [6]%Case = [
+  %Case{ n: "i_depth_512_accept.json", b: \embed("json/i_depth_512_accept.json") },
+  %Case{ n: "i_depth_513_reject.json", b: \embed("json/i_depth_513_reject.json") },
+  %Case{ n: "i_number_huge_accept.json", b: \embed("json/i_number_huge_accept.json") },
+  %Case{ n: "i_utf8_invalid_byte_reject.json", b: \embed("json/i_utf8_invalid_byte_reject.json") },
+  %Case{ n: "i_utf8_overlong_reject.json", b: \embed("json/i_utf8_overlong_reject.json") },
+  %Case{ n: "i_utf8_surrogate_reject.json", b: \embed("json/i_utf8_surrogate_reject.json") }
+]
+
+$ IW [6]s64 = [1, 0, 1, 0, 0, 0]
+
+; the canonical text of s, a heap %Str (del(r.p) when done), or the parse error
+@ canon (s %Str) %Res<%Str, %JErr> {
+  $ v = jparse(s)!
+  $ t = jstr(v)
+  jfree(v)
+  ^ %Res|Ok(t)
+}
+
+; 1 when s parses and its canonical text parses back to the same text, else 0
+@ accepts (s %Str) s64 {
+  $ a = canon(s)
+  ?? a {
+    |Err(e) {
+      ^ 0
+    }
+    |Ok(t) {
+      $ again = canon(t)
+      ?? again {
+        |Err(e2) {
+          del(t.p)
+          ^ 0
+        }
+        |Ok(u) {
+          $ same = seq(t, u)
+          del(u.p)
+          del(t.p)
+          ? same {
+            ^ 1
+          }
+          ^ 0
+        }
+      }
+    }
+  }
+  ^ 0
+}
+
+@! () s64 {
+  $~ good = 0
+  * i 0 23 {
+    ? accepts(YC[i].b) == 1 {
+      good += 1
+    } : {
+      ps("FAIL ")
+      ps(YC[i].n)
+      nl()
+    }
+  }
+  ps("y: ")
+  printi(good)
+  ps(" of 23 parse, and their canonical text parses to the same text\n")
+  good = 0
+  * i 0 47 {
+    ? accepts(NC[i].b) == 0 {
+      good += 1
+    } : {
+      ps("FAIL ")
+      ps(NC[i].n)
+      nl()
+    }
+  }
+  ps("n: ")
+  printi(good)
+  ps(" of 47 rejected\n")
+  good = 0
+  * i 0 6 {
+    ? accepts(IC[i].b) == IW[i] {
+      good += 1
+    } : {
+      ps("FAIL ")
+      ps(IC[i].n)
+      nl()
+    }
+  }
+  ps("i: ")
+  printi(good)
+  ps(" of 6 as documented\n")
+  ^ 0
+}

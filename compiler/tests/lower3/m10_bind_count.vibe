@@ -1,0 +1,17 @@
+<<"std.vibe"
+
+; an arm binds the wrong number of values: an error
+%| S {
+  |A(s64, s64)
+  |B
+}
+@ f (s %S) s64 {
+  ?? s {
+    |A(x) { ^ x }
+    |B { ^ 0 }
+  }
+  ^ 0
+}
+@! () s64 {
+  ^ 0
+}

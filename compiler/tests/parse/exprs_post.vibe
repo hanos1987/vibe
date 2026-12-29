@@ -1,0 +1,11 @@
+$ a s64 = p.x.y
+$ b s64 = arr[i + 1]
+$ c s64 = p'
+$ d s64 = e!
+$ f s64 = o.m(1, 2)
+$ g s64 = f(1)(2)
+$ h s64 = @name
+$ i s64 = @mod.name
+$ j s64 = \sqrt(x)
+$ k s64 = \1(1, 2)
+$ l s64 = \embed("data.bin")

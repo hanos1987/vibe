@@ -1,0 +1,46 @@
+; g02_exp_log.vibe: exp, exp2, log, log2 and pow on the CPU, in a vertex entry.
+; Exact values, printed times 16: exp2(3) = 8, exp2(-1) = 0.5, exp(0) = 1, log(1) = 0 (line exact);
+; log2(8) = 3, log2(0.25) = -2, pow(2, 3) = 8, pow(4, 0.5) = 2 (line exact2); pow(2.75, 0) = 1 (exact3).
+; Within 2 ulp: each near value is 1 when its f32 bits are within 2 of the correctly rounded f32 of
+; Python's math module result (the bit pattern in brackets): exp(1.25) [0x405f61c7], exp2(0.625)
+; [0x3fc5672a], exp(-3.5) [0x3cf76081], log(2.75) [0x3f817c24] (line near); log2(2.75) [0x3fbacea8],
+; pow(2.75, 1.5) [0x4091ee76] (line near2).
+; run:
+; out: exact 128 8 16 0
+; out: exact2 48 -32 128 32
+; out: exact3 16
+; out: near 1 1 1 1
+; out: near2 1 1
+<<"heap.vibe"
+
+%POut { pos vec4 \position, a vec4 \loc(0), b vec4 \loc(1), c vec4 \loc(2), d vec4 \loc(3), e vec4 \loc(4) }
+
+@\vertex probe (i u32 \vertex_index) %POut {
+  $~ o %POut
+  o.pos = vec4(0.0, 0.0, 0.0, 1.0)
+  o.a = vec4(\exp2(3.0), \exp2(-1.0), \exp(0.0), \log(1.0)) * 16.0
+  o.b = vec4(\log2(8.0), \log2(0.25), \pow(2.0, 3.0), \pow(4.0, 0.5)) * 16.0
+  o.c = vec4(\pow(2.75, 0.0), 0.0, 0.0, 0.0) * 16.0
+  o.d = vec4(\exp(1.25), \exp2(0.625), \exp(-3.5), \log(2.75))
+  o.e = vec4(\log2(2.75), \pow(2.75, 1.5), 0.0, 0.0)
+  ^ o
+}
+
+; near: 1 when x's f32 bits are within 2 of the bit pattern r
+@ near (x f32, r u32) s64 {
+  $ d s64 = s64(\bitcast<u32>(x)) - s64(r)
+  ? (d >= -2) && (d <= 2) {
+    ^ 1
+  }
+  ^ 0
+}
+
+@! () s64 {
+  $ o %POut = probe(0)
+  \print("exact {} {} {} {}\n", s32(o.a.x), s32(o.a.y), s32(o.a.z), s32(o.a.w))
+  \print("exact2 {} {} {} {}\n", s32(o.b.x), s32(o.b.y), s32(o.b.z), s32(o.b.w))
+  \print("exact3 {}\n", s32(o.c.x))
+  \print("near {} {} {} {}\n", near(o.d.x, 0x405f61c7), near(o.d.y, 0x3fc5672a), near(o.d.z, 0x3cf76081), near(o.d.w, 0x3f817c24))
+  \print("near2 {} {}\n", near(o.e.x, 0x3fbacea8), near(o.e.y, 0x4091ee76))
+  ^ 0
+}

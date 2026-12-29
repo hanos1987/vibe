@@ -1,0 +1,18 @@
+; edge case: INT_MIN divided by constants, folded and not
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  $~ m s64 = -9223372036854775807
+  m = (m - 1)
+  chk((m / 2), -4611686018427387904)
+  chk((m % 7), -1)
+  chk((-9223372036854775807 - 1) / 4, -2305843009213693952)
+  ^ 0
+}

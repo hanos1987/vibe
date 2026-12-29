@@ -1,0 +1,8 @@
+; err: e63_compute_returns.vibe:3:1: a compute entry returns v
+; exit: 1
+@\compute(1, 1, 1) bake (gid uvec3 \global_id) vec4 {
+  ^ vec4(0.0)
+}
+@! () s64 {
+  ^ 0
+}

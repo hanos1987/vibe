@@ -1,0 +1,22 @@
+<<"std.vibe"
+
+; `!` on an %Opt in an %Opt function, with a defer
+@ find (n s64) %Opt<s64> {
+  ? n > 0 {
+    ^ %Opt|Some(n * 2)
+  }
+  ^ %Opt|None
+}
+@ get (n s64) %Opt<s64> {
+  $ v s64 = find(n)!
+  ^ %Opt|Some(v + 1)
+}
+@! () s64 {
+  $ a %Opt<s64> = get(3)
+  $ b %Opt<s64> = get(0)
+  ?? a {
+    |Some(x) { ^ x }
+    |None { ^ 0 }
+  }
+  ^ 0
+}

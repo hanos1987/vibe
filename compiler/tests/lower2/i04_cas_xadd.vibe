@@ -1,0 +1,12 @@
+@! () s64 {
+  $~ x s64 = 5
+  $~ p *s64 = &x
+  $ ok b = \cas(p, 5, 6)
+  $ old s64 = \xadd(p, 2)
+  \store(p, 9)
+  $ v s64 = \load(p)
+  ? ok {
+    ^ v + old
+  }
+  ^ 0
+}

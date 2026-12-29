@@ -1,0 +1,15 @@
+; err: e38_deriv_through_call.vibe:9:14: shader 'fs' -> 'shade': a derivative in it needs uniform control flow: the '?' at line 8 depends on 'o.y' (fragment input)
+; exit: 1
+@ shade (o vec2) f32 {
+  ^ \dpdx(o).x
+}
+@\fragment fs (o vec2 \loc(0)) vec4 {
+  $~ r f32 = 0.0
+  ? o.y < 0.5 {
+    r = shade(o)
+  }
+  ^ vec4(r)
+}
+@! () s64 {
+  ^ 0
+}

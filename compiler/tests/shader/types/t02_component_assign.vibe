@@ -1,0 +1,11 @@
+; flags: --check
+@ comp (s f32) vec3 {
+  $~ p vec3
+  p.x = 1.0
+  p.y = s
+  p.z = p.x
+  ^ p
+}
+@! () s64 {
+  ^ 0
+}

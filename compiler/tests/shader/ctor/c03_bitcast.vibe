@@ -1,0 +1,12 @@
+@ bits (x f32) u32 {
+  ^ \bitcast<u32>(x)
+}
+@ back (u uvec2) vec2 {
+  ^ \bitcast<vec2>(u)
+}
+@ sbits (v vec3) ivec3 {
+  ^ \bitcast<ivec3>(v)
+}
+@! () s64 {
+  ^ 0
+}

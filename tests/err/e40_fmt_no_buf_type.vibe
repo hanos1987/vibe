@@ -1,0 +1,18 @@
+; err: \fmt needs <<"heap.vibe"
+; the heap names are declared here but there is no Buf type, so no heap.vibe
+@ bnew () s64 { ^ 0 }
+@ bps () s64 { ^ 0 }
+@ bpn () s64 { ^ 0 }
+@ bpf () s64 { ^ 0 }
+@ bpx () s64 { ^ 0 }
+@ bpc () s64 { ^ 0 }
+@ bpb () s64 { ^ 0 }
+@ bstr () s64 { ^ 0 }
+@ bfree () s64 { ^ 0 }
+@ wr () s64 { ^ 0 }
+@ bpu () s64 { ^ 0 }
+@ bpcs () s64 { ^ 0 }
+@! () s64 {
+  $ s %Str = \fmt("x={}", 1)
+  ^ 0
+}

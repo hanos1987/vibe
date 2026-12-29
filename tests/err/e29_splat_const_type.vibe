@@ -1,0 +1,6 @@
+; err: broadcasts a f32, got s64
+$$ N s64 = 3
+@! () s64 {
+  $ a f32x4 = f32x4(N)
+  ^ 0
+}

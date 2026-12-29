@@ -1,0 +1,18 @@
+; an include for t11: a %Res and an %Opt, found under the namespace n
+%| Res<T, E> {
+  |Ok(T)
+  |Err(E)
+}
+%| Opt<T> {
+  |Some(T)
+  |None
+}
+@ h () %Res<s64, s64> {
+  ^ %Res|Ok(21)
+}
+@ bad () %Res<s64, s64> {
+  ^ %Res|Err(5)
+}
+@ o () %Opt<s64> {
+  ^ %Opt|Some(4)
+}

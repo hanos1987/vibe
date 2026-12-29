@@ -1,0 +1,5 @@
+; err: does not fit in f32
+@! () s64 {
+  $ v f32x4 = f32x4(1e300)
+  ^ 0
+}

@@ -1,0 +1,9 @@
+@ both (a bvec3, b bvec3) bvec3 {
+  ^ (a && b) || (!a)
+}
+@ neg (m mat2, v vec2) vec2 {
+  ^ (-m) * (-v)
+}
+@! () s64 {
+  ^ 0
+}

@@ -1,0 +1,394 @@
+; VIBE HTTP/1.1 library: a client (GET, POST, streamed bodies) and a server (one
+; request per connection, whole or chunked responses). Include it yourself:
+; <<"http.vibe". It includes net.vibe.
+;
+; Client, streamed:
+;   $~ c %Conn = conn_dial(host, port, ms)!       ; conn_close(&c) when done
+;   http_send(&c, "GET", host, path, "", body)!    headers: extra lines, each ending CRLF
+;   $~ r %Resp = http_head(&c)!                    status and headers
+;   resp_read(&r, p, n)!                           the body, a piece at a time; 0 at the end
+;   body_all(&r.body)!                             or the whole body as a %Str
+; Client, whole: http_get(host, port, path, ms) and http_post(host, port, path,
+;   headers, body, ms) return %Http (status, head, body).
+; Server, one request: $ c %Conn = conn_accept(lfd, ms)!, then
+;   $~ q %Req = http_req(&c)!                      method, path, head, body reader
+;   http_reply(&c, 200, "OK", hdrs, body)!         a whole response
+;   http_chunk_head(&c, 200, "OK", hdrs)!, http_chunk(&c, p, n)!, http_chunk_end(&c)!
+;                                                  a chunked response, sent as it is made
+;
+; Bodies are read by Content-Length, by chunked transfer coding, or to the end of the
+; connection. Every response is sent with Connection: close. A malformed message is
+; Err(-71), a body cut short is Err(-5), and Err(0) from conn_line means the
+; connection closed before the message was complete.
+
+<<"net.vibe"
+
+; ---- growable bytes ----------------------------------------------------------------
+;
+; The buffer grows by doubling and copies into alloc()'d memory, which is not
+; freed (as in sys.vibe). A %Gb starts empty: %Gb{ p: *u8(0), n: 0, cap: 0 }.
+
+%Gb { p *u8, n s64, cap s64 }
+
+@ gb_add (g *%Gb, p *u8, k s64) v {
+  ? (g.n + k) > g.cap {
+    $ ncap s64 = (((g.n + k) * 2) + 256)
+    $ np *u8 = alloc(ncap)
+    cp(np, g.p, g.n)
+    g.p = np
+    g.cap = ncap
+  }
+  cp(&g.p[g.n], p, k)
+  g.n += k
+  ^
+}
+
+@ gb_str (g *%Gb, s %Str) v {
+  gb_add(g, s.p, s.n)
+  ^
+}
+
+; the decimal digits of n
+@ gb_dec (g *%Gb, n s64) v {
+  gb_str(g, fs_dec(n))
+  ^
+}
+
+; the hex digits of n (n >= 0), with no 0x and no leading zeros
+@ gb_hex (g *%Gb, n s64) v {
+  $~ buf [16]u8
+  $~ i s64 = 16
+  $~ v s64 = n
+  * 1 {
+    i -= 1
+    $ d s64 = (v % 16)
+    ? d < 10 {
+      buf[i] = u8((s64(`0) + d))
+    } : {
+      buf[i] = u8((s64(`a) + (d - 10)))
+    }
+    v = (v / 16)
+    ? v == 0 {
+      *<
+    }
+  }
+  gb_add(g, &buf[i], (16 - i))
+  ^
+}
+
+; ---- headers ------------------------------------------------------------------------
+
+; the value of header name in head (its lines end in LF), trimmed; n is 0 when absent
+@ hdr_get (head %Str, name %Str) %Str {
+  $~ i s64 = 0
+  * i < head.n {
+    $~ e s64 = i
+    * (e < head.n) && (head.p[e] != `\n) {
+      e += 1
+    }
+    $ line %Str = ssub(head, i, e)
+    $ colon s64 = sidx(line, `:)
+    ? (colon > 0) && sieq(strim(ssub(line, 0, colon)), name) {
+      ^ strim(ssub(line, (colon + 1), line.n))
+    }
+    i = (e + 1)
+  }
+  ^ %Str{ p: *u8(0), n: 0 }
+}
+
+; ---- bodies -------------------------------------------------------------------------
+
+; how the body of a message is read: from c, by its framing (see http_head)
+%Body { c *%Conn, chunked b, clen s64, left s64, crlf b, done b }
+
+; the header lines of a message, read up to the blank line, each ending in LF
+@ http_fields (c *%Conn) %Res<%Str, s64> {
+  $~ g %Gb = %Gb{ p: *u8(0), n: 0, cap: 0 }
+  * 1 {
+    $ ln %Str = conn_line(c)!
+    ? ln.n == 0 {
+      *<
+    }
+    gb_str(&g, ln)
+    gb_str(&g, "\n")
+  }
+  ^ %Res|Ok(%Str{ p: g.p, n: g.n })
+}
+
+; the reader for a body with this head: Content-Length, chunked, or to the close.
+; A status that has no body (1xx, 204, 304) reads as empty. st is 0 for a request,
+; which with no framing has no body at all (it does not wait for the close).
+@ body_of (c *%Conn, head %Str, st s64) %Body {
+  $ te %Str = hdr_get(head, "Transfer-Encoding")
+  $ cl %Str = hdr_get(head, "Content-Length")
+  $ chunked b = sieq(te, "chunked")
+  $~ clen s64 = -1
+  ? cl.n > 0 {
+    clen = sint(cl)
+  }
+  ? ((st > 0) && (st < 200)) || (st == 204) || (st == 304) {
+    clen = 0
+  }
+  ? (st == 0) && (cl.n == 0) && (!chunked) {
+    clen = 0
+  }
+  $~ left s64 = 0
+  ? !chunked {
+    left = clen
+  }
+  ^ %Body{ c: c, chunked: chunked, clen: clen, left: left, crlf: 0, done: 0 }
+}
+
+; the value of one hex digit, or -1
+@ hexval (c u8) s64 {
+  ? (c >= `0) && (c <= `9) {
+    ^ s64(c - `0)
+  }
+  ? (c >= `a) && (c <= `f) {
+    ^ (s64(c - `a) + 10)
+  }
+  ? (c >= `A) && (c <= `F) {
+    ^ (s64(c - `A) + 10)
+  }
+  ^ -1
+}
+
+; a chunk size line: hex digits, then optionally ; and an extension. -1 if malformed
+@ hex_size (s %Str) s64 {
+  $~ v s64 = 0
+  $~ nd s64 = 0
+  * i 0 s.n {
+    $ c u8 = s.p[i]
+    ? (c == `;) || (c == ` ) || (c == `\t) {
+      *<
+    }
+    $ d s64 = hexval(c)
+    ? d < 0 {
+      ^ -1
+    }
+    v = ((v * 16) + d)
+    nd += 1
+    ? v > 4294967296 {
+      ^ -1
+    }
+  }
+  ? nd == 0 {
+    ^ -1
+  }
+  ^ v
+}
+
+; the next bytes of the body into p, at most n: the count, or 0 at the end
+@ body_read (b *%Body, p *u8, n s64) %Res<s64, s64> {
+  ? (n <= 0) || b.done {
+    ^ %Res|Ok(0)
+  }
+  ? !b.chunked {
+    ? b.clen < 0 {
+      $ k s64 = conn_read(b.c, p, n)!
+      ? k == 0 {
+        b.done = 1
+      }
+      ^ %Res|Ok(k)
+    }
+    ? b.left == 0 {
+      b.done = 1
+      ^ %Res|Ok(0)
+    }
+    $ k s64 = conn_read(b.c, p, min(n, b.left))!
+    ? k == 0 {
+      ^ %Res|Err(EIO)
+    }
+    b.left -= k
+    ^ %Res|Ok(k)
+  }
+  ? b.crlf {
+    $ e %Str = conn_line(b.c)!
+    ? e.n != 0 {
+      ^ %Res|Err(NET_EPROTO)
+    }
+    b.crlf = 0
+  }
+  ? b.left == 0 {
+    $ sz %Str = conn_line(b.c)!
+    $ size s64 = hex_size(sz)
+    ? size < 0 {
+      ^ %Res|Err(NET_EPROTO)
+    }
+    ? size == 0 {
+      * 1 {
+        $ t %Str = conn_line(b.c)!
+        ? t.n == 0 {
+          *<
+        }
+      }
+      b.done = 1
+      ^ %Res|Ok(0)
+    }
+    b.left = size
+  }
+  $ k s64 = conn_read(b.c, p, min(n, b.left))!
+  ? k == 0 {
+    ^ %Res|Err(EIO)
+  }
+  b.left -= k
+  ? b.left == 0 {
+    b.crlf = 1
+  }
+  ^ %Res|Ok(k)
+}
+
+; the whole rest of the body, as a %Str
+@ body_all (b *%Body) %Res<%Str, s64> {
+  $~ g %Gb = %Gb{ p: *u8(0), n: 0, cap: 0 }
+  $~ part [16384]u8
+  * 1 {
+    $ k s64 = body_read(b, &part[0], 16384)!
+    ? k == 0 {
+      *<
+    }
+    gb_add(&g, &part[0], k)
+  }
+  ^ %Res|Ok(%Str{ p: g.p, n: g.n })
+}
+
+; ---- client -------------------------------------------------------------------------
+
+%Resp { status s64, reason %Str, head %Str, body %Body }
+
+; the request: method, path, Host, Connection: close, Content-Length (unless GET),
+; hdrs (extra lines, each ending in CRLF), and the body
+@ http_send (c *%Conn, method %Str, host %Str, path %Str, hdrs %Str, body %Str) %Res<s64, s64> {
+  $~ g %Gb = %Gb{ p: *u8(0), n: 0, cap: 0 }
+  gb_str(&g, method)
+  gb_str(&g, " ")
+  gb_str(&g, path)
+  gb_str(&g, " HTTP/1.1\r\nHost: ")
+  gb_str(&g, host)
+  gb_str(&g, "\r\nConnection: close\r\n")
+  ? !sieq(method, "GET") {
+    gb_str(&g, "Content-Length: ")
+    gb_dec(&g, body.n)
+    gb_str(&g, "\r\n")
+  }
+  gb_str(&g, hdrs)
+  gb_str(&g, "\r\n")
+  gb_str(&g, body)
+  ^ conn_send(c, g.p, g.n)
+}
+
+; the status line and headers of a response; the body is read from c afterwards
+@ http_head (c *%Conn) %Res<%Resp, s64> {
+  $ sl %Str = conn_line(c)!
+  ? !sstarts(sl, "HTTP/") {
+    ^ %Res|Err(NET_EPROTO)
+  }
+  $ sp s64 = sidx(sl, ` )
+  ? (sp < 0) || ((sl.n - sp) < 4) {
+    ^ %Res|Err(NET_EPROTO)
+  }
+  $ st s64 = sint(ssub(sl, (sp + 1), (sp + 4)))
+  ? (st < 100) || (st > 599) {
+    ^ %Res|Err(NET_EPROTO)
+  }
+  $ rv %Str = ssub(sl, (sp + 5), sl.n)
+  $ reason %Str = fs_dupn(rv.p, rv.n)
+  $ head %Str = http_fields(c)!
+  ^ %Res|Ok(%Resp{ status: st, reason: reason, head: head, body: body_of(c, head, st) })
+}
+
+; the next part of the body into p, at most n bytes; 0 at the end
+@ resp_read (r *%Resp, p *u8, n s64) %Res<s64, s64> {
+  ^ body_read(&r.body, p, n)
+}
+
+%Http { status s64, head %Str, body %Str }
+
+@ http_call (method %Str, host %Str, port s64, path %Str, hdrs %Str, body %Str, ms s64) %Res<%Http, s64> {
+  $~ c %Conn = conn_dial(host, port, ms)!
+  ~ conn_close(&c)
+  $ sent s64 = http_send(&c, method, host, path, hdrs, body)!
+  $~ r %Resp = http_head(&c)!
+  $ all %Str = body_all(&r.body)!
+  ^ %Res|Ok(%Http{ status: r.status, head: r.head, body: all })
+}
+
+@ http_get (host %Str, port s64, path %Str, ms s64) %Res<%Http, s64> {
+  ^ http_call("GET", host, port, path, "", "", ms)
+}
+
+@ http_post (host %Str, port s64, path %Str, hdrs %Str, body %Str, ms s64) %Res<%Http, s64> {
+  ^ http_call("POST", host, port, path, hdrs, body, ms)
+}
+
+; ---- server -------------------------------------------------------------------------
+
+%Req { method %Str, path %Str, head %Str, body %Body }
+
+; the request line, the headers and the body reader. The method and path are copied,
+; so they stay valid after the next read.
+@ http_req (c *%Conn) %Res<%Req, s64> {
+  $ rl %Str = conn_line(c)!
+  $ sp1 s64 = sidx(rl, ` )
+  ? sp1 <= 0 {
+    ^ %Res|Err(NET_EPROTO)
+  }
+  $ rest %Str = ssub(rl, (sp1 + 1), rl.n)
+  $ sp2 s64 = sidx(rest, ` )
+  ? sp2 <= 0 {
+    ^ %Res|Err(NET_EPROTO)
+  }
+  $ method %Str = fs_dupn(rl.p, sp1)
+  $ path %Str = fs_dupn(rest.p, sp2)
+  $ head %Str = http_fields(c)!
+  ^ %Res|Ok(%Req{ method: method, path: path, head: head, body: body_of(c, head, 0) })
+}
+
+; the status line and headers, with the framing line (Content-Length or
+; Transfer-Encoding) and any extra header lines, each ending in CRLF
+@ http_head_out (c *%Conn, st s64, reason %Str, framing %Str, hdrs %Str) %Res<s64, s64> {
+  $~ g %Gb = %Gb{ p: *u8(0), n: 0, cap: 0 }
+  gb_str(&g, "HTTP/1.1 ")
+  gb_dec(&g, st)
+  gb_str(&g, " ")
+  gb_str(&g, reason)
+  gb_str(&g, "\r\nConnection: close\r\n")
+  gb_str(&g, framing)
+  gb_str(&g, hdrs)
+  gb_str(&g, "\r\n")
+  ^ conn_send(c, g.p, g.n)
+}
+
+; a whole response with its Content-Length
+@ http_reply (c *%Conn, st s64, reason %Str, hdrs %Str, body %Str) %Res<s64, s64> {
+  $~ g %Gb = %Gb{ p: *u8(0), n: 0, cap: 0 }
+  gb_str(&g, "Content-Length: ")
+  gb_dec(&g, body.n)
+  gb_str(&g, "\r\n")
+  $ sent s64 = http_head_out(c, st, reason, %Str{ p: g.p, n: g.n }, hdrs)!
+  ^ conn_send(c, body.p, body.n)
+}
+
+; the start of a chunked response (send chunks after it, then http_chunk_end)
+@ http_chunk_head (c *%Conn, st s64, reason %Str, hdrs %Str) %Res<s64, s64> {
+  ^ http_head_out(c, st, reason, "Transfer-Encoding: chunked\r\n", hdrs)
+}
+
+; one chunk: its size, then the bytes. An empty chunk sends nothing (it would end the body).
+@ http_chunk (c *%Conn, p *u8, n s64) %Res<s64, s64> {
+  ? n <= 0 {
+    ^ %Res|Ok(0)
+  }
+  $~ g %Gb = %Gb{ p: *u8(0), n: 0, cap: 0 }
+  gb_hex(&g, n)
+  gb_str(&g, "\r\n")
+  gb_add(&g, p, n)
+  gb_str(&g, "\r\n")
+  ^ conn_send(c, g.p, g.n)
+}
+
+; the last chunk, which ends a chunked response
+@ http_chunk_end (c *%Conn) %Res<s64, s64> {
+  $ z %Str = "0\r\n\r\n"
+  ^ conn_send(c, z.p, z.n)
+}

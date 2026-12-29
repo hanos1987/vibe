@@ -1,0 +1,11 @@
+@ id<T> (x T) T {
+  ^ x
+}
+@ twice<T> (x T) T {
+  ^ id(id(x))
+}
+@! () s64 {
+  $ a s64 = twice(5)
+  $ b s64 = twice<s64>(6)
+  ^ a + b
+}

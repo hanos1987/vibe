@@ -1,0 +1,43 @@
+type "Str" struct 16 8 T
+field "p" *u8 0
+field "n" s64 8
+type "Vec3" struct 16 16 T
+field "a" vec3 0
+gpu "a" 0 12 16
+type "Mat2" struct 16 8 T
+field "m" mat2 0
+gpu "m" 0 16 8
+type "Mat3" struct 48 16 T
+field "m" mat3 0
+gpu "m" 0 48 16
+type "Mat4" struct 64 16 T
+field "m" mat4 0
+gpu "m" 0 64 16
+type "Arr" struct 48 16 T
+field "a" [3]vec4 0
+gpu "a" 0 48 16
+type "Arr3" struct 32 16 T
+field "a" [2]vec3 0
+gpu "a" 0 32 16
+type "VF" struct 16 16 T
+field "a" vec3 0
+field "b" f32 12
+gpu "a" 0 12 16
+gpu "b" 12 4 4
+type "FV" struct 32 16 T
+field "a" f32 0
+field "b" vec3 16
+gpu "a" 0 4 4
+gpu "b" 16 12 16
+fn "@!" [] s64
+global "__sp" *u8 "$g___sp" F
+gdata "$g___sp" 8 8 _
+decl "l01_gpu_members.vibe" StructDecl "Vec3"
+decl "l01_gpu_members.vibe" StructDecl "Mat2"
+decl "l01_gpu_members.vibe" StructDecl "Mat3"
+decl "l01_gpu_members.vibe" StructDecl "Mat4"
+decl "l01_gpu_members.vibe" StructDecl "Arr"
+decl "l01_gpu_members.vibe" StructDecl "Arr3"
+decl "l01_gpu_members.vibe" StructDecl "VF"
+decl "l01_gpu_members.vibe" StructDecl "FV"
+decl "l01_gpu_members.vibe" FnDecl "@!"

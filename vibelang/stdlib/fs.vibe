@@ -1,0 +1,513 @@
+; VIBE file system library: directories, stat, files, paths, temporary folders.
+; Include it yourself: <<"fs.vibe". Every call that can fail returns a %Res
+; whose Err holds the negative errno (-2 is ENOENT, -17 EEXIST, -39 ENOTEMPTY).
+; Paths are %Str values; each call copies its path to NUL-terminated memory,
+; so a view such as ssub() works. Memory comes from alloc(), which has no free:
+; it lives until the process exits, as in sys.vibe.
+
+<<"std.vibe"
+
+$$ O_DIRECTORY s64 = 65536
+$$ O_CLOEXEC   s64 = 524288
+$$ AT_SYMLINK_NOFOLLOW s64 = 256
+$$ AT_FDCWD s64 = -100
+$$ S_IFMT  s64 = 61440
+$$ S_IFDIR s64 = 16384
+$$ S_IFREG s64 = 32768
+$$ S_IFLNK s64 = 40960
+$$ EINTR  s64 = -4
+$$ EIO    s64 = -5
+$$ EEXIST s64 = -17
+
+%Stat { size s64, mode s64, mtime s64, mtime_ns s64 }
+
+; the kernel's struct stat on x86-64, 144 bytes
+%RawStat {
+  dev s64, ino s64, nlink s64,
+  mode u32, uid u32, gid u32, pad u32,
+  rdev s64, size s64, blksize s64, blocks s64,
+  atime s64, atime_ns s64, mtime s64, mtime_ns s64,
+  ctime s64, ctime_ns s64, r0 s64, r1 s64, r2 s64
+}
+
+; one directory entry. kind is 'd' folder, 'f' file, 'l' symbolic link, '?' other.
+; path is the entry's path (dir joined with name, normalised).
+%Ent { name %Str, path %Str, kind u8 }
+%Ents { p *%Ent, n s64 }
+
+$~ fs_seq = 0
+
+; ---- helpers ---------------------------------------------------------------
+
+; a NUL-terminated copy of s
+@ fs_cstr (s %Str) *u8 {
+  $ p *u8 = alloc((s.n + 1))
+  cp(p, s.p, s.n)
+  p[s.n] = 0
+  ^ p
+}
+
+; a NUL-terminated copy of the n bytes at p, as a %Str
+@ fs_dupn (p *u8, n s64) %Str {
+  $ q *u8 = alloc((n + 1))
+  cp(q, p, n)
+  q[n] = 0
+  ^ %Str{ p: q, n: n }
+}
+
+; a NUL-terminated concatenation of a and b
+@ fs_cat (a %Str, b %Str) %Str {
+  $ p *u8 = alloc(((a.n + b.n) + 1))
+  cp(p, a.p, a.n)
+  cp(&p[a.n], b.p, b.n)
+  p[(a.n + b.n)] = 0
+  ^ %Str{ p: p, n: (a.n + b.n) }
+}
+
+; decimal digits of x, for x >= 0
+@ fs_dec (x s64) %Str {
+  $~ tmp [24]u8
+  $~ k = 0
+  $~ v s64 = x
+  * 1 {
+    tmp[k] = `0 + u8((v % 10))
+    k += 1
+    v /= 10
+    ? v == 0 {
+      *<
+    }
+  }
+  $ out *u8 = alloc(k)
+  * i 0 k {
+    out[i] = tmp[((k - 1) - i)]
+  }
+  ^ %Str{ p: out, n: k }
+}
+
+; compare two strings by bytes: -1, 0 or 1
+@ fs_scmp (a %Str, b %Str) s64 {
+  $~ i = 0
+  * (i < a.n) && (i < b.n) {
+    ? a.p[i] != b.p[i] {
+      ? a.p[i] < b.p[i] {
+        ^ -1
+      }
+      ^ 1
+    }
+    i += 1
+  }
+  ? a.n < b.n {
+    ^ -1
+  }
+  ? a.n > b.n {
+    ^ 1
+  }
+  ^ 0
+}
+
+; "." or ".." (a directory entry we skip)
+@ fs_dot (p *u8, n s64) b {
+  ? (n == 1) && (p[0] == `.) {
+    ^ 1
+  }
+  ^ (n == 2) && (p[0] == `.) && (p[1] == `.)
+}
+
+; the errno-or-zero result of a plain call, as a %Res
+@ fs_check (r s64) %Res<s64, s64> {
+  ? r < 0 {
+    ^ %Res|Err(r)
+  }
+  ^ %Res|Ok(r)
+}
+
+@ fs_kind (mode s64) u8 {
+  $ t s64 = (mode & S_IFMT)
+  ? t == S_IFDIR {
+    ^ `d
+  }
+  ? t == S_IFREG {
+    ^ `f
+  }
+  ? t == S_IFLNK {
+    ^ `l
+  }
+  ^ `?
+}
+
+; ---- stat and existence ----------------------------------------------------
+
+@ fs_statp (path %Str, flags s64) %Res<%Stat, s64> {
+  $~ raw %RawStat
+  $ r s64 = \262(AT_FDCWD, fs_cstr(path), &raw, flags)
+  ? r < 0 {
+    ^ %Res|Err(r)
+  }
+  ^ %Res|Ok(%Stat{ size: raw.size, mode: s64(raw.mode), mtime: raw.mtime, mtime_ns: raw.mtime_ns })
+}
+
+; size, mode (with the type bits), and mtime in seconds and nanoseconds; follows links
+@ stat (path %Str) %Res<%Stat, s64> {
+  ^ fs_statp(path, 0)
+}
+
+; as stat, but a symbolic link is described, not followed
+@ lstat (path %Str) %Res<%Stat, s64> {
+  ^ fs_statp(path, AT_SYMLINK_NOFOLLOW)
+}
+
+; the modification time in nanoseconds since the epoch (stat's seconds and nanoseconds)
+@ mtime_ns (path %Str) %Res<s64, s64> {
+  $ st %Stat = stat(path)!
+  ^ %Res|Ok(((st.mtime * 1000000000) + st.mtime_ns))
+}
+
+@ exists (path %Str) b {
+  ^ \21(fs_cstr(path), 0) == 0
+}
+
+; ---- directories -----------------------------------------------------------
+
+; open a file or folder; the descriptor, or the errno
+@ open_fd (path %Str, flags s64, mode s64) %Res<s64, s64> {
+  $ fd s64 = \2(fs_cstr(path), flags, mode)
+  ? fd < 0 {
+    ^ %Res|Err(fd)
+  }
+  ^ %Res|Ok(fd)
+}
+
+; the entries of a folder, without . and .., sorted by name (byte order).
+; Sorting makes the result the same on every file system.
+@ ls (dir %Str) %Res<%Ents, s64> {
+  $ fd s64 = open_fd(dir, (O_RDONLY | O_DIRECTORY) | O_CLOEXEC, 0)!
+  ~ fc(fd)
+  $~ list %Ents = %Ents{ p: *%Ent(0), n: 0 }
+  $~ cap = 0
+  $~ buf [4096]u8
+  * 1 {
+    $ k s64 = \217(fd, &buf[0], 4096)
+    ? k == EINTR {
+      *>
+    }
+    ? k < 0 {
+      ^ %Res|Err(k)
+    }
+    ? k == 0 {
+      *<
+    }
+    $~ off = 0
+    * off < k {
+      ; struct linux_dirent64: d_ino u64, d_off s64, d_reclen u16, d_type u8, d_name
+      $ rl *u16 = *u16(&buf[(off + 16)])
+      $ reclen s64 = s64(rl')
+      $ nm s64 = ln(&buf[(off + 19)])
+      ? !fs_dot(&buf[(off + 19)], nm) {
+        $ name %Str = fs_dupn(&buf[(off + 19)], nm)
+        $ path %Str = pjoin(dir, name)
+        $ dt s64 = s64(buf[(off + 18)])
+        $~ kind u8 = `?
+        ? dt == 4 {
+          kind = `d
+        } : ? dt == 8 {
+          kind = `f
+        } : ? dt == 10 {
+          kind = `l
+        } : ? dt == 0 {
+          ; the file system did not say: ask
+          $ st %Stat = lstat(path)!
+          kind = fs_kind(st.mode)
+        }
+        ? list.n == cap {
+          $ ncap s64 = ((cap * 2) + 8)
+          $ np *%Ent = *%Ent(alloc((ncap * #%Ent)))
+          cp(*u8(np), *u8(list.p), (list.n * #%Ent))
+          list.p = np
+          cap = ncap
+        }
+        list.p[list.n] = %Ent{ name: name, path: path, kind: kind }
+        list.n += 1
+      }
+      off += reclen
+    }
+  }
+  * i 1 list.n {
+    $ x %Ent = list.p[i]
+    $~ j s64 = i
+    * j > 0 {
+      ? fs_scmp(list.p[(j - 1)].name, x.name) <= 0 {
+        *<
+      }
+      list.p[j] = list.p[(j - 1)]
+      j -= 1
+    }
+    list.p[j] = x
+  }
+  ^ %Res|Ok(list)
+}
+
+; visit every entry under root, depth first, each folder's entries in sorted order.
+; f is called with ctx and the entry; it returns 0 to go on, or any other value to
+; stop the walk, and walk returns that value. Links are not followed.
+@ walk (root %Str, ctx *u8, f @(*u8, *%Ent) s64) %Res<s64, s64> {
+  $ ents %Ents = ls(root)!
+  * i 0 ents.n {
+    $ e *%Ent = &ents.p[i]
+    $ r s64 = f(ctx, e)
+    ? r != 0 {
+      ^ %Res|Ok(r)
+    }
+    ? e.kind == `d {
+      $ sub s64 = walk(e.path, ctx, f)!
+      ? sub != 0 {
+        ^ %Res|Ok(sub)
+      }
+    }
+  }
+  ^ %Res|Ok(0)
+}
+
+; make one folder; an existing folder at path is not an error
+@ mkdirp (path %Str) %Res<s64, s64> {
+  $ s %Str = norm(path)
+  $ c *u8 = fs_cstr(s)
+  * i 1 s.n {
+    ? c[i] == `/ {
+      c[i] = 0
+      $ r0 s64 = \83(c, 493)
+      ? (r0 < 0) && (r0 != EEXIST) {
+        ^ %Res|Err(r0)
+      }
+      c[i] = `/
+    }
+  }
+  $ r s64 = \83(c, 493)
+  ? (r < 0) && (r != EEXIST) {
+    ^ %Res|Err(r)
+  }
+  ? r == EEXIST {
+    $ st %Stat = stat(s)!
+    ? (st.mode & S_IFMT) != S_IFDIR {
+      ^ %Res|Err(EEXIST)
+    }
+  }
+  ^ %Res|Ok(0)
+}
+
+@ rmdir (path %Str) %Res<s64, s64> {
+  ^ fs_check(\84(fs_cstr(path)))
+}
+
+@ unlink (path %Str) %Res<s64, s64> {
+  ^ fs_check(\87(fs_cstr(path)))
+}
+
+@ rename (old %Str, new %Str) %Res<s64, s64> {
+  ^ fs_check(\82(fs_cstr(old), fs_cstr(new)))
+}
+
+; remove a file, a link, or a folder with everything in it. Links are removed, not followed.
+@ rmtree (path %Str) %Res<s64, s64> {
+  $ st %Stat = lstat(path)!
+  ? (st.mode & S_IFMT) != S_IFDIR {
+    ^ unlink(path)
+  }
+  $ ents %Ents = ls(path)!
+  * i 0 ents.n {
+    $ gone s64 = rmtree(ents.p[i].path)!
+  }
+  ^ rmdir(path)
+}
+
+; a new folder under /tmp, named from prefix, the pid, the time and a counter.
+; Mode 0700. Retries while the name is taken.
+@ tmpdir (prefix %Str) %Res<%Str, s64> {
+  $~ t = 0
+  * t < 100 {
+    fs_seq += 1
+    $ name %Str = fs_cat(fs_cat(fs_cat("/tmp/", prefix), fs_cat("-", fs_dec(pid()))), fs_cat(fs_cat("-", fs_dec(now_ns())), fs_cat("-", fs_dec(fs_seq))))
+    $ r s64 = \83(fs_cstr(name), 448)
+    ? r == 0 {
+      ^ %Res|Ok(name)
+    }
+    ? r != EEXIST {
+      ^ %Res|Err(r)
+    }
+    t += 1
+  }
+  ^ %Res|Err(EEXIST)
+}
+
+; ---- files -----------------------------------------------------------------
+
+; write all n bytes, looping over short writes and EINTR; the count, or the errno
+@ write_all (fd s64, p *u8, n s64) %Res<s64, s64> {
+  $~ done = 0
+  * done < n {
+    $ k s64 = \1(fd, &p[done], (n - done))
+    ? k == EINTR {
+      *>
+    }
+    ? k < 0 {
+      ^ %Res|Err(k)
+    }
+    ? k == 0 {
+      ^ %Res|Err(EIO)
+    }
+    done += k
+  }
+  ^ %Res|Ok(done)
+}
+
+; create or replace the file at path with the bytes of s
+@ write_file (path %Str, s %Str) %Res<s64, s64> {
+  $ fd s64 = open_fd(path, ((O_WRONLY | O_CREAT) | O_TRUNC) | O_CLOEXEC, 420)!
+  ~ fc(fd)
+  $ n s64 = write_all(fd, s.p, s.n)!
+  ^ %Res|Ok(n)
+}
+
+; read everything from fd until end of file, EINTR-safe
+@ read_all (fd s64) %Res<%Str, s64> {
+  $~ cap = 65536
+  $~ buf *u8 = alloc((cap + 1))
+  $~ n = 0
+  * 1 {
+    ? n == cap {
+      $ nb *u8 = alloc(((cap * 2) + 1))
+      cp(nb, buf, n)
+      buf = nb
+      cap *= 2
+    }
+    $ k s64 = \0(fd, &buf[n], (cap - n))
+    ? k == EINTR {
+      *>
+    }
+    ? k < 0 {
+      ^ %Res|Err(k)
+    }
+    ? k == 0 {
+      *<
+    }
+    n += k
+  }
+  buf[n] = 0
+  ^ %Res|Ok(%Str{ p: buf, n: n })
+}
+
+; the whole file at path. Unlike fall() in sys.vibe, a failure says why.
+@ read_file (path %Str) %Res<%Str, s64> {
+  $ fd s64 = open_fd(path, O_RDONLY | O_CLOEXEC, 0)!
+  ~ fc(fd)
+  $ s %Str = read_all(fd)!
+  ^ %Res|Ok(s)
+}
+
+; ---- paths -----------------------------------------------------------------
+
+; clean the path: drop empty and "." parts, resolve "..", drop trailing slashes.
+; A leading "/" is kept; "..", at the start of a relative path, stays; "" gives ".".
+@ norm (p %Str) %Str {
+  $ rooted b = (p.n > 0) && (p.p[0] == `/)
+  $ segs *%Str = *%Str(alloc(((p.n + 1) * #%Str)))
+  $~ k = 0
+  $~ i = 0
+  * i < p.n {
+    ? p.p[i] == `/ {
+      i += 1
+      *>
+    }
+    $~ e s64 = i
+    * (e < p.n) && (p.p[e] != `/) {
+      e += 1
+    }
+    $ seg %Str = %Str{ p: &p.p[i], n: (e - i) }
+    i = e
+    ? (seg.n == 1) && (seg.p[0] == `.) {
+    } : ? (seg.n == 2) && (seg.p[0] == `.) && (seg.p[1] == `.) {
+      ? (k > 0) && (!((segs[(k - 1)].n == 2) && (segs[(k - 1)].p[0] == `.))) {
+        k -= 1
+      } : ? rooted && (k == 0) {
+      } : {
+        segs[k] = seg
+        k += 1
+      }
+    } : {
+      segs[k] = seg
+      k += 1
+    }
+  }
+  $ out *u8 = alloc((p.n + 2))
+  $~ m = 0
+  ? rooted {
+    out[0] = `/
+    m = 1
+  }
+  * j 0 k {
+    ? j > 0 {
+      out[m] = `/
+      m += 1
+    }
+    cp(&out[m], segs[j].p, segs[j].n)
+    m += segs[j].n
+  }
+  ? m == 0 {
+    out[0] = `.
+    m = 1
+  }
+  out[m] = 0
+  ^ %Str{ p: out, n: m }
+}
+
+; join a and b with one "/" and clean the result. An absolute b replaces a.
+@ pjoin (a %Str, b %Str) %Str {
+  ? (b.n > 0) && (b.p[0] == `/) {
+    ^ norm(b)
+  }
+  ? a.n == 0 {
+    ^ norm(b)
+  }
+  ^ norm(fs_cat(fs_cat(a, "/"), b))
+}
+
+; the last part of a path: "a/b/" gives "b", "/" gives "/", "" gives "."
+@ base (p %Str) %Str {
+  ? p.n == 0 {
+    ^ "."
+  }
+  $~ e s64 = p.n
+  * (e > 1) && (p.p[(e - 1)] == `/) {
+    e -= 1
+  }
+  ? (e == 1) && (p.p[0] == `/) {
+    ^ %Str{ p: p.p, n: 1 }
+  }
+  $~ s s64 = e
+  * (s > 0) && (p.p[(s - 1)] != `/) {
+    s -= 1
+  }
+  ^ %Str{ p: &p.p[s], n: (e - s) }
+}
+
+; everything before the last part: "a/b/c" gives "a/b", "a" gives ".", "/a" gives "/"
+@ dirname (p %Str) %Str {
+  $~ e s64 = p.n
+  * (e > 1) && (p.p[(e - 1)] == `/) {
+    e -= 1
+  }
+  $~ s s64 = e
+  * (s > 0) && (p.p[(s - 1)] != `/) {
+    s -= 1
+  }
+  ? s == 0 {
+    ^ "."
+  }
+  $~ d s64 = s
+  * (d > 0) && (p.p[(d - 1)] == `/) {
+    d -= 1
+  }
+  ? d == 0 {
+    ^ "/"
+  }
+  ^ %Str{ p: p.p, n: d }
+}

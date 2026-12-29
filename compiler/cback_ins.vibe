@@ -1,0 +1,406 @@
+; cback_ins.vibe: the instructions of the C backend, in VIBE (cback.vibe includes it): the port of
+; the ins, vec, cvt and call parts of vibelang/cback.py.
+
+; ---- instructions ----------------------------------------------------------------------
+
+; the one-line text of a binary op (signed when ty is a signed int; cback.py bin)
+@ cb_signed (f *%Front, ty s64) b {
+  $~ s b = 0
+  ? ty >= 0 {
+    ? f.tys.p[ty].k == TY_INT {
+      s = f.tys.p[ty].signed
+    }
+  }
+  ^ s
+}
+
+; a vreg operand as text, or "0" for a missing argument (a call's or syscall's list)
+@ cb_arg (xs *%Vec<s64>, k s64) %Str {
+  ? k < xs.n {
+    ^ \fmt("v{}", xs.p[k])
+  }
+  ^ "0"
+}
+
+; the 8 bytes of a vector lane list: one lane for each k, joined as C initialiser lists do
+@ cb_lanes (n s64, tn %Str, name %Str, ce %Str, xv0 %Str, xv1 %Str) %Str {
+  $~ b = bnew()
+  bps(&b, "(")
+  bps(&b, tn)
+  bps(&b, "){")
+  $~ fnn %Str = "__builtin_sqrt"
+  ? seq(ce, "float") {
+    fnn = "__builtin_sqrtf"
+  }
+  * k 0 n {
+    ? k > 0 {
+      bps(&b, ", ")
+    }
+    ? seq(name, "vsplat") {
+      bps(&b, \fmt("({}){}", ce, xv0))
+    } : ? seq(name, "vsqrt") {
+      bps(&b, \fmt("{}({}[{}])", fnn, xv0, k))
+    } : {
+      $~ cmp %Str = ">"
+      ? seq(name, "vmin") {
+        cmp = "<"
+      }
+      bps(&b, \fmt("{}[{}] {} {}[{}] ? {}[{}] : {}[{}]", xv0, k, cmp, xv1, k, xv0, k, xv1, k))
+    }
+  }
+  bps(&b, "}")
+  ^ bstr(&b)
+}
+
+; the vector intrinsics (cback.py vec): vload, vstore, vsplat, vconst, vzero, vbin, vsum,
+; vget, vsqrt, vmin and vmax
+@ cb_vec (f *%Front, i %Ins, o *%Buf) v {
+  $ name %Str = cb_str(f, i.o2)
+  $ t s64 = cb_ty(f, i.o5)
+  $ tn %Str = f.tys.p[t].s
+  $ n s64 = f.tys.p[t].n
+  $ es %Str = f.tys.p[f.tys.p[t].to].s
+  $~ ce %Str = "s32"
+  ? seq(es, "f32") {
+    ce = "float"
+  } : ? seq(es, "f64") {
+    ce = "double"
+  }
+  $ xs %Vec<s64> = cb_ints(f, i.o3)
+  $ a s64 = cb_iv(f, i.o1)
+  $ xv0 %Str = cb_arg(&xs, 0)
+  $ xv1 %Str = cb_arg(&xs, 1)
+  $~ e %Str = ""
+  ? seq(name, "vstore") {
+    cb_ln(o, \fmt("  ((m_{}*){})->x = {};", tn, xv0, xv1))
+    ^
+  }
+  ? seq(name, "vload") {
+    e = \fmt("((m_{}*){})->x", tn, xv0)
+  } : ? seq(name, "vconst") {
+    e = \fmt("((m_{}*)g_{})->x", tn, cb_mangle(cb_str(f, i.o4)))
+  } : ? seq(name, "vzero") {
+    e = fs_cat(fs_cat("(", tn), "){0}")
+  } : ? seq(name, "vbin") {
+    e = \fmt("{} {} {}", xv0, cb_str(f, i.o4), xv1)
+  } : ? seq(name, "vsum") {
+    $~ parts = cb_strvec()
+    * k 0 n {
+      vpush(&parts, \fmt("{}[{}]", xv0, k))
+    }
+    * parts.n > 1 {
+      $~ nxt = cb_strvec()
+      $~ q s64 = 0
+      * q < parts.n {
+        vpush(&nxt, \fmt("({} + {})", parts.p[q], parts.p[q + 1]))
+        q += 2
+      }
+      parts = nxt
+    }
+    ? seq(ce, "s32") {
+      e = \fmt("(s64)(s32){}", parts.p[0])
+    } : {
+      e = \fmt("(double)({}){}", ce, parts.p[0])
+    }
+  } : ? seq(name, "vget") {
+    $ lane s64 = cb_iv(f, i.o4)
+    $ one %Str = \fmt("{}[{}]", xv0, lane)
+    ? seq(ce, "s32") {
+      e = \fmt("(s64){}", one)
+    } : {
+      e = \fmt("(double){}", one)
+    }
+  } : {
+    e = cb_lanes(n, tn, name, ce, xv0, xv1)
+  }
+  cb_ln(o, \fmt("  v{} = {};", a, e))
+}
+
+; the scalar intrinsics (cback.py intr); a cas, xadd, load or store is fenced in asm
+@ cb_scalar_intr (f *%Front, i %Ins, o *%Buf) v {
+  $ name %Str = cb_str(f, i.o2)
+  $ xs %Vec<s64> = cb_ints(f, i.o3)
+  $ x0 %Str = cb_arg(&xs, 0)
+  $ x1 %Str = cb_arg(&xs, 1)
+  $ x2 %Str = cb_arg(&xs, 2)
+  $ x3 %Str = cb_arg(&xs, 3)
+  $~ e %Str = ""
+  ? seq(name, "sqrt") {
+    ? cb_iv(f, i.o5) == 32 {
+      e = \fmt("(double)__builtin_sqrtf((float){})", x0)
+    } : {
+      e = \fmt("__builtin_sqrt({})", x0)
+    }
+  } : ? seq(name, "bits") {
+    e = \fmt("vibe_bits({})", x0)
+  } : ? seq(name, "fbits") {
+    e = \fmt("vibe_fbits({})", x0)
+  } : ? seq(name, "popcnt") {
+    e = \fmt("__builtin_popcountll({})", x0)
+  } : ? seq(name, "clz") {
+    e = \fmt("({} ? __builtin_clzll({}) : 64)", x0, x0)
+  } : ? seq(name, "ctz") {
+    e = \fmt("({} ? __builtin_ctzll({}) : 64)", x0, x0)
+  } : ? seq(name, "bswap") {
+    e = \fmt("(s64)__builtin_bswap64((u64){})", x0)
+  } : ? seq(name, "rdtsc") {
+    e = "(s64)__builtin_ia32_rdtsc()"
+  } : ? seq(name, "pause") {
+    e = "__builtin_ia32_pause()"
+  } : ? seq(name, "cas") {
+    e = \fmt("__sync_bool_compare_and_swap((s64*){}, {}, {})", x0, x1, x2)
+  } : ? seq(name, "clone") {
+    e = \fmt("vibe_clone({}, {}, {}, {})", x0, x1, x2, x3)
+  } : ? seq(name, "load") {
+    e = \fmt("*(volatile s64*){}", x0)
+  } : ? seq(name, "store") {
+    e = \fmt("*(volatile s64*){} = {}", x0, x1)
+  } : ? seq(name, "xadd") {
+    e = \fmt("__sync_fetch_and_add((s64*){}, {})", x0, x1)
+  } : {
+    \eprint("vibec: C backend: unknown intrinsic {}\n", name)
+    ex(1)
+  }
+  $ fence b = seq(name, "cas") || seq(name, "xadd") || seq(name, "load") || seq(name, "store")
+  ? fence {
+    cb_ln(o, "  __asm__ volatile(\"\" : : : \"memory\");")
+  }
+  $~ dst %Str = ""
+  ? i.o1 != 0 {
+    dst = \fmt("v{} = ", cb_iv(f, i.o1))
+  }
+  cb_ln(o, \fmt("  {}{};", dst, e))
+  ? fence {
+    cb_ln(o, "  __asm__ volatile(\"\" : : : \"memory\");")
+  }
+}
+
+; the conversions (cback.py cvt): float to and from int, float to float, int to int
+@ cb_cvt (f *%Front, i %Ins, o *%Buf) v {
+  $ s s64 = cb_iv(f, i.o2)
+  $ ft s64 = cb_ty(f, i.o3)
+  $ tt s64 = cb_ty(f, i.o4)
+  $ fk s64 = f.tys.p[ft].k
+  $ tk s64 = f.tys.p[tt].k
+  $~ e %Str = ""
+  ? (fk == TY_FLOAT) && (tk == TY_FLOAT) {
+    ? f.tys.p[tt].bits == 32 {
+      e = \fmt("(double)(float)v{}", s)
+    } : {
+      e = \fmt("v{}", s)
+    }
+  } : ? fk == TY_FLOAT {
+    ? (tk == TY_INT) && (f.tys.p[tt].signed == 0) && (f.tys.p[tt].size == 8) {
+      e = \fmt("vibe_f2u(v{})", s)
+    } : {
+      e = cb_narrow(f, \fmt("vibe_f2i(v{})", s), tt)
+    }
+  } : ? tk == TY_FLOAT {
+    $~ src %Str = \fmt("v{}", s)
+    ? (fk == TY_INT) && (f.tys.p[ft].signed == 0) && (f.tys.p[ft].size == 8) {
+      src = \fmt("(u64)v{}", s)
+    }
+    e = \fmt("(double){}", src)
+    ? f.tys.p[tt].bits == 32 {
+      e = \fmt("(double)(float){}", src)
+    }
+  } : {
+    e = cb_narrow(f, \fmt("v{}", s), tt)
+  }
+  cb_ln(o, \fmt("  v{} = {};", cb_iv(f, i.o1), e))
+}
+
+; a call of a C function declared with @< (cback.py call, extern case)
+@ cb_ext_call (f *%Front, i %Ins, ext %Ext, args *%Vec<s64>, o *%Buf) v {
+  $~ parts %Str = ""
+  $~ b = bnew()
+  * k 0 args.n {
+    ? k > 0 {
+      bps(&b, ", ")
+    }
+    ? k < ext.ps.n {
+      bps(&b, \fmt("({})v{}", cb_ctype(f, ext.ps.p[k]), args.p[k]))
+    } : {
+      bps(&b, \fmt("v{}", args.p[k]))
+    }
+  }
+  parts = bstr(&b)
+  $ call %Str = \fmt("{}({})", ext.csym, parts)
+  ? i.o1 == 0 {
+    cb_ln(o, \fmt("  {};", call))
+  } : {
+    cb_ln(o, \fmt("  v{} = ({}){};", cb_iv(f, i.o1), cb_rettype(f, i), call))
+  }
+}
+
+; "double" or "s64" for a call whose result is a float (the e operand)
+@ cb_rettype (f *%Front, i %Ins) %Str {
+  ? cb_iv(f, i.o5) != 0 {
+    ^ "double"
+  }
+  ^ "s64"
+}
+
+; one instruction (cback.py ins) as C lines, into o
+@ cb_ins (f *%Front, k s64, o *%Buf) v {
+  $ i %Ins = f.ins.p[k]
+  $ op %Str = i.op
+  $ a s64 = cb_iv(f, i.o1)
+  $ b s64 = cb_iv(f, i.o2)
+  $ c s64 = cb_iv(f, i.o3)
+  ? seq(op, "label") {
+    cb_ln(o, \fmt("{}: ;", cb_lab(cb_str(f, i.o1))))
+  } : ? seq(op, "const") {
+    cb_ln(o, \fmt("  v{} = (s64)0x{}ULL;", a, cb_hx(u64(b))))
+  } : ? seq(op, "fconst") {
+    $~ lit %Str = cb_flit(ivfv(f, i.o2))
+    ? c == 32 {
+      lit = \fmt("(double)(float){}", lit)
+    }
+    cb_ln(o, \fmt("  v{} = {};", a, lit))
+  } : ? seq(op, "mov") {
+    cb_ln(o, \fmt("  v{} = v{};", a, b))
+  } : ? seq(op, "lea") {
+    cb_ln(o, \fmt("  v{} = (s64)sl{};", a, b))
+  } : ? seq(op, "leaf") {
+    cb_ln(o, \fmt("  v{} = (s64)&{};", a, cb_fname(cb_str(f, i.o2))))
+  } : ? seq(op, "leag") || seq(op, "leas") {
+    cb_ln(o, \fmt("  v{} = (s64)g_{};", a, cb_mangle(cb_str(f, i.o2))))
+  } : ? seq(op, "bin") {
+    $ ty s64 = cb_ty(f, i.o5)
+    $ bo %Str = cb_str(f, i.o2)
+    $~ cs %Str = "u64"
+    ? cb_signed(f, ty) {
+      cs = "s64"
+    }
+    $~ e %Str = ""
+    ? seq(bo, "/") || seq(bo, "%") {
+      e = \fmt("(s64)(({})v{} {} ({})v{})", cs, c, bo, cs, cb_iv(f, i.o4))
+    } : ? seq(bo, "<<") {
+      e = \fmt("(s64)((u64)v{} << (v{} & 63))", c, cb_iv(f, i.o4))
+    } : ? seq(bo, ">>") {
+      e = \fmt("(s64)(({})v{} >> (v{} & 63))", cs, c, cb_iv(f, i.o4))
+    } : {
+      e = \fmt("(s64)((u64)v{} {} (u64)v{})", c, bo, cb_iv(f, i.o4))
+    }
+    cb_ln(o, \fmt("  v{} = {};", a, cb_narrow(f, e, ty)))
+  } : ? seq(op, "un") {
+    $~ e %Str = \fmt("(s64)({}(u64)v{})", cb_str(f, i.o2), c)
+    cb_ln(o, \fmt("  v{} = {};", a, cb_narrow(f, e, cb_ty(f, i.o4))))
+  } : ? seq(op, "cmp") {
+    $~ cs %Str = "u64"
+    ? cb_iv(f, i.o5) != 0 {
+      cs = "s64"
+    }
+    cb_ln(o, \fmt("  v{} = (({})v{} {} ({})v{});", a, cs, c, cb_str(f, i.o2), cs, cb_iv(f, i.o4)))
+  } : ? seq(op, "fcmp") {
+    cb_ln(o, \fmt("  v{} = (v{} {} v{});", a, c, cb_str(f, i.o2), cb_iv(f, i.o4)))
+  } : ? seq(op, "fbin") {
+    ? cb_iv(f, i.o5) == 32 {
+      cb_ln(o, \fmt("  v{} = (double)((float)v{} {} (float)v{});", a, c, cb_str(f, i.o2), cb_iv(f, i.o4)))
+    } : {
+      cb_ln(o, \fmt("  v{} = v{} {} v{};", a, c, cb_str(f, i.o2), cb_iv(f, i.o4)))
+    }
+  } : ? seq(op, "fun") {
+    cb_ln(o, \fmt("  v{} = -v{};", a, c))
+  } : ? seq(op, "load") {
+    $~ m %Str = cb_mem(\fmt("v{}", b), c, cb_iv(f, i.o4) != 0, cb_iv(f, i.o5) != 0)
+    cb_ln(o, \fmt("  v{} = {};", a, m))
+  } : ? seq(op, "store") {
+    $~ m %Str = cb_mem(\fmt("v{}", a), c, 0, cb_iv(f, i.o4) != 0)
+    cb_ln(o, \fmt("  {} = v{};", m, b))
+  } : ? seq(op, "memcpy") {
+    ? c != 0 {
+      cb_ln(o, \fmt("  __builtin_memmove((void*)v{}, (void*)v{}, {});", a, b, c))
+    }
+  } : ? seq(op, "memzero") {
+    ? b != 0 {
+      cb_ln(o, \fmt("  __builtin_memset((void*)v{}, 0, {});", a, b))
+    }
+  } : ? seq(op, "jmp") {
+    cb_ln(o, \fmt("  goto {};", cb_lab(cb_str(f, i.o1))))
+  } : ? seq(op, "br") {
+    cb_ln(o, \fmt("  if (v{}) goto {}; else goto {};", a, cb_lab(cb_str(f, i.o2)), cb_lab(cb_str(f, i.o3))))
+  } : ? seq(op, "ret") {
+    ? i.o1 == 0 {
+      cb_ln(o, "  return 0;")
+    } : {
+      cb_ln(o, \fmt("  return v{};", a))
+    }
+  } : ? seq(op, "call") || seq(op, "calli") {
+    $~ args %Vec<s64> = cb_ints(f, i.o3)
+    $~ argf %Vec<s64> = cb_ints(f, i.o4)
+    $~ ex_i s64 = -1
+    ? seq(op, "call") {
+      ex_i = omfind(&f.externs, cb_str(f, i.o2))
+    }
+    ? ex_i >= 0 {
+      cb_ext_call(f, i, oval(&f.externs, ex_i), &args, o)
+    } : {
+      $~ dst %Str = ""
+      ? i.o1 != 0 {
+        dst = \fmt("v{} = ", a)
+      }
+      ? seq(op, "call") {
+        cb_ln(o, \fmt("  {}{}({});", dst, cb_fname(cb_str(f, i.o2)), cb_vargs(&args, 0)))
+      } : {
+        $ fs %Str = cb_fsig(f, &argf, cb_iv(f, i.o5) != 0)
+        cb_ln(o, \fmt("  {}(({})v{})({});", dst, fs, b, cb_vargs(&args, 0)))
+      }
+    }
+  } : ? seq(op, "syscall") {
+    $~ xs %Vec<s64> = cb_ints(f, i.o3)
+    $~ txt %Str = ""
+    $~ sb = bnew()
+    * k 0 6 {
+      ? k > 0 {
+        bps(&sb, ", ")
+      }
+      bps(&sb, cb_arg(&xs, k))
+    }
+    txt = bstr(&sb)
+    cb_ln(o, \fmt("  v{} = vibe_sys({}, {});", a, b, txt))
+  } : ? seq(op, "cvt") {
+    cb_cvt(f, i, o)
+  } : ? seq(op, "intr") {
+    ? cb_isvec(cb_str(f, i.o2)) {
+      cb_vec(f, i, o)
+    } : {
+      cb_scalar_intr(f, i, o)
+    }
+  } : ? seq(op, "rawbytes") {
+    $ bs %Str = ivt(f, i.o1)
+    $~ rb = bnew()
+    * k 0 bs.n {
+      ? k > 0 {
+        bps(&rb, ",")
+      }
+      bpn(&rb, s64(bs.p[k]))
+    }
+    bps(o, "  __asm__ volatile(\".byte ")
+    bps(o, bstr(&rb))
+    cb_ln(o, "\");")
+  } : ? seq(op, "trap") {
+    cb_ln(o, "  __builtin_trap();")
+  } : {
+    \eprint("vibec: C backend: unhandled IR op {}\n", op)
+    ex(1)
+  }
+  ^
+}
+
+; the vector intrinsics, by name
+@ cb_isvec (name %Str) b {
+  ? seq(name, "vload") || seq(name, "vstore") || seq(name, "vsplat") || seq(name, "vconst") || seq(name, "vzero") || seq(name, "vbin") || seq(name, "vsum") || seq(name, "vget") || seq(name, "vsqrt") || seq(name, "vmin") || seq(name, "vmax") {
+    ^ 1
+  }
+  ^ 0
+}
+
+; "0x" text of x in lower case hex, no leading zeros
+@ cb_hx (x u64) %Str {
+  $~ b = bnew()
+  bpx(&b, x)
+  ^ bstr(&b)
+}
+

@@ -1,0 +1,19 @@
+<<"std.vibe"
+
+; defers in three nested blocks; each block runs its own defers at its end
+@ f () s64 {
+  $~ acc s64 = 0
+  ~ acc += 1
+  ? acc == 1 {
+    ~ acc += 10
+    ? acc > 5 {
+      ~ acc += 100
+      acc += 1000
+    }
+    acc += 2
+  }
+  ^ acc
+}
+@! () s64 {
+  ^ f()
+}

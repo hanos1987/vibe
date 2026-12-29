@@ -1,0 +1,15 @@
+; edge case: s64 add overflow wraps
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  chk(s64(s64(9223372036854775807) + s64(1)), -9223372036854775808)
+  chk(s64(s64(-9223372036854775808) - s64(1)), 9223372036854775807)
+  ^ 0
+}

@@ -1,0 +1,9 @@
+; flags: --dump=ir
+; exit: 0
+; the --dump=ir text of a native CPU build: the binding is a zeroed global, the program has no shader
+; function beyond @! (t14_dump_stops.expected has the whole text)
+\uniform(0, 0) cam %Cam
+%Cam { k f32 }
+@! () s64 {
+  ^ 0
+}

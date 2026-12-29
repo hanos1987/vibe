@@ -1,0 +1,4 @@
+; flags: --dump=ast
+\uniform(0, 0) cam %Cam
+\storage(0, 1) parts %Parts
+\storage(0, 2, rw) grid %Grid

@@ -1,0 +1,16 @@
+; edge case: s8 remainder with a negative minimum
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  $ m s8 = -128
+  chk(s64(m % s8(3)), -2)
+  chk(s64(m / s8(3)), -42)
+  ^ 0
+}

@@ -1,0 +1,15 @@
+; edge case: integer and float constants fold together
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  ? ((f64(3) * 0.5) != 1.5) { ^ 1 }
+  chk(s64((f64(7) / 2.0) * 10.0), 35)
+  ^ 0
+}

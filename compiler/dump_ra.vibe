@@ -1,0 +1,86 @@
+; dump_ra.vibe: the --dump=ir and --dump=ra text at -O0, written in VIBE.
+; The port of dump_text in vibelang/dump.py for the -O0 kinds: the front end over the
+; root file (as ir0_run does), then prune (opt.py prune, through prune_all), then the program's
+; ir dump (dump_ir.vibe) or, for ra, the register map of each function (regalloc.vibe ra_dump, with
+; allocate at -O and all_memory at -O0). The optimiser runs first when opt is set, for both kinds.
+; Include it yourself: <<"dump_ra.vibe".
+;
+;   ir_run(src, incs, json, check, kind, opt, o)   kind "ir" or "ra", into the %Buf o; opt runs the optimiser (-O)
+;   opc_run(src, incs, json, check, opt, o)        --dump=opcheck: the op code check (Ins.k against opc_of)
+
+; opt.vibe comes before dump_ir.vibe: with dump_ir.vibe first, the Vibe build crashes (segfault) on
+; a file with an entry point, and a file with no @! gets no error. Python accepts both orders.
+<<"opt.vibe"
+<<"dump_ir.vibe"
+<<"regalloc.vibe"
+
+; --dump=ir and --dump=ra at -O0: the root file src, lowered, pruned, then the text of kind into o.
+; The errors are printed the way a compile prints them, as in ir0_run.
+@ ir_run (src %Str, incs %Vec<%Str>, json s64, check b, kind %Str, opt b, o *%Buf) v {
+  $~ ast %Ast = ast_new()
+  $ root %Str = sc_abs(src)
+  $~ f %Front = fe_new(&ast, incs, root, json)
+  f.check = check
+  ; the --dump=ir and --dump=ra text of a shader program is the CPU code of the native build (12.2)
+  f.shcpu = !check
+  $~ grp %Vec<%Decl> = vnew<%Decl>()
+  fe_load(&f, root, "", 0, &grp, 0)
+  fe_shader_lib(&f, &grp)
+  fe_collect(&f)
+  lower_all(&f)
+  prune_all(&f)
+  ? opt {
+    opt_all(&f, seq(kind, "ra"))
+  }
+  ? seq(kind, "ir") {
+    dump_ir(&f, o)
+  } : {
+    * k 0 f.funcs.n {
+      ra_dump(&f, f.funcs.p[k], opt, o)
+    }
+  }
+  ^
+}
+
+; --dump=opcheck (an internal mode, like --dump=decls): the root file lowered, pruned and, with opt,
+; optimised, as ir_run does. Then every instruction's code must be opc_of(its op text). The output is
+; one line of counts, then each op text that no OP_ constant lists, once each (its code is OP_NONE).
+@ opc_run (src %Str, incs %Vec<%Str>, json s64, check b, opt b, o *%Buf) v {
+  $~ ast %Ast = ast_new()
+  $ root %Str = sc_abs(src)
+  $~ f %Front = fe_new(&ast, incs, root, json)
+  f.check = check
+  $~ grp %Vec<%Decl> = vnew<%Decl>()
+  fe_load(&f, root, "", 0, &grp, 0)
+  fe_collect(&f)
+  lower_all(&f)
+  prune_all(&f)
+  ? opt {
+    opt_all(&f, 0)
+  }
+  $~ seen %SMap<s64> = smnew<s64>()
+  $~ bad s64 = 0
+  $~ unl s64 = 0
+  * i 0 f.ins.n {
+    $ t %Str = f.ins.p[i].op
+    ? f.ins.p[i].k != opc_of(t) {
+      bad += 1
+    }
+    ? (f.ins.p[i].k == OP_NONE) && !smhas(&seen, t) {
+      smset(&seen, t, 1)
+      unl += 1
+      bps(o, "unlisted ")
+      bps(o, t)
+      bpc(o, 10)
+    }
+  }
+  bps(o, "opcheck: ")
+  bpn(o, f.ins.n)
+  bps(o, " instructions, ")
+  bpn(o, bad)
+  bps(o, " code mismatches, ")
+  bpn(o, unl)
+  bps(o, " unlisted op texts\n")
+  smfree(&seen)
+  ^
+}

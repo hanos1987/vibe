@@ -1,0 +1,8 @@
+; err: e20_bitcast_s64.vibe:4:5: \bitcast<s64>: needs u32, s32 or f32 (or vectors of the same length), got s64
+; exit: 1
+@ f (x s64) s64 {
+  ^ \bitcast<s64>(x)
+}
+@! () s64 {
+  ^ 0
+}

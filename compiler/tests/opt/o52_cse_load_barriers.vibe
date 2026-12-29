@@ -1,0 +1,24 @@
+; Repeated reads may share a value until a store, a call or an atomic write.
+%Pair { a s64, b0 s64 }
+
+@ change (p *s64) v {
+  p' = 40
+}
+
+@ reads (p *%Pair, alias *s64, callback @(*s64) v) s64 {
+  $ before s64 = p.b0
+  $ also s64 = p.b0
+  alias' = 20
+  $ after_store s64 = p.b0
+  callback(alias)
+  $ after_call s64 = p.b0
+  \store(alias, 60)
+  $ after_atomic s64 = p.b0
+  ^ before + also + after_store + after_call + after_atomic
+}
+
+@! () s64 {
+  $~ pair %Pair = %Pair{ a: 1, b0: 10 }
+  ? reads(&pair, &pair.b0, @change) != 140 { ^ 1 }
+  ^ 0
+}

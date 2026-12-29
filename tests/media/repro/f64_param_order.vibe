@@ -1,0 +1,23 @@
+; repro: native -O (default) reads the wrong float parameter in a function that has
+; nine f64 parameters, reads a field of a struct parameter, and does weighted sums in a loop.
+; The call below passes az = 1.0, all three corner depths 1.0, so the depth must be 1.00.
+; native -O prints 3.25 (az is read as bx = 4.0); -O0 and --backend=c print 1.00.
+; Found while writing a triangle filler (which took nine f64 corner arguments).
+; Not triggered by: nine f64 parameters without the struct field read, eight f64
+; parameters, or a struct parameter with no field read.
+<<"heap.vibe"
+
+%Rgb { r u8, g u8, b u8 }
+
+@ depth9 (ax f64, ay f64, az f64, bx f64, by f64, bz f64, cx f64, cy f64, cz f64, c %Rgb) f64 {
+  $~ acc f64 = 0.0
+  * k 0 1 {
+    acc = (((f64(3072) * az) + (f64(512) * bz) + (f64(512) * cz)) / 4096.0)
+  }
+  ^ acc + (f64(c.r) * 0.0)
+}
+
+@! () s64 {
+  \print("depth {.2}\n", depth9(0.0, 0.0, 1.0, 4.0, 0.0, 1.0, 0.0, 4.0, 1.0, %Rgb{ r: 0, g: 0, b: 0 }))
+  ^ 0
+}

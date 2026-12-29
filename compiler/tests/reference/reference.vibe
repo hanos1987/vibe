@@ -1,0 +1,548 @@
+; Check the frozen command-line outputs and corpus hashes without Python or Node.
+<<"proc.vibe"
+<<"json.vibe"
+<<"base64.vibe"
+<<"sha256.vibe"
+
+%Ref { root %Str, compiler %Str, data %Str, temp %Str, record %Str, only %Str, cli b, corpus b, jobs s64 }
+
+@ ref_die (why %Str) v {
+  \eprint("reference: {}\n", why)
+  ex(2)
+}
+
+@ ref_get (v *%JV, name %Str) *%JV {
+  ? v == *%JV(0) { ^ v }
+  ^ jget(v, name)
+}
+
+@ ref_str (v *%JV) %Str {
+  ? v != *%JV(0) {
+    ?? v' {
+      |Str(s) { ^ s }
+      |_ {}
+    }
+  }
+  ref_die("expected a JSON string")
+  ^ ""
+}
+
+@ ref_list (v *%JV) %Vec<*%JV> {
+  ? v != *%JV(0) {
+    ?? v' {
+      |Arr(xs) { ^ xs }
+      |_ {}
+    }
+  }
+  ref_die("expected a JSON array")
+  ^ vnew<*%JV>()
+}
+
+@ ref_fields (v *%JV) %Vec<%JKV> {
+  ? v != *%JV(0) {
+    ?? v' {
+      |Obj(fields) { ^ fields }
+      |_ {}
+    }
+  }
+  ref_die("expected a JSON object")
+  ^ vnew<%JKV>()
+}
+
+@ ref_read (path %Str) %Str {
+  ?? read_file(path) {
+    |Ok(s) { ^ s }
+    |Err(e) { ref_die(\fmt("cannot read {} ({})", path, e)) }
+  }
+  ^ ""
+}
+
+@ ref_write (path %Str, data %Str) v {
+  ?? write_file(path, data) {
+    |Ok(n) {}
+    |Err(e) { ref_die(\fmt("cannot write {} ({})", path, e)) }
+  }
+}
+
+@ ref_mkdir (path %Str) v {
+  ?? mkdirp(path) {
+    |Ok(n) {}
+    |Err(e) { ref_die(\fmt("cannot make {} ({})", path, e)) }
+  }
+}
+
+@ ref_rows (path %Str) %Vec<*%JV> {
+  ?? jlines(ref_read(path)) {
+    |Ok(v) { ^ v }
+    |Err(e) { ref_die(\fmt("{} at byte {} in {}", e.msg, e.at, path)) }
+  }
+  ^ vnew<*%JV>()
+}
+
+@ ref_text (s %Str) *%JV { ^ jnew(%JV|Str(s)) }
+@ ref_number (n s64) *%JV { ^ jnew(%JV|Num(fs_dec(n))) }
+
+@ ref_add (fields *%Vec<%JKV>, k %Str, value *%JV) v {
+  vpush(fields, %JKV{ k: k, v: value })
+}
+
+@ ref_abs (path %Str) %Str {
+  ? sstarts(path, "/") { ^ norm(path) }
+  $~ cwd [4096]u8
+  $ n s64 = \79(&cwd[0], 4096)
+  ? n < 1 { ref_die("cannot find the working directory") }
+  ^ pjoin(%Str{ p: &cwd[0], n: n - 1 }, path)
+}
+
+@ ref_replace (s %Str, from %Str, to %Str) %Str {
+  ? from.n == 0 { ^ s }
+  $~ at s64 = sfind(s, from)
+  ? at < 0 { ^ s }
+  $~ out %Buf = bnew()
+  $~ start s64 = 0
+  * at >= 0 {
+    bps(&out, ssub(s, start, start + at))
+    bps(&out, to)
+    start += at + from.n
+    at = sfind(ssub(s, start, s.n), from)
+  }
+  bps(&out, ssub(s, start, s.n))
+  ^ bstr(&out)
+}
+
+@ ref_expand (c *%Ref, s %Str) %Str {
+  ^ ref_replace(s, "<VIBE>", c.root)
+}
+
+@ ref_normal (c *%Ref, s %Str) %Str {
+  $ text %Str = ref_replace(s, c.root, "<VIBE>")
+  ; A few compiler source strings name the historical checkout literally.
+  ^ ref_replace(text, "/opt/vibe", "<VIBE>")
+}
+
+@ ref_args (c *%Ref, row *%JV, argv *%Vec<%Str>) v {
+  $ args %Vec<*%JV> = ref_list(ref_get(row, "args"))
+  * i 0 args.n { vpush(argv, ref_expand(c, ref_str(args.p[i]))) }
+}
+
+@ ref_envs (c *%Ref, row *%JV, temp %Str) %Vec<%Str> {
+  $~ out %Vec<%Str> = vnew<%Str>()
+  $ overrides *%JV = ref_get(row, "env")
+  $ fields %Vec<%JKV> = ref_fields(overrides)
+  $ names [6]%Str = ["PATH", "HOME", "LC_ALL", "PYTHONHASHSEED", "VIBE_LIB", "TMPDIR"]
+  $ values [6]%Str = [env("PATH"), env("HOME"), "C", "0", pjoin(c.root, "vibelang/stdlib"), temp]
+  * i 0 6 {
+    ? ref_get(overrides, names[i]) == *%JV(0) {
+      vpush(&out, \fmt("{}={}", names[i], values[i]))
+    }
+  }
+  * i 0 fields.n {
+    vpush(&out, \fmt("{}={}", fields.p[i].k, ref_expand(c, ref_str(fields.p[i].v))))
+  }
+  ^ out
+}
+
+@ ref_run (c *%Ref, row *%JV, dir %Str, tmp %Str, argv %Vec<%Str>, timeout s64) %Run {
+  $ e %Vec<%Str> = ref_envs(c, row, tmp)
+  ?? pspawn(%Cmd{ argv: argv.p, nargv: argv.n, envs: e.p, nenvs: e.n, cwd: dir, timeout_ms: timeout }) {
+    |Ok(result) { ^ result }
+    |Err(error) { ref_die(\fmt("cannot run {} ({})", c.compiler, error)) }
+  }
+  $~ empty %Run
+  ^ empty
+}
+
+@ ref_code (p %Run) s64 {
+  ? p.sig != 0 { ^ 0 - p.sig }
+  ^ p.code
+}
+
+@ ref_bytes (text %Str) %Str {
+  ?? b64_dec(text) {
+    |Ok(s) { ^ s }
+    |Err(e) { ref_die(e) }
+  }
+  ^ ""
+}
+
+@ ref_inside (base %Str, path %Str) %Str {
+  $ dst %Str = pjoin(base, path)
+  ? !sstarts(dst, fs_cat(base, "/")) { ref_die("test fixture path escapes its working folder") }
+  ^ dst
+}
+
+@ ref_setup (c *%Ref, row *%JV, dir %Str) v {
+  $ tasks %Vec<*%JV> = ref_list(ref_get(row, "setup"))
+  * i 0 tasks.n {
+    $ args %Vec<*%JV> = ref_list(tasks.p[i])
+    ? args.n < 2 { ref_die("incomplete CLI setup step") }
+    $ kind %Str = ref_str(args.p[0])
+    $ target %Str = ref_str(args.p[1])
+    ? seq(kind, "prog") || seq(kind, "copy") {
+      $~ source %Str = target
+      $~ name %Str = fs_cat(target, ".vibe")
+      ? seq(kind, "copy") {
+        ? args.n != 3 { ref_die("missing CLI source") }
+        source = ref_str(args.p[2])
+        name = target
+      }
+      $ fixtures %Str = pjoin(c.root, "compiler/tests/cli/progs")
+      $ src %Str = ref_inside(fixtures, fs_cat(source, ".vibe.src"))
+      ref_write(ref_inside(dir, name), ref_read(src))
+    } : ? seq(kind, "dir") {
+      ref_mkdir(ref_inside(dir, target))
+    } : {
+      ? args.n != 3 { ref_die("missing CLI file content") }
+      $ path %Str = ref_inside(dir, target)
+      ref_mkdir(dirname(path))
+      ? seq(kind, "file") {
+        ref_write(path, ref_expand(c, ref_str(args.p[2])))
+      } : ? seq(kind, "bytes") {
+        ref_write(path, ref_bytes(ref_str(args.p[2])))
+      } : {
+        ref_die(\fmt("unknown setup step {}", kind))
+      }
+    }
+  }
+}
+
+@ ref_tree (c *%Ref, root %Str, rel %Str, fields *%Vec<%JKV>) v {
+  $ dir %Str = pjoin(root, rel)
+  ?? ls(dir) {
+    |Ok(entries) {
+      * i 0 entries.n {
+        $ item %Ent = entries.p[i]
+        $ name %Str = pjoin(rel, item.name)
+        $~ mode s64 = 0
+        ?? lstat(item.path) {
+          |Ok(s) { mode = s.mode & 4095 }
+          |Err(e) { ref_die(\fmt("cannot stat {}", item.path)) }
+        }
+        $~ values %Vec<*%JV> = vnew<*%JV>()
+        ? item.kind == `d {
+          vpush(&values, ref_text("dir"))
+          vpush(&values, ref_number(mode))
+          ref_add(fields, fs_cat(name, "/"), jnew(%JV|Arr(values)))
+          ref_tree(c, root, name, fields)
+        } : ? item.kind == `f {
+          $ bytes %Str = ref_normal(c, ref_read(item.path))
+          vpush(&values, ref_text("file"))
+          vpush(&values, ref_number(mode))
+          vpush(&values, ref_text(sha256_hex(bytes)))
+          vpush(&values, ref_number(bytes.n))
+          ref_add(fields, name, jnew(%JV|Arr(values)))
+        } : {
+          ref_die(\fmt("unexpected file type in {}", item.path))
+        }
+      }
+    }
+    |Err(e) { ref_die(\fmt("cannot list {} ({})", dir, e)) }
+  }
+}
+
+@ ref_observe_cli (c *%Ref, row *%JV, dir %Str) *%JV {
+  ref_setup(c, row, dir)
+  $ tmp %Str = pjoin(dir, "tmpd")
+  ref_mkdir(tmp)
+  $~ argv %Vec<%Str> = vnew<%Str>()
+  vpush(&argv, c.compiler)
+  ref_args(c, row, &argv)
+  $ p %Run = ref_run(c, row, dir, tmp, argv, 300000)
+  $~ actual %Vec<%JKV> = vnew<%JKV>()
+  ? p.timed_out {
+    ref_add(&actual, "code", ref_text("timeout"))
+  } : {
+    ref_add(&actual, "code", ref_number(ref_code(p)))
+  }
+  $~ files %Vec<%JKV> = vnew<%JKV>()
+  ref_tree(c, dir, "", &files)
+  ref_add(&actual, "files", jnew(%JV|Obj(files)))
+  ref_add(&actual, "out", ref_text(b64_enc(ref_normal(c, ref_replace(p.out, dir, "<DIR>")))))
+  ref_add(&actual, "err", ref_text(b64_enc(ref_normal(c, ref_replace(p.err, dir, "<DIR>")))))
+  ^ jnew(%JV|Obj(actual))
+}
+
+@ ref_cli_diff (name %Str, want *%JV, got *%JV) b {
+  $~ bad b = 0
+  $ keys [3]%Str = ["code", "out", "err"]
+  * i 0 3 {
+    $ key %Str = keys[i]
+    $ saved *%JV = ref_get(want, key)
+    ? (saved == *%JV(0)) || !seq(jstr(saved), jstr(ref_get(got, key))) {
+      \eprint("CLI {}: {} differs\n", name, key)
+      bad = 1
+    }
+  }
+  $ a *%JV = ref_get(want, "files")
+  $ b0 *%JV = ref_get(got, "files")
+  $ want_files %Vec<%JKV> = ref_fields(a)
+  $ got_files %Vec<%JKV> = ref_fields(b0)
+  * i 0 want_files.n {
+    $ file %JKV = want_files.p[i]
+    $ actual *%JV = ref_get(b0, file.k)
+    ? actual == *%JV(0) {
+      \eprint("CLI {}: missing {}\n", name, file.k)
+      bad = 1
+    } : ? !seq(jstr(file.v), jstr(actual)) {
+      \eprint("CLI {}: {} differs\n", name, file.k)
+      bad = 1
+    }
+  }
+  * i 0 got_files.n {
+    $ key %Str = got_files.p[i].k
+    ? ref_get(a, key) == *%JV(0) {
+      \eprint("CLI {}: unexpected {}\n", name, key)
+      bad = 1
+    }
+  }
+  ^ bad
+}
+
+@ ref_cli (c *%Ref) s64 {
+  $ rows %Vec<*%JV> = ref_rows(pjoin(c.data, "cli.jsonl"))
+  $~ record %Buf = bnew()
+  $~ checked s64 = 0
+  $~ failed s64 = 0
+  * i 0 rows.n {
+    $ row *%JV = rows.p[i]
+    $ name %Str = ref_str(ref_get(row, "name"))
+    ? sfind(name, c.only) < 0 { *> }
+    $ dir %Str = pjoin(c.temp, \fmt("cli-{}", i))
+    ref_mkdir(dir)
+    $ actual *%JV = ref_observe_cli(c, row, dir)
+    checked += 1
+    ? c.record.n == 0 {
+      failed += s64(ref_cli_diff(name, ref_get(row, "expected"), actual))
+    } : {
+      $ saved %Vec<%JKV> = ref_fields(row)
+      $~ fields %Vec<%JKV> = vnew<%JKV>()
+      * k 0 saved.n {
+        ? !seq(saved.p[k].k, "expected") { vpush(&fields, saved.p[k]) }
+      }
+      ref_add(&fields, "expected", actual)
+      bps(&record, jstr(jnew(%JV|Obj(fields))))
+      bpc(&record, `\n)
+    }
+  }
+  ? checked == 0 { ref_die("no CLI cases matched") }
+  ? c.record.n > 0 {
+    ref_write(pjoin(c.record, "cli.jsonl"), bstr(&record))
+    \print("CLI: {} cases recorded\n", checked)
+  } : {
+    \print("CLI: {} cases, {} differ\n", checked, failed)
+  }
+  ^ failed
+}
+
+; The original corpus hash is SHA-256 of the length-framed exit, stdout,
+; stderr and optional output bytes. A missing output has its own tag.
+@ ref_part (out *%Buf, data %Str, present b) v {
+  ? present { bpc(out, `B) } : { bpc(out, `N) }
+  * i 0 8 { bpc(out, u8(u64(data.n) >> u64((7 - i) * 8))) }
+  bps(out, data)
+}
+
+@ ref_last (text %Str) %Str {
+  $~ e s64 = text.n
+  * e > 0 {
+    $~ i s64 = e - 1
+    * (i >= 0) && (text.p[i] != `\n) { i -= 1 }
+    $ s %Str = ssub(text, i + 1, e)
+    ? strim(s).n > 0 { ^ s }
+    e = i
+  }
+  ^ ""
+}
+
+@ ref_corpus_hash (c *%Ref, row *%JV, mode *%JV, dir %Str) %Str {
+  ref_mkdir(dir)
+  $ label %Str = ref_str(ref_get(row, "path"))
+  $~ argv %Vec<%Str> = vnew<%Str>()
+  vpush(&argv, c.compiler)
+  vpush(&argv, ref_expand(c, label))
+  ref_args(c, row, &argv)
+  ref_args(c, mode, &argv)
+  $ p %Run = ref_run(c, row, dir, dir, argv, 600000)
+  $~ code %Str = fs_dec(ref_code(p))
+  ? p.timed_out { code = "timeout" }
+  $~ parts %Buf = bnew()
+  ref_part(&parts, code, b(1))
+  $ err %Str = ref_normal(c, ref_replace(p.err, dir, "<TMP>"))
+  ? sfind(err, "Traceback (most recent call last)") >= 0 {
+    ref_part(&parts, ref_last(err), b(1))
+  } : {
+    ref_part(&parts, ref_normal(c, ref_replace(p.out, dir, "<TMP>")), b(1))
+    ref_part(&parts, err, b(1))
+    $ name %Str = ref_str(ref_get(mode, "output"))
+    $~ bytes %Str = ""
+    $~ present b = 0
+    ? name.n > 0 {
+      ?? stat(ref_inside(dir, name)) {
+        |Ok(file) {
+          ? (file.mode & 61440) == 32768 {
+            bytes = ref_normal(c, ref_read(ref_inside(dir, name)))
+            present = 1
+          }
+        }
+        |Err(e) {}
+      }
+    }
+    ref_part(&parts, bytes, present)
+  }
+  ^ sha256_hex(bstr(&parts))
+}
+
+@ ref_corpus_worker (c *%Ref, row *%JV, modes %Vec<*%JV>, idx s64) v {
+  $ root %Str = pjoin(c.temp, \fmt("corpus-{}", idx))
+  $~ lines %Buf = bnew()
+  $ label %Str = ref_str(ref_get(row, "path"))
+  * i 0 modes.n {
+    $ mode *%JV = modes.p[i]
+    $ name %Str = ref_str(ref_get(mode, "name"))
+    $ sha %Str = ref_corpus_hash(c, row, mode, ref_inside(root, name))
+    bps(&lines, \fmt("{} {} {}\n", name, sha, label))
+  }
+  ref_write(pjoin(root, "result"), bstr(&lines))
+  ex(0)
+}
+
+@ ref_lines (data %Str) %Vec<%Str> {
+  $~ rows %Vec<%Str> = vnew<%Str>()
+  $~ start s64 = 0
+  * i 0 data.n {
+    ? data.p[i] == `\n {
+      vpush(&rows, ssub(data, start, i))
+      start = i + 1
+    }
+  }
+  ? start < data.n { vpush(&rows, ssub(data, start, data.n)) }
+  ^ rows
+}
+
+@ ref_corpus (c *%Ref) s64 {
+  $ rows %Vec<*%JV> = ref_rows(pjoin(c.data, "corpus.jsonl"))
+  ? rows.n < 2 { ref_die("corpus has no programs") }
+  $ modes %Vec<*%JV> = ref_list(ref_get(rows.p[0], "modes"))
+  ? modes.n == 0 { ref_die("corpus has no modes") }
+  $~ expected %Vec<%Str> = vnew<%Str>()
+  ? c.record.n == 0 {
+    expected = ref_lines(ref_read(pjoin(c.data, "corpus.sha256")))
+    ? expected.n != ((rows.n - 1) * modes.n) {
+      ref_die("corpus input and hash counts differ")
+    }
+  }
+  $~ selected %Vec<s64> = vnew<s64>()
+  * i 1 rows.n {
+    $ path %Str = ref_str(ref_get(rows.p[i], "path"))
+    ? sfind(path, c.only) >= 0 {
+      vpush(&selected, i)
+    }
+  }
+  ? selected.n == 0 { ref_die("no corpus inputs matched") }
+  $~ children %Vec<s64> = vnew<s64>()
+  $~ record %Buf = bnew()
+  $~ checked s64 = 0
+  $~ failed s64 = 0
+  $~ start s64 = 0
+  * start < selected.n {
+    children.n = 0
+    $ count s64 = min(c.jobs, selected.n - start)
+    * j 0 count {
+      $ i s64 = selected.p[start + j]
+      $ child s64 = fork()
+      ? child == 0 { ref_corpus_worker(c, rows.p[i], modes, i) }
+      ? child < 0 { ref_die("cannot start a corpus worker") }
+      vpush(&children, child)
+    }
+    * j 0 count {
+      $ i s64 = selected.p[start + j]
+      ?? wait4(children.p[j], 0) {
+        |Ok(w) {
+          ? (w.sig != 0) || (w.code != 0) { ref_die(\fmt("corpus worker failed for row {}", i)) }
+        }
+        |Err(e) { ref_die(\fmt("could not reap corpus worker ({})", e)) }
+      }
+      $ got %Str = ref_read(pjoin(c.temp, \fmt("corpus-{}/result", i)))
+      $ lines %Vec<%Str> = ref_lines(got)
+      ? lines.n != modes.n { ref_die("wrong number of worker results") }
+      ? c.record.n > 0 { bps(&record, got) }
+      * k 0 modes.n {
+        ? c.record.n == 0 {
+          $ want %Str = expected.p[((i - 1) * modes.n) + k]
+          ? !seq(want, lines.p[k]) {
+            \eprint("corpus expected {}\n       got {}\n", want, lines.p[k])
+            failed += 1
+          }
+        }
+      }
+      checked += modes.n
+    }
+    start += count
+    ? ((start % 100) < count) && (start < selected.n) {
+      \eprint("corpus: {}/{} programs\n", start, selected.n)
+    }
+  }
+  ? c.record.n > 0 {
+    ref_write(pjoin(c.record, "corpus.sha256"), bstr(&record))
+    \print("corpus: {} hashes recorded\n", checked)
+  } : {
+    \print("corpus: {} hashes, {} differ\n", checked, failed)
+  }
+  ^ failed
+}
+
+@ ref_main () s64 {
+  $~ c %Ref = %Ref{ root: ref_abs("."), compiler: "", data: "", temp: env("TMPDIR"), record: "", only: "", cli: 0, corpus: 0, jobs: 4 }
+  $~ i s64 = 1
+  * i < argc() {
+    $ arg0 %Str = arg(i)
+    i += 1
+    ? seq(arg0, "--help") {
+      ps("usage: reference [--root DIR] [--vibec PATH] [--data DIR] [--cli] [--corpus] [--only TEXT] [--jobs N] [--record NEW-DIR]\n")
+      ^ 0
+    } : ? seq(arg0, "--cli") { c.cli = 1 }
+    : ? seq(arg0, "--corpus") { c.corpus = 1 }
+    : {
+      ? i >= argc() { ref_die(\fmt("{} needs a value", arg0)) }
+      $ value %Str = arg(i)
+      i += 1
+      ? seq(arg0, "--root") { c.root = ref_abs(value) }
+      : ? seq(arg0, "--vibec") { c.compiler = ref_abs(value) }
+      : ? seq(arg0, "--data") { c.data = ref_abs(value) }
+      : ? seq(arg0, "--only") { c.only = value }
+      : ? seq(arg0, "--jobs") { c.jobs = sint(value) }
+      : ? seq(arg0, "--record") { c.record = ref_abs(value) }
+      : { ref_die(\fmt("unknown option {}", arg0)) }
+    }
+  }
+  ? !c.cli && !c.corpus {
+    c.cli = 1
+    c.corpus = 1
+  }
+  ? (c.jobs < 1) || (c.jobs > 64) { ref_die("--jobs must be between 1 and 64") }
+  ? c.compiler.n == 0 { c.compiler = pjoin(c.root, "vibec") }
+  ? c.data.n == 0 { c.data = pjoin(c.root, "compiler/tests/reference") }
+  ? c.temp.n == 0 { c.temp = "/tmp" }
+  c.temp = pjoin(ref_abs(c.temp), \fmt("vibe-reference-{}-{}", pid(), now_ns()))
+  ? \83(fs_cstr(c.temp), 448) != 0 { ref_die("cannot create a temporary directory") }
+  ~ rmtree(c.temp)
+  ? \90(fs_cstr(c.temp), 448) != 0 { ref_die("cannot set temporary directory mode") }
+  ; A parent directory's default ACL can override umask on Linux.
+  $ acl s64 = \197(fs_cstr(c.temp), "system.posix_acl_default".p)
+  ? (acl != 0) && (acl != -61) && (acl != -95) && (acl != -38) {
+    ref_die("cannot clear the temporary directory's inherited ACL")
+  }
+  ? c.record.n > 0 {
+    ? c.only.n > 0 { ref_die("cannot record a filtered reference") }
+    ? \83(fs_cstr(c.record), 493) != 0 { ref_die("--record needs a new directory") }
+  }
+  \95(18) ; comparable file modes, independent of the shell's umask
+  $~ failed s64 = 0
+  ? c.cli { failed += ref_cli(&c) }
+  ? c.corpus { failed += ref_corpus(&c) }
+  ^ s64(failed != 0)
+}
+
+@! () s64 {
+  ^ ref_main()
+}

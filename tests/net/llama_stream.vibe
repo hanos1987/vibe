@@ -1,0 +1,73 @@
+; Real-server check, not part of tests/run.py: stream a llama-server reply token by token.
+; It POSTs a chat completion with stream on to 127.0.0.1 and prints each server-sent
+; event as it arrives, so the tokens show up one at a time.
+;
+;   vibec tests/net/llama_stream.vibe -o $S/llama_stream
+;   VIBE_LLAMA_TEST=1 $S/llama_stream                 port 8817
+;   VIBE_LLAMA_TEST=1 VIBE_LLAMA_PORT=9000 $S/llama_stream
+;
+; Without VIBE_LLAMA_TEST=1 it prints a skip line and exits 0 before any socket is opened.
+; It only ever connects to 127.0.0.1. Exit 0 needs HTTP 200 and at least one event.
+<<"sse.vibe"
+
+; one event: its number, then the first 60 bytes of its data
+@ on_token (ctx *u8, e *%SseEv) v {
+  $ n *s64 = *s64(ctx)
+  n' = (n' + 1)
+  ps("token ")
+  pn(n')
+  ps(" ")
+  ps(%Str{ p: e.data.p, n: min(60, e.data.n) })
+  nl()
+  ^
+}
+
+@ llama_main () %Res<s64, s64> {
+  $~ port s64 = 8817
+  $ pv %Str = env("VIBE_LLAMA_PORT")
+  ? pv.n > 0 {
+    port = sint(pv)
+  }
+  $~ c %Conn = conn_dial("127.0.0.1", port, 30000)!
+  ~ conn_close(&c)
+  $ body %Str = "{\"stream\":true,\"max_tokens\":48,\"messages\":[{\"role\":\"user\",\"content\":\"Count from one to five.\"}]}"
+  $ sent s64 = http_send(&c, "POST", "127.0.0.1", "/v1/chat/completions", "Content-Type: application/json\r\n", body)!
+  $~ r %Resp = http_head(&c)!
+  ps("status ")
+  pnl(r.status)
+  $~ st %Sse
+  $~ count s64 = 0
+  $~ buf [256]u8
+  * 1 {
+    $ k s64 = resp_read(&r, &buf[0], 256)!
+    ? k == 0 {
+      *<
+    }
+    sse_feed(&st, &buf[0], k, @on_token, *u8(&count))
+  }
+  ps("events ")
+  pnl(count)
+  ? (r.status == 200) && (count > 0) {
+    ^ %Res|Ok(0)
+  }
+  ^ %Res|Err(1)
+}
+
+@! () s64 {
+  ? env("VIBE_LLAMA_TEST") != "1" {
+    ps("skipped: set VIBE_LLAMA_TEST=1 to stream from llama-server on 127.0.0.1")
+    nl()
+    ^ 0
+  }
+  ?? llama_main() {
+    |Ok(v) {
+      ^ 0
+    }
+    |Err(e) {
+      ps("failed ")
+      pnl(e)
+      ^ 1
+    }
+  }
+  ^ 0
+}

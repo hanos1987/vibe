@@ -1,0 +1,10 @@
+; err: e65_two_position.vibe:4:1: a vertex entry returns one \position field, here 2
+; exit: 1
+%VOut { a vec4 \position, b vec4 \position }
+@\vertex vs (vid u32 \vertex_index) VOut {
+  $~ o VOut
+  ^ o
+}
+@! () s64 {
+  ^ 0
+}

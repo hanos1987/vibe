@@ -1,0 +1,36 @@
+; calls through the wasm backend: recursion, a function with more parameters than fit in registers,
+; a call through a function pointer, and a float result passed through a call
+; out: 610
+; out: 21
+; out: 7
+; out: 2
+<<"std.vibe"
+
+@ fib (n s64) s64 {
+  ? n < 2 {
+    ^ n
+  }
+  ^ fib(n - 1) + fib(n - 2)
+}
+
+@ many (a s64, b s64, c s64, d s64, e s64, f s64, g s64, h s64) s64 {
+  ^ a + b + c + d + e + f + g + h
+}
+
+@ twice (x s64) s64 {
+  ^ x * 2
+}
+
+@ apply (fp @(s64) s64, x s64) s64 {
+  ^ fp(x)
+}
+
+@! () s64 {
+  pnl(fib(15))
+  pnl(many(1, 2, 3, 4, 5, 6, 0, 0))
+  pnl(apply(@twice, 3) + 1)
+  $~ ab s64 = 0
+  ab = many(0, 0, 0, 0, 0, 0, 0, 2)
+  pnl(ab)
+  ^ 0
+}

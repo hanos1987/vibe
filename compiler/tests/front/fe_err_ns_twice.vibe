@@ -1,0 +1,6 @@
+<<"fe_lib_ns.vibe" g
+<<"fe_lib_ns.vibe" g
+
+@! () s64 {
+  ^ 0
+}

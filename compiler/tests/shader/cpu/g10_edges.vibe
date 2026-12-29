@@ -1,0 +1,42 @@
+; g10_edges.vibe: the edges of the CPU maths: floor, ceil, trunc and round return x for
+; |x| >= 2^23 (every f32 there is an integer); exp of a large argument is inf and of a small one 0; log
+; of 0 is -inf; atan2(0, -1) is pi; pow(2, -1) = 0.5 and exp2(-1) = 0.5, and fract(2^24) = 0; sin of a large argument (1e6) and cos of
+; -3.25 are within 2 ulp of Python's math result (bit patterns in brackets: sin(1e6) [0xbeb33259],
+; cos(-3.25) [0xbf7e7f48], atan2(0, -1) [0x40490fdb], log(1e-30) [0xc28a27b5]). Printed times 16 where
+; fractional.
+; run:
+; out: big 16777216 -8388609 16777216 -8388609
+; out: infs 1 1 0 1
+; out: near 1 1 1 1
+; out: exact 8 8 0
+<<"heap.vibe"
+
+%POut { pos vec4 \position, a vec4 \loc(0), b vec4 \loc(1), c vec4 \loc(2), d vec4 \loc(3), e vec4 \loc(4) }
+
+@\vertex probe (i u32 \vertex_index) %POut {
+  $~ o %POut
+  o.pos = vec4(0.0, 0.0, 0.0, 1.0)
+  o.a = vec4(\floor(16777216.0), \round(-8388609.0), \trunc(16777216.0), \ceil(-8388609.0))
+  o.b = vec4(\exp(100.0), \exp(-200.0), \log(0.0), \pow(2.0, -1.0) * 16.0)
+  o.c = vec4(\sin(1000000.0), \cos(-3.25), \atan2(0.0, -1.0), \log(0.000000000000000000000000000001))
+  o.d = vec4(\exp2(-1.0) * 16.0, \fract(16777216.0), 0.0, 0.0)
+  ^ o
+}
+
+; near: 1 when x's f32 bits are within 2 of the bit pattern r
+@ near (x f32, r u32) s64 {
+  $ d s64 = s64(\bitcast<u32>(x)) - s64(r)
+  ? (d >= -2) && (d <= 2) {
+    ^ 1
+  }
+  ^ 0
+}
+
+@! () s64 {
+  $ o %POut = probe(0)
+  \print("big {} {} {} {}\n", s32(o.a.x), s32(o.a.y), s32(o.a.z), s32(o.a.w))
+  \print("infs {} {} {} {}\n", s32(o.b.x > 3.0e38), s32(o.b.y < 1.0e-30), s32(o.b.z > -1.0e30), s32(o.b.z < -3.0e38))
+  \print("near {} {} {} {}\n", near(o.c.x, 0xbeb33259), near(o.c.y, 0xbf7e7f48), near(o.c.z, 0x40490fdb), near(o.c.w, 0xc28a27b5))
+  \print("exact {} {} {}\n", s32(o.b.w), s32(o.d.x), s32(o.d.y))
+  ^ 0
+}

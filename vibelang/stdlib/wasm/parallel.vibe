@@ -1,0 +1,13 @@
+; Wasm and web run the same indexed jobs on the caller.
+<<"parallel_common.vibe"
+
+@ parallel_worker_count (count s64, limit s64) s64 {
+  ^ s64((count > 0) && (limit >= 0))
+}
+
+@ parallel_blocks (count s64, limit s64, context s64, work @(s64, s64, s64) b) s64 {
+  ? (count < 0) || (limit < 0) {
+    ^ PARALLEL_INVALID
+  }
+  ^ parallel_serial(count, context, work)
+}

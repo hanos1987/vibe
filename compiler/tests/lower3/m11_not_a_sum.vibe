@@ -1,0 +1,12 @@
+<<"std.vibe"
+
+; a ?? on a plain number: an error
+@ f (n s64) s64 {
+  ?? n {
+    |A { ^ 1 }
+  }
+  ^ 0
+}
+@! () s64 {
+  ^ 0
+}

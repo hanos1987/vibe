@@ -1,0 +1,16 @@
+; edge case: u64 division by a constant near the top of the range
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  $ m u64 = 18446744073709551615
+  chk(s64(m / u64(3)), 6148914691236517205)
+  chk(s64(m % u64(10)), 5)
+  ^ 0
+}

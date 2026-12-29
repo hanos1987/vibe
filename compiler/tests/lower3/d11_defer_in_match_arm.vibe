@@ -1,0 +1,31 @@
+<<"std.vibe"
+
+; a defer in a match arm runs at the end of that arm, or at a return from it
+%| Sh {
+  |One(s64)
+  |Two(s64, s64)
+  |Nil
+}
+@ f (s %Sh) s64 {
+  $~ acc s64 = 0
+  ?? s {
+    |One(a) {
+      ~ acc += 1
+      acc += a
+    }
+    |Two(a, b) {
+      ~ acc += 2
+      ? a > b {
+        ^ acc
+      }
+      acc += b
+    }
+    |_ {
+      ~ acc += 3
+    }
+  }
+  ^ acc
+}
+@! () s64 {
+  ^ f(%Sh|One(4)) + f(%Sh|Two(9, 2)) + f(%Sh|Two(1, 5)) + f(%Sh|Nil)
+}

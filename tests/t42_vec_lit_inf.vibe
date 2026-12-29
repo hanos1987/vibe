@@ -1,0 +1,21 @@
+; Literal lanes at the edges of their type, and a cast that overflows f32 to inf.
+; out: -2147483648 2147483647
+; out: -128 127
+; out: inf -inf
+; exit: 0
+<<"std.vibe"
+<<"heap.vibe"
+
+@! () s64 {
+  $ lo s32x4 = s32x4(-2147483648)
+  $ hi s32x4 = s32x4(2147483647)
+  \print("{} {}\n", \vget(lo, 2), \vget(hi, 2))
+  $ a s8 = -128
+  $ b s8 = 127
+  \print("{} {}\n", a, b)
+  $~ d f64 = 1e300
+  $ x f32x4 = f32x4(f32(d))
+  $ y f32x4 = f32x4(f32(-d))
+  \print("{} {}\n", \vget(x, 0), \vget(y, 3))
+  ^ 0
+}

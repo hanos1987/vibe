@@ -1,0 +1,25 @@
+type "Str" struct 16 8 T
+field "p" *u8 0
+field "n" s64 8
+type "Inner" struct 16 8 T
+field "p" vec2 0
+field "q" f32 8
+gpu "p" 0 8 8
+gpu "q" 8 4 4
+type "Outer" struct 48 8 T
+field "i" %Inner 0
+field "k" [2]%Inner 16
+gpu "i" 0 16 8
+gpu "k" 16 32 8
+type "Holder" struct 56 8 T
+field "n" s32 0
+field "o" %Outer 8
+gpu "n" 0 4 4
+gpu "o" 8 48 8
+fn "@!" [] s64
+global "__sp" *u8 "$g___sp" F
+gdata "$g___sp" 8 8 _
+decl "l03_nested.vibe" StructDecl "Inner"
+decl "l03_nested.vibe" StructDecl "Outer"
+decl "l03_nested.vibe" StructDecl "Holder"
+decl "l03_nested.vibe" FnDecl "@!"

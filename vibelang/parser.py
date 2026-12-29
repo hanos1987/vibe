@@ -45,8 +45,9 @@ class ParseError(Exception):
 
 
 class Parser:
-    def __init__(self, src, filename="<vibe>", generics=()):
+    def __init__(self, src, filename="<vibe>", generics=(), basedir="."):
         self.file = filename
+        self.basedir = basedir  # where \embed file names are looked up
         self.toks = lex(src, filename)
         self.i = 0
         self.generics = set(generics)   # names declared as @ name<...>
@@ -687,6 +688,12 @@ class Parser:
             if self.t.kind == "ID":
                 name = self.next().val
                 self.expect("(", "to open the intrinsic argument list")
+                if name == "embed":
+                    if self.t.kind != "STR":
+                        self.err("\\embed takes a file name in quotes")
+                    path = self.next().val.decode("utf-8")
+                    self.expect(")", "to close \\embed")
+                    return A.Embed(path, self.basedir, line=t.line, col=t.col)
                 args = self.parse_args()
                 return A.Intrinsic(name, args, line=t.line, col=t.col)
             if self.t.kind != "INT":
@@ -736,5 +743,5 @@ class Parser:
         self.err("expected an expression")
 
 
-def parse(src, filename="<vibe>", generics=()):
-    return Parser(src, filename, generics).parse_unit()
+def parse(src, filename="<vibe>", generics=(), basedir="."):
+    return Parser(src, filename, generics, basedir).parse_unit()

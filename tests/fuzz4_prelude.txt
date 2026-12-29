@@ -1,0 +1,46 @@
+<<"std.vibe"
+%P { a s64, b u8, c f64, d s16 }
+%Q { p %P, arr [3]s32, f f32 }
+%| S { |A(s64) |B(f64, u8) |C(%P) |D }
+%Box<T> { v T, w T }
+$~ arr [16]s64
+$~ gh s64 = 0
+@ clamp (x f64) f64 {
+  ? x > -1000000000.0 {
+    ? x < 1000000000.0 {
+      ^ x
+    }
+  }
+  ^ 0.0
+}
+@ fh (x f64) s64 {
+  ^ s64(\bits(clamp(x)))
+}
+@ gsel<T> (c b, x T, y T) T {
+  ? c {
+    ^ x
+  }
+  ^ y
+}
+@ gbox<T> (x T, y T) %Box<T> {
+  ^ %Box{ v: y, w: x }
+}
+@ mkp (a s64, b u8, c f64, d s16) %P {
+  ^ %P{ a: a, b: b, c: c, d: d }
+}
+@ sumq (q %Q) s64 {
+  $~ t = q.p.a + s64(q.p.b) + s64(q.p.d) + fh(q.p.c) + fh(f64(q.f))
+  * i 0 3 {
+    t = (t * 3) + s64(q.arr[i])
+  }
+  ^ t
+}
+@ sums (s %S) s64 {
+  ?? s {
+    |A(x) { ^ x }
+    |B(f, u) { ^ fh(f) + s64(u) }
+    |C(p) { ^ p.a + s64(p.d) }
+    |D { ^ 77 }
+  }
+  ^ 0
+}

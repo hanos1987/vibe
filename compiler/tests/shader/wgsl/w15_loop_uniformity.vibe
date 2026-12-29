@@ -1,0 +1,14 @@
+; flags: --emit-wgsl
+; exit: 1
+; err: w15_loop_uniformity.vibe:8:9: \dpdx needs uniform control flow: the '*<' at line 10 is under non-uniform control: the '?' at line 9 depends on ''p'' (fragment input)
+
+@\fragment shade (p f32 \loc(0)) vec4 {
+  $~ x f32 = 0.0
+  * i 0 s32(2) {
+    x = \dpdx(p)
+    ? p > 0.0 {
+      *<
+    }
+  }
+  ^ vec4(x)
+}

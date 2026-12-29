@@ -1,0 +1,25 @@
+; flags: --emit-wgsl
+$$ SMALL f32 = 0.00001
+$$ MID f32 = 0.1
+$$ BIG f32 = 3.4028235e38
+$$ V [2]vec2 = [vec2(0.0), vec2(1.0)]
+
+@\fragment shade (uv vec2 \loc(0, noperspective)) vec4 {
+  $ p vec3 = vec3(uv, MID)
+  $ lo s32 = -2147483648
+  $ q s32 = lo / -1
+  $ z s32 = 83 / 0
+  $ r s32 = lo % -1
+  $ div ivec2 = ivec2(q, z) / ivec2(0)
+  $ bits ivec2 = \bitcast<ivec2>(uv)
+  $ sl ivec2 = bits << u32(33)
+  $ sr ivec2 = (sl >> uvec2(35, 63)) ^ div
+  $ signs bvec2 = (\eq(sr, bits) && \lt(sr, bits)) || (\ne(sr, bits) && !\gt(sr, bits))
+  $ m mat2 = mat2(1.0, 2.0, 3.0, 4.0)
+  $ t vec2 = V[0] + ((-m) * uv)
+  $ st vec3 = \step(p, 0.5) + \smoothstep(0.0, 1.0, p) + \step(0.5, p)
+  $ d f32 = \bitcast<f32>(\bitcast<u32>(BIG)) + SMALL
+  $~ v vec3 = \select(p, st, \any(signs))
+  v *= f32(r + q)
+  ^ vec4(v + vec3(t, d), 1.0)
+}

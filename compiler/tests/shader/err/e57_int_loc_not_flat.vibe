@@ -1,0 +1,16 @@
+; err: e57_int_loc_not_flat.vibe:4:36: an integer \loc between vertex and fragment must be flat: write \loc(0, flat)
+; err: e57_int_loc_not_flat.vibe:10:15: an integer \loc between vertex and fragment must be flat: write \loc(0, flat)
+; exit: 1
+%VOut { pos vec4 \position, id s32 \loc(0) }
+@\vertex vs (vid u32 \vertex_index) VOut {
+  $~ o %VOut
+  o.pos = vec4(0.0)
+  ^ o
+}
+%VIn { id s32 \loc(0) }
+@\fragment fs (i %VIn) vec4 {
+  ^ vec4(0.0)
+}
+@! () s64 {
+  ^ 0
+}

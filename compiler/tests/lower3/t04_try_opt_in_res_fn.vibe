@@ -1,0 +1,13 @@
+<<"std.vibe"
+
+; `!` on an %Opt in a function that returns %Res: an error
+@ find (n s64) %Opt<s64> {
+  ^ %Opt|None
+}
+@ get () %Res<s64, s64> {
+  $ v s64 = find(1)!
+  ^ %Res|Ok(v)
+}
+@! () s64 {
+  ^ 0
+}

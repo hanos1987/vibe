@@ -1,0 +1,4 @@
+; flags: --dump=ast
+; err: e02_missing_binding_number.vibe:4:11: expected ',' between the group and binding numbers (at ))
+; exit: 1
+\uniform(0) cam %Cam

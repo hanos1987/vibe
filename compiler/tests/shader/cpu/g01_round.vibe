@@ -1,0 +1,38 @@
+; g01_round.vibe: floor, ceil, trunc, round (half to even) and fract on the CPU, on
+; vec4 in a vertex entry. Hand values: floor(-0.5) = -1, floor(2.5) = 2, floor(-2.5) = -3, floor(-1.25) = -2;
+; ceil(-0.5) = 0, ceil(2.5) = 3, ceil(-2.5) = -2, ceil(-1.25) = -1; trunc(-2.75) = -2, trunc(2.75) = 2,
+; trunc(-0.5) = 0, trunc(0.25) = 0; round(2.5) = 2, round(3.5) = 4, round(-2.5) = -2, round(0.5) = 0;
+; fract(-1.25) = 0.75, fract(2.5) = 0.5, fract(-0.5) = 0.5, fract(3.0) = 0. The fract values are printed
+; times 16.
+; run:
+; out: floor -1 2 -3 -2
+; out: ceil 0 3 -2 -1
+; out: trunc -2 2 0 0
+; out: round 2 4 -2 0
+; out: fract 12 8 8 0
+<<"heap.vibe"
+
+%POut { pos vec4 \position, a vec4 \loc(0), b vec4 \loc(1), c vec4 \loc(2), d vec4 \loc(3), e vec4 \loc(4) }
+
+@\vertex probe (i u32 \vertex_index) %POut {
+  $~ o %POut
+  o.pos = vec4(0.0, 0.0, 0.0, 1.0)
+  $ v vec4 = vec4(-0.5, 2.5, -2.5, -1.25)
+  $ w vec4 = vec4(-2.75, 2.75, -0.5, 0.25)
+  o.a = \floor(v)
+  o.b = \ceil(v)
+  o.c = \trunc(w)
+  o.d = \round(vec4(2.5, 3.5, -2.5, 0.5))
+  o.e = \fract(vec4(-1.25, 2.5, -0.5, 3.0)) * 16.0
+  ^ o
+}
+
+@! () s64 {
+  $ o %POut = probe(0)
+  \print("floor {} {} {} {}\n", s32(o.a.x), s32(o.a.y), s32(o.a.z), s32(o.a.w))
+  \print("ceil {} {} {} {}\n", s32(o.b.x), s32(o.b.y), s32(o.b.z), s32(o.b.w))
+  \print("trunc {} {} {} {}\n", s32(o.c.x), s32(o.c.y), s32(o.c.z), s32(o.c.w))
+  \print("round {} {} {} {}\n", s32(o.d.x), s32(o.d.y), s32(o.d.z), s32(o.d.w))
+  \print("fract {} {} {} {}\n", s32(o.e.x), s32(o.e.y), s32(o.e.z), s32(o.e.w))
+  ^ 0
+}

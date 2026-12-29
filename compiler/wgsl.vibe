@@ -1,0 +1,1212 @@
+; Write WGSL from the checked shader functions and their types.
+<<"lower.vibe"
+
+; WGSL Candidate Recommendation Draft, 2026-11-28, sections 6.4, 16 and 17.
+$ WG_RESERVED [7]%Str = [
+  "alias break case const const_assert continue continuing default diagnostic discard else enable false fn for if let loop override requires return struct switch true var while",
+  "NULL Self abstract active alignas alignof as asm asm_fragment async attribute auto await become cast catch class co_await co_return co_yield coherent column_major common compile compile_fragment concept const_cast consteval constexpr constinit crate debugger decltype delete demote demote_to_helper do dynamic_cast enum explicit export extends extern external fallthrough filter final finally friend from fxgroup get goto groupshared highp impl implements import inline instanceof interface layout lowp macro macro_rules match mediump meta mod module move mut mutable namespace new nil noexcept noinline nointerpolation non_coherent noncoherent noperspective null nullptr of operator package packoffset partition pass patch pixelfragment precise precision premerge priv protected pub public readonly ref regardless register reinterpret_cast require resource restrict self set shared sizeof smooth snorm static static_assert static_cast std subroutine super target template this thread_local throw trait try type typedef typeid typename typeof union unless unorm unsafe unsized use using varying virtual volatile wgsl where with writeonly yield",
+  "array atomic binding_array bool buffer f16 f32 i32 u32 ptr sampler sampler_comparison texture_1d texture_2d texture_2d_array texture_3d texture_cube texture_cube_array texture_external texture_multisampled_2d texture_depth_2d texture_depth_2d_array texture_depth_cube texture_depth_cube_array texture_depth_multisampled_2d texture_storage_1d texture_storage_2d texture_storage_2d_array texture_storage_3d texture_buffer vec2 vec3 vec4 vec2f vec3f vec4f vec2h vec3h vec4h vec2i vec3i vec4i vec2u vec3u vec4u mat2x2 mat2x3 mat2x4 mat3x2 mat3x3 mat3x4 mat4x2 mat4x3 mat4x4 mat2x2f mat2x3f mat2x4f mat3x2f mat3x3f mat3x4f mat4x2f mat4x3f mat4x4f mat2x2h mat2x3h mat2x4h mat3x2h mat3x3h mat3x4h mat4x2h mat4x3h mat4x4h",
+  "read write read_write function private workgroup uniform storage immediate rgba8unorm rgba8snorm rgba8uint rgba8sint rgba16unorm rgba16snorm rgba16uint rgba16sint rgba16float rg8unorm rg8snorm rg8uint rg8sint rg16unorm rg16snorm rg16uint rg16sint rg16float r8unorm r8snorm r8uint r8sint r16unorm r16snorm r16uint r16sint r16float r32uint r32sint r32float rg32uint rg32sint rg32float rgba32uint rgba32sint rgba32float bgra8unorm rgb10a2uint rgb10a2unorm rg11b10ufloat position vertex_index instance_index front_facing frag_depth sample_index sample_mask local_invocation_id local_invocation_index global_invocation_id workgroup_id num_workgroups subgroup_invocation_id subgroup_size primitive_index clip_distances perspective linear flat center centroid sample first either",
+  "abs acos acosh all any arrayLength asin asinh atan atanh atan2 bitcast ceil clamp cos cosh countLeadingZeros countOneBits countTrailingZeros cross degrees determinant distance dot dot4I8Packed dot4U8Packed exp exp2 extractBits faceForward firstLeadingBit firstTrailingBit floor fma fract frexp insertBits inverseSqrt ldexp length log log2 max min mix modf normalize pow quantizeToF16 radians reflect refract reverseBits round saturate select sign sin sinh smoothstep sqrt step tan tanh transpose trunc dpdx dpdxCoarse dpdxFine dpdy dpdyCoarse dpdyFine fwidth fwidthCoarse fwidthFine",
+  "textureDimensions textureGather textureGatherCompare textureLoad textureNumLayers textureNumLevels textureNumSamples textureSample textureSampleBias textureSampleCompare textureSampleCompareLevel textureSampleGrad textureSampleLevel textureSampleBaseClampToEdge textureStore atomicLoad atomicStore atomicStoreMin atomicStoreMax atomicAdd atomicSub atomicMax atomicMin atomicAnd atomicOr atomicXor atomicExchange atomicCompareExchangeWeak pack2x16float pack2x16snorm pack2x16unorm pack4x8snorm pack4x8unorm pack4xI8 pack4xU8 pack4xI8Clamp pack4xU8Clamp unpack2x16float unpack2x16snorm unpack2x16unorm unpack4x8snorm unpack4x8unorm unpack4xI8 unpack4xU8 storageBarrier textureBarrier workgroupBarrier workgroupUniformLoad",
+  "subgroupAdd subgroupAll subgroupAnd subgroupAny subgroupBallot subgroupBroadcast subgroupBroadcastFirst subgroupElect subgroupExclusiveAdd subgroupExclusiveMul subgroupInclusiveAdd subgroupInclusiveMul subgroupMax subgroupMin subgroupMul subgroupOr subgroupShuffle subgroupShuffleDown subgroupShuffleUp subgroupShuffleXor subgroupXor quadBroadcast quadSwapX quadSwapY quadSwapDiagonal bufferView bufferArrayView bufferLength input_attachment"
+]
+
+%WgVariant { node s64, name %Str, bindings %Vec<%Str>, sig s64 }
+
+%Wgsl { f *%Front, out %Buf, names %SMap<%Str>, taken %SMap<s64>, types %SMap<s64>, runtime %SMap<s64>, helpers %Buf, functions %SMap<s64>, images %SMap<%Str>, variants %Vec<%WgVariant>, depth s64 }
+
+@ wg_reserved (name %Str) b {
+  ? seq(name, "_") || sstarts(name, "__") {
+    ^ 1
+  }
+  * i 0 7 {
+    ? word_in(name, WG_RESERVED[i]) {
+      ^ 1
+    }
+  }
+  ^ 0
+}
+
+; Entries keep their names. Types and functions have their own Vibe namespaces.
+@ wg_name (w *%Wgsl, raw %Str, space %Str) %Str {
+  $ key %Str = fs_cat(space, raw)
+  $ found %Str = smget(&w.names, key, "")
+  ? found.n > 0 {
+    ^ found
+  }
+  $~ clean = bnew()
+  ? sstarts(raw, "__") {
+    bps(&clean, "v")
+  }
+  $~ changed b = wg_reserved(raw)
+  * i 0 raw.n {
+    $ c u8 = raw.p[i]
+    ? c == `. {
+      bpc(&clean, `_)
+      changed = 1
+    } : {
+      bpc(&clean, c)
+    }
+  }
+  $ base %Str = bstr(&clean)
+  $~ name %Str = base
+  ? changed || smhas(&w.taken, name) {
+    name = fs_cat(base, "_v")
+    $~ n s64 = 2
+    * smhas(&w.taken, name) {
+      name = \fmt("{}_v{}", base, n)
+      n += 1
+    }
+  }
+  smset(&w.names, key, name)
+  smset(&w.taken, name, 1)
+  ^ name
+}
+
+@ wg_ty (w *%Wgsl, id s64) %Str {
+  $ t %Ty = w.f.tys.p[id]
+  ? t.k == TY_STRUCT {
+    ^ wg_name(w, ssub(t.s, 1, t.s.n), "%")
+  }
+  ? t.k == TY_SHVEC {
+    ^ \fmt("vec{}<{}>", t.n, wg_ty(w, t.to))
+  }
+  ? t.k == TY_MAT {
+    ^ \fmt("mat{}x{}<f32>", t.n, t.n)
+  }
+  ? t.k == TY_ARR {
+    ^ \fmt("array<{}, {}>", wg_ty(w, t.to), t.n)
+  }
+  ? seq(t.s, "b") {
+    ^ "bool"
+  }
+  ? seq(t.s, "s32") {
+    ^ "i32"
+  }
+  ? word_in(t.s, "f32 u32") {
+    ^ t.s
+  }
+  front_fail(w.f, \fmt("vibec: {} has no WGSL type", t.s))
+  ^ ""
+}
+
+@ wg_need_ty (w *%Wgsl, id s64) v {
+  ? id < 0 {
+    ^
+  }
+  $ t %Ty = w.f.tys.p[id]
+  ? t.k == TY_STRUCT {
+    ? smhas(&w.types, t.s) {
+      ^
+    }
+    smset(&w.types, t.s, 1)
+    * i 0 t.fields.n {
+      wg_need_ty(w, t.fields.p[i].ty)
+    }
+  } : ? t.k == TY_ARR {
+    wg_need_ty(w, t.to)
+  }
+  ^
+}
+
+@ wg_need_body (w *%Wgsl, value s64) v {
+  $ a *%Ast = w.f.ast
+  $ x %Val = a.vals.p[value]
+  ? x.k == V_NODE {
+    $ node %Nd = a.nodes.p[x.n]
+    wg_need_ty(w, node.ty)
+    * i 0 node.fv.n {
+      wg_need_body(w, node.fv.p[i])
+    }
+  } : ? (x.k == V_LIST) || (x.k == V_TUP) {
+    $ its *%Vec<s64> = v_items(a, value)
+    * i 0 its.n {
+      wg_need_body(w, its.p[i])
+    }
+  }
+  ^
+}
+
+@ wg_fn_key (a *%Ast, n s64) %Str {
+  ? a.nodes.p[n].kind == K_ENTRY {
+    ^ \fmt("@{}", dn(a, n))
+  }
+  ^ dn(a, n)
+}
+
+@ wg_mark (w *%Wgsl, n s64, ty s64) v {
+  ? n < 0 {
+    ^
+  }
+  $ a *%Ast = w.f.ast
+  $~ name %Str = dn(a, n)
+  ? seq(name, "loc") {
+    bps(&w.out, \fmt("@location({}) ", sh_mark_loc(a, n)))
+    ? sh_mark_flat(a, n) || word_in(w.f.tys.p[ty].s, "s32 u32 ivec2 ivec3 ivec4 uvec2 uvec3 uvec4") {
+      bps(&w.out, "@interpolate(flat) ")
+    } : {
+      $ args %Vec<s64> = items_of(a, nd_val(a, n, "args"))
+      * i 0 args.n {
+        $ x %Val = a.vals.p[args.p[i]]
+        ? (x.k == V_STR) && seq(x.t, "noperspective") {
+          bps(&w.out, "@interpolate(linear) ")
+        }
+      }
+    }
+  } : {
+    ? seq(name, "global_id") {
+      name = "global_invocation_id"
+    } : ? seq(name, "local_id") {
+      name = "local_invocation_id"
+    } : ? seq(name, "local_index") {
+      name = "local_invocation_index"
+    }
+    bps(&w.out, \fmt("@builtin({}) ", name))
+  }
+  ^
+}
+
+@ wg_tuple_mark (w *%Wgsl, item s64, ty s64) v {
+  $ a *%Ast = w.f.ast
+  ? items_of(a, item).n > 2 {
+    wg_mark(w, a.vals.p[tup_item(a, item, 2)].n, ty)
+  }
+  ^
+}
+
+@ wg_struct (w *%Wgsl, n s64, ty s64) v {
+  $ a *%Ast = w.f.ast
+  $ its %Vec<s64> = items_of(a, nd_val(a, n, "fields"))
+  $ fields %Vec<%Fld> = w.f.tys.p[ty].fields
+  bps(&w.out, \fmt("struct {} {{\n", wg_ty(w, ty)))
+  * i 0 fields.n {
+    $ field %Fld = fields.p[i]
+    bps(&w.out, "  ")
+    wg_tuple_mark(w, its.p[i], field.ty)
+    bps(&w.out, \fmt("{}: {},\n", wg_name(w, field.name, ""), wg_ty(w, field.ty)))
+  }
+  bps(&w.out, "}\n\n")
+  ^
+}
+
+@ wg_resource (w *%Wgsl, n s64, ty s64, format %Str) %Str {
+  $ name %Str = ts(w.f, ty)
+  ? word_in(name, "image2d image2d_array image3d") {
+    ? format.n == 0 {
+      front_at(w.f, n, "a storage image needs a format")
+    }
+    ^ \fmt("texture_storage_{}<{}, write>", ssub(name, 5, name.n), format)
+  }
+  ? seq(name, "sampler") {
+    ^ "sampler"
+  }
+  ? seq(name, "texdepth2d") {
+    ^ "texture_depth_2d"
+  }
+  ? seq(name, "itex2d") {
+    ^ "texture_2d<i32>"
+  }
+  ? seq(name, "utex2d") {
+    ^ "texture_2d<u32>"
+  }
+  ^ \fmt("texture_{}<f32>", ssub(name, 3, name.n))
+}
+
+@ wg_binding (w *%Wgsl, n s64) v {
+  $ a *%Ast = w.f.ast
+  $ name %Str = dn(a, n)
+  $ kind %Str = fstr(a, n, "kind")
+  $ ty s64 = omget(&w.f.binds, name, -1)
+  $ arg %Str = omget(&w.f.bfmt, name, "")
+  $~ address %Str = ""
+  $~ type_text %Str = ""
+  ? word_in(kind, "texture sampler image") {
+    type_text = wg_resource(w, n, ty, arg)
+  } : {
+    type_text = wg_ty(w, ty)
+    ? seq(kind, "uniform") {
+      address = "<uniform>"
+    } : ? seq(arg, "rw") {
+      address = "<storage, read_write>"
+    } : {
+      address = "<storage, read>"
+    }
+  }
+  bps(&w.out, \fmt("@group({}) @binding({}) var{} {}: {};\n\n", fstr(a, n, "group"), fstr(a, n, "bind"), address, wg_name(w, name, "$"), type_text))
+  ^
+}
+
+@ wg_expr_ty (w *%Wgsl, n s64) s64 {
+  $ ty s64 = w.f.ast.nodes.p[n].ty
+  ? ty < 0 {
+    front_at(w.f, n, "internal: missing WGSL expression type")
+  }
+  ^ ty
+}
+
+@ wg_float (w *%Wgsl, n s64, x f64) v {
+  ? !f32_fits(x) {
+    front_at(w.f, n, "non-finite WGSL float")
+  }
+  $ rounded f64 = f32_round(x)
+  $ bits u32 = f32_bits(rounded)
+  ; Dawn requires a typed decimal literal to stay within the finite range
+  ; before rounding. This decimal rounds to the greatest finite f32.
+  ? (bits & 0x7fffffff) == 0x7f7fffff {
+    ? rounded < 0.0 {
+      bpc(&w.out, `-)
+    }
+    bps(&w.out, "3.4028234e+38f")
+    ^
+  }
+  ? bits == 0x80000000 {
+    bpc(&w.out, `-)
+  }
+  pa_repr_float(&w.out, rounded, b(1))
+  bpc(&w.out, `f)
+  ^
+}
+
+@ wg_int (w *%Wgsl, ty s64, val s64) v {
+  ? tk(w.f, ty) == TY_BOOL {
+    ? val == 0 {
+      bps(&w.out, "false")
+    } : {
+      bps(&w.out, "true")
+    }
+  } : ? seq(w.f.tys.p[ty].s, "u32") {
+    bpu(&w.out, u64(u32(val)))
+    bpc(&w.out, `u)
+  } : ? val == -2147483648 {
+    bps(&w.out, "i32(-2147483648)")
+  } : {
+    bpn(&w.out, val)
+    bpc(&w.out, `i)
+  }
+  ^
+}
+
+@ wg_args (w *%Wgsl, args s64) v {
+  $ its %Vec<s64> = node_items(w.f.ast, args)
+  bpc(&w.out, `()
+  * i 0 its.n {
+    ? i > 0 {
+      bps(&w.out, ", ")
+    }
+    wg_expr(w, its.p[i])
+  }
+  bpc(&w.out, `))
+  ^
+}
+
+; The compiler uses a wider integer type for untyped integer literals. At WGSL
+; conversion sites the value can be written directly in the destination type.
+%WgInt { known b, n s64 }
+
+@ wg_const_int (w *%Wgsl, n s64) %WgInt {
+  $ a *%Ast = w.f.ast
+  $ k s64 = a.nodes.p[n].kind
+  ? k == K_INTLIT {
+    $~ value %Big = int_bg(a, n)
+    ^ %WgInt{ known: 1, n: s64(bg_low64(&value)) }
+  }
+  ? (k == K_IDENT) && a.nodes.p[n].shconst && (!omhas(&w.f.shc, dn(a, n))) {
+    $~ c %Const = omget(&w.f.constants, dn(a, n), %Const{ ty: -1, isf: 1, iv: bg_zero(), fv: 0.0 })
+    ? !c.isf {
+      ^ %WgInt{ known: 1, n: s64(bg_low64(&c.iv)) }
+    }
+  }
+  ? k == K_UN {
+    $~ arg %WgInt = wg_const_int(w, fnode(a, n, "a"))
+    ? seq(fstr(a, n, "op"), "-") {
+      arg.n = -arg.n
+      ^ arg
+    }
+  }
+  ^ %WgInt{ known: 0, n: 0 }
+}
+
+; WGSL treats even a vector constructor with all constant arguments as a constant.
+@ wg_const_expr (w *%Wgsl, n s64) b {
+  $ a *%Ast = w.f.ast
+  $ k s64 = a.nodes.p[n].kind
+  ? (k == K_INTLIT) || (k == K_FLTLIT) || a.nodes.p[n].shconst {
+    ^ 1
+  }
+  ? k == K_BIN {
+    ^ wg_const_expr(w, fnode(a, n, "a")) && wg_const_expr(w, fnode(a, n, "b"))
+  }
+  ? k == K_UN {
+    ^ wg_const_expr(w, fnode(a, n, "a"))
+  }
+  ? k == K_CAST {
+    ^ wg_const_expr(w, fnode(a, n, "e"))
+  }
+  ? (k == K_CASTN) || (k == K_INTRT) {
+    $ args %Vec<s64> = node_items(a, nd_val(a, n, "args"))
+    * i 0 args.n {
+      ? !wg_const_expr(w, args.p[i]) {
+        ^ 0
+      }
+    }
+    ^ 1
+  }
+  ^ 0
+}
+
+@ wg_const_float (w *%Wgsl, n s64) %FV {
+  $ a *%Ast = w.f.ast
+  $ k s64 = a.nodes.p[n].kind
+  ? k == K_FLTLIT {
+    ^ %FV{ ok: 1, v: f32_round(fnum(a, n)) }
+  }
+  $ iv %WgInt = wg_const_int(w, n)
+  ? iv.known {
+    ^ %FV{ ok: 1, v: f32_round(f64(iv.n)) }
+  }
+  ? (k == K_IDENT) && a.nodes.p[n].shconst && omhas(&w.f.fconsts, dn(a, n)) {
+    ^ %FV{ ok: 1, v: f32_round(omget(&w.f.fconsts, dn(a, n), 0.0)) }
+  }
+  ? k == K_UN {
+    $~ x %FV = wg_const_float(w, fnode(a, n, "a"))
+    ? seq(fstr(a, n, "op"), "-") {
+      x.v = -x.v
+      ^ x
+    }
+  }
+  ? (k == K_CAST) && (tk(w.f, wg_expr_ty(w, n)) == TY_FLOAT) {
+    ^ wg_const_float(w, fnode(a, n, "e"))
+  }
+  ? (k == K_BIN) && (tk(w.f, wg_expr_ty(w, n)) == TY_FLOAT) {
+    ^ wg_float_op(w, fstr(a, n, "op"), fnode(a, n, "a"), fnode(a, n, "b"))
+  }
+  ^ %FV{ ok: 0, v: 0.0 }
+}
+
+@ wg_float_op (w *%Wgsl, op %Str, x s64, y s64) %FV {
+  $ a %FV = wg_const_float(w, x)
+  $ b0 %FV = wg_const_float(w, y)
+  ? a.ok && b0.ok {
+    ? seq(op, "+") {
+      ^ %FV{ ok: 1, v: f32_round(a.v + b0.v) }
+    } : ? seq(op, "-") {
+      ^ %FV{ ok: 1, v: f32_round(a.v - b0.v) }
+    } : ? seq(op, "*") {
+      ^ %FV{ ok: 1, v: f32_round(a.v * b0.v) }
+    } : ? seq(op, "/") {
+      ^ %FV{ ok: 1, v: f32_round(a.v / b0.v) }
+    }
+  }
+  ^ %FV{ ok: 0, v: 0.0 }
+}
+
+; Force a runtime value for integer operations whose WGSL constant rules
+; differ from the runtime rules. Declare each identity function once.
+@ wg_runtime (w *%Wgsl, n s64) v {
+  $ ty s64 = wg_expr_ty(w, n)
+  $ name %Str = wg_name(w, \fmt("vibe_runtime_{}", ts(w.f, ty)), "~")
+  ? !smhas(&w.runtime, name) {
+    smset(&w.runtime, name, 1)
+    $ type_text %Str = wg_ty(w, ty)
+    bps(&w.helpers, \fmt("\nfn {}(value: {}) -> {} {{\n  return value;\n}}\n", name, type_text, type_text))
+  }
+  bps(&w.out, \fmt("{}(", name))
+  wg_expr(w, n)
+  bpc(&w.out, `))
+  ^
+}
+
+@ wg_shift_count (w *%Wgsl, n s64, left_type s64) v {
+  $ ty s64 = wg_expr_ty(w, n)
+  $ splat b = sh_vec(w.f, left_type) && (!sh_vec(w.f, ty))
+  ? splat {
+    bps(&w.out, \fmt("vec{}<u32>(", w.f.tys.p[left_type].n))
+  }
+  $ value %WgInt = wg_const_int(w, n)
+  ? value.known {
+    bps(&w.out, \fmt("{}u", value.n & 31))
+  } : ? sh_vec(w.f, ty) {
+    bpc(&w.out, `()
+    wg_expr(w, n)
+    bps(&w.out, \fmt(" & vec{}<u32>(31u))", w.f.tys.p[ty].n))
+  } : {
+    bps(&w.out, "(u32(")
+    wg_expr(w, n)
+    bps(&w.out, ") & 31u)")
+  }
+  ? splat {
+    bpc(&w.out, `))
+  }
+  ^
+}
+
+@ wg_binary (w *%Wgsl, op0 %Str, x s64, y s64) v {
+  $ xt s64 = wg_expr_ty(w, x)
+  $ el s64 = sh_elem(w.f, xt)
+  ? (tk(w.f, xt) == TY_FLOAT) && (tk(w.f, wg_expr_ty(w, y)) == TY_FLOAT) && word_in(op0, "+ - * /") {
+    $ folded %FV = wg_float_op(w, op0, x, y)
+    ? folded.ok && (!f32_fits(folded.v)) {
+      front_at(w.f, x, "constant WGSL float expression is not finite")
+    }
+  }
+  $ int_type b = tk(w.f, el) == TY_INT
+  $ shift b = word_in(op0, "<< >>")
+  $ quo b = word_in(op0, "/ %") && int_type
+  $~ op %Str = op0
+  ? sh_bvec(w.f, xt) {
+    ? seq(op, "&&") {
+      op = "&"
+    } : ? seq(op, "||") {
+      op = "|"
+    }
+  }
+  $ ix %WgInt = wg_const_int(w, x)
+  $ iy %WgInt = wg_const_int(w, y)
+  ? quo && ix.known && iy.known && ((iy.n == 0) || ((ix.n == -2147483648) && (iy.n == -1))) {
+    $~ result s64 = 0
+    ? seq(op, "/") {
+      result = ix.n
+    }
+    wg_int(w, xt, result)
+    ^
+  }
+  ? shift && ix.known && iy.known && seq(op, "<<") {
+    $ result u32 = u32(ix.n) << u32(iy.n & 31)
+    ? seq(ts(w.f, xt), "u32") {
+      wg_int(w, xt, s64(result))
+    } : {
+      wg_int(w, xt, s64(s32(result)))
+    }
+    ^
+  }
+  bpc(&w.out, `()
+  ? (seq(op, "<<")) && wg_const_expr(w, x) && wg_const_expr(w, y) {
+    wg_runtime(w, x)
+  } : {
+    wg_expr(w, x)
+  }
+  bps(&w.out, \fmt(" {} ", op))
+  ? shift {
+    wg_shift_count(w, y, xt)
+  } : ? quo && wg_const_expr(w, y) && ((!iy.known) || (iy.n == 0) || ((iy.n == -1) && wg_const_expr(w, x))) {
+    wg_runtime(w, y)
+  } : {
+    wg_expr(w, y)
+  }
+  bpc(&w.out, `))
+  ^
+}
+
+@ wg_cast (w *%Wgsl, n s64, ty s64) v {
+  $ f *%Front = w.f
+  $ x s64 = fnode(f.ast, n, "e")
+  $ xt s64 = wg_expr_ty(w, x)
+  $ iv %WgInt = wg_const_int(w, x)
+  ? iv.known && (tk(f, xt) == TY_INT) && (f.tys.p[xt].bits > 32) {
+    ? tk(f, ty) == TY_FLOAT {
+      wg_float(w, n, f64(iv.n))
+    } : ? seq(ts(f, ty), "s32") {
+      wg_int(w, ty, s64(s32(iv.n)))
+    } : {
+      wg_int(w, ty, iv.n)
+    }
+    ^
+  }
+  bps(&w.out, wg_ty(w, ty))
+  bpc(&w.out, `()
+  wg_expr(w, x)
+  bpc(&w.out, `))
+  ^
+}
+
+@ wg_struct_lit (w *%Wgsl, n s64, ty s64) v {
+  $ a *%Ast = w.f.ast
+  $ inits %Vec<s64> = items_of(a, nd_val(a, n, "inits"))
+  $ fields %Vec<%Fld> = w.f.tys.p[ty].fields
+  bps(&w.out, wg_ty(w, ty))
+  bpc(&w.out, `()
+  * i 0 fields.n {
+    ? i > 0 {
+      bps(&w.out, ", ")
+    }
+    * j 0 inits.n {
+      $ item s64 = inits.p[j]
+      ? seq(a.vals.p[tup_item(a, item, 0)].t, fields.p[i].name) {
+        wg_expr(w, a.vals.p[tup_item(a, item, 1)].n)
+        *<
+      }
+    }
+  }
+  bpc(&w.out, `))
+  ^
+}
+
+@ wg_subscript (w *%Wgsl, n s64) v {
+  $ a *%Ast = w.f.ast
+  $ x s64 = fnode(a, n, "base")
+  $ ix s64 = fnode(a, n, "idx")
+  $ ty s64 = wg_expr_ty(w, x)
+  wg_expr(w, x)
+  bpc(&w.out, `[)
+  $ iv %WgInt = wg_const_int(w, ix)
+  ? iv.known && (a.nodes.p[ix].kind == K_INTLIT) {
+    wg_int(w, wg_expr_ty(w, ix), iv.n)
+  } : ? sh_any(w.f, ty) {
+    bps(&w.out, "min(u32(")
+    wg_expr(w, ix)
+    bps(&w.out, \fmt("), {}u)", w.f.tys.p[ty].n - 1))
+  } : {
+    wg_expr(w, ix)
+  }
+  bpc(&w.out, `])
+  ^
+}
+
+@ wg_intrinsic (w *%Wgsl, n s64) v {
+  $ a *%Ast = w.f.ast
+  $~ name %Str = dn(a, n)
+  $ av s64 = nd_val(a, n, "args")
+  $ args %Vec<s64> = node_items(a, av)
+  ? word_in(name, "eq ne lt le gt ge") {
+    $ ops [6]%Str = ["==", "!=", "<", "<=", ">", ">="]
+    $ names [6]%Str = ["eq", "ne", "lt", "le", "gt", "ge"]
+    * i 0 6 {
+      ? seq(names[i], name) {
+        wg_binary(w, ops[i], args.p[0], args.p[1])
+        *<
+      }
+    }
+    ^
+  }
+  ? seq(name, "inversesqrt") {
+    name = "inverseSqrt"
+  } : ? seq(name, "faceforward") {
+    name = "faceForward"
+  }
+  ? seq(name, "discard") {
+    front_at(w.f, n, "\\discard() must be a statement")
+  }
+  ? seq(name, "textureStore") {
+    $ img %Str = dn(a, args.p[0])
+    $ format %Str = omget(&w.f.bfmt, wg_image_arg(w, img), "")
+    $ val s64 = args.p[args.n - 1]
+    ? seq(format, "r32uint") != seq(ts(w.f, wg_expr_ty(w, val)), "uvec4") {
+      front_at(w.f, val, \fmt("\\textureStore: the value type does not match the image format {}", format))
+    }
+  }
+  $ ty s64 = wg_expr_ty(w, n)
+  $ splat b = sh_vec(w.f, ty) && word_in(name, "step smoothstep")
+  $ scalar_geometry b = (tk(w.f, ty) == TY_FLOAT) && word_in(name, "normalize reflect refract faceForward")
+  bps(&w.out, name)
+  bpc(&w.out, `()
+  * i 0 args.n {
+    ? i > 0 {
+      bps(&w.out, ", ")
+    }
+    $ arg s64 = args.p[i]
+    ? splat && (!sh_vec(w.f, wg_expr_ty(w, arg))) {
+      bps(&w.out, wg_ty(w, ty))
+      bpc(&w.out, `()
+      wg_expr(w, arg)
+      bpc(&w.out, `))
+    } : ? scalar_geometry && (!(seq(name, "refract") && (i == 2))) {
+      bps(&w.out, "vec2<f32>(")
+      wg_expr(w, arg)
+      bps(&w.out, ", 0.0f)")
+    } : {
+      wg_expr(w, arg)
+    }
+  }
+  bpc(&w.out, `))
+  ? scalar_geometry {
+    bps(&w.out, ".x")
+  }
+  ^
+}
+
+@ wg_image_arg (w *%Wgsl, ident %Str) %Str {
+  ^ smget(&w.images, ident, ident)
+}
+
+@ wg_image_params (w *%Wgsl, sig s64) b {
+  $ params %Vec<s64> = w.f.tys.p[sig].params
+  * i 0 params.n {
+    ? sstarts(ts(w.f, params.p[i]), "image") {
+      ^ 1
+    }
+  }
+  ^ 0
+}
+
+; Use the actual module binding for image operations in a helper. Each
+; specialization refers directly to its storage images.
+@ wg_call_name (w *%Wgsl, n s64) %Str {
+  $ a *%Ast = w.f.ast
+  $ name %Str = dn(a, n)
+  $ sig s64 = omget(&w.f.fns, name, -1)
+  ? !wg_image_params(w, sig) {
+    ^ wg_name(w, name, "!")
+  }
+  $ args %Vec<s64> = node_items(a, nd_val(a, n, "args"))
+  $ params %Vec<s64> = w.f.tys.p[sig].params
+  $~ bindings %Vec<%Str> = vnew<%Str>()
+  $~ variant %Str = name
+  * i 0 params.n {
+    $~ binding %Str = ""
+    ? sstarts(ts(w.f, params.p[i]), "image") {
+      binding = wg_image_arg(w, dn(a, args.p[i]))
+      ? !omhas(&w.f.binds, binding) {
+        front_at(w.f, args.p[i], "can't find the storage image binding at this call")
+      }
+      variant = \fmt("{}_{}_{}", variant, i, binding)
+    }
+    vpush(&bindings, binding)
+  }
+  $ unique %Str = wg_name(w, variant, "~image")
+  * i 0 w.variants.n {
+    ? seq(w.variants.p[i].name, unique) {
+      vfree(&bindings)
+      ^ unique
+    }
+  }
+  vpush(&w.variants, %WgVariant{ node: smget(&w.functions, name, -1), name: unique, bindings: bindings, sig: sig })
+  ^ unique
+}
+
+@ wg_expr (w *%Wgsl, n s64) v {
+  $ a *%Ast = w.f.ast
+  $ kind s64 = a.nodes.p[n].kind
+  $ ty s64 = wg_expr_ty(w, n)
+  ? kind == K_IDENT {
+    $ name %Str = dn(a, n)
+    ? a.nodes.p[n].shbinding || smhas(&w.images, name) {
+      bps(&w.out, wg_name(w, wg_image_arg(w, name), "$"))
+    } : {
+      bps(&w.out, wg_name(w, name, ""))
+    }
+  } : ? kind == K_FIELD {
+    $ base s64 = fnode(a, n, "base")
+    wg_expr(w, base)
+    bpc(&w.out, `.)
+    $ name %Str = dn(a, n)
+    ? tk(w.f, wg_expr_ty(w, base)) == TY_SHVEC {
+      bps(&w.out, name)
+    } : {
+      bps(&w.out, wg_name(w, name, ""))
+    }
+  } : ? kind == K_FLTLIT {
+    wg_float(w, n, fnum(a, n))
+  } : ? kind == K_INTLIT {
+    $~ num %Big = int_bg(a, n)
+    ? tk(w.f, ty) == TY_FLOAT {
+      wg_float(w, n, bg_to_f64(&num))
+    } : {
+      wg_int(w, ty, s64(bg_low64(&num)))
+    }
+  } : ? (kind == K_CASTN) || (kind == K_ARRLIT) {
+    bps(&w.out, wg_ty(w, ty))
+    ? kind == K_ARRLIT {
+      wg_args(w, nd_val(a, n, "items"))
+    } : {
+      wg_args(w, nd_val(a, n, "args"))
+    }
+  } : ? kind == K_CAST {
+    wg_cast(w, n, ty)
+  } : ? kind == K_CALL {
+    bps(&w.out, wg_call_name(w, n))
+    $ params %Vec<s64> = w.f.tys.p[omget(&w.f.fns, dn(a, n), -1)].params
+    $ args %Vec<s64> = node_items(a, nd_val(a, n, "args"))
+    $~ first b = 1
+    bpc(&w.out, `()
+    * i 0 args.n {
+      ? !sstarts(ts(w.f, params.p[i]), "image") {
+        ? !first {
+          bps(&w.out, ", ")
+        }
+        first = 0
+        wg_expr(w, args.p[i])
+      }
+    }
+    bpc(&w.out, `))
+  } : ? kind == K_BIN {
+    wg_binary(w, fstr(a, n, "op"), fnode(a, n, "a"), fnode(a, n, "b"))
+  } : ? kind == K_UN {
+    $ op %Str = fstr(a, n, "op")
+    $ child s64 = fnode(a, n, "a")
+    ? seq(op, "-") && (a.nodes.p[child].kind == K_INTLIT) && seq(fstr(a, child, "v"), "2147483648") && seq(ts(w.f, ty), "s32") {
+      wg_int(w, ty, -2147483648)
+    } : {
+      ? seq(op, "-") && sh_mat(w.f, ty) {
+        bps(&w.out, "(-1.0f * ")
+      } : {
+        bps(&w.out, \fmt("({}", op))
+      }
+      wg_expr(w, child)
+      bpc(&w.out, `))
+    }
+  } : ? kind == K_STRUCTLIT {
+    wg_struct_lit(w, n, ty)
+  } : ? kind == K_INDEX {
+    wg_subscript(w, n)
+  } : ? kind == K_INTRINSIC {
+    wg_intrinsic(w, n)
+  } : ? kind == K_INTRT {
+    bps(&w.out, \fmt("bitcast<{}>", wg_ty(w, ty)))
+    wg_args(w, nd_val(a, n, "args"))
+  } : {
+    front_at(w.f, n, \fmt("{} is outside the WGSL shader subset", kword(kind, 0)))
+  }
+  ^
+}
+
+@ wg_indent (w *%Wgsl) v {
+  * i 0 w.depth {
+    bps(&w.out, "  ")
+  }
+  ^
+}
+
+@ wg_if (w *%Wgsl, n s64) v {
+  $ a *%Ast = w.f.ast
+  bps(&w.out, "if ")
+  wg_expr(w, fnode(a, n, "cond"))
+  wg_braced(w, nd_val(a, n, "then"))
+  $ els s64 = nd_val(a, n, "els")
+  ? a.vals.p[els].k != V_NONE {
+    $ branches %Vec<s64> = node_items(a, els)
+    bps(&w.out, " else ")
+    ? (branches.n == 1) && (a.nodes.p[branches.p[0]].kind == K_IF) {
+      wg_if(w, branches.p[0])
+    } : {
+      wg_braced(w, els)
+    }
+  }
+  ^
+}
+
+@ wg_for (w *%Wgsl, n s64) v {
+  $ a *%Ast = w.f.ast
+  $ lo s64 = fnode(a, n, "lo")
+  $ hi s64 = fnode(a, n, "hi")
+  $ ty %Str = wg_ty(w, wg_expr_ty(w, lo))
+  $ name %Str = wg_name(w, dn(a, n), "")
+  $ save_end b = !is_lit(a, hi)
+  $~ begin %Str = ""
+  $~ end %Str = ""
+  ? save_end {
+    bps(&w.out, "{\n")
+    w.depth += 1
+    ? !is_lit(a, lo) {
+      begin = wg_name(w, \fmt("vibe_begin_{}", n), "~")
+      wg_indent(w)
+      bps(&w.out, \fmt("let {}: {} = ", begin, ty))
+      wg_expr(w, lo)
+      bps(&w.out, ";\n")
+    }
+    end = wg_name(w, \fmt("vibe_end_{}", n), "~")
+    wg_indent(w)
+    bps(&w.out, \fmt("let {}: {} = ", end, ty))
+    wg_expr(w, hi)
+    bps(&w.out, ";\n")
+    wg_indent(w)
+  }
+  bps(&w.out, \fmt("for (var {}: {} = ", name, ty))
+  ? begin.n > 0 {
+    bps(&w.out, begin)
+  } : {
+    wg_expr(w, lo)
+  }
+  bps(&w.out, \fmt("; {} < ", name))
+  ? save_end {
+    bps(&w.out, end)
+  } : {
+    wg_expr(w, hi)
+  }
+  bps(&w.out, \fmt("; {}++)", name))
+  wg_braced(w, nd_val(a, n, "body"))
+  ? save_end {
+    w.depth -= 1
+    bpc(&w.out, `\n)
+    wg_indent(w)
+    bpc(&w.out, `})
+  }
+  ^
+}
+
+@ wg_assign (w *%Wgsl, n s64) v {
+  $ a *%Ast = w.f.ast
+  $ target s64 = fnode(a, n, "target")
+  $ value s64 = fnode(a, n, "value")
+  wg_expr(w, target)
+  ? (a.nodes.p[value].kind == K_BIN) && (target == fnode(a, value, "a")) {
+    $ op %Str = fstr(a, value, "op")
+    $ rhs s64 = fnode(a, value, "b")
+    $ lt s64 = wg_expr_ty(w, target)
+    ? !word_in(op, "<< >>") && (!(word_in(op, "/ %") && (tk(w.f, sh_elem(w.f, lt)) == TY_INT))) {
+      bps(&w.out, \fmt(" {}= ", op))
+      wg_expr(w, rhs)
+      ^
+    }
+  }
+  bps(&w.out, " = ")
+  wg_expr(w, value)
+  ^
+}
+
+@ wg_block (w *%Wgsl, value s64) v {
+  $ a *%Ast = w.f.ast
+  $ stmts %Vec<s64> = node_items(a, value)
+  w.depth += 1
+  * i 0 stmts.n {
+    $ n s64 = stmts.p[i]
+    $ k s64 = a.nodes.p[n].kind
+    wg_indent(w)
+    ? k == K_IF {
+      wg_if(w, n)
+      bpc(&w.out, `\n)
+      *>
+    }
+    ? k == K_WHILE {
+      $ cond s64 = fnode(a, n, "cond")
+      $ body s64 = nd_val(a, n, "body")
+      ? (a.nodes.p[cond].kind == K_INTLIT) && lit_is(a, cond, "1") && (has_break(w.f, body) || returns(w.f, body)) {
+        bps(&w.out, "loop")
+      } : {
+        bps(&w.out, "while ")
+        wg_expr(w, cond)
+      }
+      wg_braced(w, body)
+      bpc(&w.out, `\n)
+      *>
+    }
+    ? k == K_FOR {
+      wg_for(w, n)
+      bpc(&w.out, `\n)
+      *>
+    }
+    ? k == K_LET {
+      $~ keyword %Str = "let"
+      ? fbool(a, n, "mut") {
+        keyword = "var"
+      }
+      bps(&w.out, \fmt("{} {}: {}", keyword, wg_name(w, dn(a, n), ""), wg_ty(w, wg_expr_ty(w, n))))
+      $ init s64 = fnode_opt(a, n, "init")
+      ? init >= 0 {
+        bps(&w.out, " = ")
+        wg_expr(w, init)
+      }
+    } : ? k == K_ASSIGN {
+      wg_assign(w, n)
+    } : ? k == K_RETURN {
+      bps(&w.out, "return")
+      $ value_node s64 = fnode_opt(a, n, "value")
+      ? value_node >= 0 {
+        bpc(&w.out, 0x20)
+        wg_expr(w, value_node)
+      }
+    } : ? k == K_BREAK {
+      bps(&w.out, "break")
+    } : ? k == K_CONTINUE {
+      bps(&w.out, "continue")
+    } : ? k == K_EXPRSTMT {
+      $ e s64 = fnode(a, n, "expr")
+      ? (a.nodes.p[e].kind == K_INTRINSIC) && seq(dn(a, e), "discard") {
+        bps(&w.out, "discard")
+      } : {
+        ? tk(w.f, wg_expr_ty(w, e)) != TY_VOID {
+          bps(&w.out, "_ = ")
+        }
+        wg_expr(w, e)
+      }
+    } : {
+      front_at(w.f, n, \fmt("{} is outside the WGSL shader subset", kword(k, 0)))
+    }
+    bps(&w.out, ";\n")
+  }
+  w.depth -= 1
+  ^
+}
+
+@ wg_braced (w *%Wgsl, items s64) v {
+  bps(&w.out, " {\n")
+  wg_block(w, items)
+  wg_indent(w)
+  bpc(&w.out, `})
+  ^
+}
+
+@ wg_function (w *%Wgsl, n s64, sig s64, variant %Str, bindings %Vec<%Str>) v {
+  $ a *%Ast = w.f.ast
+  $ t %Ty = w.f.tys.p[sig]
+  $~ name %Str = dn(a, n)
+  $ entry b = a.nodes.p[n].kind == K_ENTRY
+  $~ stage %Str = ""
+  ? entry {
+    stage = fstr(a, n, "stage")
+    bps(&w.out, \fmt("@{}\n", stage))
+    ? seq(stage, "compute") {
+      $ sizes %Vec<s64> = node_items(a, nd_val(a, n, "wsize"))
+      bps(&w.out, \fmt("@workgroup_size({}, {}, {})\n", sh_size_val(w.f, sizes.p[0]), sh_size_val(w.f, sizes.p[1]), sh_size_val(w.f, sizes.p[2])))
+    }
+  } : ? variant.n > 0 {
+    name = variant
+  } : {
+    name = wg_name(w, name, "!")
+  }
+  w.images = smnew<%Str>()
+  bps(&w.out, \fmt("fn {}(", name))
+  $ params %Vec<s64> = items_of(a, nd_val(a, n, "params"))
+  $~ first b = 1
+  * i 0 params.n {
+    $ item s64 = params.p[i]
+    $ ty s64 = t.params.p[i]
+    $ pname %Str = a.vals.p[tup_item(a, item, 0)].t
+    ? (bindings.n > i) && (bindings.p[i].n > 0) {
+      smset(&w.images, pname, bindings.p[i])
+      *>
+    }
+    ? !first {
+      bps(&w.out, ", ")
+    }
+    first = 0
+    wg_tuple_mark(w, item, ty)
+    $~ type_text %Str = ""
+    ? tk(w.f, ty) == TY_RES {
+      type_text = wg_resource(w, n, ty, "")
+    } : {
+      type_text = wg_ty(w, ty)
+    }
+    bps(&w.out, \fmt("{}: {}", wg_name(w, pname, ""), type_text))
+  }
+  bpc(&w.out, `))
+  ? tk(w.f, t.ret) != TY_VOID {
+    bps(&w.out, " -> ")
+    ? entry {
+      $ mark s64 = fnode_opt(a, n, "rmark")
+      ? mark >= 0 {
+        wg_mark(w, mark, t.ret)
+      } : ? seq(stage, "fragment") && (tk(w.f, t.ret) != TY_STRUCT) {
+        bps(&w.out, "@location(0) ")
+      }
+    }
+    bps(&w.out, wg_ty(w, t.ret))
+  }
+  bps(&w.out, " {\n")
+  wg_block(w, nd_val(a, n, "body"))
+  bps(&w.out, "}\n\n")
+  ^
+}
+
+@ wg_const_value (w *%Wgsl, n s64, ty s64, lanes *%Vec<%CV>, lane *s64) v {
+  $ t %Ty = w.f.tys.p[ty]
+  ? (t.k == TY_SHVEC) || (t.k == TY_MAT) || (t.k == TY_ARR) {
+    bps(&w.out, wg_ty(w, ty))
+    bpc(&w.out, `()
+    * i 0 t.n {
+      ? i > 0 {
+        bps(&w.out, ", ")
+      }
+      wg_const_value(w, n, t.to, lanes, lane)
+    }
+    bpc(&w.out, `))
+  } : {
+    $~ c %CV = lanes.p[lane']
+    lane' += 1
+    ? c.isf {
+      wg_float(w, n, c.fv)
+    } : {
+      wg_int(w, ty, s64(bg_low64(&c.v)))
+    }
+  }
+  ^
+}
+
+@ wg_const (w *%Wgsl, n s64, name %Str) v {
+  $~ c %Const = omget(&w.f.constants, name, %Const{ ty: -1, isf: 0, iv: bg_zero(), fv: 0.0 })
+  bps(&w.out, \fmt("const {}: {} = ", wg_name(w, name, ""), wg_ty(w, c.ty)))
+  ? omhas(&w.f.shc, name) {
+    $~ flat %ShC = omget(&w.f.shc, name, %ShC{ ls: vnew<%CV>() })
+    $~ lane s64 = 0
+    wg_const_value(w, n, c.ty, &flat.ls, &lane)
+  } : ? c.isf {
+    wg_float(w, n, c.fv)
+  } : {
+    wg_int(w, c.ty, s64(bg_low64(&c.iv)))
+  }
+  bps(&w.out, ";\n\n")
+  ^
+}
+
+@ wgsl_emit (f *%Front) %Str {
+  $ a *%Ast = f.ast
+  $~ w %Wgsl = %Wgsl{ f: f, out: bnew(), names: smnew<%Str>(), taken: smnew<s64>(), types: smnew<s64>(), runtime: smnew<s64>(), helpers: bnew(), functions: smnew<s64>(), images: smnew<%Str>(), variants: vnew<%WgVariant>(), depth: 0 }
+  $~ entries s64 = 0
+  * i 0 f.decls.n {
+    $ d %Decl = f.decls.p[i]
+    $ k s64 = a.nodes.p[d.node].kind
+    $ name %Str = dn(a, d.node)
+    f.file = d.file
+    ? k == K_ENTRY {
+      ? wg_reserved(name) {
+        front_at(f, d.node, \fmt("WGSL entry name '{}' is reserved", name))
+      }
+      smset(&w.taken, name, 1)
+      entries += 1
+    }
+    ? k == K_BINDING {
+      wg_need_ty(&w, omget(&f.binds, name, -1))
+    } : ? (k == K_FN) || (k == K_ENTRY) {
+      $ key %Str = wg_fn_key(a, d.node)
+      ? smhas(&f.shfn, key) {
+        smset(&w.functions, key, d.node)
+        $ sig %Ty = f.tys.p[omget(&f.fns, key, -1)]
+        * j 0 sig.params.n {
+          wg_need_ty(&w, sig.params.p[j])
+        }
+        wg_need_ty(&w, sig.ret)
+        wg_need_body(&w, nd_val(a, d.node, "body"))
+      }
+    }
+  }
+  ? entries == 0 {
+    front_fail(f, "vibec: --emit-wgsl needs a shader entry")
+  }
+  * i 0 f.decls.n {
+    $ d %Decl = f.decls.p[i]
+    $ k s64 = a.nodes.p[d.node].kind
+    $ name %Str = dn(a, d.node)
+    f.file = d.file
+    ? k == K_STRUCT {
+      ? smhas(&w.types, \fmt("%{}", name)) {
+        wg_struct(&w, d.node, omget(&f.types, name, -1))
+      }
+    } : ? k == K_BINDING {
+      wg_binding(&w, d.node)
+    } : ? (k == K_GLOBAL) && smhas(&f.shrefs, name) {
+      wg_const(&w, d.node, name)
+    } : ? (k == K_ENTRY) || (k == K_FN) {
+      $ key %Str = wg_fn_key(a, d.node)
+      ? smhas(&f.shfn, key) {
+        $ sig s64 = omget(&f.fns, key, -1)
+        ? !wg_image_params(&w, sig) {
+          wg_function(&w, d.node, sig, "", vnew<%Str>())
+        }
+      }
+    }
+  }
+  $~ next s64 = 0
+  * next < w.variants.n {
+    $ variant %WgVariant = w.variants.p[next]
+    wg_function(&w, variant.node, variant.sig, variant.name, variant.bindings)
+    next += 1
+  }
+  ? w.helpers.n > 0 {
+    bps(&w.out, bstr(&w.helpers))
+    ^ bstr(&w.out)
+  }
+  $ source %Str = bstr(&w.out)
+  ^ ssub(source, 0, source.n - 1)
+}
+
+@ wgsl_compile (path %Str, search %Vec<%Str>, json s64) %Str {
+  $~ ast %Ast = ast_new()
+  $~ f %Front = fe_new(&ast, search, path, json)
+  f.shwgsl = 1
+  $~ grp %Vec<%Decl> = vnew<%Decl>()
+  fe_load(&f, path, "", 0, &grp, 0)
+  fe_collect(&f)
+  lower_all(&f)
+  $ source %Str = wgsl_emit(&f)
+  ast_free(&ast)
+  ^ source
+}
+
+; The same compiler runs in a child so the embedded shader's parse and type
+; errors can be reported at the host's \wgsl expression.
+@ fe_wgsl (f *%Front, e s64) %Str {
+  ? f.shwgsl {
+    front_at(f, e, "a WGSL source file can't embed another shader with \\wgsl")
+    ^ ""
+  }
+  $ a *%Ast = f.ast
+  $ path %Str = pjoin(fstr(a, e, "base"), fstr(a, e, "path"))
+  ?? stat(path) {
+    |Ok(info) {
+      ? (info.mode & S_IFMT) != S_IFREG {
+        front_at(f, e, \fmt("\\wgsl: not a source file: {}", path))
+        ^ ""
+      }
+    }
+    |Err(err) {
+      front_at(f, e, \fmt("\\wgsl: cannot find {}", path))
+      ^ ""
+    }
+  }
+  $~ fds [2]s32
+  ? pip(&fds[0]) < 0 {
+    front_at(f, e, "\\wgsl: cannot open a pipe for the shader compiler")
+    ^ ""
+  }
+  $ read_end s64 = s64(fds[0])
+  $ write_end s64 = s64(fds[1])
+  $ child s64 = fork()
+  ? child == 0 {
+    fc(read_end)
+    ? (dup2(write_end, 1) < 0) || (dup2(write_end, 2) < 0) {
+      ex(1)
+    }
+    ? write_end > 2 {
+      fc(write_end)
+    }
+    $ code %Str = wgsl_compile(path, f.incs, 0)
+    ?? write_all(1, code.p, code.n) {
+      |Ok(n) {
+        ex(0)
+      }
+      |Err(err) {
+        ex(1)
+      }
+    }
+  }
+  fc(write_end)
+  ? child < 0 {
+    fc(read_end)
+    front_at(f, e, "\\wgsl: cannot start the shader compiler")
+    ^ ""
+  }
+  $ result %Res<%Str, s64> = read_all(read_end)
+  fc(read_end)
+  $~ status s32 = 0
+  $~ waited s64 = \61(child, &status, 0, 0)
+  * waited == EINTR {
+    waited = \61(child, &status, 0, 0)
+  }
+  ?? result {
+    |Ok(text) {
+      ? (waited == child) && (status == 0) {
+        ^ text
+      }
+      $~ rest %Str = strim(text)
+      $~ done b = 0
+      $~ message %Buf = bnew()
+      * !done {
+        $ line %Str = strim(stok(&rest, `\n, &done))
+        ? line.n > 0 {
+          ? message.n > 0 {
+            bps(&message, " | ")
+          }
+          bps(&message, line)
+        }
+      }
+      ? message.n == 0 {
+        bps(&message, "the shader compiler failed")
+      }
+      front_at(f, e, \fmt("\\wgsl: {}", bstr(&message)))
+    }
+    |Err(err) {
+      front_at(f, e, "\\wgsl: cannot read the shader compiler output")
+    }
+  }
+  ^ ""
+}

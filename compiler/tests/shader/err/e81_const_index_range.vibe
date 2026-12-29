@@ -1,0 +1,10 @@
+; err: e81_const_index_range.vibe:5:5: index out of range for vec3: it has 3 lanes or columns
+; exit: 1
+@ f (v vec3) vec3 {
+  $~ w vec3 = v
+  w[3] = 1.0
+  ^ w
+}
+@! () s64 {
+  ^ 0
+}

@@ -31,4 +31,4 @@ vibec = "vibelang.cli:main"
 packages = ["vibelang"]
 
 [tool.setuptools.package-data]
-vibelang = ["stdlib/*.vibe"]
+vibelang = ["stdlib/*.vibe", "web/*.js"]

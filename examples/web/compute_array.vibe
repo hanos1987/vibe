@@ -1,0 +1,81 @@
+; Fill a two-layer texture with a Vibe compute shader and print its packed bytes.
+<<"web.vibe"
+<<"heap.vibe"
+
+$ shader %Str = \wgsl("../shaders/compute_array.vibe")
+$~ pending_read s32
+$~ pending_buffer s32
+$~ image_handle s32
+$~ output_handle s32
+$~ data [120]u8
+$~ buffer_data [120]u8
+
+@ report (now f64, dt f64) v {
+  ? pending_read > 0 {
+    $ n s32 = gpu_read_result(pending_read, &data[0], 120)
+    ? n == 0 { ^ }
+    pending_read = 0
+    gpu_destroy(image_handle)
+    ? n != 120 {
+      pending_buffer = 0
+      ps("readback failed\n")
+      ^
+    }
+  }
+  ? pending_buffer == 0 { ^ }
+  $ n s32 = gpu_read_result(pending_buffer, &buffer_data[0], 120)
+  ? n == 0 { ^ }
+  pending_buffer = 0
+  gpu_destroy(output_handle)
+  ? (n != 120) || (!seq(%Str{ p: &data[0], n: 120 }, %Str{ p: &buffer_data[0], n: 120 })) {
+    ps("readback failed\n")
+    ^
+  }
+  * i 0 30 {
+    $ p s64 = i * 4
+    \print("{} {} {} {}\n", data[p], data[p + 1], data[p + 2], data[p + 3])
+  }
+  ps("compute done\n")
+}
+
+@! () s64 {
+  gsrc(shader)
+  $ module0 s32 = gpu_shader()
+  $ entry %Str = "bake"
+  $ pipeline s32 = gpu_compute_pipeline(module0, entry.p, s32(entry.n))
+  $ tex s32 = gpu_texture(TEX_2D_ARRAY, TEX_RGBA8UNORM, 5, 3, 2, 1, TEX_STORAGE | TEX_COPY_SRC | TEX_SAMPLED)
+  $ view s32 = gpu_view(tex, TEX_2D_ARRAY, 0, 1, 0, 2)
+  $~ bindings %GpuBinding = %GpuBinding{ binding: 0, kind: GPU_BIND_VIEW, handle: view }
+  $ group s32 = gpu_bind_resources(pipeline, 0, &bindings, 1)
+  gpu_compute_begin()
+  gpu_pipe(pipeline)
+  gpu_bindg(0, group)
+  gpu_dispatch(2, 2, 2)
+  gpu_compute_end()
+  pending_read = gpu_read_texture(tex, 0, 5, 3, 2)
+  image_handle = tex
+  $ inspect_name %Str = "inspect"
+  $ inspect_pipe s32 = gpu_compute_pipeline(module0, inspect_name.p, s32(inspect_name.n))
+  output_handle = gpu_buffer(120, BUF_STORAGE)
+  $ smp s32 = gpu_sampler(0, 0)
+  $~ args0 [3]%GpuBinding = [
+    %GpuBinding{ binding: 0, kind: GPU_BIND_VIEW, handle: view },
+    %GpuBinding{ binding: 1, kind: GPU_BIND_SAMPLER, handle: smp },
+    %GpuBinding{ binding: 2, kind: GPU_BIND_BUFFER, handle: output_handle }
+  ]
+  $ inspect_group s32 = gpu_bind_resources(inspect_pipe, 1, &args0[0], 3)
+  $ dispatch s32 = gpu_buffer(12, BUF_STORAGE_INDIRECT)
+  $~ size [3]u32 = [2, 2, 2]
+  gpu_write(dispatch, 0, *u8(&size[0]), 12)
+  gpu_compute_begin()
+  gpu_pipe(inspect_pipe)
+  gpu_bindg(1, inspect_group)
+  gpu_dispatch_indirect(dispatch, 0)
+  gpu_compute_end()
+  pending_buffer = gpu_read_buffer(output_handle, 0, 120)
+  gpu_destroy(view)
+  gpu_destroy(smp)
+  gpu_destroy(dispatch)
+  frame_loop(@report)
+  ^ 0
+}

@@ -1,0 +1,2 @@
+$ s %Str = "a\nb\tc\rd\0e\\f\'g\"h\ei`j"
+$ t %Str = "\x41\x7f\x00\xff\x0a"

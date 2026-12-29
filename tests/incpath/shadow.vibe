@@ -1,0 +1,4 @@
+; shadow.vibe: a copy in the includer's own folder; it wins over lib/shadow.vibe
+@ shadow_value () s64 {
+  ^ 3
+}

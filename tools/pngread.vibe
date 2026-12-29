@@ -1,0 +1,271 @@
+; pngread: a PNG reader for checking test images. Test tool, not part of the library.
+; It checks each chunk's CRC-32, joins the IDAT chunks, inflates them with zlib_inflate
+; (vibelang/stdlib/inflate.vibe) and unfilters the scanlines (all five filter types). For each
+; file it prints the size, the colour type, and the SHA-256 of the inflated bytes and of the
+; pixel bytes:
+;
+;   pngread FILE...
+;   OK <file> <w> <h> ctype=<c> bpp=<b> raw=<n> raw_sha256=<hex> pix_sha256=<hex>
+;   ERR <file> <reason>
+;
+; In scope: bit depth 8, colour types 0 (grey), 2 (RGB), 3 (palette index), 4 (grey and alpha)
+; and 6 (RGBA), not interlaced. Any other depth, and Adam7 interlace, is an ERR line. The
+; exit status is 1 when any file gives an ERR line or cannot be read.
+
+<<"std.vibe"
+<<"heap.vibe"
+<<"inflate.vibe"
+<<"sha256.vibe"
+
+$~ pngcrc [256]u32
+
+%PNG { w s64, h s64, ctype s64, bpp s64, raw %Str, pix %Str }
+
+@ pngcrc_init () v {
+  * n 0 256 {
+    $~ c u32 = u32(n)
+    * k 0 8 {
+      ? (c & 1) != 0 {
+        c = 0xEDB88320 ^ (c >> 1)
+      } : {
+        c = c >> 1
+      }
+    }
+    pngcrc[n] = c
+  }
+  ^
+}
+
+; CRC-32 (ISO 3309, as PNG uses it) of the n bytes at p
+@ pngcrc_of (p *u8, n s64) u32 {
+  $~ c u32 = 0xFFFFFFFF
+  * i 0 n {
+    $ k = s64((c ^ u32(p[i])) & 255)
+    c = pngcrc[k] ^ (c >> 8)
+  }
+  ^ c ^ 0xFFFFFFFF
+}
+
+; a 4-byte big-endian number at p
+@ pn32 (p *u8) s64 {
+  ^ (s64(p[0]) << 24) | (s64(p[1]) << 16) | (s64(p[2]) << 8) | s64(p[3])
+}
+
+@ paeth (a s64, b s64, c s64) s64 {
+  $ p = (a + b) - c
+  $ pa = abs(p - a)
+  $ pb = abs(p - b)
+  $ pc = abs(p - c)
+  ? (pa <= pb) && (pa <= pc) {
+    ^ a
+  }
+  ? pb <= pc {
+    ^ b
+  }
+  ^ c
+}
+
+; undo the filters of the h scanlines in raw into pix (w * bpp bytes per row)
+@ pngunfilter (raw %Str, w s64, h s64, bpp s64, pix *u8) %Res<s64, %Str> {
+  $ stride = w * bpp
+  $ row = stride + 1
+  * y 0 h {
+    $ f = s64(raw.p[y * row])
+    $ src = (y * row) + 1
+    $ dst = y * stride
+    $ up = dst - stride
+    * x 0 stride {
+      $ cur = s64(raw.p[src + x])
+      $~ left s64 = 0
+      $~ above s64 = 0
+      $~ corner s64 = 0
+      ? x >= bpp {
+        left = s64(pix[dst + (x - bpp)])
+      }
+      ? y > 0 {
+        above = s64(pix[up + x])
+      }
+      ? (y > 0) && (x >= bpp) {
+        corner = s64(pix[up + (x - bpp)])
+      }
+      $~ pr s64 = 0
+      ? f == 0 {
+        pr = 0
+      } : ? f == 1 {
+        pr = left
+      } : ? f == 2 {
+        pr = above
+      } : ? f == 3 {
+        pr = (left + above) >> 1
+      } : ? f == 4 {
+        pr = paeth(left, above, corner)
+      } : {
+        ^ %Res|Err("bad filter type")
+      }
+      pix[dst + x] = u8((cur + pr) & 255)
+    }
+  }
+  ^ %Res|Ok(stride * h)
+}
+
+@ pngdecode (data %Str) %Res<%PNG, %Str> {
+  $ sig [8]u8 = [137, 80, 78, 71, 13, 10, 26, 10]
+  ? data.n < 8 {
+    ^ %Res|Err("too short for a PNG")
+  }
+  * i 0 8 {
+    ? data.p[i] != sig[i] {
+      ^ %Res|Err("not a PNG file")
+    }
+  }
+  $~ pos s64 = 8
+  $~ ihdr s64 = 0
+  $~ iend s64 = 0
+  $~ w s64 = 0
+  $~ h s64 = 0
+  $~ ctype s64 = 0
+  $~ z = bnew()
+  * (iend == 0) && ((pos + 8) <= data.n) {
+    $ n = pn32(data.p + pos)
+    ? (n < 0) || (((pos + 12) + n) > data.n) {
+      bfree(&z)
+      ^ %Res|Err("a chunk runs past the end of the file")
+    }
+    $ body = data.p + (pos + 8)
+    $ crc = pn32(body + n)
+    ? s64(pngcrc_of(data.p + (pos + 4), 4 + n)) != crc {
+      bfree(&z)
+      ^ %Res|Err("chunk CRC mismatch")
+    }
+    $ kind = %Str{ p: data.p + (pos + 4), n: 4 }
+    ? seq(kind, "IHDR") {
+      ihdr = 1
+      w = pn32(body)
+      h = pn32(body + 4)
+      ? (body[8] != 8) {
+        bfree(&z)
+        ^ %Res|Err("bit depth is out of scope")
+      }
+      ctype = s64(body[9])
+      ? (ctype != 0) && (ctype != 2) && (ctype != 3) && (ctype != 4) && (ctype != 6) {
+        bfree(&z)
+        ^ %Res|Err("colour type is out of scope")
+      }
+      ? (body[10] != 0) || (body[11] != 0) {
+        bfree(&z)
+        ^ %Res|Err("unknown compression or filter method")
+      }
+      ? body[12] != 0 {
+        bfree(&z)
+        ^ %Res|Err("interlaced PNG is out of scope")
+      }
+    } : ? seq(kind, "IDAT") {
+      bpb(&z, body, n)
+    } : ? seq(kind, "IEND") {
+      iend = 1
+    }
+    pos = (pos + 12) + n
+  }
+  ? ihdr == 0 {
+    bfree(&z)
+    ^ %Res|Err("no IHDR chunk")
+  }
+  ? iend == 0 {
+    bfree(&z)
+    ^ %Res|Err("no IEND chunk")
+  }
+  $~ bpp s64 = 1
+  ? ctype == 2 {
+    bpp = 3
+  } : ? ctype == 4 {
+    bpp = 2
+  } : ? ctype == 6 {
+    bpp = 4
+  }
+  $ rz = zlib_inflate(bstr(&z))
+  bfree(&z)
+  ?? rz {
+    |Err(e) {
+      ^ %Res|Err(e)
+    }
+    |Ok(raw) {
+      $ want = h * ((w * bpp) + 1)
+      ? raw.n != want {
+        del(raw.p)
+        ^ %Res|Err("inflated length is not h times (1 + w * bpp)")
+      }
+      $ pix *u8 = new((((w * bpp) * h)) + 1)
+      $ ur = pngunfilter(raw, w, h, bpp, pix)
+      ?? ur {
+        |Err(e) {
+          del(raw.p)
+          del(pix)
+          ^ %Res|Err(e)
+        }
+        |Ok(n) {
+          ^ %Res|Ok(%PNG{ w: w, h: h, ctype: ctype, bpp: bpp, raw: raw, pix: %Str{ p: pix, n: n } })
+        }
+      }
+    }
+  }
+}
+
+@ pngone (name %Str, data %Str) s64 {
+  $ r = pngdecode(data)
+  ?? r {
+    |Err(e) {
+      ps("ERR ")
+      ps(name)
+      ps(" ")
+      ps(e)
+      nl()
+      ^ 1
+    }
+    |Ok(p) {
+      $ rh %Str = sha256_hex(p.raw)
+      $ ph %Str = sha256_hex(p.pix)
+      ps("OK ")
+      ps(name)
+      ps(" ")
+      printi(p.w)
+      ps(" ")
+      printi(p.h)
+      ps(" ctype=")
+      printi(p.ctype)
+      ps(" bpp=")
+      printi(p.bpp)
+      ps(" raw=")
+      printi(p.raw.n)
+      ps(" raw_sha256=")
+      ps(rh)
+      ps(" pix_sha256=")
+      ps(ph)
+      nl()
+      del(rh.p)
+      del(ph.p)
+      del(p.raw.p)
+      del(p.pix.p)
+    }
+  }
+  ^ 0
+}
+
+@! () s64 {
+  pngcrc_init()
+  $~ bad s64 = 0
+  * i 1 argc() {
+    $ data %Str = fall(argp(i))
+    ? data.n == 0 {
+      ps("ERR ")
+      ps(arg(i))
+      ps(" cannot read the file\n")
+      bad += 1
+    } : {
+      bad += pngone(arg(i), data)
+    }
+  }
+  ? bad > 0 {
+    ^ 1
+  }
+  ^ 0
+}

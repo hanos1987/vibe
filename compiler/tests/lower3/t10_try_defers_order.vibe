@@ -1,0 +1,25 @@
+<<"std.vibe"
+
+; a `!` failure runs the defers of every scope, innermost first, before the return
+@ pick (n s64) %Res<s64, s64> {
+  ^ %Res|Err(n)
+}
+@ use (n s64) %Res<s64, s64> {
+  $~ acc s64 = 1
+  ? n > 0 {
+    acc = 2
+    ? n > 1 {
+      $ v s64 = pick(n)!
+      ^ %Res|Ok(v)
+    }
+  }
+  ^ %Res|Ok(acc)
+}
+@! () s64 {
+  $ r %Res<s64, s64> = use(2)
+  ?? r {
+    |Ok(v) { ^ v }
+    |Err(e) { ^ e }
+  }
+  ^ 0
+}

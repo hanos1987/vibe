@@ -1,0 +1,8 @@
+; err: e04_vec_mixed_types.vibe:4:7: operator '+' is not defined on vec3 and vec2: the two vectors must have the same type, and the element type must take the operator
+; exit: 1
+@ f (v vec3, w vec2) vec3 {
+  ^ v + w
+}
+@! () s64 {
+  ^ 0
+}

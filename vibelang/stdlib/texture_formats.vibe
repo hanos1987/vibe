@@ -1,0 +1,9 @@
+; Texel formats shared by the CPU shader helpers and the WebGPU bridge.
+$$ TEX_RGBA8UNORM s32 = 1
+$$ TEX_RGBA16FLOAT s32 = 2
+$$ TEX_RGBA32FLOAT s32 = 3
+$$ TEX_R32FLOAT s32 = 4
+$$ TEX_R32UINT s32 = 5
+$$ TEX_RG32FLOAT s32 = 6
+$$ TEX_R32SINT s32 = 7
+$$ TEX_DEPTH32FLOAT s32 = 8

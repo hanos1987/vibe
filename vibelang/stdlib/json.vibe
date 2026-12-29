@@ -1,0 +1,673 @@
+; JSON (RFC 8259), written in VIBE. Include it yourself: <<"json.vibe"
+;
+;   %JV                 a value: |Null |Bool(b) |Num(%Str) |Str(%Str) |Arr(%Vec<*%JV>) |Obj(%Vec<%JKV>)
+;   %JKV                one object member: k (the key, decoded) and v (*%JV), in source order
+;   %JErr               a parse error: msg (a literal) and at (the byte offset in the input)
+;   jparse (s %Str) %Res<*%JV, %JErr>          one value and nothing but white space after it
+;   jlines (s %Str) %Res<%Vec<*%JV>, %JErr>    one value per line (JSON Lines)
+;   jser (v *%JV, b *%Buf) v                   canonical text appended to b
+;   jstr (v *%JV) %Str                         canonical text, a heap %Str; del(r.p) when done
+;   jnum (v *%JV) f64                          a number's nearest f64 (via fparse.vibe)
+;   jnum_chk (v *%JV) %Res<f64, s64>          the same, Err if it is no number f64 holds
+;   jget (v *%JV, key %Str) *%JV               first member named key of an object, or 0
+;   jfree (v *%JV) v                           frees a tree that jparse or jlines returned
+;
+; Choices, where RFC 8259 leaves room or says "may":
+;   - Numbers keep their exact text. The text is checked against the number grammar and
+;     written back unchanged, so 1.50 stays 1.50 and 1e400 stays 1e400. jnum gives the
+;     nearest f64 when a program wants one.
+;   - Strings hold decoded UTF-8. \u escapes become UTF-8, and a surrogate pair becomes one
+;     code point. A lone surrogate (high or low, with no partner) is an error.
+;   - Bytes inside strings must be valid UTF-8: no overlong forms, no surrogate code points,
+;     nothing past U+10FFFF. Invalid UTF-8 is an error. Outside strings only ASCII can appear.
+;   - White space is space, tab, LF and CR. A byte order mark is an error.
+;   - Nesting is limited to 512 levels of arrays and objects together (JMAXDEPTH).
+;   - An object keeps every member, duplicate keys included, in source order. jget finds
+;     the first one.
+;   - Output is canonical: no white space, no escapes except \" \\ and the control
+;     characters (\b \f \n \r \t, and \u00xx in lower case for the rest). "/" and bytes
+;     of 0x7f and above are written as they are. So canonical input comes back byte for byte.
+;   - jlines: one value per line, lines split at LF, a final LF is optional. A blank line is
+;     an error. An empty text has no values.
+;
+; Errors name the first byte that cannot continue the value, so at is where to look.
+
+<<"heap.vibe"
+<<"fparse.vibe"
+
+$$ JMAXDEPTH s64 = 512
+
+%| JV {
+  |Null
+  |Bool(b)
+  |Num(%Str)
+  |Str(%Str)
+  |Arr(%Vec<*%JV>)
+  |Obj(%Vec<%JKV>)
+}
+
+%JKV { k %Str, v *%JV }
+
+%JErr { msg %Str, at s64 }
+
+%JP { s %Str, i s64, lim s64, depth s64 }
+
+; ---- building and freeing trees -----------------------------------------------
+
+@ jnew (x %JV) *%JV {
+  $ n *%JV = *%JV(new(#%JV))
+  n' = x
+  ^ n
+}
+
+; a heap copy of s from byte a up to but not including byte b
+@ jdup (s %Str, a s64, b s64) %Str {
+  $ d *u8 = new((b - a) + 1)
+  cp(d, s.p + a, b - a)
+  d[b - a] = 0
+  ^ %Str{ p: d, n: b - a }
+}
+
+@ jfreekv (kv *%Vec<%JKV>) v {
+  * i 0 kv.n {
+    del(kv.p[i].k.p)
+    jfree(kv.p[i].v)
+  }
+  vfree(kv)
+}
+
+@ jfreelist (xs *%Vec<*%JV>) v {
+  * i 0 xs.n {
+    jfree(xs.p[i])
+  }
+  vfree(xs)
+}
+
+@ jfree (v *%JV) v {
+  $ x %JV = v'
+  ?? x {
+    |Num(t) {
+      del(t.p)
+    }
+    |Str(t) {
+      del(t.p)
+    }
+    |Arr(xs) {
+      jfreelist(&xs)
+    }
+    |Obj(kv) {
+      jfreekv(&kv)
+    }
+    |_ {
+    }
+  }
+  del(*u8(v))
+}
+
+; ---- parsing ----------------------------------------------------------------
+
+@ jat (p *%JP, c u8) b {
+  ^ (p.i < p.lim) && (p.s.p[p.i] == c)
+}
+
+@ jdigit (p *%JP) b {
+  ^ (p.i < p.lim) && (p.s.p[p.i] >= `0) && (p.s.p[p.i] <= `9)
+}
+
+@ jws (p *%JP) v {
+  * p.i < p.lim {
+    $ c = p.s.p[p.i]
+    ? (c == ` ) || (c == `\t) || (c == `\n) || (c == `\r) {
+      p.i += 1
+    } : {
+      ^
+    }
+  }
+  ^
+}
+
+; the literal w at the cursor, consumed when it matches
+@ jlit (p *%JP, w %Str) b {
+  ? (p.lim - p.i) < w.n {
+    ^ 0
+  }
+  ? beq(p.s.p + p.i, w.p, w.n) {
+    p.i += w.n
+    ^ 1
+  }
+  ^ 0
+}
+
+; the value of one hex digit, or -1
+@ jhexv (c u8) s64 {
+  ? (c >= `0) && (c <= `9) {
+    ^ s64(c - `0)
+  }
+  ? (c >= `a) && (c <= `f) {
+    ^ s64(c - `a) + 10
+  }
+  ? (c >= `A) && (c <= `F) {
+    ^ s64(c - `A) + 10
+  }
+  ^ -1
+}
+
+; the four hex digits at byte at, as a number, or -1
+@ jhex4 (p *%JP, at s64) s64 {
+  ? (at + 4) > p.lim {
+    ^ -1
+  }
+  $~ v = 0
+  * k 0 4 {
+    $ d = jhexv(p.s.p[at + k])
+    ? d < 0 {
+      ^ -1
+    }
+    v = (v * 16) + d
+  }
+  ^ v
+}
+
+; the length of the UTF-8 sequence that starts at byte i, or 0 when it is not valid
+@ jutf8 (p *%JP) s64 {
+  $ c = p.s.p[p.i]
+  ? c < 128 {
+    ^ 1
+  }
+  $~ n s64 = 0
+  ? (c >= 0xC2) && (c <= 0xDF) {
+    n = 2
+  } : ? (c >= 0xE0) && (c <= 0xEF) {
+    n = 3
+  } : ? (c >= 0xF0) && (c <= 0xF4) {
+    n = 4
+  } : {
+    ^ 0
+  }
+  ? (p.i + n) > p.lim {
+    ^ 0
+  }
+  $~ lo u8 = 0x80
+  $~ hi u8 = 0xBF
+  ? c == 0xE0 {
+    lo = 0xA0
+  }
+  ? c == 0xED {
+    hi = 0x9F
+  }
+  ? c == 0xF0 {
+    lo = 0x90
+  }
+  ? c == 0xF4 {
+    hi = 0x8F
+  }
+  $ c1 = p.s.p[p.i + 1]
+  ? (c1 < lo) || (c1 > hi) {
+    ^ 0
+  }
+  * k 2 n {
+    $ ck = p.s.p[p.i + k]
+    ? (ck < 0x80) || (ck > 0xBF) {
+      ^ 0
+    }
+  }
+  ^ n
+}
+
+; append code point cp to b as UTF-8
+@ jputcp (b *%Buf, cp s64) v {
+  ? cp < 0x80 {
+    bpc(b, u8(cp))
+  } : ? cp < 0x800 {
+    bpc(b, u8(0xC0 + (cp >> 6)))
+    bpc(b, u8(0x80 + (cp & 63)))
+  } : ? cp < 0x10000 {
+    bpc(b, u8(0xE0 + (cp >> 12)))
+    bpc(b, u8(0x80 + ((cp >> 6) & 63)))
+    bpc(b, u8(0x80 + (cp & 63)))
+  } : {
+    bpc(b, u8(0xF0 + (cp >> 18)))
+    bpc(b, u8(0x80 + ((cp >> 12) & 63)))
+    bpc(b, u8(0x80 + ((cp >> 6) & 63)))
+    bpc(b, u8(0x80 + (cp & 63)))
+  }
+}
+
+; a string at the cursor (which is on its opening quote), decoded into a heap %Str
+@ jstring (p *%JP) %Res<%Str, %JErr> {
+  $~ b = bnew()
+  p.i += 1
+  * p.i < p.lim {
+    $ c = p.s.p[p.i]
+    ? c == `" {
+      p.i += 1
+      ^ %Res|Ok(bstr(&b))
+    }
+    ? c == `\\ {
+      ? (p.i + 1) >= p.lim {
+        bfree(&b)
+        ^ %Res|Err(%JErr{ msg: "unterminated string", at: p.i })
+      }
+      $ e = p.s.p[p.i + 1]
+      ? e == `u {
+        $~ cp = jhex4(p, p.i + 2)
+        ? cp < 0 {
+          bfree(&b)
+          ^ %Res|Err(%JErr{ msg: "bad \\u escape", at: p.i })
+        }
+        p.i += 6
+        ? (cp >= 0xD800) && (cp <= 0xDBFF) {
+          ? ((p.i + 6) > p.lim) || (p.s.p[p.i] != `\\) || (p.s.p[p.i + 1] != `u) {
+            bfree(&b)
+            ^ %Res|Err(%JErr{ msg: "lone surrogate in \\u escape", at: p.i })
+          }
+          $ lo = jhex4(p, p.i + 2)
+          ? (lo < 0xDC00) || (lo > 0xDFFF) {
+            bfree(&b)
+            ^ %Res|Err(%JErr{ msg: "lone surrogate in \\u escape", at: p.i })
+          }
+          cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+          p.i += 6
+        }
+        ? (cp >= 0xDC00) && (cp <= 0xDFFF) {
+          bfree(&b)
+          ^ %Res|Err(%JErr{ msg: "lone surrogate in \\u escape", at: p.i })
+        }
+        jputcp(&b, cp)
+      } : ? e == `" {
+        bpc(&b, `")
+        p.i += 2
+      } : ? e == `\\ {
+        bpc(&b, `\\)
+        p.i += 2
+      } : ? e == `/ {
+        bpc(&b, `/)
+        p.i += 2
+      } : ? e == `b {
+        bpc(&b, 8)
+        p.i += 2
+      } : ? e == `f {
+        bpc(&b, 12)
+        p.i += 2
+      } : ? e == `n {
+        bpc(&b, 10)
+        p.i += 2
+      } : ? e == `r {
+        bpc(&b, 13)
+        p.i += 2
+      } : ? e == `t {
+        bpc(&b, 9)
+        p.i += 2
+      } : {
+        bfree(&b)
+        ^ %Res|Err(%JErr{ msg: "bad escape in string", at: p.i })
+      }
+    } : ? c < 32 {
+      bfree(&b)
+      ^ %Res|Err(%JErr{ msg: "control character in string", at: p.i })
+    } : ? c < 128 {
+      bpc(&b, c)
+      p.i += 1
+    } : {
+      $ n = jutf8(p)
+      ? n == 0 {
+        bfree(&b)
+        ^ %Res|Err(%JErr{ msg: "invalid UTF-8 in string", at: p.i })
+      }
+      bpb(&b, p.s.p + p.i, n)
+      p.i += n
+    }
+  }
+  bfree(&b)
+  ^ %Res|Err(%JErr{ msg: "unterminated string", at: p.i })
+}
+
+; a number at the cursor, its text copied to a heap %Str
+@ jnumber (p *%JP) %Res<%Str, %JErr> {
+  $ st = p.i
+  ? jat(p, `-) {
+    p.i += 1
+  }
+  ? !jdigit(p) {
+    ^ %Res|Err(%JErr{ msg: "bad number", at: p.i })
+  }
+  ? jat(p, `0) {
+    p.i += 1
+  } : {
+    * jdigit(p) {
+      p.i += 1
+    }
+  }
+  ? jat(p, `.) {
+    p.i += 1
+    ? !jdigit(p) {
+      ^ %Res|Err(%JErr{ msg: "bad number: digit after the point", at: p.i })
+    }
+    * jdigit(p) {
+      p.i += 1
+    }
+  }
+  ? jat(p, `e) || jat(p, `E) {
+    p.i += 1
+    ? jat(p, `+) || jat(p, `-) {
+      p.i += 1
+    }
+    ? !jdigit(p) {
+      ^ %Res|Err(%JErr{ msg: "bad number: digit in the exponent", at: p.i })
+    }
+    * jdigit(p) {
+      p.i += 1
+    }
+  }
+  ^ %Res|Ok(jdup(p.s, st, p.i))
+}
+
+; one value at the cursor
+@ jvalue (p *%JP) %Res<*%JV, %JErr> {
+  jws(p)
+  ? p.i >= p.lim {
+    ^ %Res|Err(%JErr{ msg: "expected a value", at: p.i })
+  }
+  $ c = p.s.p[p.i]
+  ? c == `" {
+    $ s = jstring(p)!
+    ^ %Res|Ok(jnew(%JV|Str(s)))
+  }
+  ? c == `[ {
+    ^ jarray(p)
+  }
+  ? c == `{ {
+    ^ jobject(p)
+  }
+  ? (c == `-) || ((c >= `0) && (c <= `9)) {
+    $ t = jnumber(p)!
+    ^ %Res|Ok(jnew(%JV|Num(t)))
+  }
+  ? jlit(p, "true") {
+    ^ %Res|Ok(jnew(%JV|Bool(b(1))))
+  }
+  ? jlit(p, "false") {
+    ^ %Res|Ok(jnew(%JV|Bool(b(0))))
+  }
+  ? jlit(p, "null") {
+    ^ %Res|Ok(jnew(%JV|Null))
+  }
+  ^ %Res|Err(%JErr{ msg: "expected a value", at: p.i })
+}
+
+@ jarray (p *%JP) %Res<*%JV, %JErr> {
+  p.depth += 1
+  ? p.depth > JMAXDEPTH {
+    ^ %Res|Err(%JErr{ msg: "nesting is too deep", at: p.i })
+  }
+  p.i += 1
+  $~ xs %Vec<*%JV> = vnew<*%JV>()
+  jws(p)
+  ? jat(p, `]) {
+    p.i += 1
+  } : {
+    $~ go b = 1
+    * go {
+      $ v = jvalue(p)
+      ?? v {
+        |Err(e) {
+          jfreelist(&xs)
+          ^ %Res|Err(e)
+        }
+        |Ok(x) {
+          vpush(&xs, x)
+        }
+      }
+      jws(p)
+      ? jat(p, `,) {
+        p.i += 1
+      } : ? jat(p, `]) {
+        p.i += 1
+        go = 0
+      } : {
+        jfreelist(&xs)
+        ^ %Res|Err(%JErr{ msg: "expected , or ] after an array value", at: p.i })
+      }
+    }
+  }
+  p.depth -= 1
+  ^ %Res|Ok(jnew(%JV|Arr(xs)))
+}
+
+; one object member at the cursor: "key" : value
+@ jmember (p *%JP) %Res<%JKV, %JErr> {
+  jws(p)
+  ? !jat(p, `") {
+    ^ %Res|Err(%JErr{ msg: "expected a string key", at: p.i })
+  }
+  $ k = jstring(p)!
+  jws(p)
+  ? !jat(p, `:) {
+    del(k.p)
+    ^ %Res|Err(%JErr{ msg: "expected : after a key", at: p.i })
+  }
+  p.i += 1
+  $ v = jvalue(p)
+  ?? v {
+    |Err(e) {
+      del(k.p)
+      ^ %Res|Err(e)
+    }
+    |Ok(x) {
+      ^ %Res|Ok(%JKV{ k: k, v: x })
+    }
+  }
+}
+
+@ jobject (p *%JP) %Res<*%JV, %JErr> {
+  p.depth += 1
+  ? p.depth > JMAXDEPTH {
+    ^ %Res|Err(%JErr{ msg: "nesting is too deep", at: p.i })
+  }
+  p.i += 1
+  $~ kv %Vec<%JKV> = vnew<%JKV>()
+  jws(p)
+  ? jat(p, `}) {
+    p.i += 1
+  } : {
+    $~ go b = 1
+    * go {
+      $ m = jmember(p)
+      ?? m {
+        |Err(e) {
+          jfreekv(&kv)
+          ^ %Res|Err(e)
+        }
+        |Ok(x) {
+          vpush(&kv, x)
+        }
+      }
+      jws(p)
+      ? jat(p, `,) {
+        p.i += 1
+      } : ? jat(p, `}) {
+        p.i += 1
+        go = 0
+      } : {
+        jfreekv(&kv)
+        ^ %Res|Err(%JErr{ msg: "expected , or } after an object member", at: p.i })
+      }
+    }
+  }
+  p.depth -= 1
+  ^ %Res|Ok(jnew(%JV|Obj(kv)))
+}
+
+; one value that must fill the bytes from a up to b
+@ jparse_at (s %Str, a s64, b s64) %Res<*%JV, %JErr> {
+  $~ p = %JP{ s: s, i: a, lim: b, depth: 0 }
+  $ v = jvalue(&p)!
+  jws(&p)
+  ? p.i < p.lim {
+    jfree(v)
+    ^ %Res|Err(%JErr{ msg: "garbage after the value", at: p.i })
+  }
+  ^ %Res|Ok(v)
+}
+
+@ jparse (s %Str) %Res<*%JV, %JErr> {
+  ^ jparse_at(s, 0, s.n)
+}
+
+@ jlines (s %Str) %Res<%Vec<*%JV>, %JErr> {
+  $~ out = vnew<*%JV>()
+  $~ a = 0
+  * a < s.n {
+    $~ b = a
+    * (b < s.n) && (s.p[b] != `\n) {
+      b += 1
+    }
+    $ r = jparse_at(s, a, b)
+    ?? r {
+      |Err(e) {
+        jfreelist(&out)
+        ^ %Res|Err(e)
+      }
+      |Ok(v) {
+        vpush(&out, v)
+      }
+    }
+    a = b + 1
+  }
+  ^ %Res|Ok(out)
+}
+
+; ---- writing ----------------------------------------------------------------
+
+@ jhexd (x u8) u8 {
+  ? x < 10 {
+    ^ x + `0
+  }
+  ^ (x - 10) + `a
+}
+
+; a string in canonical form, with its quotes
+@ jesc (b *%Buf, s %Str) v {
+  bpc(b, `")
+  * i 0 s.n {
+    $ c = s.p[i]
+    ? c == `" {
+      bps(b, "\\\"")
+    } : ? c == `\\ {
+      bps(b, "\\\\")
+    } : ? c == 8 {
+      bps(b, "\\b")
+    } : ? c == 12 {
+      bps(b, "\\f")
+    } : ? c == 10 {
+      bps(b, "\\n")
+    } : ? c == 13 {
+      bps(b, "\\r")
+    } : ? c == 9 {
+      bps(b, "\\t")
+    } : ? c < 32 {
+      bps(b, "\\u00")
+      bpc(b, jhexd(c >> 4))
+      bpc(b, jhexd(c & 15))
+    } : {
+      bpc(b, c)
+    }
+  }
+  bpc(b, `")
+}
+
+; the canonical text of v, appended to b
+@ jser (v *%JV, b *%Buf) v {
+  $ x %JV = v'
+  ?? x {
+    |Null {
+      bps(b, "null")
+    }
+    |Bool(t) {
+      ? t {
+        bps(b, "true")
+      } : {
+        bps(b, "false")
+      }
+    }
+    |Num(t) {
+      bps(b, t)
+    }
+    |Str(t) {
+      jesc(b, t)
+    }
+    |Arr(xs) {
+      bpc(b, `[)
+      * i 0 xs.n {
+        ? i > 0 {
+          bpc(b, `,)
+        }
+        jser(xs.p[i], b)
+      }
+      bpc(b, `])
+    }
+    |Obj(kv) {
+      bpc(b, `{)
+      * i 0 kv.n {
+        ? i > 0 {
+          bpc(b, `,)
+        }
+        jesc(b, kv.p[i].k)
+        bpc(b, `:)
+        jser(kv.p[i].v, b)
+      }
+      bpc(b, `})
+    }
+  }
+}
+
+; the canonical text of v, a heap %Str; free it with del(r.p)
+@ jstr (v *%JV) %Str {
+  $~ b = bnew()
+  jser(v, &b)
+  ^ bstr(&b)
+}
+
+; ---- reading a parsed tree ------------------------------------------------------
+
+@ jnum (v *%JV) f64 {
+  $ x %JV = v'
+  ?? x {
+    |Num(t) {
+      ^ fparse(t)
+    }
+    |_ {
+    }
+  }
+  ^ 0.0
+}
+
+; jnum that says so: Err(NUM_EINVAL) if v is not a number, Err(NUM_ERANGE) if
+; f64 cannot hold it (jnum gives 0.0, inf or 0 for those)
+@ jnum_chk (v *%JV) %Res<f64, s64> {
+  $ x %JV = v'
+  ?? x {
+    |Num(t) {
+      ^ sfloat_chk(t)
+    }
+    |_ {
+    }
+  }
+  ^ %Res|Err(NUM_EINVAL)
+}
+
+@ jget (v *%JV, key %Str) *%JV {
+  $ x %JV = v'
+  ?? x {
+    |Obj(kv) {
+      * i 0 kv.n {
+        ? seq(kv.p[i].k, key) {
+          ^ kv.p[i].v
+        }
+      }
+    }
+    |_ {
+    }
+  }
+  ^ *%JV(0)
+}

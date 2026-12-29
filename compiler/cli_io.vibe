@@ -1,0 +1,188 @@
+; cli_io.vibe: the file and message helpers of the command line (vibec.vibe, cli_web.vibe and
+; cli_run.vibe). They do what cli.py does with os and open, and they print the same messages:
+; an OSError is "vibec: [Errno N] strerror: 'path'" (str(OSError) in Python), exit 1.
+
+; os.path.join(a, b) for a relative b: a folder without a trailing slash gets one
+@ cli_join (a %Str, b %Str) %Str {
+  ? (a.n == 0) || (a.p[a.n - 1] == 0x2f) {
+    ^ fs_cat(a, b)
+  }
+  ^ fs_cat(fs_cat(a, "/"), b)
+}
+
+; the strerror text of the errors a build can meet (glibc's text), else "Unknown error N"
+@ cli_strerror (n s64) %Str {
+  ? n == 1 {
+    ^ "Operation not permitted"
+  } : ? n == 2 {
+    ^ "No such file or directory"
+  } : ? n == 5 {
+    ^ "Input/output error"
+  } : ? n == 13 {
+    ^ "Permission denied"
+  } : ? n == 17 {
+    ^ "File exists"
+  } : ? n == 20 {
+    ^ "Not a directory"
+  } : ? n == 21 {
+    ^ "Is a directory"
+  } : ? n == 22 {
+    ^ "Invalid argument"
+  } : ? n == 28 {
+    ^ "No space left on device"
+  } : ? n == 30 {
+    ^ "Read-only file system"
+  } : ? n == 36 {
+    ^ "File name too long"
+  } : ? n == 40 {
+    ^ "Too many levels of symbolic links"
+  }
+  ^ fs_cat("Unknown error ", fs_dec(n))
+}
+
+; repr() of a file name, as Python prints it inside an OSError: single quotes, or double quotes
+; when the name has a single quote and no double quote; \\ and the quote are escaped
+@ cli_pyrepr (s %Str) %Str {
+  $~ q u8 = u8(0x27)
+  $~ has1 b = 0
+  $~ has2 b = 0
+  $~ i s64 = 0
+  * i < s.n {
+    ? s.p[i] == 0x27 {
+      has1 = 1
+    }
+    ? s.p[i] == 0x22 {
+      has2 = 1
+    }
+    i += 1
+  }
+  ? has1 && (has2 == 0) {
+    q = u8(0x22)
+  }
+  $~ b %Buf = bnew()
+  bpc(&b, q)
+  i = 0
+  * i < s.n {
+    $ c u8 = s.p[i]
+    ? c == 0x5c {
+      bps(&b, "\\\\")
+    } : ? c == q {
+      bpc(&b, 0x5c)
+      bpc(&b, c)
+    } : ? c == 0x0a {
+      bps(&b, "\\n")
+    } : ? c == 0x0d {
+      bps(&b, "\\r")
+    } : ? c == 0x09 {
+      bps(&b, "\\t")
+    } : ? (c < 0x20) || (c == 0x7f) {
+      bps(&b, fs_cat("\\x", cli_hex2(s64(c))))
+    } : {
+      bpc(&b, c)
+    }
+    i += 1
+  }
+  bpc(&b, q)
+  ^ bstr(&b)
+}
+
+; two lower-case hex digits
+@ cli_hex2 (c s64) %Str {
+  $~ h %Str = "0123456789abcdef"
+  $ out %Buf = bnew()
+  bpc(&out, h.p[(c >> 4) & 15])
+  bpc(&out, h.p[c & 15])
+  ^ bstr(&out)
+}
+
+; str(OSError) for an errno (a negative number, as the syscalls return it) and a file name
+@ cli_oserr (code s64, path %Str) %Str {
+  $ n s64 = -code
+  ^ \fmt("[Errno {}] {}: {}", fs_dec(n), cli_strerror(n), cli_pyrepr(path))
+}
+
+; "vibec: " and the OSError text, on stderr, then exit 1
+@ cli_fail (code s64, path %Str) v {
+  \eprint("vibec: {}\n", cli_oserr(code, path))
+  ex(1)
+}
+
+; open(path, "wb").write(data): create or replace the file, mode 0666 less the umask
+@ cli_put (path %Str, data %Str) v {
+  $ fd s64 = \2(fs_cstr(path), ((O_WRONLY | O_CREAT) | O_TRUNC) | O_CLOEXEC, 438)
+  ? fd < 0 {
+    cli_fail(fd, path)
+  }
+  ?? write_all(fd, data.p, data.n) {
+    |Ok(n) {
+    }
+    |Err(e) {
+      fc(fd)
+      cli_fail(e, path)
+    }
+  }
+  fc(fd)
+}
+
+; open(path, "rb").read(), as a whole file; an OSError ends the build
+@ cli_read (path %Str) %Str {
+  ?? read_file(path) {
+    |Ok(data) {
+      ^ data
+    }
+    |Err(e) {
+      cli_fail(e, path)
+    }
+  }
+  ^ ""
+}
+
+; index after the last slash of p[:n], 0 when there is none (os.path.split's split point)
+@ cli_slash_end (p %Str, n s64) s64 {
+  $~ i s64 = 0
+  $~ k s64 = 0
+  * k < n {
+    ? p.p[k] == 0x2f {
+      i = k + 1
+    }
+    k += 1
+  }
+  ^ i
+}
+
+; the length of the head that os.path.split gives for p, whose tail starts at i: the head less
+; its trailing slashes, unless it is all slashes
+@ cli_head_end (p %Str, i s64) s64 {
+  $~ j s64 = i
+  * (j > 0) && (p.p[j - 1] == 0x2f) {
+    j -= 1
+  }
+  ? j == 0 {
+    ^ i
+  }
+  ^ j
+}
+
+; os.makedirs(path, exist_ok=True): the parents that are missing, then the folder itself. As
+; in os.makedirs, a trailing slash moves the split to the head first.
+@ cli_makedirs (path %Str) v {
+  $~ i s64 = cli_slash_end(path, path.n)
+  $~ hl s64 = cli_head_end(path, i)
+  $~ tl s64 = path.n - i
+  $~ head %Str = %Str{ p: path.p, n: hl }
+  ? tl == 0 {
+    i = cli_slash_end(head, head.n)
+    hl = cli_head_end(head, i)
+    tl = head.n - i
+    head = %Str{ p: head.p, n: hl }
+  }
+  ? (hl > 0) && (tl > 0) && (!exists(head)) {
+    cli_makedirs(head)
+  }
+  $ r s64 = \83(fs_cstr(path), 511)
+  ? r < 0 {
+    ? (r != EEXIST) || (!sc_isdir(path)) {
+      cli_fail(r, path)
+    }
+  }
+}

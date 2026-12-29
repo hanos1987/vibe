@@ -1,0 +1,16 @@
+<<"std.vibe"
+
+; the deferred statement is a loop
+@ f (n s64) s64 {
+  $~ acc s64 = 0
+  $~ i s64 = 0
+  ~ * i < n {
+    acc += i
+    i += 1
+  }
+  acc += 100
+  ^ acc
+}
+@! () s64 {
+  ^ f(4)
+}

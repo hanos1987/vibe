@@ -1,0 +1,113 @@
+; coll.vibe: %Buf padding, fixed-width hex, dump-format escapes, line splitting
+; out: [  -42|00042|-0042|12345678|0|  -7
+; out: -9223372036854775808|9223372036854775807
+; out: 0000beef|00|ffffffffffffffff|ff|1000|1
+; out: "\x00\x1f\x7f"
+; out: "a\"b\\c"
+; out: "héllo 日本語"
+; out: b"\x00\x1f\x7f\x80\xff\"\\ ~A"
+; out: b"\xc3\xa9"
+; out: nl=1 [a] [bc]
+; out: nl=0 [x] [y]
+; out: nl=0
+; out: nl=1 []
+; out: nl=0 [p] [] [q]
+; out: nl=0 [only]
+<<"coll.vibe"
+
+; print the buffer as one line, then empty it
+@ show (b *%Buf) v {
+  ps(b.bstr())
+  nl()
+  b.n = 0
+}
+
+; print the lines of s: nl=1 or nl=0, then each line in brackets
+@ showlines (s %Str) v {
+  $~ ls = lines_of(s)
+  $~ ln %Str
+  ps("nl=")
+  pn(s64(ls.lnl()))
+  * ls.lnext(&ln) {
+    pc(` )
+    pc(`[)
+    ps(ln)
+    pc(`])
+  }
+  nl()
+}
+
+@ escapes () v {
+  $~ b = bnew()
+  $~ raw [3]u8 = [0, 31, 127]
+  b.bpc(`")
+  b.bstr_esc(%Str{ p: &raw[0], n: 3 })
+  b.bpc(`")
+  show(&b)
+  b.bpc(`")
+  b.bstr_esc("a\"b\\c")
+  b.bpc(`")
+  show(&b)
+  b.bpc(`")
+  b.bstr_esc("héllo 日本語")
+  b.bpc(`")
+  show(&b)
+  $~ bb [10]u8 = [0, 31, 127, 128, 255, 34, 92, 32, 126, 65]
+  b.bps("b\"")
+  b.bbytes_esc(%Str{ p: &bb[0], n: 10 })
+  b.bpc(`")
+  show(&b)
+  b.bps("b\"")
+  b.bbytes_esc("é")
+  b.bpc(`")
+  show(&b)
+}
+
+@ padding () v {
+  $~ b = bnew()
+  b.bpc(`[)
+  b.bpadn(-42, 5, ` )
+  b.bpc(`|)
+  b.bpadn(42, 5, `0)
+  b.bpc(`|)
+  b.bpadn(-42, 5, `0)
+  b.bpc(`|)
+  b.bpadn(12345678, 3, ` )
+  b.bpc(`|)
+  b.bpadn(0, 1, ` )
+  b.bpc(`|)
+  b.bpadn(-7, 4, ` )
+  show(&b)
+  b.bpadn((-9223372036854775807 - 1), 2, ` )
+  b.bpc(`|)
+  b.bpadn(9223372036854775807, 1, `0)
+  show(&b)
+  b.bphex(48879, 8)
+  b.bpc(`|)
+  b.bphex(0, 2)
+  b.bpc(`|)
+  b.bphex(18446744073709551615, 16)
+  b.bpc(`|)
+  b.bphex(255, 1)
+  b.bpc(`|)
+  b.bphex(4096, 3)
+  b.bpc(`|)
+  b.bphex(1, 0)
+  show(&b)
+}
+
+@ lines () v {
+  showlines("a\nbc\n")
+  showlines("x\ny")
+  showlines("")
+  showlines("\n")
+  showlines("p\n\nq")
+  showlines("only")
+}
+
+@! () s64 {
+  padding()
+  escapes()
+  lines()
+  ^ 0
+}

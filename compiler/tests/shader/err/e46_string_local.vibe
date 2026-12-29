@@ -1,0 +1,9 @@
+; err: e46_string_local.vibe:4:3: shader 'fs': shader code can't use the type '%Str' (strings are CPU only)
+; exit: 1
+@\fragment fs (o f32 \loc(0)) vec4 {
+  $ t %Str = "x"
+  ^ vec4(o)
+}
+@! () s64 {
+  ^ 0
+}

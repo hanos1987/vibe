@@ -1,0 +1,81 @@
+; the checked readers in json.vibe and flags.vibe, and sfloat against fparse.vibe
+; (which has its own copy of the fast path)
+; out: 2.7e-05 1 -22 -34
+; out: 100000 -22 -34
+; out: same
+; exit: 0
+
+<<"std.vibe"
+<<"json.vibe"
+<<"flags.vibe"
+<<"fparse.vibe"
+
+@ js (s %Str) v {
+  $ r %Res<*%JV, %JErr> = jparse(s)
+  ?? r {
+    |Ok(j) {
+      ?? jnum_chk(j) {
+        |Ok(x) {
+          ? x == 0.000027 {
+            ps("2.7e-05")
+          }
+          ? x == 1.0 {
+            ps("1")
+          }
+        }
+        |Err(e) {
+          pn(e)
+        }
+      }
+      jfree(j)
+    }
+    |Err(e) {
+      ps("parse error")
+    }
+  }
+}
+
+@ fl (s %Str) v {
+  $~ f %Flags = fl_new()
+  fl_val(&f, "n", `n, s, "a number")
+  ?? fl_int_chk(&f, "n") {
+    |Ok(x) {
+      pn(x)
+    }
+    |Err(e) {
+      pn(e)
+    }
+  }
+}
+
+@ same (s %Str) v {
+  ? \bits(sfloat(s)) != f64bits(fparse(s)) {
+    ps("differs ")
+    ps(s)
+    nl()
+  }
+}
+
+@! () s64 {
+  js("2.7e-05")
+  ps(" ")
+  js("1")
+  ps(" ")
+  js("\"1\"")
+  ps(" ")
+  js("1e999")
+  nl()
+  fl("100000")
+  ps(" ")
+  fl("1e5")
+  ps(" ")
+  fl("99999999999999999999")
+  nl()
+  same("2.7e-05")
+  same("0.30000000000000004")
+  same("1.7976931348623157e308")
+  same("5e-324")
+  same("-123456789012345678901234567890e-10")
+  ps("same\n")
+  ^ 0
+}

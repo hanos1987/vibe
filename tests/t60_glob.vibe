@@ -1,0 +1,108 @@
+; glob: gmatch (wildcard, * may cross a slash) and glob_match (paths, ** segments); the expected 1 or 0 is in the header
+; out: w1 1
+; out: w2 1
+; out: w3 1
+; out: w4 0
+; out: w5 1
+; out: w6 0
+; out: w7 1
+; out: w8 0
+; out: w9 1
+; out: w10 1
+; out: w11 1
+; out: w12 1
+; out: w13 1
+; out: w14 0
+; out: w15 1
+; out: w16 1
+; out: w17 0
+; out: p1 1
+; out: p2 0
+; out: p3 1
+; out: p4 1
+; out: p5 1
+; out: p6 0
+; out: p7 1
+; out: p8 0
+; out: p9 0
+; out: p10 1
+; out: p11 1
+; out: p12 0
+; out: p13 1
+; out: p14 0
+; out: p15 1
+; out: p16 1
+; out: p17 0
+; out: p18 1
+; out: p19 1
+; out: p20 0
+; out: p21 1
+; out: p22 0
+; out: p23 1
+<<"glob.vibe"
+
+@ w (i s64, p %Str, s %Str) v {
+  ps("w")
+  printi(i)
+  ps(" ")
+  ? gmatch(p, s) {
+    pnl(1)
+  } : {
+    pnl(0)
+  }
+}
+
+@ pth (i s64, p %Str, s %Str) v {
+  ps("p")
+  printi(i)
+  ps(" ")
+  ? glob_match(p, s) {
+    pnl(1)
+  } : {
+    pnl(0)
+  }
+}
+
+@! () s64 {
+  w(1, "*.vibe", "a.vibe")
+  w(2, "*.vibe", "dir/a.vibe")
+  w(3, "a?c", "abc")
+  w(4, "a?c", "ac")
+  w(5, "[abc]x", "bx")
+  w(6, "[a-c]x", "dx")
+  w(7, "[!a-c]x", "dx")
+  w(8, "[^a]x", "ax")
+  w(9, "[]]", "]")
+  w(10, "[abc", "[abc")
+  w(11, "", "")
+  w(12, "*", "")
+  w(13, "a*b*c", "aXbYc")
+  w(14, "a*b*c", "aXbYd")
+  w(15, "a[-]", "a-")
+  w(16, "**", "x/y")
+  w(17, "*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+  pth(1, "*.vibe", "a.vibe")
+  pth(2, "*.vibe", "dir/a.vibe")
+  pth(3, "**/*.vibe", "dir/a.vibe")
+  pth(4, "**/*.vibe", "a.vibe")
+  pth(5, "**/*.vibe", "x/y/z/a.vibe")
+  pth(6, "**/*.vibe", "a.txt")
+  pth(7, "src/**", "src/a/b/c.vibe")
+  pth(8, "src/**", "src")
+  pth(9, "src/**", "srcx/a")
+  pth(10, "a/**/b", "a/b")
+  pth(11, "a/**/b", "a/x/y/b")
+  pth(12, "a/**/b", "a/x/y/c")
+  pth(13, "a/*/c", "a/b/c")
+  pth(14, "a/*/c", "a/b/d/c")
+  pth(15, "**", "any/thing/here")
+  pth(16, "a?/[0-9]*", "ab/3x")
+  pth(17, "a?/[0-9]*", "ab/x3")
+  pth(18, "**/x", "x")
+  pth(19, "**/x", "a/x")
+  pth(20, "**/x", "a/xy")
+  pth(21, "*/**", "dir/file")
+  pth(22, "*/*", "dir/a/b")
+  pth(23, "*/*", "dir/file")
+  ^ 0
+}

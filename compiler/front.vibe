@@ -1,0 +1,1607 @@
+; front.vibe: the front end in VIBE, step S4a: the port of vibelang/front.py up to and including
+; collect() (load, namespaces, types, $$ constants, globals, function signatures). Lowering to IR
+; is S4b to S4d; the state (%Front) is designed for all of them.
+;
+; Errors: a CheckError in Python is printed by report_error, which is pa_report here: the text
+; on stderr, or the JSON list with --json, and exit 1. front_fail(f, text) prints it.
+;
+; The entry points, in order:
+;   fe_new(ast, incs, root, json) %Front     the state; incs are the search folders (absolute)
+;   fe_load(f, path, ns, hasns, grp, ingrp)  Front.load: the file and its includes
+;   fe_collect(f)                            Front.collect
+; The decls dump (the --dump=decls check) is in dump_decls.vibe.
+
+<<"ast.vibe"
+<<"num.vibe"
+<<"types.vibe"
+<<"names.vibe"
+<<"scan.vibe"
+<<"parser.vibe"
+<<"lexer.vibe"
+<<"fs.vibe"
+<<"ir.vibe"
+<<"wgsl.vibe"
+
+; a declaration node and the file it came from (Front.decls holds (file, node) pairs)
+%Decl { file %Str, node s64 }
+
+; a global: its type, its label, and whether it is mutable (Front.globals)
+%Glob { ty s64, label %Str, mut b }
+
+; a $$ constant: its type, and its value, an integer or (for a float type) a float
+%Const { ty s64, isf b, iv %Big, fv f64 }
+
+; the data of a global for the program: size, alignment and the initial bytes (has 0 is None)
+%PGlob { size s64, align s64, has b, init %Str }
+
+; an extern: lib and csym (has flags for None), the parameter and return types, variadic
+%Ext { lib %Str, haslib b, ps %Vec<s64>, rt s64, variadic b, csym %Str, hascsym b }
+
+; a startup fix-up: at offset at of the global label, the rodata label or function what
+; kind is "ro" or "fn"
+%Reloc { label %Str, at s64, kind %Str, what %Str, gd s64 }
+
+; a rodata blob: its label and its bytes
+%Blob { label %Str, data %Str }
+
+; a scope of names: its parent (-1 for none) and its names
+%Scope { parent s64, names %SMap<s64> }
+
+; the scratch of the optimiser's per-function passes (opt_util.vibe, opt_fold.vibe): vectors that
+; the passes refill instead of allocating. dc, uc and cv are the results of opt_defcnt,
+; opt_usecnt and opt_consts, valid until the next call of the same helper; a copy of such a
+; header goes stale once its scratch grows. The others are one pass's arrays. No two live users
+; share one field.
+%OptScr { dc %Vec<s64>, dv %Vec<s64>, uc %Vec<s64>, uv %Vec<s64>, cv %Vec<s64>, mt %Vec<s64>, has %Vec<s64>, dbase %Vec<s64>, dk %Vec<s64>, shas %Vec<s64>, sbase %Vec<s64>, sk %Vec<s64>, ihas %Vec<s64>, ibase %Vec<s64>, ii %Vec<s64>, ik %Vec<s64>, avx %Vec<s64>, head %Vec<s64> }
+
+; the state of the front end
+%Front { srcs %SMap<%Str>, ast *%Ast, tys %Vec<%Ty>, prims %SMap<s64>, types %OMap<s64>, ttypes %OMap<%Decl>, tfns %OMap<%Decl>, fns %OMap<s64>, globals %OMap<%Glob>, constants %OMap<%Const>, fconsts %OMap<f64>, startup %Vec<%Reloc>, relocs %Vec<%Reloc>, pglobals %OMap<%PGlob>, externs %OMap<%Ext>, rodata %Vec<%Blob>, strn s64, namespaces %SMap<s64>, seen %SMap<s64>, decls %Vec<%Decl>, tbind %SMap<s64>, file %Str, incs %Vec<%Str>, root %Str, str_t s64, scopes %Vec<%Scope>, json s64, ivs %Vec<%IV>, bigs %Vec<%Big>, strs %Vec<%Str>, litems %Vec<s64>, lstart %Vec<s64>, llen %Vec<s64>, ins %Vec<%Ins>, slots %Vec<%ISlot>, vfl %Vec<s64>, vvt %Vec<s64>, funcs %Vec<%IFn>, ents %Vec<%Binding>, wide b, entry s64, check b, cur_name %Str, cur_ret s64, cur_sret s64, cur_sret_on b, cur_pars %Vec<%Par>, cur_vbase s64, cur_sbase s64, cur_nlab s64, cur_calls b, cur_i0 s64, cur_scope s64, cur_loops %Vec<%Loop>, cur_taken %SMap<s64>, lowering b, dead b, errmsg %Str, errs %Vec<%Str>, pend %Vec<%Pend>, ninst s64, dl %Vec<s64>, dsc %Vec<s64>, dn s64, osc %OptScr, shader b, binds %OMap<s64>, bfmt %OMap<%Str>, shc %OMap<%ShC>, shcpu b, shwgsl b, shrefs %SMap<s64>, shnot %Str, shfn %SMap<s64>, cur_shf b }
+
+; a constant result: ok is 0 for Python's None; isf: a float (fv), else an integer (v)
+%CV { ok b, isf b, v %Big, fv f64 }
+
+; the lanes of a $$ constant of a vector, matrix or array type (sh_fold), in memory order
+%ShC { ls %Vec<%CV> }
+
+; a generic function instance waiting to be lowered (Front.pending): its decl's file and node,
+; the type arguments (the type parameters bound), and its key, as Name<args>
+%Pend { file %Str, node s64, bind %SMap<s64>, key %Str }
+
+; a float result: ok is 0 for Python's None
+%FV { ok b, v f64 }
+
+; the state, with the primitive types made (Front.__init__)
+@ fe_new (ast *%Ast, incs %Vec<%Str>, root %Str, json s64) %Front {
+  $~ f %Front = %Front{ srcs: smnew<%Str>(), ast: ast, tys: ty_pool(), prims: smnew<s64>(), types: omnew<s64>(), ttypes: omnew<%Decl>(), tfns: omnew<%Decl>(), fns: omnew<s64>(), globals: omnew<%Glob>(), constants: omnew<%Const>(), fconsts: omnew<f64>(), startup: vnew<%Reloc>(), relocs: vnew<%Reloc>(), pglobals: omnew<%PGlob>(), externs: omnew<%Ext>(), rodata: vnew<%Blob>(), strn: 0, namespaces: smnew<s64>(), seen: smnew<s64>(), decls: vnew<%Decl>(), tbind: smnew<s64>(), file: "", incs: incs, root: root, str_t: -1, scopes: vnew<%Scope>(), json: json, ivs: vnew<%IV>(), bigs: vnew<%Big>(), strs: vnew<%Str>(), litems: vnew<s64>(), lstart: vnew<s64>(), llen: vnew<s64>(), ins: vnew<%Ins>(), slots: vnew<%ISlot>(), vfl: vnew<s64>(), vvt: vnew<s64>(), funcs: vnew<%IFn>(), ents: vnew<%Binding>(), wide: 0, entry: -1, check: 0, cur_name: "", cur_ret: -1, cur_sret: -1, cur_sret_on: 0, cur_pars: vnew<%Par>(), cur_vbase: 0, cur_sbase: 0, cur_nlab: 0, cur_calls: 0, cur_i0: 0, cur_scope: -1, cur_loops: vnew<%Loop>(), cur_taken: smnew<s64>(), lowering: 0, dead: 0, errmsg: "", errs: vnew<%Str>(), pend: vnew<%Pend>(), ninst: 0, dl: vnew<s64>(), dsc: vnew<s64>(), dn: 1, osc: optscr_new(), shader: 0, binds: omnew<s64>(), bfmt: omnew<%Str>(), shc: omnew<%ShC>(), shcpu: 0, shwgsl: 0, shrefs: smnew<s64>(), shnot: "", shfn: smnew<s64>(), cur_shf: 0 }
+  fe_prims(&f)
+  fe_builtins(&f)
+  ^ f
+}
+
+; the primitive types, by name (PRIMS), and the builtin Str struct (Front.types["Str"])
+@ fe_prims (f *%Front) v {
+  $ tys *%Vec<%Ty> = &f.tys
+  smset(&f.prims, "v", ty_void(tys))
+  smset(&f.prims, "b", ty_bool(tys))
+  smset(&f.prims, "s8", ty_int(tys, 8, 1))
+  smset(&f.prims, "s16", ty_int(tys, 16, 1))
+  smset(&f.prims, "s32", ty_int(tys, 32, 1))
+  smset(&f.prims, "s64", ty_int(tys, 64, 1))
+  smset(&f.prims, "u8", ty_int(tys, 8, 0))
+  smset(&f.prims, "u16", ty_int(tys, 16, 0))
+  smset(&f.prims, "u32", ty_int(tys, 32, 0))
+  smset(&f.prims, "u64", ty_int(tys, 64, 0))
+  smset(&f.prims, "f32", ty_float(tys, 32))
+  smset(&f.prims, "f64", ty_float(tys, 64))
+  $~ f32x4 s64 = ty_vec(tys, smget(&f.prims, "f32", -1), 4)
+  smset(&f.prims, "f32x4", f32x4)
+  smset(&f.prims, "f32x8", ty_vec(tys, smget(&f.prims, "f32", -1), 8))
+  smset(&f.prims, "f64x2", ty_vec(tys, smget(&f.prims, "f64", -1), 2))
+  smset(&f.prims, "f64x4", ty_vec(tys, smget(&f.prims, "f64", -1), 4))
+  smset(&f.prims, "s32x4", ty_vec(tys, smget(&f.prims, "s32", -1), 4))
+  smset(&f.prims, "s32x8", ty_vec(tys, smget(&f.prims, "s32", -1), 8))
+  fe_shader_prims(f)
+  $~ st s64 = ty_struct(tys, "Str")
+  $~ fl %Vec<%Fld> = vnew<%Fld>()
+  vpush(&fl, %Fld{ name: "p", ty: ty_ptr(tys, smget(&f.prims, "u8", -1)), off: 0 })
+  vpush(&fl, %Fld{ name: "n", ty: smget(&f.prims, "s64", -1), off: 0 })
+  ty_layout_struct(tys, st, &fl)
+  omset(&f.types, "Str", st)
+  f.str_t = st
+  ^
+}
+
+; the shader types by name: vec2..vec4 and the integer and bool forms,
+; mat2..mat4 of them, and the resource types. A user name can't be one of these (the parser says so).
+@ fe_shader_prims (f *%Front) v {
+  $ tys *%Vec<%Ty> = &f.tys
+  $ fl s64 = smget(&f.prims, "f32", -1)
+  $ sl s64 = smget(&f.prims, "s32", -1)
+  $ ul s64 = smget(&f.prims, "u32", -1)
+  $ bl s64 = smget(&f.prims, "b", -1)
+  * n 2 5 {
+    smset(&f.prims, \fmt("vec{}", n), ty_shvec(tys, \fmt("vec{}", n), fl, n))
+    smset(&f.prims, \fmt("ivec{}", n), ty_shvec(tys, \fmt("ivec{}", n), sl, n))
+    smset(&f.prims, \fmt("uvec{}", n), ty_shvec(tys, \fmt("uvec{}", n), ul, n))
+    smset(&f.prims, \fmt("bvec{}", n), ty_shvec(tys, \fmt("bvec{}", n), bl, n))
+  }
+  * n 2 5 {
+    $ col s64 = smget(&f.prims, \fmt("vec{}", n), -1)
+    smset(&f.prims, \fmt("mat{}", n), ty_mat(tys, \fmt("mat{}", n), col, n))
+  }
+  $ rnames [11]%Str = [ "tex2d", "tex2d_array", "tex3d", "texcube", "texdepth2d", "itex2d", "utex2d", "image2d", "image2d_array", "image3d", "sampler" ]
+  * i 0 11 {
+    smset(&f.prims, rnames[i], ty_res(tys, rnames[i]))
+  }
+  ^
+}
+
+; does the program use the shader language at all: an entry, a binding, a shader type name, a
+; several-argument constructor or an intrinsic with a type. Such a program stops before code
+; generation (vibec: not built yet: shader types on this target), unless it is checked (--check).
+@ shader_used (a *%Ast) b {
+  * n 0 a.nodes.n {
+    $ k s64 = a.nodes.p[n].kind
+    ? (k == K_ENTRY) || (k == K_BINDING) || (k == K_CASTN) || (k == K_INTRT) {
+      ^ 1
+    }
+    ? (k == K_TNAME) && word_in(fstr(a, n, "name"), SH_NAMES) {
+      ^ 1
+    }
+    ? (k == K_INTRINSIC) && word_in(fstr(a, n, "name"), SH_INTR) {
+      ^ 1
+    }
+  }
+  ^ 0
+}
+
+; the shader library: vibelang/stdlib/shader.vibe, loaded
+; for a native CPU build of a shader program, where lowered shader code calls its shf_ helpers
+@ fe_shader_lib (f *%Front, grp *%Vec<%Decl>) v {
+  ? f.shcpu && shader_used(f.ast) {
+    fe_load(f, fs_cat(sc_stdlib(), "/shader.vibe"), "", 0, grp, 0)
+  }
+  ^
+}
+
+; __sp: the entry stub fills it with the stack pointer the kernel gave us (Front.__init__)
+@ fe_builtins (f *%Front) v {
+  $ u8t s64 = smget(&f.prims, "u8", -1)
+  omset(&f.globals, "__sp", %Glob{ ty: ty_ptr(&f.tys, u8t), label: "$g___sp", mut: 0 })
+  omset(&f.pglobals, "$g___sp", %PGlob{ size: 8, align: 8, has: 0, init: "" })
+  ^
+}
+
+; ---- errors ------------------------------------------------------------------
+
+; print a CheckError with text msg and exit 1 (report_error)
+@ front_fail (f *%Front, msg %Str) v {
+  ; while lowering, the first error of a function is kept, and the function is dead from then on
+  ? f.lowering {
+    ? !f.dead {
+      f.dead = 1
+      f.errmsg = msg
+    }
+    ^
+  }
+  $~ b = bnew()
+  bps(&b, msg)
+  pa_report(&b, f.json)
+  ^
+}
+
+; "file:line:col: msg" at node n: the node's own file when it has one, else the file in force
+@ front_at (f *%Front, n s64, msg %Str) v {
+  $ a *%Ast = f.ast
+  $~ file %Str = f.file
+  ? a.nodes.p[n].hasfile == 1 {
+    file = a.nodes.p[n].file
+  }
+  front_fail(f, \fmt("{}:{}:{}: {}", file, a.nodes.p[n].line, a.nodes.p[n].col, msg))
+  ^
+}
+
+; the message as it is, with no place (a CheckError without a file)
+@ front_plain (f *%Front, msg %Str) v {
+  front_fail(f, msg)
+  ^
+}
+
+; Python's repr() of a str: single quotes, or double quotes when the text has ' and no ";
+; \ and the quote are escaped, \n \r \t as escapes, other control bytes as \xHH
+@ pyrepr (s %Str) %Str {
+  $~ q u8 = `'
+  $~ sq b = 0
+  $~ dq b = 0
+  * i 0 s.n {
+    ? s.p[i] == `' {
+      sq = 1
+    }
+    ? s.p[i] == `" {
+      dq = 1
+    }
+  }
+  ? sq && !dq {
+    q = `"
+  }
+  $~ o = bnew()
+  bpc(&o, q)
+  * i 0 s.n {
+    $ c u8 = s.p[i]
+    ? (c == `\\) || (c == q) {
+      bpc(&o, `\\)
+      bpc(&o, c)
+    } : ? c == 0x0a {
+      bps(&o, "\\n")
+    } : ? c == 0x0d {
+      bps(&o, "\\r")
+    } : ? c == 0x09 {
+      bps(&o, "\\t")
+    } : ? (c < 0x20) || (c == 0x7f) {
+      bps(&o, "\\x")
+      bphex(&o, u64(c), 2)
+    } : {
+      bpc(&o, c)
+    }
+  }
+  bpc(&o, q)
+  ^ bstr(&o)
+}
+
+; the folder list of an include from here: here, then the include folders (search_dirs)
+@ search_dirs_text (f *%Front, here %Str) %Str {
+  $~ o = bnew()
+  bps(&o, here)
+  * i 0 f.incs.n {
+    bps(&o, ", ")
+    bps(&o, f.incs.p[i])
+  }
+  ^ bstr(&o)
+}
+
+; ---- loading -----------------------------------------------------------------
+
+; the file an include name finds from folder here, or "" when none (include_path)
+@ include_path (f *%Front, here %Str, inc %Str, found *b) %Str {
+  found[0] = 0
+  $ c %Str = sc_join(here, inc)
+  ? exists(c) {
+    found[0] = 1
+    ^ c
+  }
+  * i 0 f.incs.n {
+    $ d2 %Str = sc_join(f.incs.p[i], inc)
+    ? exists(d2) {
+      found[0] = 1
+      ^ d2
+    }
+  }
+  ^ ""
+}
+
+; the cache key of (path, ns): the ns flag, the ns, then the path
+@ load_key (path %Str, ns %Str, hasns b) %Str {
+  $~ o = bnew()
+  ? hasns {
+    bpc(&o, `1)
+  } : {
+    bpc(&o, `0)
+  }
+  bps(&o, ns)
+  bpc(&o, 0x0a)
+  bps(&o, path)
+  ^ bstr(&o)
+}
+
+; the text of a source file: LF line ends, as Python reads it (the root file's bad UTF-8 is
+; checked here too; a file that cannot be read stops the compile)
+@ front_read (f *%Front, path %Str) %Str {
+  ? !smhas(&f.srcs, path) {
+    ?? read_file(path) {
+      |Ok(raw) {
+        smset(&f.srcs, path, src_norm(raw))
+      }
+      |Err(e) {
+        \eprint("vibec: cannot read: {}\n", path)
+        ex(1)
+      }
+    }
+  }
+  $ text %Str = smget(&f.srcs, path, %Str{ p: *u8(0), n: 0 })
+  ? !utf8_ok(text.p, text.n) {
+    \eprint("vibec: not valid UTF-8: {}\n", path)
+    ex(1)
+  }
+  ^ text
+}
+
+; Front.load: the decls of a file, with its includes loaded in order. ns and hasns: the
+; namespace this file is loaded under. grp and ingrp: the list to append to when the file is
+; part of a namespace (the decls are then renamed by the caller), else f.decls.
+@ fe_load (f *%Front, path0 %Str, ns %Str, hasns b, grp *%Vec<%Decl>, ingrp b) v {
+  $ path %Str = sc_abs(path0)
+  $ key %Str = load_key(path, ns, hasns)
+  ? smhas(&f.seen, key) {
+    ^
+  }
+  smset(&f.seen, key, 1)
+  $ text %Str = front_read(f, path)
+  $ here %Str = dirname(path)
+  $ bname %Str = base(path)
+  $~ seen2 %SMap<s64> = smnew<s64>()
+  $~ gen %SMap<s64> = smnew<s64>()
+  sc_generics(path, f.incs, &seen2, &gen, &f.srcs)
+  $~ toks %Vec<%Tok> = lex_all(text, bname, f.json)
+  $ decls s64 = pa_parse(f.ast, toks, bname, here, gen, f.json)
+  ; the tokens are not read after the parse: their text is views into text, which stays
+  vfree(&toks)
+  $ a *%Ast = f.ast
+  ; the program's own file is never a library file, even when it sits in an include folder
+  $~ std b = 0
+  ? !seq(path, f.root) {
+    * i 0 f.incs.n {
+      $ pre %Str = fs_cat(f.incs.p[i], "/")
+      ? sstarts(path, pre) {
+        std = 1
+      }
+    }
+  }
+  ; a copy of the list: the loads below add sequences, and that can move a pointer into them
+  $ items %Vec<s64> = items_of(a, decls)
+  * i 0 items.n {
+    $ n s64 = a.vals.p[items.p[i]].n
+    a.nodes.p[n].hasfile = 1
+    a.nodes.p[n].file = bname
+    a.nodes.p[n].std = std
+  }
+  * i 0 items.n {
+    $ n s64 = a.vals.p[items.p[i]].n
+    ? a.nodes.p[n].kind == K_INCLUDE {
+      $ inc %Str = a.vals.p[nd_val(a, n, "path")].t
+      $ fnd b = 0
+      $ c %Str = include_path(f, here, inc, &fnd)
+      ? fnd == 0 {
+        front_plain(f, \fmt("{}:{}: cannot find include {}; searched {}", bname, a.nodes.p[n].line, pyrepr(inc), search_dirs_text(f, here)))
+        ^
+      }
+      $ nsv s64 = nd_val(a, n, "ns")
+      ? (a.vals.p[nsv].k != V_NONE) && !hasns {
+        $ nsn %Str = a.vals.p[nsv].t
+        ? smhas(&f.namespaces, nsn) {
+          front_plain(f, \fmt("{}:{}: namespace {} is already in use", bname, a.nodes.p[n].line, pyrepr(nsn)))
+          ^
+        }
+        smset(&f.namespaces, nsn, 1)
+        $~ g %Vec<%Decl> = vnew<%Decl>()
+        fe_load(f, c, nsn, 1, &g, 1)
+        $~ only %Vec<s64> = vnew<s64>()
+        * k 0 g.n {
+          vpush(&only, g.p[k].node)
+        }
+        $~ names %SMap<s64> = smnew<s64>()
+        nm_declared(a, &only, &names)
+        nm_prefix(a, &only, nsn, &names)
+        * k 0 g.n {
+          vpush(&f.decls, g.p[k])
+        }
+      } : {
+        fe_load(f, c, ns, hasns, grp, ingrp)
+      }
+    } : ? ingrp {
+      vpush(grp, %Decl{ file: bname, node: n })
+    } : {
+      vpush(&f.decls, %Decl{ file: bname, node: n })
+    }
+  }
+  ^
+}
+
+; ---- names of the tree ---------------------------------------------------------
+
+; the item vals of a list or tuple val (none for another val)
+@ items_of (a *%Ast, v s64) %Vec<s64> {
+  $~ out %Vec<s64> = vnew<s64>()
+  ? (a.vals.p[v].k == V_LIST) || (a.vals.p[v].k == V_TUP) {
+    $ items *%Vec<s64> = v_items(a, v)
+    * i 0 items.n {
+      vpush(&out, items.p[i])
+    }
+  }
+  ^ out
+}
+
+; item k of a tuple val
+@ tup_item (a *%Ast, v s64, k s64) s64 {
+  $ items *%Vec<s64> = v_items(a, v)
+  ^ items.p[k]
+}
+
+; the node held by a node val field
+@ fnode (a *%Ast, n s64, name %Str) s64 {
+  ^ a.vals.p[nd_val(a, n, name)].n
+}
+
+; the text of a str val field
+@ fstr (a *%Ast, n s64, name %Str) %Str {
+  ^ a.vals.p[nd_val(a, n, name)].t
+}
+
+; the type parameter names of a generic decl (none for an ordinary one)
+@ tparams_of (a *%Ast, d s64) %Vec<%Str> {
+  $~ out %Vec<%Str> = vnew<%Str>()
+  $ its %Vec<s64> = items_of(a, nd_val(a, d, "tparams"))
+  * i 0 its.n {
+    vpush(&out, a.vals.p[its.p[i]].t)
+  }
+  ^ out
+}
+
+; is s one of the list
+@ in_strs (l *%Vec<%Str>, s %Str) b {
+  * i 0 l.n {
+    ? seq(l.p[i], s) {
+      ^ 1
+    }
+  }
+  ^ 0
+}
+
+; the type nodes a struct or sum declares, in order (Front.member_types)
+@ member_types (a *%Ast, d s64) %Vec<s64> {
+  $~ out %Vec<s64> = vnew<s64>()
+  $~ its %Vec<s64> = vnew<s64>()
+  ? a.nodes.p[d].kind == K_SUM {
+    its = items_of(a, nd_val(a, d, "variants"))
+  } : {
+    its = items_of(a, nd_val(a, d, "fields"))
+  }
+  * i 0 its.n {
+    ? a.nodes.p[d].kind == K_STRUCT {
+      vpush(&out, a.vals.p[tup_item(a, its.p[i], 1)].n)
+    } : {
+      $ tys2 %Vec<s64> = items_of(a, tup_item(a, its.p[i], 1))
+      * j 0 tys2.n {
+        vpush(&out, a.vals.p[tys2.p[j]].n)
+      }
+    }
+  }
+  ^ out
+}
+
+; ---- types ---------------------------------------------------------------------
+
+; the types of a list of type nodes, in order
+@ fe_resolve_list (f *%Front, v s64) %Vec<s64> {
+  $~ out %Vec<s64> = vnew<s64>()
+  $ its %Vec<s64> = items_of(f.ast, v)
+  * i 0 its.n {
+    vpush(&out, fe_resolve(f, f.ast.vals.p[its.p[i]].n))
+  }
+  ^ out
+}
+
+; the fields of a struct decl, resolved (no duplicate check: that is collect's)
+@ fe_fields (f *%Front, d s64) %Vec<%Fld> {
+  $~ out %Vec<%Fld> = vnew<%Fld>()
+  $ a *%Ast = f.ast
+  $ its %Vec<s64> = items_of(a, nd_val(a, d, "fields"))
+  * i 0 its.n {
+    $ name %Str = a.vals.p[tup_item(a, its.p[i], 0)].t
+    $ ft s64 = fe_resolve(f, a.vals.p[tup_item(a, its.p[i], 1)].n)
+    vpush(&out, %Fld{ name: name, ty: ft, off: 0 })
+  }
+  ^ out
+}
+
+; the variants of a sum decl, resolved
+@ fe_variants (f *%Front, d s64) %Vec<%Var> {
+  $~ out %Vec<%Var> = vnew<%Var>()
+  $ a *%Ast = f.ast
+  $ its %Vec<s64> = items_of(a, nd_val(a, d, "variants"))
+  * i 0 its.n {
+    $ name %Str = a.vals.p[tup_item(a, its.p[i], 0)].t
+    $ tys2 %Vec<s64> = fe_resolve_list(f, tup_item(a, its.p[i], 1))
+    $~ offs %Vec<s64> = vnew<s64>()
+    vpush(&out, %Var{ name: name, tys: tys2, offs: offs })
+  }
+  ^ out
+}
+
+; the type a type node stands for (Front.resolve)
+@ fe_resolve (f *%Front, t s64) s64 {
+  $ a *%Ast = f.ast
+  $ k s64 = a.nodes.p[t].kind
+  ? k == K_TNAME {
+    $ name %Str = fstr(a, t, "name")
+    ? smhas(&f.tbind, name) {
+      ^ smget(&f.tbind, name, -1)
+    }
+    $ p s64 = smget(&f.prims, name, -1)
+    ? p >= 0 {
+      ^ p
+    }
+    ? omhas(&f.types, name) {
+      ^ omget(&f.types, name, -1)
+    }
+    front_at(f, t, \fmt("unknown type {}", pyrepr(name)))
+    ^ 0
+  } : ? k == K_TPTR {
+    $ to s64 = fe_resolve(f, fnode(a, t, "to"))
+    ^ ty_ptr(&f.tys, to)
+  } : ? k == K_TARR {
+    ; the length as Python has it: an int (nb), or a float when it names a $$ float constant
+    $ nv s64 = nd_val(a, t, "n")
+    $~ isf b = 0
+    $~ fl f64 = 0.0
+    $~ nb %Big = bg_zero()
+    ? a.vals.p[nv].k == V_STR {
+      $ cname %Str = a.vals.p[nv].t
+      ? !omhas(&f.constants, cname) {
+        front_at(f, t, \fmt("array length {} is not a $$ constant", pyrepr(cname)))
+        ^ 0
+      }
+      $ cv %Const = omget(&f.constants, cname, %Const{ ty: -1, isf: 0, iv: bg_zero(), fv: 0.0 })
+      isf = cv.isf
+      fl = cv.fv
+      nb = cv.iv
+    } : {
+      nb = bg_dec(a.vals.p[nv].t)
+    }
+    $ zero %Big = bg_zero()
+    ? (isf && (fl <= 0.0)) || ((!isf) && (bg_cmp(&nb, &zero) <= 0)) {
+      front_at(f, t, "array length must be positive")
+      ^ 0
+    }
+    ? isf {
+      front_at(f, t, "array length must be an integer constant")
+      ^ 0
+    }
+    $ p63 %Big = bg_pow2(63)
+    $ one %Big = bg_s64(1)
+    $ maxlen %Big = bg_sub(&p63, &one)
+    ? bg_cmp(&nb, &maxlen) > 0 {
+      front_at(f, t, \fmt("array length {} is too big", bg_dec_text(&nb)))
+      ^ 0
+    }
+    $ n s64 = s64(bg_low64(&nb))
+    $ elem s64 = fe_resolve(f, fnode(a, t, "elem"))
+    ^ ty_arr(&f.tys, elem, n)
+  } : ? k == K_TNAMED {
+    $ targs %Vec<s64> = items_of(a, nd_val(a, t, "targs"))
+    ? targs.n > 0 {
+      ^ fe_inst(f, t)
+    }
+    $ name %Str = fstr(a, t, "name")
+    ? omhas(&f.ttypes, name) {
+      front_at(f, t, \fmt("%{} is generic: write %{}<type>", name, name))
+      ^ 0
+    }
+    ? omhas(&f.types, name) {
+      ^ omget(&f.types, name, -1)
+    }
+    front_at(f, t, \fmt("unknown type %{}", name))
+    ^ 0
+  } : ? k == K_TFN {
+    $ ps %Vec<s64> = fe_resolve_list(f, nd_val(a, t, "params"))
+    $ rt s64 = fe_resolve(f, fnode(a, t, "ret"))
+    ^ ty_fn(&f.tys, ps, rt)
+  }
+  ^ smget(&f.prims, "v", -1)
+}
+
+; the concrete type Name<args>, laid out on first use (Front.inst_type)
+@ fe_inst (f *%Front, t s64) s64 {
+  $ a *%Ast = f.ast
+  $ name %Str = fstr(a, t, "name")
+  ? !omhas(&f.ttypes, name) {
+    front_at(f, t, \fmt("%{} is not a generic type", name))
+    ^ 0
+  }
+  $ tmpl %Decl = omget(&f.ttypes, name, %Decl{ file: "", node: 0 })
+  $ d s64 = tmpl.node
+  $ tparams %Vec<%Str> = tparams_of(a, d)
+  $ targs %Vec<s64> = items_of(a, nd_val(a, t, "targs"))
+  ? targs.n != tparams.n {
+    front_at(f, t, \fmt("%{} takes {} type argument(s), got {}", name, tparams.n, targs.n))
+    ^ 0
+  }
+  ? f.dead {
+    ^ smget(&f.prims, "v", -1)
+  }
+  $~ args %Vec<s64> = vnew<s64>()
+  * i 0 targs.n {
+    vpush(&args, fe_resolve(f, a.vals.p[targs.p[i]].n))
+  }
+  $~ key %Str = \fmt("{}<", name)
+  * i 0 args.n {
+    ? i > 0 {
+      key = \fmt("{},", key)
+    }
+    key = \fmt("{}{}", key, f.tys.p[args.p[i]].s)
+  }
+  key = \fmt("{}>", key)
+  ? omhas(&f.types, key) {
+    ^ omget(&f.types, key, -1)
+  }
+  $ is_struct b = a.nodes.p[d].kind == K_STRUCT
+  $~ ty s64 = -1
+  ? is_struct {
+    ty = ty_struct(&f.tys, key)
+  } : {
+    ty = ty_sum(&f.tys, key)
+  }
+  f.tys.p[ty].has_tmpl = 1
+  f.tys.p[ty].tmpl = name
+  f.tys.p[ty].targs = args
+  omset(&f.types, key, ty)
+  $~ saved_tb %SMap<s64> = f.tbind
+  $~ saved_file %Str = f.file
+  $~ tb %SMap<s64> = smnew<s64>()
+  * i 0 tparams.n {
+    smset(&tb, tparams.p[i], args.p[i])
+  }
+  f.tbind = tb
+  f.file = tmpl.file
+  ? is_struct {
+    $~ fl %Vec<%Fld> = fe_fields(f, d)
+    ty_layout_struct(&f.tys, ty, &fl)
+  } : {
+    $~ vs %Vec<%Var> = fe_variants(f, d)
+    ty_layout_sum(&f.tys, ty, &vs)
+  }
+  f.tbind = saved_tb
+  f.file = saved_file
+  ^ ty
+}
+
+; the type a struct or sum literal names (Front.lit_type): want is the type the context expects
+; (-1 for none), kind is TY_STRUCT or TY_SUM
+@ fe_lit_type (f *%Front, e s64, want s64, kind s64) s64 {
+  $ a *%Ast = f.ast
+  $ tyname %Str = fstr(a, e, "tyname")
+  $ targs s64 = nd_val(a, e, "targs")
+  $~ ty s64 = -1
+  ? items_of(a, targs).n > 0 {
+    $ tn s64 = nd_new(a, K_TNAMED, a.nodes.p[e].line, a.nodes.p[e].col)
+    nd_put(a, tn, "name", v_str(a, tyname))
+    nd_put(a, tn, "targs", targs)
+    ty = fe_resolve(f, tn)
+  } : ? omhas(&f.ttypes, tyname) {
+    ? (want >= 0) && f.tys.p[want].has_tmpl && seq(f.tys.p[want].tmpl, tyname) {
+      ty = want
+    } : {
+      front_at(f, e, \fmt("%{} is generic: write %{}<type>", tyname, tyname))
+      ^ 0
+    }
+  } : {
+    ty = omget(&f.types, tyname, -1)
+  }
+  ? (ty < 0) || (f.tys.p[ty].k != kind) {
+    ? kind == TY_STRUCT {
+      front_at(f, e, \fmt("unknown struct %{}", tyname))
+      ^ 0
+    }
+    front_at(f, e, \fmt("unknown sum type %{}", tyname))
+    ^ 0
+  }
+  ^ ty
+}
+
+; match a parameter's type syntax against an argument's type, recording what each type
+; parameter must be (Front.unify)
+@ fe_unify (f *%Front, node s64, tast s64, ty s64, tparams *%Vec<%Str>, bind *%SMap<s64>) v {
+  $ a *%Ast = f.ast
+  $ k s64 = a.nodes.p[tast].kind
+  $ tk s64 = f.tys.p[ty].k
+  ? (k == K_TNAME) && in_strs(tparams, fstr(a, tast, "name")) {
+    $ name %Str = fstr(a, tast, "name")
+    $ old s64 = smget(bind, name, -1)
+    ? old < 0 {
+      smset(bind, name, ty)
+    } : ? !ty_eq(&f.tys, old, ty) {
+      front_at(f, node, \fmt("type parameter {} is both {} and {}", name, f.tys.p[old].s, f.tys.p[ty].s))
+      ^
+    }
+  } : ? k == K_TPTR {
+    ? tk == TY_PTR {
+      fe_unify(f, node, fnode(a, tast, "to"), f.tys.p[ty].to, tparams, bind)
+    } : ? tk == TY_ARR {
+      fe_unify(f, node, fnode(a, tast, "to"), f.tys.p[ty].to, tparams, bind)
+    }
+  } : ? (k == K_TARR) && (tk == TY_ARR) {
+    fe_unify(f, node, fnode(a, tast, "elem"), f.tys.p[ty].to, tparams, bind)
+  } : ? (k == K_TNAMED) && (items_of(a, nd_val(a, tast, "targs")).n > 0) && f.tys.p[ty].has_tmpl && seq(f.tys.p[ty].tmpl, fstr(a, tast, "name")) {
+    $ ta %Vec<s64> = items_of(a, nd_val(a, tast, "targs"))
+    * i 0 ta.n {
+      ? i < f.tys.p[ty].targs.n {
+        fe_unify(f, node, a.vals.p[ta.p[i]].n, f.tys.p[ty].targs.p[i], tparams, bind)
+      }
+    }
+  } : ? (k == K_TFN) && (tk == TY_FN) {
+    $ ps %Vec<s64> = items_of(a, nd_val(a, tast, "params"))
+    * i 0 ps.n {
+      ? i < f.tys.p[ty].params.n {
+        fe_unify(f, node, a.vals.p[ps.p[i]].n, f.tys.p[ty].params.p[i], tparams, bind)
+      }
+    }
+    fe_unify(f, node, fnode(a, tast, "ret"), f.tys.p[ty].ret, tparams, bind)
+  }
+  ^
+}
+
+; can the size of the type node t be taken now (Front.type_ready)
+@ fe_ready (f *%Front, t s64) b {
+  $ a *%Ast = f.ast
+  $ k s64 = a.nodes.p[t].kind
+  ? (k == K_TFN) || (k == K_TPTR) {
+    ^ 1
+  }
+  ? k == K_TARR {
+    $ nv s64 = nd_val(a, t, "n")
+    ? (a.vals.p[nv].k == V_STR) && !omhas(&f.constants, a.vals.p[nv].t) {
+      ^ 0
+    }
+    ^ fe_ready(f, fnode(a, t, "elem"))
+  }
+  ? k == K_TNAMED {
+    $ targs %Vec<s64> = items_of(a, nd_val(a, t, "targs"))
+    ? targs.n > 0 {
+      * i 0 targs.n {
+        ? !fe_ready(f, a.vals.p[targs.p[i]].n) {
+          ^ 0
+        }
+      }
+      $ rt s64 = fe_resolve(f, t)
+      ^ f.tys.p[rt].complete
+    }
+    $ name %Str = fstr(a, t, "name")
+    ? omhas(&f.types, name) {
+      ^ f.tys.p[omget(&f.types, name, -1)].complete
+    }
+    ^ 0
+  }
+  ? k == K_TNAME {
+    $ name %Str = fstr(a, t, "name")
+    ? (smhas(&f.prims, name)) || smhas(&f.tbind, name) {
+      ^ 1
+    }
+    ? omhas(&f.types, name) {
+      ^ f.tys.p[omget(&f.types, name, -1)].complete
+    }
+    ^ 0
+  }
+  ^ 1
+}
+
+; ---- helpers the passes share --------------------------------------------------
+
+; does a value of this type travel in an xmm register (isfp)
+@ isfp (f *%Front, t s64) b {
+  $ k s64 = f.tys.p[t].k
+  ^ (k == TY_FLOAT) || (k == TY_VEC)
+}
+
+; does evaluating expression e have an effect: a call, a syscall, an intrinsic or a try, at
+; any depth through a node or a list of nodes (has_side_effects; tuples are not looked into)
+@ has_side_effects (a *%Ast, n s64) b {
+  $ k s64 = a.nodes.p[n].kind
+  ? (k == K_CALL) || (k == K_CALLP) || (k == K_SYSCALL) || (k == K_INTRINSIC) || (k == K_INTRT) || (k == K_TRY) {
+    ^ 1
+  }
+  * i 0 kcount(k) {
+    $ v s64 = a.nodes.p[n].fv.p[i]
+    ? a.vals.p[v].k == V_NODE {
+      ? has_side_effects(a, a.vals.p[v].n) {
+        ^ 1
+      }
+    } : ? a.vals.p[v].k == V_LIST {
+      $ items *%Vec<s64> = v_items(a, v)
+      * j 0 items.n {
+        ? a.vals.p[items.p[j]].k == V_NODE {
+          ? has_side_effects(a, a.vals.p[items.p[j]].n) {
+            ^ 1
+          }
+        }
+      }
+    }
+  }
+  ^ 0
+}
+
+; a scope of names: a new one under parent (-1 for none), its index in f.scopes
+@ scope_new (f *%Front, parent s64) s64 {
+  vpush(&f.scopes, %Scope{ parent: parent, names: smnew<s64>() })
+  ^ (f.scopes.n - 1)
+}
+
+; the value of name in scope sc or its parents, or -1 (Scope.get)
+@ scope_get (f *%Front, sc s64, name %Str) s64 {
+  $~ s s64 = sc
+  * s >= 0 {
+    ? smhas(&f.scopes.p[s].names, name) {
+      ^ smget(&f.scopes.p[s].names, name, -1)
+    }
+    s = f.scopes.p[s].parent
+  }
+  ^ -1
+}
+
+; bind name in scope sc (Scope.put)
+@ scope_put (f *%Front, sc s64, name %Str, v s64) v {
+  smset(&f.scopes.p[sc].names, name, v)
+  ^
+}
+
+; ---- constant folding ----------------------------------------------------------
+
+; the constant float of e, or none (Front.const_float)
+@ fe_cfloat (f *%Front, e s64) %FV {
+  $ a *%Ast = f.ast
+  $ k s64 = a.nodes.p[e].kind
+  $~ none %FV = %FV{ ok: 0, v: 0.0 }
+  ? k == K_FLTLIT {
+    ^ %FV{ ok: 1, v: a.vals.p[nd_val(a, e, "v")].f }
+  }
+  ? k == K_INTLIT {
+    $ iv %Big = bg_dec(a.vals.p[nd_val(a, e, "v")].t)
+    ^ %FV{ ok: 1, v: bg_to_f64(&iv) }
+  }
+  ? (k == K_UN) && seq(fstr(a, e, "op"), "-") {
+    $ inner %FV = fe_cfloat(f, fnode(a, e, "a"))
+    ? !inner.ok {
+      ^ none
+    }
+    ^ %FV{ ok: 1, v: -inner.v }
+  }
+  ? k == K_CAST {
+    $ t s64 = fe_resolve(f, fnode(a, e, "ty"))
+    ? f.tys.p[t].k == TY_FLOAT {
+      $~ inner %FV = fe_cfloat(f, fnode(a, e, "e"))
+      ? !inner.ok {
+        $ cv %CV = fe_ceval(f, fnode(a, e, "e"))
+        ? cv.ok {
+          inner = %FV{ ok: 1, v: bg_to_f64(&cv.v) }
+        }
+      }
+      ? inner.ok && (f.tys.p[t].bits == 32) {
+        inner.v = f32_round(inner.v)
+      }
+      ^ inner
+    }
+    ^ none
+  }
+  ? k == K_IDENT {
+    $ name %Str = fstr(a, e, "name")
+    ? omhas(&f.fconsts, name) {
+      ^ %FV{ ok: 1, v: omget(&f.fconsts, name, 0.0) }
+    }
+    ? omhas(&f.constants, name) {
+      $ c %Const = omget(&f.constants, name, %Const{ ty: -1, isf: 0, iv: bg_zero(), fv: 0.0 })
+      ^ %FV{ ok: 1, v: bg_to_f64(&c.iv) }
+    }
+    ^ none
+  }
+  ? k == K_BIN {
+    $ op %Str = fstr(a, e, "op")
+    ? (seq(op, "+") || seq(op, "-") || seq(op, "*") || seq(op, "/")) {
+      $ x %FV = fe_cfloat(f, fnode(a, e, "a"))
+      $ y %FV = fe_cfloat(f, fnode(a, e, "b"))
+      ? !x.ok || !y.ok {
+        ^ none
+      }
+      ? seq(op, "/") && (y.v == 0.0) {
+        ^ none
+      }
+      ? seq(op, "+") {
+        ^ %FV{ ok: 1, v: x.v + y.v }
+      }
+      ? seq(op, "-") {
+        ^ %FV{ ok: 1, v: x.v - y.v }
+      }
+      ? seq(op, "*") {
+        ^ %FV{ ok: 1, v: x.v * y.v }
+      }
+      ^ %FV{ ok: 1, v: x.v / y.v }
+    }
+  }
+  ^ none
+}
+
+; 1 for a true condition and 0 for a false one, as Python's int(...) gives
+@ bool01 (c b) s64 {
+  ? c {
+    ^ 1
+  }
+  ^ 0
+}
+
+; the integer value of e, or none (Front.const_eval)
+@ fe_ceval (f *%Front, e s64) %CV {
+  $ a *%Ast = f.ast
+  $ k s64 = a.nodes.p[e].kind
+  $~ none %CV = %CV{ ok: 0, isf: 0, v: bg_zero(), fv: 0.0 }
+  ? k == K_INTLIT {
+    ^ %CV{ ok: 1, isf: 0, v: bg_dec(a.vals.p[nd_val(a, e, "v")].t), fv: 0.0 }
+  }
+  ? k == K_IDENT {
+    $ name %Str = fstr(a, e, "name")
+    ? omhas(&f.constants, name) {
+      $ c %Const = omget(&f.constants, name, %Const{ ty: -1, isf: 0, iv: bg_zero(), fv: 0.0 })
+      ? (!c.isf) && (!omhas(&f.shc, name)) {
+        ^ %CV{ ok: 1, isf: 0, v: c.iv, fv: 0.0 }
+      }
+    }
+    ^ none
+  }
+  ? k == K_SIZEOF {
+    $ t s64 = fnode(a, e, "ty")
+    ? !fe_ready(f, t) {
+      ^ none
+    }
+    $ rt s64 = fe_resolve(f, t)
+    ^ %CV{ ok: 1, isf: 0, v: bg_s64(ty_size(&f.tys, rt)), fv: 0.0 }
+  }
+  ? k == K_UN {
+    $ x %CV = fe_ceval(f, fnode(a, e, "a"))
+    ? !x.ok {
+      ^ none
+    }
+    $ op %Str = fstr(a, e, "op")
+    ? seq(op, "-") {
+      ^ %CV{ ok: 1, isf: 0, v: bg_neg(&x.v), fv: 0.0 }
+    } : ? seq(op, "~") {
+      ^ %CV{ ok: 1, isf: 0, v: bg_not(&x.v), fv: 0.0 }
+    } : ? seq(op, "!") {
+      $~ z s64 = 0
+      ? x.v.d.n == 0 {
+        z = 1
+      }
+      ^ %CV{ ok: 1, isf: 0, v: bg_s64(z), fv: 0.0 }
+    }
+    ^ none
+  }
+  ? k == K_BIN {
+    $ x %CV = fe_ceval(f, fnode(a, e, "a"))
+    $ y %CV = fe_ceval(f, fnode(a, e, "b"))
+    ? !x.ok || !y.ok {
+      ^ none
+    }
+    $ op %Str = fstr(a, e, "op")
+    ? seq(op, "+") {
+      ^ %CV{ ok: 1, isf: 0, v: bg_add(&x.v, &y.v), fv: 0.0 }
+    } : ? seq(op, "-") {
+      ^ %CV{ ok: 1, isf: 0, v: bg_sub(&x.v, &y.v), fv: 0.0 }
+    } : ? seq(op, "*") {
+      ^ %CV{ ok: 1, isf: 0, v: bg_mul(&x.v, &y.v), fv: 0.0 }
+    } : ? seq(op, "/") {
+      ? y.v.d.n == 0 {
+        ^ none
+      }
+      ^ %CV{ ok: 1, isf: 0, v: bg_quot(&x.v, &y.v), fv: 0.0 }
+    } : ? seq(op, "%") {
+      ? y.v.d.n == 0 {
+        ^ none
+      }
+      ^ %CV{ ok: 1, isf: 0, v: bg_rem(&x.v, &y.v), fv: 0.0 }
+    } : ? seq(op, "&") {
+      ^ %CV{ ok: 1, isf: 0, v: bg_and(&x.v, &y.v), fv: 0.0 }
+    } : ? seq(op, "|") {
+      ^ %CV{ ok: 1, isf: 0, v: bg_or(&x.v, &y.v), fv: 0.0 }
+    } : ? seq(op, "^") {
+      ^ %CV{ ok: 1, isf: 0, v: bg_xor(&x.v, &y.v), fv: 0.0 }
+    } : ? seq(op, "<<") {
+      ? y.v.neg {
+        ^ none
+      }
+      ^ %CV{ ok: 1, isf: 0, v: bg_shl(&x.v, s64(bg_low64(&y.v))), fv: 0.0 }
+    } : ? seq(op, ">>") {
+      ? y.v.neg {
+        ^ none
+      }
+      ^ %CV{ ok: 1, isf: 0, v: bg_shr(&x.v, s64(bg_low64(&y.v))), fv: 0.0 }
+    }
+    $ c s64 = bg_cmp(&x.v, &y.v)
+    ? seq(op, "==") {
+      ^ %CV{ ok: 1, isf: 0, v: bg_s64(bool01(c == 0)), fv: 0.0 }
+    } : ? seq(op, "!=") {
+      ^ %CV{ ok: 1, isf: 0, v: bg_s64(bool01(c != 0)), fv: 0.0 }
+    } : ? seq(op, "<") {
+      ^ %CV{ ok: 1, isf: 0, v: bg_s64(bool01(c < 0)), fv: 0.0 }
+    } : ? seq(op, ">") {
+      ^ %CV{ ok: 1, isf: 0, v: bg_s64(bool01(c > 0)), fv: 0.0 }
+    } : ? seq(op, "<=") {
+      ^ %CV{ ok: 1, isf: 0, v: bg_s64(bool01(c <= 0)), fv: 0.0 }
+    } : ? seq(op, ">=") {
+      ^ %CV{ ok: 1, isf: 0, v: bg_s64(bool01(c >= 0)), fv: 0.0 }
+    }
+    ^ none
+  }
+  ^ none
+}
+
+; ---- global data ---------------------------------------------------------------
+
+; the bytes of a value for n bytes, little-endian
+@ le_bytes (x u64, n s64) %Str {
+  $~ b = bnew()
+  * i 0 n {
+    bpc(&b, u8((x >> u64(8 * i)) & 255))
+  }
+  ^ bstr(&b)
+}
+
+; the bits of an f32 that holds r (r is already rounded to f32, so it is exact)
+@ f32_bits (r f64) u32 {
+  $ bits u64 = \bits(r)
+  $ sign u32 = u32(bits >> 63) << 31
+  $~ ax f64 = r
+  ? r < 0.0 {
+    ax = 0.0 - r
+  }
+  ? ax == 0.0 {
+    ^ sign
+  }
+  ? ax == \fbits(0x7ff0000000000000) {
+    ^ sign | 0x7f800000
+  }
+  $ e32 s64 = s64((bits >> 52) & 2047) - 896
+  ? e32 >= 1 {
+    ^ sign | (u32(e32) << 23) | u32((bits & 4503599627370495) >> 29)
+  }
+  $ m f64 = ax * \fbits(u64(1172) << 52)
+  ^ sign | u32(u64(m))
+}
+
+; the index of the rodata blob with these bytes, adding it (Program.add_ro)
+@ add_ro (f *%Front, data %Str) %Str {
+  ? f.dead {
+    ^ ""
+  }
+  * i 0 f.rodata.n {
+    ? seq(f.rodata.p[i].data, data) {
+      ^ f.rodata.p[i].label
+    }
+  }
+  $ lbl %Str = \fmt("$ro{}", f.strn)
+  f.strn += 1
+  vpush(&f.rodata, %Blob{ label: lbl, data: data })
+  ^ lbl
+}
+
+; the bytes of \embed: the file, read now (Front.embed_bytes)
+@ fe_embed (f *%Front, e s64) %Str {
+  $ a *%Ast = f.ast
+  $ path %Str = fstr(a, e, "path")
+  $ full %Str = pjoin(fstr(a, e, "base"), path)
+  $~ st s64 = 0
+  ?? stat(full) {
+    |Ok(s) {
+      st = s.mode
+    }
+    |Err(x) {
+      front_at(f, e, \fmt("\\embed: cannot find {} (looked for {})", pyrepr(path), full))
+      ^ ""
+    }
+  }
+  ? (st & S_IFMT) != S_IFREG {
+    front_at(f, e, \fmt("\\embed: cannot find {} (looked for {})", pyrepr(path), full))
+    ^ ""
+  }
+  ?? read_file(full) {
+    |Ok(raw) {
+      ^ raw
+    }
+    |Err(x) {
+      front_at(f, e, \fmt("\\embed: cannot find {} (looked for {})", pyrepr(path), full))
+      ^ ""
+    }
+  }
+  ^ ""
+}
+
+; the bytes of a compile-time value of type ty, at offset at (Front.const_bytes). Relocations
+; for pointers are added to f.relocs. d is the global's decl, for the error place.
+@ fe_const_bytes (f *%Front, d s64, e s64, ty s64, at s64) %Str {
+  $ a *%Ast = f.ast
+  $ ek s64 = a.nodes.p[e].kind
+  $ tk s64 = f.tys.p[ty].k
+  ? seq(f.tys.p[ty].s, f.tys.p[f.str_t].s) && ((ek == K_STRLIT) || (ek == K_EMBED) || (ek == K_WGSL)) {
+    $~ data %Str = ""
+    ? ek == K_STRLIT {
+      data = a.vals.p[nd_val(a, e, "v")].t
+    } : ? ek == K_EMBED {
+      data = fe_embed(f, e)
+    } : {
+      data = fe_wgsl(f, e)
+    }
+    $~ w0 = bnew()
+    bps(&w0, data)
+    bpc(&w0, 0)
+    $ with0 %Str = bstr(&w0)
+    $ lbl %Str = add_ro(f, with0)
+    vpush(&f.relocs, %Reloc{ label: "", at: at, kind: "ro", what: lbl, gd: -1 })
+    $~ bb = bnew()
+    * i 0 8 {
+      bpc(&bb, 0)
+    }
+    bps(&bb, le_bytes(u64(data.n), 8))
+    ^ bstr(&bb)
+  }
+  ? (tk == TY_FN) && (ek == K_FNREF) {
+    vpush(&f.relocs, %Reloc{ label: "", at: at, kind: "fn", what: fstr(a, e, "name"), gd: -1 })
+    $~ z = bnew()
+    * i 0 8 {
+      bpc(&z, 0)
+    }
+    ^ bstr(&z)
+  }
+  ? tk == TY_FLOAT {
+    $ fv %FV = fe_cfloat(f, e)
+    ? !fv.ok {
+      front_at(f, d, "a float global needs a literal value")
+      ^ ""
+    }
+    $ bits32 s64 = f.tys.p[ty].bits
+    ? (bits32 == 32) && !f32_fits(fv.v) {
+      front_at(f, d, \fmt("{} does not fit in f32", fmt_g(fv.v)))
+      ^ ""
+    }
+    ? bits32 == 64 {
+      ^ le_bytes(\bits(fv.v), 8)
+    }
+    ^ le_bytes(u64(f32_bits(f32_round(fv.v))), 4)
+  }
+  ? (tk == TY_INT) || (tk == TY_BOOL) || (tk == TY_PTR) {
+    $ cv %CV = fe_ceval(f, e)
+    ? !cv.ok {
+      front_at(f, d, "global initialiser must be a constant")
+      ^ ""
+    }
+    $ size s64 = f.tys.p[ty].size
+    $ bits s64 = 8 * size
+    ; -(1 << (bits - 1)) <= v <= hi, hi is 2**(bits-1) - 1 for a signed int, else 2**bits - 1
+    $~ hi %Big = bg_pow2(bits)
+    ? (tk == TY_INT) && f.tys.p[ty].signed {
+      hi = bg_pow2(bits - 1)
+    }
+    $ one %Big = bg_s64(1)
+    hi = bg_sub(&hi, &one)
+    $ p2 %Big = bg_pow2(bits - 1)
+    $ lo %Big = bg_neg(&p2)
+    ? (bg_cmp(&cv.v, &lo) < 0) || (bg_cmp(&cv.v, &hi) > 0) {
+      front_at(f, d, \fmt("{} does not fit in {}", bg_dec_text(&cv.v), f.tys.p[ty].s))
+      ^ ""
+    }
+    ^ le_bytes(bg_low64(&cv.v), size)
+  }
+  ? (tk == TY_ARR) && (ek == K_ARRLIT) {
+    $ items %Vec<s64> = items_of(a, nd_val(a, e, "items"))
+    ? items.n > f.tys.p[ty].n {
+      front_at(f, d, \fmt("{} values for an array of {}", items.n, f.tys.p[ty].n))
+      ^ ""
+    }
+    $~ out = bnew()
+    $ elem s64 = f.tys.p[ty].to
+    * k 0 items.n {
+      $ sub %Str = fe_const_bytes(f, d, a.vals.p[items.p[k]].n, elem, at + (k * ty_size(&f.tys, elem)))
+      bps(&out, sub)
+    }
+    $ total s64 = ty_size(&f.tys, ty)
+    * k 0 (total - out.n) {
+      bpc(&out, 0)
+    }
+    ^ bstr(&out)
+  }
+  ? (tk == TY_STRUCT) && (ek == K_STRUCTLIT) {
+    $ tyname %Str = fstr(a, e, "tyname")
+    ? !seq(f.tys.p[ty].s, \fmt("%{}", tyname)) {
+      front_at(f, d, \fmt("expected {}, got %{}", f.tys.p[ty].s, tyname))
+      ^ ""
+    }
+    $~ buf = bnew()
+    * k 0 f.tys.p[ty].size {
+      bpc(&buf, 0)
+    }
+    $ inits %Vec<s64> = items_of(a, nd_val(a, e, "inits"))
+    * k 0 inits.n {
+      $ fname %Str = a.vals.p[tup_item(a, inits.p[k], 0)].t
+      $ fe s64 = a.vals.p[tup_item(a, inits.p[k], 1)].n
+      $~ found b = 0
+      $~ fty s64 = -1
+      $~ fo s64 = 0
+      * j 0 f.tys.p[ty].fields.n {
+        ? seq(f.tys.p[ty].fields.p[j].name, fname) {
+          found = 1
+          fty = f.tys.p[ty].fields.p[j].ty
+          fo = f.tys.p[ty].fields.p[j].off
+        }
+      }
+      ? !found {
+        front_at(f, d, \fmt("{} has no field {}", f.tys.p[ty].s, pyrepr(fname)))
+        ^ ""
+      }
+      $ sub %Str = fe_const_bytes(f, d, fe, fty, at + fo)
+      * j 0 sub.n {
+        buf.p[fo + j] = sub.p[j]
+      }
+    }
+    ^ bstr(&buf)
+  }
+  front_at(f, d, "a global initialiser must be a constant scalar, array or struct")
+  ^ ""
+}
+
+; ---- collect -------------------------------------------------------------------
+
+@ dn (a *%Ast, n s64) %Str {
+  ^ a.vals.p[nd_val(a, n, "name")].t
+}
+
+; is the decl a generic template (it has type parameters)
+@ is_generic (a *%Ast, d s64) b {
+  $ k s64 = a.nodes.p[d].kind
+  ? (k == K_FN) || (k == K_STRUCT) || (k == K_SUM) {
+    ^ items_of(a, nd_val(a, d, "tparams")).n > 0
+  }
+  ^ 0
+}
+
+; the declarations, with their checks: names, types, $$ constants, globals and signatures
+; (Front.collect)
+@ fe_collect (f *%Front) v {
+  $ a *%Ast = f.ast
+  f.shader = shader_used(a)
+  ; a program's own declaration replaces a library one of the same name: the library's is
+  ; renamed to std.name, so nothing in the library can be in a program's way
+  $~ mine %SMap<s64> = smnew<s64>()
+  * i 0 f.decls.n {
+    $ d s64 = f.decls.p[i].node
+    ? !a.nodes.p[d].std {
+      smset(&mine, \fmt("{}:{}", a.nodes.p[d].kind, dn(a, d)), 1)
+    }
+  }
+  ? smlen(&mine) > 0 {
+    $~ libn %Vec<s64> = vnew<s64>()
+    $~ clash %SMap<s64> = smnew<s64>()
+    * i 0 f.decls.n {
+      $ d s64 = f.decls.p[i].node
+      ? a.nodes.p[d].std {
+        vpush(&libn, d)
+        ? smhas(&mine, \fmt("{}:{}", a.nodes.p[d].kind, dn(a, d))) {
+          smset(&clash, dn(a, d), 1)
+        }
+      }
+    }
+    ? smlen(&clash) > 0 {
+      nm_prefix(a, &libn, "std", &clash)
+    }
+  }
+  ; the generic templates leave the list; they are used by name
+  $~ rest %Vec<%Decl> = vnew<%Decl>()
+  $~ gens %Vec<%Decl> = vnew<%Decl>()
+  * i 0 f.decls.n {
+    $ dc %Decl = f.decls.p[i]
+    ? is_generic(a, dc.node) {
+      vpush(&gens, dc)
+    } : {
+      vpush(&rest, dc)
+    }
+  }
+  * i 0 gens.n {
+    $ dc %Decl = gens.p[i]
+    f.file = dc.file
+    $ nm %Str = dn(a, dc.node)
+    ? a.nodes.p[dc.node].kind == K_FN {
+      ? omhas(&f.tfns, nm) || omhas(&f.types, nm) {
+        front_at(f, dc.node, \fmt("{} declared twice", pyrepr(nm)))
+        ^
+      }
+      omset(&f.tfns, nm, dc)
+    } : {
+      ? omhas(&f.ttypes, nm) || omhas(&f.types, nm) {
+        front_at(f, dc.node, \fmt("{} declared twice", pyrepr(nm)))
+        ^
+      }
+      omset(&f.ttypes, nm, dc)
+    }
+  }
+  f.decls = rest
+  ; 1. the named types, as empty shells
+  * i 0 f.decls.n {
+    $ dc %Decl = f.decls.p[i]
+    $ d s64 = dc.node
+    f.file = dc.file
+    $ name %Str = dn(a, d)
+    ? a.nodes.p[d].kind == K_STRUCT {
+      ? omhas(&f.types, name) && !seq(name, "Str") {
+        front_at(f, d, \fmt("type {} declared twice", pyrepr(name)))
+        ^
+      }
+      omset(&f.types, name, ty_struct(&f.tys, name))
+    } : ? a.nodes.p[d].kind == K_SUM {
+      ? omhas(&f.types, name) {
+        front_at(f, d, \fmt("type {} declared twice", pyrepr(name)))
+        ^
+      }
+      omset(&f.types, name, ty_sum(&f.tys, name))
+    }
+  }
+  ; 2. $$ constants and named types, laid out together, to a fixpoint: an array length may
+  ;    be a constant, and a constant may be the size of a type still being laid out
+  $~ pend %Vec<%Decl> = vnew<%Decl>()
+  $~ pendc %Vec<%Decl> = vnew<%Decl>()
+  * i 0 f.decls.n {
+    $ dc %Decl = f.decls.p[i]
+    $ k s64 = a.nodes.p[dc.node].kind
+    ? (k == K_STRUCT) || (k == K_SUM) {
+      vpush(&pend, dc)
+    } : ? (k == K_GLOBAL) && (a.vals.p[nd_val(a, dc.node, "const")].n == 1) {
+      vpush(&pendc, dc)
+    }
+  }
+  * (pend.n > 0) || (pendc.n > 0) {
+    $~ rest_c %Vec<%Decl> = vnew<%Decl>()
+    $~ progress b = 0
+    * i 0 pendc.n {
+      $ dc %Decl = pendc.p[i]
+      $ d s64 = dc.node
+      f.file = dc.file
+      $ init s64 = nd_val(a, d, "init")
+      ? a.vals.p[init].k == V_NONE {
+        front_at(f, d, "a $$ constant needs a value")
+        ^
+      }
+      $ inode s64 = a.vals.p[init].n
+      $ name %Str = dn(a, d)
+      $ tynode s64 = fnode(a, d, "ty")
+      $~ cv %CV = fe_ceval(f, inode)
+      ? !cv.ok && (a.nodes.p[tynode].kind == K_TNAME) && (seq(fstr(a, tynode, "name"), "f32") || seq(fstr(a, tynode, "name"), "f64")) {
+        $ fv %FV = fe_cfloat(f, inode)
+        ? fv.ok {
+          cv = %CV{ ok: 1, isf: 1, v: bg_zero(), fv: fv.v }
+        }
+      }
+      ? (!cv.ok) && sh_const_node(a, tynode) {
+        ? omhas(&f.constants, name) || omhas(&f.globals, name) {
+          front_at(f, d, \fmt("global {} declared twice", pyrepr(name)))
+          ^
+        }
+        $ shty s64 = fe_resolve(f, tynode)
+        $~ lanes %Vec<%CV> = vnew<%CV>()
+        $ got s64 = sh_fold(f, inode, shty, &lanes)
+        ? got < 0 {
+          vpush(&rest_c, dc)
+        } : {
+          ? !teq(f, got, shty) {
+            front_at(f, d, \fmt("$$ {} is {}, but its value is {}", pyrepr(name), ts(f, shty), ts(f, got)))
+            ^
+          }
+          omset(&f.constants, name, %Const{ ty: shty, isf: 0, iv: bg_zero(), fv: 0.0 })
+          omset(&f.shc, name, %ShC{ ls: lanes })
+          progress = 1
+        }
+      } : ? !cv.ok {
+        vpush(&rest_c, dc)
+      } : {
+        ? omhas(&f.constants, name) || omhas(&f.globals, name) {
+          front_at(f, d, \fmt("global {} declared twice", pyrepr(name)))
+          ^
+        }
+        $ ty s64 = fe_resolve(f, tynode)
+        ? f.tys.p[ty].k == TY_FLOAT {
+          $ fv %FV = fe_cfloat(f, inode)
+          ? !fv.ok {
+            front_at(f, d, \fmt("$$ {} needs a constant float value", name))
+            ^
+          }
+          ? (f.tys.p[ty].bits == 32) && !f32_fits(fv.v) {
+            front_at(f, d, \fmt("{} does not fit in f32", fmt_g(fv.v)))
+            ^
+          }
+          omset(&f.fconsts, name, fv.v)
+          omset(&f.constants, name, %Const{ ty: ty, isf: 1, iv: bg_zero(), fv: fv.v })
+          progress = 1
+        } : ? (f.tys.p[ty].k == TY_INT) || (f.tys.p[ty].k == TY_BOOL) || (f.tys.p[ty].k == TY_PTR) {
+          omset(&f.constants, name, %Const{ ty: ty, isf: cv.isf, iv: cv.v, fv: cv.fv })
+          progress = 1
+        } : {
+          front_at(f, d, "a $$ constant must be a scalar")
+          ^
+        }
+      }
+    }
+    pendc = rest_c
+    $~ rest %Vec<%Decl> = vnew<%Decl>()
+    * i 0 pend.n {
+      $ dc %Decl = pend.p[i]
+      $ d s64 = dc.node
+      f.file = dc.file
+      $ mem %Vec<s64> = member_types(a, d)
+      $~ ready b = 1
+      * j 0 mem.n {
+        ? ready {
+          ? !fe_ready(f, mem.p[j]) {
+            ready = 0
+          }
+        }
+      }
+      ? ready {
+        $ name %Str = dn(a, d)
+        ? a.nodes.p[d].kind == K_STRUCT {
+          $ fl %Vec<%Fld> = fe_fields(f, d)
+          $~ seen %SMap<s64> = smnew<s64>()
+          * j 0 fl.n {
+            ? smhas(&seen, fl.p[j].name) {
+              front_at(f, d, \fmt("duplicate field {}", pyrepr(fl.p[j].name)))
+              ^
+            }
+            smset(&seen, fl.p[j].name, 1)
+          }
+          ty_layout_struct(&f.tys, omget(&f.types, name, -1), &fl)
+        } : {
+          $ vs %Vec<%Var> = fe_variants(f, d)
+          ty_layout_sum(&f.tys, omget(&f.types, name, -1), &vs)
+        }
+        progress = 1
+      } : {
+        vpush(&rest, dc)
+      }
+    }
+    ? !progress {
+      ? rest.n > 0 {
+        $~ names2 = bnew()
+        * j 0 rest.n {
+          ? j > 0 {
+            bps(&names2, ", ")
+          }
+          bpc(&names2, `%)
+          bps(&names2, dn(a, rest.p[j].node))
+        }
+        f.file = rest.p[0].file
+        front_at(f, rest.p[0].node, \fmt("types contain each other by value: {} (use a pointer to break the cycle)", bstr(&names2)))
+        ^
+      }
+      f.file = pendc.p[0].file
+      front_at(f, pendc.p[0].node, \fmt("$$ constant {} cannot be computed at compile time", pyrepr(dn(a, pendc.p[0].node))))
+      ^
+    }
+    pend = rest
+  }
+  ; 3. globals: their bytes, and their labels
+  * i 0 f.decls.n {
+    $ dc %Decl = f.decls.p[i]
+    $ d s64 = dc.node
+    ? a.nodes.p[d].kind == K_GLOBAL {
+      f.file = dc.file
+      $ ty s64 = fe_resolve(f, fnode(a, d, "ty"))
+      ? a.vals.p[nd_val(a, d, "const")].n == 0 {
+        $ name %Str = dn(a, d)
+        ? omhas(&f.globals, name) || omhas(&f.constants, name) {
+          front_at(f, d, \fmt("global {} declared twice", pyrepr(name)))
+          ^
+        }
+        $ label %Str = \fmt("$g_{}", name)
+        $~ init %Str = ""
+        $~ has b = 0
+        f.relocs = vnew<%Reloc>()
+        $ init_v s64 = nd_val(a, d, "init")
+        ? a.vals.p[init_v].k != V_NONE {
+          init = fe_const_bytes(f, d, a.vals.p[init_v].n, ty, 0)
+          has = 1
+          * k 0 f.relocs.n {
+            vpush(&f.startup, %Reloc{ label: label, at: f.relocs.p[k].at, kind: f.relocs.p[k].kind, what: f.relocs.p[k].what, gd: d })
+          }
+        }
+        omset(&f.globals, name, %Glob{ ty: ty, label: label, mut: a.vals.p[nd_val(a, d, "mut")].n == 1 })
+        omset(&f.pglobals, label, %PGlob{ size: ty_size(&f.tys, ty), align: ty_align(&f.tys, ty), has: has, init: init })
+      }
+    }
+  }
+  ; 4. function signatures
+  * i 0 f.decls.n {
+    $ dc %Decl = f.decls.p[i]
+    $ d s64 = dc.node
+    f.file = dc.file
+    $ k s64 = a.nodes.p[d].kind
+    ? k == K_EXTERN {
+      $ name %Str = dn(a, d)
+      ? omhas(&f.fns, name) {
+        front_at(f, d, \fmt("function {} declared twice", pyrepr(name)))
+        ^
+      }
+      $ ps %Vec<s64> = fe_resolve_list(f, nd_val(a, d, "params"))
+      $ rt s64 = fe_resolve(f, fnode(a, d, "ret"))
+      * i2 0 ps.n {
+        ? ty_is_agg(&f.tys, ps.p[i2]) {
+          front_at(f, d, \fmt("an extern function takes and returns scalars and pointers only, not {}", f.tys.p[ps.p[i2]].s))
+          ^
+        }
+      }
+      ? ty_is_agg(&f.tys, rt) {
+        front_at(f, d, \fmt("an extern function takes and returns scalars and pointers only, not {}", f.tys.p[rt].s))
+        ^
+      }
+      omset(&f.fns, name, ty_fn(&f.tys, ps, rt))
+      $ lib %Str = a.vals.p[nd_val(a, d, "lib")].t
+      $ csym %Str = a.vals.p[nd_val(a, d, "csym")].t
+      omset(&f.externs, name, %Ext{ lib: lib, haslib: a.vals.p[nd_val(a, d, "lib")].k != V_NONE, ps: ps, rt: rt, variadic: a.vals.p[nd_val(a, d, "variadic")].n == 1, csym: csym, hascsym: a.vals.p[nd_val(a, d, "csym")].k != V_NONE })
+    } : ? k == K_ENTRY {
+      $ ename %Str = dn(a, d)
+      $ ekey %Str = \fmt("@{}", ename)
+      ? omhas(&f.fns, ekey) {
+        front_at(f, d, \fmt("entry {} declared twice", pyrepr(ename)))
+        ^
+      }
+      $ eps %Vec<s64> = vnew<s64>()
+      $ epitems %Vec<s64> = items_of(a, nd_val(a, d, "params"))
+      * i2 0 epitems.n {
+        vpush(&eps, fe_resolve(f, a.vals.p[tup_item(a, epitems.p[i2], 1)].n))
+      }
+      $ ert s64 = fe_resolve(f, fnode(a, d, "ret"))
+      omset(&f.fns, ekey, ty_fn(&f.tys, eps, ert))
+    } : ? k == K_BINDING {
+      $ bt s64 = fe_resolve(f, fnode(a, d, "ty"))
+      $ bname %Str = dn(a, d)
+      ? omhas(&f.binds, bname) {
+        front_at(f, d, \fmt("binding {} declared twice", pyrepr(bname)))
+        ^
+      }
+      ; a binding and a global or a $$ constant can't share a name (both are read by name)
+      ? omhas(&f.globals, bname) || omhas(&f.constants, bname) {
+        front_at(f, d, \fmt("binding {} has the same name as a global or constant", pyrepr(bname)))
+        ^
+      }
+      omset(&f.binds, bname, bt)
+      ; The CPU host sees zeroed globals. Resource parameters in shaders use
+      ; the address of a texture or sampler descriptor stored in that global.
+      ? f.shcpu {
+        $~ host_type s64 = bt
+        ? tk(f, bt) == TY_RES {
+          $~ desc %Str = "ShTexture"
+          ? seq(ts(f, bt), "sampler") {
+            desc = "ShSampler"
+          }
+          host_type = omget(&f.types, \fmt("std.{}", desc), omget(&f.types, desc, -1))
+        }
+        $ blabel %Str = \fmt("$g_{}", bname)
+        omset(&f.globals, bname, %Glob{ ty: host_type, label: blabel, mut: 1 })
+        omset(&f.pglobals, blabel, %PGlob{ size: ty_size(&f.tys, host_type), align: ty_align(&f.tys, host_type), has: 0, init: "" })
+      }
+      ? a.vals.p[nd_val(a, d, "arg")].k != V_NONE {
+        omset(&f.bfmt, bname, fstr(a, d, "arg"))
+      }
+    } : ? k == K_FN {
+      $ name %Str = dn(a, d)
+      ? omhas(&f.fns, name) {
+        front_at(f, d, \fmt("function {} declared twice", pyrepr(name)))
+        ^
+      }
+      ? seq(name, "b") {
+        front_at(f, d, "a function cannot be named b: b(...) is the bool cast; `b` is the bool type, pick another name")
+        ^
+      }
+      $ ps %Vec<s64> = vnew<s64>()
+      $ pitems %Vec<s64> = items_of(a, nd_val(a, d, "params"))
+      * i2 0 pitems.n {
+        vpush(&ps, fe_resolve(f, a.vals.p[tup_item(a, pitems.p[i2], 1)].n))
+      }
+      $ rt s64 = fe_resolve(f, fnode(a, d, "ret"))
+      ? a.vals.p[nd_val(a, d, "entry")].n == 1 {
+        ? ps.n > 0 {
+          front_at(f, d, "the entry function @! takes no parameters")
+          ^
+        }
+        ? !seq(f.tys.p[rt].s, "s64") {
+          front_at(f, d, "the entry function @! must return s64")
+          ^
+        }
+      }
+      omset(&f.fns, name, ty_fn(&f.tys, ps, rt))
+    }
+  }
+  ? !omhas(&f.fns, "@!") && !f.shader {
+    front_plain(f, "no entry function: every program needs @! () s64")
+    ^
+  }
+  ^
+}

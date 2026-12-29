@@ -1,0 +1,11 @@
+; C functions through the C backend: an extern with a string argument, a variadic call and
+; a library-less extern with a pointer result
+@< "c" strlen (s *u8) u64
+@< "c" abs (x s32) s32
+@< "c" printf (fmt *u8, ...) s32
+@! () s64 {
+  $ n u64 = strlen("abcdef".p)
+  $ a s32 = abs(-7)
+  $ r s32 = printf("%d %s\n".p, a, "x".p)
+  ^ s64(n) + s64(a) + s64(r)
+}

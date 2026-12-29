@@ -1,0 +1,335 @@
+; DEFLATE (RFC 1951) and the zlib wrapper (RFC 1950), written in VIBE. Include it yourself:
+; <<"inflate.vibe"
+;
+;   inflate (s %Str) %Res<%Str, %Str>        raw DEFLATE data: the bytes it decodes to, a heap
+;                                            %Str (del(r.p) when done), or an error message
+;   zlib_inflate (s %Str) %Res<%Str, %Str>   a zlib stream: header, DEFLATE data, and the
+;                                            Adler-32 trailer, which is checked
+;   adler32 (s %Str) u32                     the Adler-32 checksum of the bytes of s
+;
+; All three block types are handled: stored, fixed Huffman and dynamic Huffman. An
+; over-subscribed code is an error. An incomplete code is accepted, as zlib accepts one for a
+; lone distance code. Length codes 286 and 287 and distance codes 30 and 31 are errors. A
+; preset dictionary in the zlib header is an error. Bytes after the zlib trailer are ignored.
+; The decoder reads one bit at a time, which is slow but small; it is the reference for the
+; PNG reader in tools/pngread.vibe.
+
+<<"heap.vibe"
+
+$ INF_LBASE [29]s64 = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+$ INF_LEXT [29]s64 = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+$ INF_DBASE [30]s64 = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+$ INF_DEXT [30]s64 = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+$ INF_CLORDER [19]s64 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+; the decoder state: the input, the read position, the bits not yet used (nbits of them,
+; least significant first), and the output so far
+%Inf { src %Str, pos s64, bits s64, nbits s64, out %Buf }
+
+; a canonical Huffman code: how many codes have each length, and the symbols in code order
+%Huff { count [16]s64, sym [288]s64 }
+
+; the next n bits of the input, least significant first
+@ infbits (st *%Inf, n s64) %Res<s64, %Str> {
+  * st.nbits < n {
+    ? st.pos >= st.src.n {
+      ^ %Res|Err("inflate: input ends early")
+    }
+    st.bits = st.bits | (s64(st.src.p[st.pos]) << st.nbits)
+    st.pos += 1
+    st.nbits += 8
+  }
+  $ v = st.bits & ((1 << n) - 1)
+  st.bits = st.bits >> n
+  st.nbits -= n
+  ^ %Res|Ok(v)
+}
+
+; one symbol from the code h, read a bit at a time (RFC 1951 3.2.2, as zlib's puff does it)
+@ infdecode (st *%Inf, h *%Huff) %Res<s64, %Str> {
+  $~ code s64 = 0
+  $~ first s64 = 0
+  $~ index s64 = 0
+  $~ len s64 = 1
+  * len < 16 {
+    $ b = infbits(st, 1)!
+    code = code | b
+    $ count = h.count[len]
+    ? (code - count) < first {
+      ^ %Res|Ok(h.sym[index + (code - first)])
+    }
+    index += count
+    first += count
+    first = first << 1
+    code = code << 1
+    len += 1
+  }
+  ^ %Res|Err("inflate: bad Huffman code")
+}
+
+; build h from the code lengths lens[0..n). Returns 0 when the code is fine and -1 when it is
+; over-subscribed.
+@ infbuild (h *%Huff, lens *s64, n s64) s64 {
+  * len 0 16 {
+    h.count[len] = 0
+  }
+  * i 0 n {
+    h.count[lens[i]] += 1
+  }
+  $~ left s64 = 1
+  * len 1 16 {
+    left = left << 1
+    left -= h.count[len]
+    ? left < 0 {
+      ^ -1
+    }
+  }
+  $~ offs [16]s64
+  offs[1] = 0
+  * len 1 15 {
+    offs[len + 1] = offs[len] + h.count[len]
+  }
+  * sym 0 n {
+    ? lens[sym] != 0 {
+      h.sym[offs[lens[sym]]] = sym
+      offs[lens[sym]] += 1
+    }
+  }
+  ^ 0
+}
+
+; the literal, length and distance codes of one compressed block, up to end-of-block
+@ infcodes (st *%Inf, lit *%Huff, dst *%Huff) %Res<s64, %Str> {
+  $~ go b = 1
+  * go {
+    $ sym = infdecode(st, lit)!
+    ? sym < 256 {
+      bpc(&st.out, u8(sym))
+    } : ? sym == 256 {
+      go = 0
+    } : {
+      ? sym > 285 {
+        ^ %Res|Err("inflate: bad length code")
+      }
+      $ li = sym - 257
+      $ le = infbits(st, INF_LEXT[li])!
+      $ len = INF_LBASE[li] + le
+      $ ds = infdecode(st, dst)!
+      ? ds > 29 {
+        ^ %Res|Err("inflate: bad distance code")
+      }
+      $ de = infbits(st, INF_DEXT[ds])!
+      $ dist = INF_DBASE[ds] + de
+      ? dist > st.out.n {
+        ^ %Res|Err("inflate: distance is further back than the output")
+      }
+      bneed(&st.out, len)
+      * k 0 len {
+        st.out.p[st.out.n] = st.out.p[st.out.n - dist]
+        st.out.n += 1
+      }
+    }
+  }
+  ^ %Res|Ok(0)
+}
+
+; one stored block: the bytes after the byte boundary, copied as they are
+@ infstored (st *%Inf) %Res<s64, %Str> {
+  ; the bits left in the current byte are dropped
+  st.bits = 0
+  st.nbits = 0
+  ? (st.pos + 4) > st.src.n {
+    ^ %Res|Err("inflate: stored block header ends early")
+  }
+  $ p = st.pos
+  $ len = s64(st.src.p[p]) | (s64(st.src.p[p + 1]) << 8)
+  $ nlen = s64(st.src.p[p + 2]) | (s64(st.src.p[p + 3]) << 8)
+  ? len != (nlen ^ 65535) {
+    ^ %Res|Err("inflate: stored block length check failed")
+  }
+  st.pos = p + 4
+  ? (st.pos + len) > st.src.n {
+    ^ %Res|Err("inflate: input ends early")
+  }
+  bneed(&st.out, len)
+  cp(st.out.p + st.out.n, st.src.p + st.pos, len)
+  st.out.n += len
+  st.pos += len
+  ^ %Res|Ok(0)
+}
+
+; the code lengths of a dynamic block, then its two codes, then its data
+@ infdynamic (st *%Inf) %Res<s64, %Str> {
+  $ nlen = (infbits(st, 5)!) + 257
+  $ ndist = (infbits(st, 5)!) + 1
+  $ ncode = (infbits(st, 4)!) + 4
+  ? (nlen > 286) || (ndist > 30) {
+    ^ %Res|Err("inflate: too many length or distance codes")
+  }
+  $~ lens [320]s64
+  * i 0 ncode {
+    $ cl = infbits(st, 3)!
+    lens[INF_CLORDER[i]] = cl
+  }
+  $~ lc %Huff
+  ? infbuild(&lc, &lens[0], 19) < 0 {
+    ^ %Res|Err("inflate: over-subscribed code length code")
+  }
+  $~ idx = 0
+  $ total = nlen + ndist
+  * idx < total {
+    $ sym = infdecode(st, &lc)!
+    ? sym < 16 {
+      lens[idx] = sym
+      idx += 1
+    } : {
+      $~ rep s64 = 0
+      $~ val s64 = 0
+      ? sym == 16 {
+        ? idx == 0 {
+          ^ %Res|Err("inflate: repeat with no length before it")
+        }
+        val = lens[idx - 1]
+        $ r2 = infbits(st, 2)!
+        rep = 3 + r2
+      } : ? sym == 17 {
+        $ r3 = infbits(st, 3)!
+        rep = 3 + r3
+      } : {
+        $ r7 = infbits(st, 7)!
+        rep = 11 + r7
+      }
+      ? (idx + rep) > total {
+        ^ %Res|Err("inflate: code lengths overrun the block")
+      }
+      * k 0 rep {
+        lens[idx] = val
+        idx += 1
+      }
+    }
+  }
+  $~ lit %Huff
+  ? (lens[256] == 0) || (infbuild(&lit, &lens[0], nlen) < 0) {
+    ^ %Res|Err("inflate: bad literal and length code")
+  }
+  $~ dst %Huff
+  ? infbuild(&dst, &lens[nlen], ndist) < 0 {
+    ^ %Res|Err("inflate: over-subscribed distance code")
+  }
+  ^ infcodes(st, &lit, &dst)
+}
+
+; the fixed codes of RFC 1951 3.2.6, then their data
+@ inffixed (st *%Inf) %Res<s64, %Str> {
+  $~ lens [288]s64
+  * i 0 144 {
+    lens[i] = 8
+  }
+  * i 144 256 {
+    lens[i] = 9
+  }
+  * i 256 280 {
+    lens[i] = 7
+  }
+  * i 280 288 {
+    lens[i] = 8
+  }
+  $~ lit %Huff
+  infbuild(&lit, &lens[0], 288)
+  $~ dl [32]s64
+  * i 0 32 {
+    dl[i] = 5
+  }
+  $~ dst %Huff
+  infbuild(&dst, &dl[0], 32)
+  ^ infcodes(st, &lit, &dst)
+}
+
+; every block of the stream, up to and including the last one
+@ infrun (st *%Inf) %Res<s64, %Str> {
+  $~ last s64 = 0
+  * last == 0 {
+    last = infbits(st, 1)!
+    $ typ = infbits(st, 2)!
+    ? typ == 0 {
+      infstored(st)!
+    } : ? typ == 1 {
+      inffixed(st)!
+    } : ? typ == 2 {
+      infdynamic(st)!
+    } : {
+      ^ %Res|Err("inflate: bad block type")
+    }
+  }
+  ^ %Res|Ok(0)
+}
+
+; the Adler-32 checksum of the bytes of s (RFC 1950 8.2)
+@ adler32 (s %Str) u32 {
+  $~ a s64 = 1
+  $~ b s64 = 0
+  * i 0 s.n {
+    a = (a + s64(s.p[i])) % 65521
+    b = (b + a) % 65521
+  }
+  ^ u32((b << 16) | a)
+}
+
+; raw DEFLATE data, decoded
+@ inflate (s %Str) %Res<%Str, %Str> {
+  $~ st %Inf = %Inf{ src: s, pos: 0, bits: 0, nbits: 0, out: bnew() }
+  $ r = infrun(&st)
+  ?? r {
+    |Err(e) {
+      bfree(&st.out)
+      ^ %Res|Err(e)
+    }
+    |Ok(x) {
+    }
+  }
+  ^ %Res|Ok(bstr(&st.out))
+}
+
+; a zlib stream, decoded and checked
+@ zlib_inflate (s %Str) %Res<%Str, %Str> {
+  ? s.n < 2 {
+    ^ %Res|Err("zlib: stream is too short")
+  }
+  $ cmf = s64(s.p[0])
+  $ flg = s64(s.p[1])
+  ? (cmf & 15) != 8 {
+    ^ %Res|Err("zlib: compression method is not deflate")
+  }
+  ? (cmf >> 4) > 7 {
+    ^ %Res|Err("zlib: window is too big")
+  }
+  ? (((cmf * 256) + flg) % 31) != 0 {
+    ^ %Res|Err("zlib: header check failed")
+  }
+  ? (flg & 32) != 0 {
+    ^ %Res|Err("zlib: preset dictionary is not supported")
+  }
+  $~ st %Inf = %Inf{ src: %Str{ p: s.p + 2, n: s.n - 2 }, pos: 0, bits: 0, nbits: 0, out: bnew() }
+  $ r = infrun(&st)
+  ?? r {
+    |Err(e) {
+      bfree(&st.out)
+      ^ %Res|Err(e)
+    }
+    |Ok(x) {
+    }
+  }
+  ; the stream ends on a byte boundary, so st.pos is the first byte of the trailer
+  $ t = st.pos
+  ? (t + 4) > st.src.n {
+    bfree(&st.out)
+    ^ %Res|Err("zlib: adler32 trailer is missing")
+  }
+  $ want = (s64(st.src.p[t]) << 24) | (s64(st.src.p[t + 1]) << 16) | (s64(st.src.p[t + 2]) << 8) | s64(st.src.p[t + 3])
+  $ got = s64(adler32(%Str{ p: st.out.p, n: st.out.n }))
+  ? want != got {
+    bfree(&st.out)
+    ^ %Res|Err("zlib: adler32 mismatch")
+  }
+  ^ %Res|Ok(bstr(&st.out))
+}

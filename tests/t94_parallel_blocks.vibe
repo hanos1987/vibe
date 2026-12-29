@@ -1,0 +1,31 @@
+; out: parallel block order and callback failures OK
+<<"parallel.vibe"
+
+%BlockTest { values *s64, fail b }
+
+@ block_test_work (context s64, block s64, worker s64) b {
+  $ ctx *%BlockTest = *%BlockTest(context)
+  \xadd(&ctx.values[block], block + 1)
+  ^ !ctx.fail || ((block != 11) && (block != 88))
+}
+
+@! () s64 {
+  $ limits [5]s64 = [1, 2, 8, 24, 0]
+  * k 0 5 {
+    $~ values [256]s64
+    $~ ctx %BlockTest = %BlockTest{ values: &values[0], fail: 1 }
+    ? parallel_blocks(256, limits[k], s64(&ctx), @block_test_work) != 12 { ^ 1 }
+    * i 0 256 {
+      ? values[i] != (i + 1) { ^ 2 }
+    }
+    ctx.fail = 0
+    ? parallel_blocks(256, limits[k], s64(&ctx), @block_test_work) != 0 { ^ 3 }
+    * i 0 256 {
+      ? values[i] != ((i + 1) * 2) { ^ 4 }
+    }
+  }
+  ? parallel_blocks(-1, 1, 0, @block_test_work) != PARALLEL_INVALID { ^ 5 }
+  ? parallel_blocks(0, 1, 0, @block_test_work) != 0 { ^ 6 }
+  ps("parallel block order and callback failures OK\n")
+  ^ 0
+}

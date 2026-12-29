@@ -1,0 +1,177 @@
+; proc.vibe: spawn, capture, PATH lookup, signals, timeouts, env, cwd, CPU time
+; out: echo exit 0 sig 0 stdout ok
+; out: sh err exit 3 stderr ok stdout bytes 0
+; out: true exit 0 sig 0
+; out: killed sig 9 code 0
+; out: hang timed_out 1 sig 9
+; out: hang wall ok
+; out: no args err -22
+; out: missing err -2
+; out: big stdout 1048576 stderr 1048576
+; out: stdin ok
+; out: env ok
+; out: cwd ok
+; out: cpu ok
+; exit: 0
+<<"proc.vibe"
+
+; prints 1 or 0
+@ flag (x b) v {
+  ? x {
+    ps("1")
+  } : {
+    ps("0")
+  }
+  ^
+}
+
+@ t51_main () %Res<s64, s64> {
+  $~ a [2]%Str = ["/bin/echo", "hi"]
+  $ r1 %Run = run(&a[0], 2, 0)!
+  ps("echo exit ")
+  pn(r1.code)
+  ps(" sig ")
+  pn(r1.sig)
+  ps(" stdout ")
+  ? seq(r1.out, "hi\n") {
+    ps("ok")
+  } : {
+    ps("bad")
+  }
+  nl()
+
+  $~ b [3]%Str = ["/bin/sh", "-c", "echo err >&2; exit 3"]
+  $ r2 %Run = run(&b[0], 3, 0)!
+  ps("sh err exit ")
+  pn(r2.code)
+  ps(" stderr ")
+  ? seq(r2.err, "err\n") {
+    ps("ok")
+  } : {
+    ps("bad")
+  }
+  ps(" stdout bytes ")
+  pnl(r2.out.n)
+
+  ; found through PATH, not by a full path
+  $~ c [1]%Str = ["true"]
+  $ r3 %Run = run(&c[0], 1, 0)!
+  ps("true exit ")
+  pn(r3.code)
+  ps(" sig ")
+  pnl(r3.sig)
+
+  $~ d [3]%Str = ["/bin/sh", "-c", "kill -9 $$"]
+  $ r4 %Run = run(&d[0], 3, 0)!
+  ps("killed sig ")
+  pn(r4.sig)
+  ps(" code ")
+  pnl(r4.code)
+
+  ; a hung child, killed at 300 ms
+  $~ e [2]%Str = ["sleep", "10"]
+  $ r5 %Run = run(&e[0], 2, 300)!
+  ps("hang timed_out ")
+  flag(r5.timed_out)
+  ps(" sig ")
+  pnl(r5.sig)
+  ps("hang wall ")
+  ? (r5.wall_ns > 0) && (r5.wall_ns <= 400000000) {
+    ps("ok")
+  } : {
+    ps("too slow")
+  }
+  nl()
+
+  ?? run(&c[0], 0, 0) {
+    |Ok(v) {
+      ps("bad no args")
+      nl()
+    }
+    |Err(v) {
+      ps("no args err ")
+      pnl(v)
+    }
+  }
+  $~ f [1]%Str = ["no_such_program_vibe_t51"]
+  ?? run(&f[0], 1, 0) {
+    |Ok(v) {
+      ps("missing ran")
+      nl()
+    }
+    |Err(v) {
+      ps("missing err ")
+      pnl(v)
+    }
+  }
+
+  ; 1 MB to stderr, then 1 MB to stdout: both must arrive whole
+  $~ g [3]%Str = ["/bin/sh", "-c", "head -c 1048576 /dev/zero >&2; head -c 1048576 /dev/zero"]
+  $ r6 %Run = run(&g[0], 3, 0)!
+  ps("big stdout ")
+  pn(r6.out.n)
+  ps(" stderr ")
+  pnl(r6.err.n)
+
+  ; stdin is /dev/null
+  $~ h [3]%Str = ["/bin/sh", "-c", "cat; echo done"]
+  $ r7 %Run = run(&h[0], 3, 0)!
+  ps("stdin ")
+  ? seq(r7.out, "done\n") {
+    ps("ok")
+  } : {
+    ps("bad")
+  }
+  nl()
+
+  ; an explicit environment: only the entries given
+  $~ envs [2]%Str = ["FOO=bar", "PATH=/usr/bin:/bin"]
+  $~ k [3]%Str = ["/bin/sh", "-c", "echo $FOO"]
+  $ r8 %Run = pspawn(%Cmd{ argv: &k[0], nargv: 3, envs: &envs[0], nenvs: 2, cwd: %Str{ p: *u8(0), n: 0 }, timeout_ms: 0 })!
+  ps("env ")
+  ? seq(r8.out, "bar\n") {
+    ps("ok")
+  } : {
+    ps("bad")
+  }
+  nl()
+
+  ; the working folder, made here and removed after
+  $ dirp %Str = tmpdir("vibe-t51")!
+  ~ rmtree(dirp)
+  $~ w [2]%Str = ["/bin/pwd", "-P"]
+  $ r9 %Run = pspawn(%Cmd{ argv: &w[0], nargv: 2, envs: *%Str(0), nenvs: 0, cwd: dirp, timeout_ms: 0 })!
+  ps("cwd ")
+  ? seq(r9.out, fs_cat(dirp, "\n")) {
+    ps("ok")
+  } : {
+    ps("bad")
+  }
+  nl()
+
+  ; user CPU time comes back in the result
+  $~ u [3]%Str = ["/bin/sh", "-c", "i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done"]
+  $ r10 %Run = run(&u[0], 3, 0)!
+  ps("cpu ")
+  ? r10.user_ns > 0 {
+    ps("ok")
+  } : {
+    ps("bad")
+  }
+  nl()
+  ^ %Res|Ok(0)
+}
+
+@! () s64 {
+  ?? t51_main() {
+    |Ok(v) {
+      ^ 0
+    }
+    |Err(e) {
+      ps("error ")
+      pnl(e)
+      ^ 1
+    }
+  }
+  ^ 0
+}

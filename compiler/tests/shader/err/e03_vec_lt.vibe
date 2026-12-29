@@ -1,0 +1,8 @@
+; err: e03_vec_lt.vibe:4:7: '<' is not defined on vec2: use \eq \ne \lt \le \gt \ge, which give a bvec, then \all or \any
+; exit: 1
+@ f (v vec2, w vec2) bvec2 {
+  ^ v < w
+}
+@! () s64 {
+  ^ 0
+}

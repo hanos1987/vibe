@@ -1,0 +1,44 @@
+; calls through the C backend: recursion, many arguments, float arguments and results, function
+; pointers, and a struct returned through a hidden pointer
+<<"std.vibe"
+
+%Pair { a s64, b f64 }
+
+@ fib (n s64) s64 {
+  ? n < 2 {
+    ^ n
+  }
+  ^ fib(n - 1) + fib(n - 2)
+}
+
+@ many (a s64, b s64, c s64, d s64, e s64, f s64, g s64, h s64, k f64) f64 {
+  ^ f64(a + (b * 2) + (c * 3) + (d * 4) + (e * 5) + (f * 6) + (g * 7) + (h * 8)) + k
+}
+
+@ mkpair (a s64, k f64) %Pair {
+  ^ %Pair{ a: a, b: k * 0.5 }
+}
+
+@ twice (f @(s64)s64, x s64) s64 {
+  ^ f(f(x))
+}
+
+@ inc (x s64) s64 {
+  ^ x + 1
+}
+
+@ sq (x s64) s64 {
+  ^ x * x
+}
+
+@! () s64 {
+  pnl(fib(15))
+  pnl(s64(many(1, 2, 3, 4, 5, 6, 7, 8, 0.25)))
+  $ pr %Pair = mkpair(9, 3.0)
+  pnl(pr.a)
+  pn(s64(pr.b * 10.0))
+  pc(` )
+  pnl(twice(@inc, 5))
+  pnl(twice(@sq, 3))
+  ^ 0
+}

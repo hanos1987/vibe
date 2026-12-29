@@ -1,0 +1,16 @@
+@ scale (v vec3) vec3 {
+  $ a vec3 = v * 2.0
+  $ b vec3 = 2.0 * v
+  $ c vec3 = v / 4.0
+  $ e vec3 = v * (0.5 + 0.25)
+  ^ (a + b) + (c * e)
+}
+@ uscale (h uvec2) uvec2 {
+  ^ h * 1664525
+}
+@ iscale (i ivec2) ivec2 {
+  ^ (i * 3) / 2
+}
+@! () s64 {
+  ^ 0
+}

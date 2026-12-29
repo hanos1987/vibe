@@ -1,0 +1,15 @@
+; edge case: s64 multiply wraps (low 64 bits)
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  chk(s64(s64(3037000500) * s64(3037000500)), -9223372036709301616)
+  chk(s64(s64(-4611686018427387904) * s64(4)), 0)
+  ^ 0
+}

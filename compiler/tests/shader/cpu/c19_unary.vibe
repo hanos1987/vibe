@@ -1,0 +1,39 @@
+; c19_unary.vibe: row 13 of the operator table: unary - on a vec3 and a mat2, and ! on a bvec2, in a
+; vertex entry. -(1, 2, 4) is (-1, -2, -4). -m for columns (1, 2) and (3, 4) is (-1, -2), (-3, -4).
+; !(x > 0) for x = (1, -1) is (false, true).
+; run:
+; out: neg -1 -2 -4
+; out: negm -1 -2 -3 -4
+; out: not 0 1
+<<"heap.vibe"
+
+%PIn { v vec3 \loc(0), m0 vec2 \loc(1), m1 vec2 \loc(2), x vec2 \loc(3) }
+%POut { pos vec4 \position, nv vec3 \loc(0), nm0 vec2 \loc(1), nm1 vec2 \loc(2), nb ivec2 \loc(3, flat) }
+
+@\vertex probe (i %PIn) %POut {
+  $~ o %POut
+  o.pos = vec4(0.0, 0.0, 0.0, 1.0)
+  o.nv = -i.v
+  $ m mat2 = mat2(i.m0, i.m1)
+  $ nm mat2 = -m
+  o.nm0 = nm[0]
+  o.nm1 = nm[1]
+  $ zero vec2 = vec2(0.0, 0.0)
+  $ ones ivec2 = ivec2(1, 1)
+  $ nots ivec2 = ivec2(0, 0)
+  o.nb = \select(nots, ones, !\gt(i.x, zero))
+  ^ o
+}
+
+@! () s64 {
+  $~ i %PIn
+  i.v = vec3(1.0, 2.0, 4.0)
+  i.m0 = vec2(1.0, 2.0)
+  i.m1 = vec2(3.0, 4.0)
+  i.x = vec2(1.0, -1.0)
+  $ o %POut = probe(i)
+  \print("neg {} {} {}\n", s32(o.nv.x), s32(o.nv.y), s32(o.nv.z))
+  \print("negm {} {} {} {}\n", s32(o.nm0.x), s32(o.nm0.y), s32(o.nm1.x), s32(o.nm1.y))
+  \print("not {} {}\n", o.nb.x, o.nb.y)
+  ^ 0
+}

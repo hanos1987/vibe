@@ -1,0 +1,23 @@
+%| Res {
+  |Ok(s64)
+  |Err(s64)
+  |None
+}
+%| Shape {
+  |Dot
+  |Line(s64, s64)
+  |Box(%Res)
+}
+@ mkres (a s64) %Res {
+  ? a > 0 {
+    ^ %Res|Ok(a)
+  }
+  ^ %Res|Err(a)
+}
+@! () s64 {
+  $ r %Res = mkres(3)
+  $ s %Shape = %Shape|Line(1, 2)
+  $ t %Shape = %Shape|Box(%Res|None)
+  $ u %Shape = %Shape|Dot
+  ^ 1
+}

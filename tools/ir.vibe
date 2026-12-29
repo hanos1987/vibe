@@ -1,0 +1,710 @@
+; tools/ir.vibe: the VIBE port of tools/ir.py. It prints the IR of one function, or of every
+; function, after the optimiser (or raw with --raw), as ir.py does:
+;
+;   ./vibec tools/ir.vibe -o /tmp/vibe-ir
+;   /tmp/vibe-ir prog.vibe [name] [--raw]
+;
+; ir.py imports the Python compiler and prints each instruction with Python's repr. This port
+; runs the native compiler as a process (--dump=ir, or --dump=ir0 for --raw), keeps the blocks of
+; the functions asked for, and writes the same text: the same header, the same instruction
+; lines, and the same reprs of ints, True and False, strings, bytes, floats, tuples and lists.
+; The compiler is the one at the repo root: VIBE_ROOT when set, else the nearest folder above
+; the current one that holds vibec.
+;
+; One difference cannot be closed: ir.py prints a type or slot operand as the address of a
+; Python object, which changes on every run. ir.vibe prints 0x0 where those addresses are.
+; Everything else is the same text, so compare the two after replacing "object at 0x..." with
+; "object at 0x0".
+
+<<"std.vibe"
+<<"heap.vibe"
+<<"fs.vibe"
+<<"proc.vibe"
+
+; ---- decimal digits, for the shortest float repr -------------------------------------------
+; A number as a %Vec<s64> of digits, least significant first, with exact integer arithmetic.
+
+@ dnew (x s64) %Vec<s64> {
+  $~ v %Vec<s64> = vnew<s64>()
+  $~ y s64 = x
+  * 1 {
+    vpush(&v, y % 10)
+    y = y / 10
+    ? y == 0 {
+      *<
+    }
+  }
+  ^ v
+}
+
+; the index of the most significant nonzero digit, or -1 for zero
+@ dtop (v %Vec<s64>) s64 {
+  $~ i s64 = v.n - 1
+  * i >= 0 {
+    ? v.p[i] != 0 {
+      ^ i
+    }
+    i -= 1
+  }
+  ^ -1
+}
+
+; v = v * k, for k below 10^15
+@ dmul (v *%Vec<s64>, k s64) v {
+  $~ carry s64 = 0
+  * i 0 v.n {
+    $ x s64 = (v.p[i] * k) + carry
+    v.p[i] = x % 10
+    carry = x / 10
+  }
+  * carry > 0 {
+    vpush(v, carry % 10)
+    carry = carry / 10
+  }
+}
+
+; v = v + 10^k, growing v when the carry runs past its top digit
+@ dadd_pow10 (v *%Vec<s64>, k s64) v {
+  $~ i s64 = k
+  $~ carry s64 = 1
+  * carry > 0 {
+    ? i >= v.n {
+      vpush(v, 0)
+    }
+    $ x s64 = v.p[i] + carry
+    v.p[i] = x % 10
+    carry = x / 10
+    i += 1
+  }
+}
+
+; a - b for a at least b, in place
+@ dsub (a *%Vec<s64>, b %Vec<s64>) v {
+  $~ borrow s64 = 0
+  * i 0 a.n {
+    $~ x s64 = a.p[i] - borrow
+    borrow = 0
+    ? i < b.n {
+      x = x - b.p[i]
+    }
+    ? x < 0 {
+      x = x + 10
+      borrow = 1
+    }
+    a.p[i] = x
+  }
+}
+
+; compare a and b as numbers: -1, 0 or 1
+@ dcmp (a %Vec<s64>, b %Vec<s64>) s64 {
+  $ ta s64 = dtop(a)
+  $ tb s64 = dtop(b)
+  ? ta != tb {
+    ? ta < tb {
+      ^ -1
+    }
+    ^ 1
+  }
+  $~ i s64 = ta
+  * i >= 0 {
+    ? a.p[i] != b.p[i] {
+      ? a.p[i] < b.p[i] {
+        ^ -1
+      }
+      ^ 1
+    }
+    i -= 1
+  }
+  ^ 0
+}
+
+; the lowest k digits of v, as a number
+@ dlow (v %Vec<s64>, k s64) %Vec<s64> {
+  $~ w %Vec<s64> = vnew<s64>()
+  * i 0 k {
+    vpush(&w, v.p[i])
+  }
+  ^ w
+}
+
+; a copy with its own digits (a plain assignment would share the buffer)
+@ dcopy (v %Vec<s64>) %Vec<s64> {
+  $~ w %Vec<s64> = vnew<s64>()
+  * i 0 v.n {
+    vpush(&w, v.p[i])
+  }
+  ^ w
+}
+
+; 10^k: k zeros, then a 1 (k+1 digits)
+@ dpow10 (k s64) %Vec<s64> {
+  $~ v %Vec<s64> = vnew<s64>()
+  * i 0 k {
+    vpush(&v, 0)
+  }
+  vpush(&v, 1)
+  ^ v
+}
+
+; ---- floats: Python's repr -------------------------------------------------------------
+
+; the Python repr of the float whose IEEE-754 binary64 bits are bits: the shortest decimal that
+; reads back to the same value, ties to the nearer and then the even digit, as CPython's repr.
+; The value is m * 2^e2. Everything is scaled by 2^t, and the decimal digits by 5^t, so each
+; quantity is an exact integer in units of 10^-t: the value, and the half gaps to the next
+; floats up and down (the lower one is half as wide at a power of two).
+@ float_repr (bits s64) %Str {
+  $ neg b = bits < 0
+  $ be s64 = (bits >> 52) & 0x7FF
+  $ fr s64 = bits & 0xFFFFFFFFFFFFF
+  ? be == 0x7FF {
+    ? fr != 0 {
+      ^ "nan"
+    }
+    ? neg {
+      ^ "-inf"
+    }
+    ^ "inf"
+  }
+  ? (be == 0) && (fr == 0) {
+    ? neg {
+      ^ "-0.0"
+    }
+    ^ "0.0"
+  }
+  $~ m s64 = fr
+  $~ e2 s64 = -1074
+  ? be > 0 {
+    m = fr + 0x10000000000000
+    e2 = be - 1075
+  }
+  $~ t s64 = 0
+  ? e2 < 2 {
+    t = 2 - e2
+  }
+  $ pow2 b = (be > 1) && (fr == 0)
+  $~ vd %Vec<s64> = dnew(m)
+  * i 0 (e2 + t) {
+    dmul(&vd, 2)
+  }
+  * i 0 t {
+    dmul(&vd, 5)
+  }
+  $~ hd %Vec<s64> = dnew(1)
+  $~ ld %Vec<s64> = dnew(1)
+  * i 0 ((e2 - 1) + t) {
+    dmul(&hd, 2)
+  }
+  * i 0 ((e2 - 2) + t) {
+    dmul(&ld, 2)
+  }
+  * i 0 t {
+    dmul(&hd, 5)
+    dmul(&ld, 5)
+  }
+  ? !pow2 {
+    ld = hd
+  }
+  $ even b = (m % 2) == 0
+  $ nlen s64 = dtop(vd) + 1
+  ; the candidate: the value rounded to p digits, down (fl) or up (cc), when it reads back
+  $~ cand %Vec<s64> = vd
+  * p 1 18 {
+    $ k s64 = nlen - p
+    ? k <= 0 {
+      cand = vd
+      *<
+    }
+    $ tail %Vec<s64> = dlow(vd, k)
+    ? dtop(tail) < 0 {
+      cand = vd
+      *<
+    }
+    $~ lo_ok b = dcmp(tail, ld) < 0
+    ? dcmp(tail, ld) == 0 {
+      lo_ok = even
+    }
+    $~ up %Vec<s64> = dpow10(k)
+    dsub(&up, tail)
+    $~ hi_ok b = dcmp(up, hd) < 0
+    ? dcmp(up, hd) == 0 {
+      hi_ok = even
+    }
+    $~ fl %Vec<s64> = dcopy(vd)
+    * i 0 k {
+      fl.p[i] = 0
+    }
+    $~ cc %Vec<s64> = dcopy(fl)
+    dadd_pow10(&cc, k)
+    ? lo_ok && hi_ok {
+      $ c s64 = dcmp(tail, up)
+      ? c < 0 {
+        cand = fl
+      } : ? c > 0 {
+        cand = cc
+      } : ? (vd.p[k] % 2) == 0 {
+        cand = fl
+      } : {
+        cand = cc
+      }
+      *<
+    }
+    ? lo_ok {
+      cand = fl
+      *<
+    }
+    ? hi_ok {
+      cand = cc
+      *<
+    }
+  }
+  ; the digits of cand, without trailing zeros; the point sits after hi + 1 - t digits
+  $ hi s64 = dtop(cand)
+  $~ lo s64 = 0
+  * (lo < hi) && (cand.p[lo] == 0) {
+    lo += 1
+  }
+  $~ dg %Buf = bnew()
+  * i 0 ((hi - lo) + 1) {
+    bpc(&dg, u8(48 + cand.p[hi - i]))
+  }
+  $ dstr %Str = bstr(&dg)
+  $ decpt s64 = (hi + 1) - t
+  $~ out %Buf = bnew()
+  ? neg {
+    bpc(&out, `-)
+  }
+  ? (decpt > -4) && (decpt <= 16) {
+    ? decpt <= 0 {
+      bps(&out, "0.")
+      * i 0 (0 - decpt) {
+        bpc(&out, `0)
+      }
+      bps(&out, dstr)
+    } : ? decpt >= dstr.n {
+      bps(&out, dstr)
+      * i 0 (decpt - dstr.n) {
+        bpc(&out, `0)
+      }
+      bps(&out, ".0")
+    } : {
+      bps(&out, ssub(dstr, 0, decpt))
+      bpc(&out, `.)
+      bps(&out, ssub(dstr, decpt, dstr.n))
+    }
+  } : {
+    bpc(&out, dstr.p[0])
+    ? dstr.n > 1 {
+      bpc(&out, `.)
+      bps(&out, ssub(dstr, 1, dstr.n))
+    }
+    $~ ex s64 = decpt - 1
+    bpc(&out, `e)
+    ? ex < 0 {
+      bpc(&out, `-)
+      ex = 0 - ex
+    } : {
+      bpc(&out, `+)
+    }
+    ? ex < 10 {
+      bpc(&out, `0)
+    }
+    bpn(&out, ex)
+  }
+  ^ bstr(&out)
+}
+
+; ---- the dump: text of the compiler's --dump=ir, read back -----------------------------
+
+@ hexval (c u8) s64 {
+  ? (c >= `0) && (c <= `9) {
+    ^ s64(c) - 48
+  }
+  ? (c >= `a) && (c <= `f) {
+    ^ s64(c) - 87
+  }
+  ^ 0
+}
+
+; the text of a dump string: s[*i] is its opening quote; the bytes it stands for, with the
+; escapes undone (\\, \", \xHH); *i moves past the closing quote
+@ dump_raw (s %Str, i *s64) %Str {
+  $~ bf %Buf = bnew()
+  $~ k s64 = i' + 1
+  * (k < s.n) && (s.p[k] != 34) {
+    ? s.p[k] == 92 {
+      ? s.p[k + 1] == `x {
+        bpc(&bf, u8(((hexval(s.p[k + 2]) * 16) + hexval(s.p[k + 3]))))
+        k += 4
+      } : {
+        bpc(&bf, s.p[k + 1])
+        k += 2
+      }
+    } : {
+      bpc(&bf, s.p[k])
+      k += 1
+    }
+  }
+  i' = k + 1
+  ^ bstr(&bf)
+}
+
+; Python's repr of a str (bytes_mode false) or of a bytes object (bytes_mode true) with raw bytes
+@ py_repr (raw %Str, bytes_mode b) %Str {
+  $~ q u8 = `'
+  ? (sidx(raw, `') >= 0) && (sidx(raw, `") < 0) {
+    q = `"
+  }
+  $~ bf %Buf = bnew()
+  ? bytes_mode {
+    bpc(&bf, `b)
+  }
+  bpc(&bf, q)
+  * i 0 raw.n {
+    $ c u8 = raw.p[i]
+    ? c == 92 {
+      bps(&bf, "\\\\")
+    } : ? c == q {
+      bpc(&bf, 92)
+      bpc(&bf, q)
+    } : ? c == 10 {
+      bps(&bf, "\\n")
+    } : ? c == 13 {
+      bps(&bf, "\\r")
+    } : ? c == 9 {
+      bps(&bf, "\\t")
+    } : ? (c < 32) || (c == 127) || (bytes_mode && (c >= 128)) {
+      bps(&bf, "\\x")
+      bpc(&bf, hexdig(s64(c) / 16))
+      bpc(&bf, hexdig(s64(c) % 16))
+    } : {
+      bpc(&bf, c)
+    }
+  }
+  bpc(&bf, q)
+  ^ bstr(&bf)
+}
+
+; a lowercase hex digit for 0 to 15
+@ hexdig (x s64) u8 {
+  ? x < 10 {
+    ^ u8(48 + x)
+  }
+  ^ u8(87 + x)
+}
+
+; the Python class and address of a type operand; the class follows the type's own spelling
+@ type_repr (t %Str) %Str {
+  $~ cls %Str = "StructT"
+  ? t.p[0] == `* {
+    cls = "PtrT"
+  } : ? t.p[0] == `[ {
+    cls = "ArrT"
+  } : ? t.p[0] == `@ {
+    cls = "FnT"
+  } : ? (t.n == 1) && (t.p[0] == `b) {
+    cls = "BoolT"
+  } : ? (t.n == 1) && (t.p[0] == `v) {
+    cls = "VoidT"
+  } : ? sidx(t, `x) >= 0 {
+    cls = "VecT"
+  } : ? t.p[0] == `f {
+    cls = "FloatT"
+  } : ? (t.p[0] == `s) || (t.p[0] == `u) {
+    cls = "IntT"
+  }
+  $~ bf %Buf = bnew()
+  bps(&bf, "<vibelang.types.")
+  bps(&bf, cls)
+  bps(&bf, " object at 0x0>")
+  ^ bstr(&bf)
+}
+
+; the repr of the operand at s[*i], for op at operand position pos; inner is true inside a tuple
+; or list, where None is written. Returns "" for a None operand, which repr leaves out.
+@ ir_value (s %Str, i *s64, op %Str, pos s64, inner b) %Str {
+  $~ k s64 = i'
+  ? k >= s.n {
+    ^ %Str{ p: *u8(0), n: 0 }
+  }
+  $ c u8 = s.p[k]
+  ? c == 34 {
+    $ raw %Str = dump_raw(s, i)
+    ^ py_repr(raw, b(0))
+  }
+  ? (c == `b) && ((k + 1) < s.n) && (s.p[k + 1] == 34) {
+    i' = k + 1
+    $ raw2 %Str = dump_raw(s, i)
+    ^ py_repr(raw2, b(1))
+  }
+  ? (c == 40) || (c == 91) {
+    $~ close u8 = 41
+    ? c == 91 {
+      close = 93
+    }
+    $~ bf %Buf = bnew()
+    bpc(&bf, c)
+    k += 1
+    $~ first b = b(1)
+    * (k < s.n) && (s.p[k] != close) {
+      ? !first {
+        bps(&bf, ", ")
+        k += 2
+      }
+      first = b(0)
+      $~ j s64 = k
+      $ v %Str = ir_value(s, &j, op, pos, b(1))
+      bps(&bf, v)
+      k = j
+    }
+    bpc(&bf, close)
+    i' = k + 1
+    ^ bstr(&bf)
+  }
+  $~ e s64 = k
+  * (e < s.n) && (s.p[e] != 32) && (s.p[e] != 44) && (s.p[e] != 41) && (s.p[e] != 93) {
+    e += 1
+  }
+  $ tok %Str = ssub(s, k, e)
+  i' = e
+  ? tok.n == 0 {
+    ^ tok
+  }
+  ? seq(tok, "_") {
+    ? inner {
+      ^ "None"
+    }
+    ^ %Str{ p: *u8(0), n: 0 }
+  }
+  ? seq(tok, "T") {
+    ^ "True"
+  }
+  ? seq(tok, "F") {
+    ^ "False"
+  }
+  ? (tok.n == 17) && (tok.p[0] == `f) {
+    $~ bits s64 = 0
+    $~ j s64 = 1
+    * j < 17 {
+      bits = (bits << 4) | hexval(tok.p[j])
+      j += 1
+    }
+    ^ float_repr(bits)
+  }
+  ? (tok.p[0] == 45) || ((tok.p[0] >= 48) && (tok.p[0] <= 57)) {
+    ^ tok
+  }
+  ? seq(op, "lea") && (pos == 1) {
+    ^ "<vibelang.ir.Slot object at 0x0>"
+  }
+  ^ type_repr(tok)
+}
+
+; one instruction line of the dump, as ir.py writes it: "  op" and each operand's repr, with the
+; two spaces left off a label; the line here has no leading spaces
+@ ins_text (line %Str, out *%Buf) v {
+  $~ k s64 = 0
+  * (k < line.n) && (line.p[k] != 32) {
+    k += 1
+  }
+  $ op %Str = ssub(line, 0, k)
+  ? !seq(op, "label") {
+    bps(out, "  ")
+  }
+  bps(out, op)
+  $~ i s64 = k + 1
+  $~ pos s64 = 0
+  * i < line.n {
+    $~ before s64 = i
+    $ v %Str = ir_value(line, &i, op, pos, b(0))
+    ? v.n > 0 {
+      bpc(out, 32)
+      bps(out, v)
+    }
+    ? i == before {
+      i += 1
+    }
+    ? (i < line.n) && (line.p[i] == 32) {
+      i += 1
+    }
+    pos += 1
+  }
+}
+
+; one function block of the dump, its lines after the "fn" line, as ir.py writes it
+@ emit_block (name %Str, lines %Vec<%Str>, ob *%Buf) v {
+  $~ params %Buf = bnew()
+  $~ nparams s64 = 0
+  $~ ret %Str = %Str{ p: *u8(0), n: 0 }
+  $~ sret b = b(0)
+  $~ ins %Vec<%Str> = vnew<%Str>()
+  * i 0 lines.n {
+    $ line %Str = lines.p[i]
+    ? sstarts(line, "  param ") {
+      $ rest %Str = ssub(line, 8, line.n)
+      $ sp s64 = sidx(rest, 32)
+      $ tyrest %Str = ssub(rest, sp + 1, rest.n)
+      $ sp2 s64 = sidx(tyrest, 32)
+      ? nparams > 0 {
+        bps(&params, ", ")
+      }
+      bps(&params, ssub(rest, 0, sp))
+      bpc(&params, `:)
+      bps(&params, ssub(tyrest, 0, sp2))
+      nparams += 1
+    } : ? sstarts(line, "  ret ") {
+      $ rest %Str = ssub(line, 6, line.n)
+      $ sp s64 = sidx(rest, 32)
+      ? sp < 0 {
+        ret = rest
+      } : ? seq(ssub(rest, sp + 1, rest.n), "sret") {
+        ret = ssub(rest, 0, sp)
+        sret = b(1)
+      } : {
+        vpush(&ins, ssub(line, 2, line.n))
+      }
+    } : ? sstarts(line, "  vregs ") || sstarts(line, "  float ") || sstarts(line, "  vec ") || sstarts(line, "  slot ") || sstarts(line, "  calls ") {
+      ; metadata the Python dump does not print
+    } : ? sstarts(line, "  ") {
+      vpush(&ins, ssub(line, 2, line.n))
+    } : {
+      vpush(&ins, line)
+    }
+  }
+  bps(ob, "fn ")
+  bps(ob, name)
+  bpc(ob, 40)
+  bps(ob, bstr(&params))
+  bps(ob, ") -> ")
+  ? seq(ret, "_") {
+    bps(ob, "None")
+  } : {
+    bps(ob, ret)
+  }
+  ? sret {
+    bps(ob, " [sret]")
+  }
+  bpc(ob, 10)
+  * i 0 ins.n {
+    ins_text(ins.p[i], ob)
+    bpc(ob, 10)
+  }
+  bpc(ob, 10)
+}
+
+; a block, when the name is wanted (every name when want is empty)
+@ emit_if (on b, name %Str, lines %Vec<%Str>, want %Str, ob *%Buf) v {
+  ? !on {
+    ^
+  }
+  ? (want.n == 0) || seq(name, want) {
+    emit_block(name, lines, ob)
+  }
+}
+
+; the functions of the dump text, in order, with the wanted ones written to ob
+@ dump_ir (text %Str, want %Str, ob *%Buf) v {
+  $~ rest %Str = text
+  $~ fin b = b(0)
+  $~ on b = b(0)
+  $~ name %Str = %Str{ p: *u8(0), n: 0 }
+  $~ lines %Vec<%Str> = vnew<%Str>()
+  * !fin {
+    $ line %Str = stok(&rest, 10, &fin)
+    ? line.n == 0 {
+      emit_if(on, name, lines, want, ob)
+      on = b(0)
+    } : ? sstarts(line, "fn ") {
+      emit_if(on, name, lines, want, ob)
+      name = ssub(line, 3, line.n)
+      lines = vnew<%Str>()
+      on = b(1)
+    } : ? on {
+      vpush(&lines, line)
+    }
+  }
+  emit_if(on, name, lines, want, ob)
+}
+
+; ---- the compiler: the repo's vibec, found as run.vibe finds its repo -----------------
+
+; the current folder
+@ cwd_str () %Str {
+  $ buf *u8 = alloc(4096)
+  $ r s64 = \79(buf, 4096)
+  ? r < 0 {
+    pe("tools/ir.vibe: cannot read the current folder\n")
+    ex(1)
+  }
+  ^ %Str{ p: buf, n: ln(buf) }
+}
+
+; the nearest folder, from dir up, that holds vibec, or "" when none does
+@ find_root (dir %Str) %Str {
+  $~ d %Str = dir
+  * 1 {
+    ? exists(pjoin(d, "vibec")) {
+      ^ d
+    }
+    ? d.n <= 1 {
+      *<
+    }
+    d = dirname(d)
+  }
+  ^ %Str{ p: *u8(0), n: 0 }
+}
+
+@ compiler_path () %Str {
+  $~ d %Str = env("VIBE_ROOT")
+  ? d.n == 0 {
+    d = find_root(cwd_str())
+  }
+  ? d.n == 0 {
+    pe("tools/ir.vibe: no folder above this one holds vibec; run it from the repo or set VIBE_ROOT\n")
+    ex(1)
+  }
+  ^ fs_cat(d, "/vibec")
+}
+
+@! () s64 {
+  $ n s64 = argc()
+  ? n < 2 {
+    pe("usage: ir.vibe prog.vibe [name] [--raw]\n")
+    ^ 1
+  }
+  $~ raw b = b(0)
+  * i 0 n {
+    ? seq(arg(i), "--raw") {
+      raw = b(1)
+    }
+  }
+  $~ want %Str = %Str{ p: *u8(0), n: 0 }
+  ? n > 2 {
+    want = arg(2)
+  }
+  $ src %Str = arg(1)
+  $~ av [3]%Str
+  av[0] = compiler_path()
+  av[1] = src
+  ? raw {
+    av[2] = "--dump=ir0"
+  } : {
+    av[2] = "--dump=ir"
+  }
+  $~ ob %Buf = bnew()
+  ?? run(&av[0], 3, 120000) {
+    |Ok(r) {
+      ? (r.sig != 0) || (r.code != 0) {
+        pe(r.err)
+        ^ 1
+      }
+      dump_ir(r.out, want, &ob)
+    }
+    |Err(e) {
+      pe("tools/ir.vibe: cannot start the compiler\n")
+      ^ 1
+    }
+  }
+  ps(bstr(&ob))
+  ^ 0
+}

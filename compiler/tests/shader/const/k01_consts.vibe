@@ -1,0 +1,15 @@
+$$ K vec2 = vec2(1.0, 2.0) * 2.0
+$$ M mat2 = mat2(1.0, 0.0, 0.0, 1.0)
+$$ A [2]vec2 = [vec2(1.0, 2.0), K]
+$$ N s64 = 3
+$$ IV ivec3 = ivec3(1, -2, 3)
+$$ NEG vec3 = -vec3(0.5, 1, 2)
+$$ ROT mat2 = mat2(0.8, 0.6, -0.6, 0.8)
+@ use () vec2 {
+  $ p vec2 = ROT * K
+  $ q vec2 = A[1] + M[0]
+  ^ p + q + K.yx
+}
+@! () s64 {
+  ^ N
+}

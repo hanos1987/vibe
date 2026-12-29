@@ -6,3 +6,9 @@ __pycache__/
 *.pyc
 *.bin
 bench/*.c
+tests/web/node_modules/
+tests/web/out/
+
+# bin/ is the native compiler built by tools/vibec-switch.sh (anchored: other bin/ folders are source)
+/bin/
+!tests/embed/bytes.bin

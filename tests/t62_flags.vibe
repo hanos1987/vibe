@@ -1,0 +1,117 @@
+; flags: long and short options, --x=v and --x v, clusters, --, positional arguments, errors, usage text
+; out: ok 2 v=1 n=5 out=x.txt f=0 pos=file1,--force
+; out: ok 1 v=1 n=7 out= f=0 pos=a
+; out: ok 0 v=0 n=10 out= f=0 pos=
+; out: err unknown option --nope
+; out: err unknown option -x
+; out: err option --verbose takes no value
+; out: err option --count needs a value
+; out: err option -n needs a value
+; out: ok 1 v=0 n=-3 out= f=0 pos=-
+; out: err option -n needs a value
+; out: ok 3 v=0 n=1 out= f=0 pos=x,-,y
+; out: ok 0 v=0 n=1 out=--count f=0 pos=
+; out: ok 0 v=1 n=1 out= f=1 pos=
+; out: |usage: tool [options] [arguments]
+; out: |  -v, --verbose      print more
+; out: |  -n, --count VALUE  how many (default 1)
+; out: |      --out VALUE    output file
+; out: |  -f, --force        overwrite
+; out: ok 0 v=0 n=1 out= f=1 pos=
+; out: ok 0 v=1 n=1 out= f=1 pos=
+<<"flags.vibe"
+
+@ specs (f *%Flags) v {
+  fl_bool(f, "verbose", `v, "print more")
+  fl_val(f, "count", `n, "1", "how many")
+  fl_val(f, "out", 0, "", "output file")
+  fl_bool(f, "force", `f, "overwrite")
+}
+
+; the words of s, split at spaces (no quoting)
+@ split_args (s %Str) %Vec<%Str> {
+  $~ out = vnew<%Str>()
+  $~ st s64 = 0
+  * i 0 (s.n + 1) {
+    ? (i == s.n) || (s.p[i] == ` ) {
+      ? i > st {
+        vpush(&out, ssub(s, st, i))
+      }
+      st = i + 1
+    }
+  }
+  ^ out
+}
+
+@ bv (x b) s64 {
+  ? x {
+    ^ 1
+  }
+  ^ 0
+}
+
+@ run_case (args %Str) v {
+  $~ f = fl_new()
+  specs(&f)
+  $~ av = split_args(args)
+  $ r = fl_parse(&f, &av)
+  vfree(&av)
+  ?? r {
+    |Ok(n) {
+      ps("ok ")
+      printi(n)
+      ps(" v=")
+      printi(bv(fl_on(&f, "verbose")))
+      ps(" n=")
+      printi(fl_int(&f, "count"))
+      ps(" out=")
+      ps(fl_str(&f, "out"))
+      ps(" f=")
+      printi(bv(fl_on(&f, "force")))
+      ps(" pos=")
+      * i 0 f.pos.n {
+        ? i > 0 {
+          ps(",")
+        }
+        ps(f.pos.p[i])
+      }
+      nl()
+    }
+    |Err(e) {
+      ps("err ")
+      ps(e)
+      nl()
+    }
+  }
+  vfree(&f.pos)
+  vfree(&f.specs)
+}
+
+@! () s64 {
+  run_case("-v -n 5 file1 --out=x.txt -- --force")
+  run_case("-vn7 a")
+  run_case("--count 9 --count=10")
+  run_case("--nope")
+  run_case("-x")
+  run_case("--verbose=1")
+  run_case("--count")
+  run_case("-n")
+  run_case("--count -3 -")
+  run_case("-fvn")
+  run_case("x - y")
+  run_case("--out --count")
+  run_case("-f -v")
+  $~ f = fl_new()
+  specs(&f)
+  $ u %Str = fl_usage(&f, "tool")
+  * i 0 u.n {
+    ? (i == 0) || (u.p[i - 1] == 10) {
+      ps("|")
+    }
+    pc(u.p[i])
+  }
+  del(u.p)
+  run_case("-f")
+  run_case("-v -f")
+  ^ 0
+}

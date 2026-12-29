@@ -1,0 +1,6 @@
+$ a s64 = 0xFF_FF
+$ b s64 = 0B1010_1010
+$ c s64 = 0O777
+$ d s64 = 0X_1f
+$ e s64 = 0b1
+$ f s64 = 0xdeadBEEF

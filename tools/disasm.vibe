@@ -1,0 +1,2583 @@
+; tools/disasm.vibe: the VIBE port of tools/disasm.py, with its own x86-64 decoder. It prints the
+; listing that objdump -d -w -M intel gives for the code of a binary: the header, a <name>: line
+; per function, and one line per instruction. It needs no objdump, no library and no Python:
+;
+;   ./vibec tools/disasm.vibe -o /tmp/vibe-disasm
+;   /tmp/vibe-disasm BINARY [NAME]          the whole listing, or only the function NAME
+;   /tmp/vibe-disasm prog.vibe [NAME] [-O0] compile prog.vibe first, then as above
+;
+; The binary must be an x86-64 ELF64 file. Every executable section is listed in file order (.text,
+; and for a dynamic file .init, .plt, .plt.got, .plt.sec, .fini). The labels come from .symtab, or
+; with none from .dynsym, named the way objdump names them (name@@Base, name@GLIBC_2.2.5), and the
+; PLT entries (name@plt). prog.vibe is compiled by the repo's vibec, found
+; as tools/ir.vibe finds it (VIBE_ROOT when set, else the nearest folder above the current one
+; that holds vibec), into a temp folder under $TMPDIR (else /tmp), and removed afterwards.
+;
+; The decoder covers every instruction the code generator emits (compiler/x64.vibe: the integer
+; ops, the SSE scalar and packed forms, the 0F 38 integer lanes, jumps, calls and the prefixes),
+; and the byte forms the corpus binaries carry as raw bytes: VEX (AVX) moves and scalar ops,
+; endbr64, hlt, cs and data16 prefixes. A byte sequence it does not know is printed as (bad),
+; one byte at a time, and the count goes to stderr. The text follows objdump: the mnemonic padded
+; to six columns, Intel operand order, sign-extended immediates at their operand size, <sym+0x..>
+; after a branch target and "# addr <sym>" after a rip-relative operand. Only the listing text
+; is compared with objdump, and only by an outside check script; objdump is not used here.
+;
+; Errors print one line on stderr and exit 1 (cannot read, not an ELF file, no .text, no such
+; function). A bad command line exits 2.
+
+<<"std.vibe"
+<<"heap.vibe"
+<<"coll.vibe"
+<<"fs.vibe"
+<<"proc.vibe"
+
+; ---- names --------------------------------------------------------------------------------
+
+$ R64 [16]%Str = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
+$ R32 [16]%Str = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d"]
+$ R16 [16]%Str = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di", "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w"]
+$ R8 [16]%Str = ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b"]
+$ R8L [8]%Str = ["al", "cl", "dl", "bl", "ah", "ch", "dh", "bh"]
+$ ALUN [8]%Str = ["add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"]
+$ SHFN [8]%Str = ["rol", "ror", "rcl", "rcr", "shl", "shr", "sal", "sar"]
+$ G3N [8]%Str = ["test", "test", "not", "neg", "mul", "imul", "div", "idiv"]
+$ CCN [16]%Str = ["o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g"]
+; the SSE suffix of an operation: the prefix none, 66, F3, F2 as 0, 1, 2, 3
+$ SFX [4]%Str = ["ps", "pd", "ss", "sd"]
+; the arithmetic group of 0F 50 to 0F 5F, by the low nibble (empty when there is none)
+$ ARITH [16]%Str = ["", "sqrt", "", "", "and", "andn", "or", "xor", "add", "mul", "", "", "sub", "min", "div", "max"]
+
+; ---- the decoder state -----------------------------------------------------------------------
+
+; a symbol: its address, its size, its name, its section index, its rank (see symrank) and whether
+; it is a synthetic PLT name (name@plt)
+%Sym { addr s64, size s64, name %Str, sec s64, rank s64, synth s64 }
+
+; a dynamic symbol: its plain name, its name with the version, its value, size, section index,
+; type and binding
+%Dsym { plain %Str, full %Str, val s64, size s64, shn s64, typ s64, bind s64 }
+
+; a version index and its name (from .gnu.version_r or .gnu.version_d)
+%Ver { idx s64, name %Str }
+
+; a dynamic relocation of a GOT slot: the address, the name of its symbol with the version, and
+; the plain name
+%Rel { off s64, name %Str, plain %Str }
+
+; the decoder for one instruction: the bytes, the prefixes, the ModRM fields, the text
+%Dis {
+  code *u8           ; the bytes of the section being listed
+  n s64              ; how many
+  base s64           ; the address of code[0]
+  syms *%Vec<%Sym>   ; the symbols of all sections, sorted by address (weak ones first)
+  rels *%Vec<%Rel>   ; the dynamic relocations of GOT slots
+  sec s64            ; the index of the section being listed
+  pos s64            ; the next byte to read
+  start s64          ; the first byte of this instruction
+  pre [16]s64        ; the prefix bytes in order
+  npre s64           ; how many prefix bytes (more than 16 are counted, not kept)
+  last66 s64         ; the index of the last 66 prefix in pre, -1 for none
+  seg s64            ; 0x64 (fs) or 0x65 (gs) when given, else 0
+  rex s64            ; the REX byte, 0 when there is none
+  vex b              ; a VEX-encoded instruction
+  vl s64             ; VEX.L
+  vpp s64            ; VEX.pp, as the SSE prefix code (0 none, 1 66, 2 F3, 3 F2)
+  vv s64             ; VEX.vvvv, the register number
+  md s64             ; ModRM.mod
+  reg s64            ; the reg field with REX.R
+  rm s64             ; the rm field with REX.B, when it is a register
+  mem b              ; the rm operand is memory
+  mbase s64          ; the base register, -1 for none
+  midx s64           ; the index register, -1 for none
+  mscale s64         ; the scale of the index
+  mdisp s64          ; the displacement
+  mrip b             ; the memory operand is rip-relative
+  nops s64           ; how many operands are written
+  bad b              ; the bytes do not decode
+  tx %Buf            ; the text of the instruction
+}
+
+; ---- reading bytes -------------------------------------------------------------------------
+
+; the next byte, unsigned, or 0 past the end (which marks the instruction bad)
+@ dbyte (d *%Dis) s64 {
+  ? d.pos >= d.n {
+    d.bad = b(1)
+    ^ 0
+  }
+  $ v s64 = s64(d.code[d.pos])
+  d.pos += 1
+  ^ v
+}
+
+; the next byte without reading it, or 0 past the end
+@ dpeek (d *%Dis) s64 {
+  ? d.pos >= d.n {
+    ^ 0
+  }
+  ^ s64(d.code[d.pos])
+}
+
+; the next k bytes, little endian, unsigned
+@ dle (d *%Dis, k s64) s64 {
+  $~ v s64 = 0
+  * i 0 k {
+    v = (v | (dbyte(d) << (i * 8)))
+  }
+  ^ v
+}
+
+; a signed byte
+@ dsb (d *%Dis) s64 {
+  $~ v s64 = dbyte(d)
+  ? v >= 128 {
+    v -= 256
+  }
+  ^ v
+}
+
+; a signed 32-bit value
+@ dsd (d *%Dis) s64 {
+  $~ v s64 = dle(d, 4)
+  ? v >= 0x80000000 {
+    v -= 0x100000000
+  }
+  ^ v
+}
+
+; the immediate of an operand of size sz: a signed 16 for 66, else a signed 32
+@ dimmz (d *%Dis, sz s64) s64 {
+  ? sz == 2 {
+    $~ v s64 = dle(d, 2)
+    ? v >= 0x8000 {
+      v -= 0x10000
+    }
+    ^ v
+  }
+  ^ dsd(d)
+}
+
+; the REX bit (3 W, 2 R, 1 X, 0 B), 0 or 1
+@ rexb (d *%Dis, bit s64) s64 {
+  ^ ((d.rex >> bit) & 1)
+}
+
+; the operand size of an integer instruction: 8 with REX.W, 2 with 66, else 4
+@ osz (d *%Dis) s64 {
+  ? ((d.rex & 8) != 0) {
+    ^ 8
+  }
+  ? d.last66 >= 0 {
+    ^ 2
+  }
+  ^ 4
+}
+
+; the SSE prefix code: F3 (2) or F2 (3) when one is given (the last one), else 66 (1), else 0
+@ dpf (d *%Dis) s64 {
+  ? d.vex {
+    ^ d.vpp
+  }
+  $~ rp s64 = 0
+  * i 0 d.npre {
+    ? i < 16 {
+      ? d.pre[i] == 0xF3 {
+        rp = 2
+      }
+      ? d.pre[i] == 0xF2 {
+        rp = 3
+      }
+    }
+  }
+  ? rp != 0 {
+    ^ rp
+  }
+  ? d.last66 >= 0 {
+    ^ 1
+  }
+  ^ 0
+}
+
+; ---- writing text --------------------------------------------------------------------------
+
+; the separator before an operand; the first one pads the mnemonic to six columns and adds a space
+@ dsep (d *%Dis) v {
+  ? d.nops == 0 {
+    * d.tx.n < 6 {
+      bps(&d.tx, " ")
+    }
+    bps(&d.tx, " ")
+  } : {
+    bps(&d.tx, ",")
+  }
+  d.nops += 1
+  ^
+}
+
+; the prefix words of the mnemonic: lock, data16 for the 66 bytes that are not the last, cs, ss,
+; ds, es (the segment bytes that are not used for the operand)
+@ dprefix (d *%Dis) v {
+  * i 0 d.npre {
+    ? i < 16 {
+      $ p s64 = d.pre[i]
+      ? p == 0xF0 {
+        bps(&d.tx, "lock ")
+      } : ? p == 0x66 {
+        ? i != d.last66 {
+          bps(&d.tx, "data16 ")
+        }
+      } : ? p == 0x2E {
+        bps(&d.tx, "cs ")
+      } : ? p == 0x36 {
+        bps(&d.tx, "ss ")
+      } : ? p == 0x3E {
+        bps(&d.tx, "ds ")
+      } : ? p == 0x26 {
+        bps(&d.tx, "es ")
+      }
+    }
+  }
+  ^
+}
+
+; the mnemonic, with its prefix words
+@ dmn (d *%Dis, s %Str) v {
+  dprefix(d)
+  bps(&d.tx, s)
+  ^
+}
+
+; the mnemonic of a string instruction: a rep prefix, then the name
+@ dmnstr (d *%Dis, s %Str) v {
+  dprefix(d)
+  ? dpf(d) == 2 {
+    bps(&d.tx, "rep ")
+  }
+  bps(&d.tx, s)
+  ^
+}
+
+; a conditional mnemonic: pre (j, set, cmov) and the condition code
+@ dmncc (d *%Dis, pre %Str, cc s64) v {
+  dmn(d, pre)
+  bps(&d.tx, CCN[cc])
+  ^
+}
+
+; the size keyword of a memory operand: 1 BYTE, 2 WORD, 4 DWORD, 8 QWORD, 16 XMMWORD, 32 YMMWORD
+@ dsize (d *%Dis, sz s64) v {
+  ? sz == 1 {
+    bps(&d.tx, "BYTE PTR ")
+  } : ? sz == 2 {
+    bps(&d.tx, "WORD PTR ")
+  } : ? sz == 4 {
+    bps(&d.tx, "DWORD PTR ")
+  } : ? sz == 8 {
+    bps(&d.tx, "QWORD PTR ")
+  } : ? sz == 16 {
+    bps(&d.tx, "XMMWORD PTR ")
+  } : ? sz == 32 {
+    bps(&d.tx, "YMMWORD PTR ")
+  }
+  ^
+}
+
+; a register: sz 1, 2, 4 or 8 (general), 16 (xmm) or 32 (ymm); n is its number
+@ dreg (d *%Dis, sz s64, n s64) v {
+  dsep(d)
+  ? sz == 16 {
+    bps(&d.tx, "xmm")
+    bpn(&d.tx, n)
+  } : ? sz == 32 {
+    bps(&d.tx, "ymm")
+    bpn(&d.tx, n)
+  } : ? sz == 8 {
+    bps(&d.tx, R64[n])
+  } : ? sz == 4 {
+    bps(&d.tx, R32[n])
+  } : ? sz == 2 {
+    bps(&d.tx, R16[n])
+  } : ? (d.rex == 0) && (n >= 4) && (n < 8) {
+    bps(&d.tx, R8L[n])
+  } : {
+    bps(&d.tx, R8[n])
+  }
+  ^
+}
+
+; an immediate, masked to its operand size and written in hex
+@ dimm (d *%Dis, sz s64, v s64) v {
+  dsep(d)
+  $~ m s64 = v
+  ? sz == 1 {
+    m = (v & 0xFF)
+  } : ? sz == 2 {
+    m = (v & 0xFFFF)
+  } : ? sz == 4 {
+    m = (v & 0xFFFFFFFF)
+  }
+  bps(&d.tx, "0x")
+  bpx(&d.tx, u64(m))
+  ^
+}
+
+; a number written as it is (the shift count 1)
+@ dlit (d *%Dis, s %Str) v {
+  dsep(d)
+  bps(&d.tx, s)
+  ^
+}
+
+; a signed displacement: +0x8, -0x8
+@ dsdisp (d *%Dis, v s64) v {
+  ? v < 0 {
+    bps(&d.tx, "-0x")
+    bpx(&d.tx, u64(0 - v))
+  } : {
+    bps(&d.tx, "+0x")
+    bpx(&d.tx, u64(v))
+  }
+  ^
+}
+
+; a memory operand: [base+index*scale+disp], rip-relative for mrip, with the size keyword
+@ dmem (d *%Dis, sz s64) v {
+  dsep(d)
+  dsize(d, sz)
+  ? (!d.mrip) && (d.mbase < 0) && (d.midx < 0) {
+    ; no base and no index: the displacement alone, after its segment (ds when there is none)
+    ? d.seg == 0x64 {
+      bps(&d.tx, "fs:")
+    } : ? d.seg == 0x65 {
+      bps(&d.tx, "gs:")
+    } : {
+      bps(&d.tx, "ds:")
+    }
+    bps(&d.tx, "0x")
+    bpx(&d.tx, u64(d.mdisp))
+    ^
+  }
+  ? d.seg == 0x64 {
+    bps(&d.tx, "fs:")
+  } : ? d.seg == 0x65 {
+    bps(&d.tx, "gs:")
+  }
+  bps(&d.tx, "[")
+  ? d.mrip {
+    ; objdump shows the rip displacement as an unsigned 64-bit value, so a negative one reads +0xfff...
+    bps(&d.tx, "rip+0x")
+    bpx(&d.tx, u64(d.mdisp))
+  } : {
+    ? d.mbase >= 0 {
+      bps(&d.tx, R64[d.mbase])
+    }
+    ? d.midx >= 0 {
+      ? d.mbase >= 0 {
+        bps(&d.tx, "+")
+      }
+      bps(&d.tx, R64[d.midx])
+      bps(&d.tx, "*")
+      bpn(&d.tx, d.mscale)
+    }
+    ? (d.md != 0) || (d.mbase < 0) {
+      dsdisp(d, d.mdisp)
+    }
+  }
+  bps(&d.tx, "]")
+  ^
+}
+
+; the r/m operand of an instruction: a register of size rsz, or memory of size msz
+@ dE (d *%Dis, rsz s64, msz s64) v {
+  ? d.mem {
+    dmem(d, msz)
+  } : {
+    dreg(d, rsz, d.rm)
+  }
+  ^
+}
+
+; the reg operand of an instruction, of size sz
+@ dG (d *%Dis, sz s64) v {
+  dreg(d, sz, d.reg)
+  ^
+}
+
+; a string operand: its size, the segment (es: or ds:) and the register that holds the address
+@ dstr (d *%Dis, sz s64, seg %Str, r %Str) v {
+  dsep(d)
+  dsize(d, sz)
+  bps(&d.tx, seg)
+  bps(&d.tx, "[")
+  bps(&d.tx, r)
+  bps(&d.tx, "]")
+  ^
+}
+
+; an address: the hex number, then <sym+0x..> from the nearest symbol at or below it. A GOT slot
+; with a dynamic relocation takes the relocation's name when the nearest symbol is a real one in
+; another section (objdump does the same). With no symbol at or below it, the symbol above it is
+; named with -0x, and with no symbol at all 0x comes before the number.
+@ dadr (d *%Dis, a s64) v {
+  $ k s64 = dsymi(d.syms, a)
+  $ r s64 = drelfind(d.rels, a)
+  ? (r >= 0) && ((k < 0) || ((d.syms.p[k].synth == 0) && (d.syms.p[k].sec != d.sec))) {
+    bpx(&d.tx, u64(a))
+    bps(&d.tx, " <")
+    bps(&d.tx, d.rels.p[r].name)
+    bps(&d.tx, ">")
+    ^
+  }
+  ? k >= 0 {
+    bpx(&d.tx, u64(a))
+    dsym(&d.tx, d.syms, k, a)
+    ^
+  }
+  ? d.syms.n > 0 {
+    $ s0 %Sym = d.syms.p[0]
+    bpx(&d.tx, u64(a))
+    bps(&d.tx, " <")
+    dlab(&d.tx, s0, a)
+    bps(&d.tx, ">")
+    ^
+  }
+  bps(&d.tx, "0x")
+  bpx(&d.tx, u64(a))
+  ^
+}
+
+
+; a branch target: a separator, then dadr
+@ drel (d *%Dis, a s64) v {
+  dsep(d)
+  dadr(d, a)
+  ^
+}
+
+; the index of the symbol for a: the last one of the sorted symbols with addr <= a, or -1
+@ dsymi (syms *%Vec<%Sym>, a s64) s64 {
+  $~ lo s64 = 0
+  $~ hi s64 = syms.n
+  * lo < hi {
+    $ mid s64 = (lo + hi) / 2
+    ? syms.p[mid].addr <= a {
+      lo = mid + 1
+    } : {
+      hi = mid
+    }
+  }
+  ^ (lo - 1)
+}
+
+; " <name+0x..>" for the symbol k (from dsymi) of address a
+@ dsym (b *%Buf, syms *%Vec<%Sym>, k s64, a s64) v {
+  $ s %Sym = syms.p[k]
+  bps(b, " <")
+  dlab(b, s, a)
+  bps(b, ">")
+  ^
+}
+
+; the name of symbol s as seen at address a: its name, then +0x.. above its address or -0x..
+; below it
+@ dlab (b *%Buf, s %Sym, a s64) v {
+  bps(b, s.name)
+  $ off s64 = a - s.addr
+  ? off > 0 {
+    bps(b, "+0x")
+    bpx(b, u64(off))
+  } : ? off < 0 {
+    bps(b, "-0x")
+    bpx(b, u64(0 - off))
+  }
+  ^
+}
+
+; the index of the dynamic relocation at address a, or -1
+@ drelfind (rels *%Vec<%Rel>, a s64) s64 {
+  * i 0 rels.n {
+    ? rels.p[i].off == a {
+      ^ i
+    }
+  }
+  ^ -1
+}
+
+
+; ---- ModRM and SIB ----------------------------------------------------------------------------
+
+; reads the ModRM byte, the SIB byte and the displacement, and sets the operand fields
+@ dmodrm (d *%Dis) v {
+  $ m s64 = dbyte(d)
+  $ mo s64 = (m >> 6)
+  d.md = mo
+  d.reg = (((m >> 3) & 7) | (rexb(d, 2) << 3))
+  d.rm = (m & 7)
+  d.mem = (mo != 3)
+  d.mrip = b(0)
+  d.mbase = -1
+  d.midx = -1
+  d.mscale = 1
+  d.mdisp = 0
+  ? mo == 3 {
+    d.rm = ((m & 7) | (rexb(d, 0) << 3))
+    ^
+  }
+  ? (m & 7) == 4 {
+    $ sib s64 = dbyte(d)
+    d.mscale = (1 << (sib >> 6))
+    $ ix s64 = (((sib >> 3) & 7) | (rexb(d, 1) << 3))
+    ? ix != 4 {
+      d.midx = ix
+    }
+    $ bs s64 = (sib & 7)
+    ? (bs == 5) && (mo == 0) {
+      d.mdisp = dsd(d)
+    } : {
+      d.mbase = (bs | (rexb(d, 0) << 3))
+    }
+  } : ? ((m & 7) == 5) && (mo == 0) {
+    d.mrip = b(1)
+    d.mdisp = dsd(d)
+    ^
+  } : {
+    d.mbase = ((m & 7) | (rexb(d, 0) << 3))
+  }
+  ? mo == 1 {
+    d.mdisp = dsb(d)
+  } : ? mo == 2 {
+    d.mdisp = dsd(d)
+  }
+  ^
+}
+
+; ---- the one-byte opcodes ---------------------------------------------------------------------
+
+; ALU ops: 00 to 3F, with the forms Eb,Gb / Ev,Gv / Gb,Eb / Gv,Ev / AL,Ib / eAX,Iz
+@ dalu (d *%Dis, op s64) v {
+  $ alu s64 = (op >> 3)
+  $ k s64 = (op & 7)
+  ? k == 4 {
+    dmn(d, ALUN[alu])
+    dreg(d, 1, 0)
+    dimm(d, 1, dbyte(d))
+    ^
+  }
+  ? k == 5 {
+    $ sz s64 = osz(d)
+    dmn(d, ALUN[alu])
+    dreg(d, sz, 0)
+    dimm(d, sz, dimmz(d, sz))
+    ^
+  }
+  dmodrm(d)
+  $~ sz2 s64 = 8
+  ? (k & 1) == 0 {
+    sz2 = 1
+  } : {
+    sz2 = osz(d)
+  }
+  dmn(d, ALUN[alu])
+  ? k < 2 {
+    dE(d, sz2, sz2)
+    dG(d, sz2)
+  } : {
+    dG(d, sz2)
+    dE(d, sz2, sz2)
+  }
+  ^
+}
+
+; the one-byte opcodes; the two-byte ones are in d0f
+@ d1b (d *%Dis, op s64) v {
+  ? (op < 0x40) && ((op & 7) < 6) {
+    dalu(d, op)
+    ^
+  }
+  ? (op >= 0x50) && (op <= 0x57) {
+    dmn(d, "push")
+    dreg(d, 8, ((op & 7) | (rexb(d, 0) << 3)))
+    ^
+  }
+  ? (op >= 0x58) && (op <= 0x5F) {
+    dmn(d, "pop")
+    dreg(d, 8, ((op & 7) | (rexb(d, 0) << 3)))
+    ^
+  }
+  ? (op >= 0x70) && (op <= 0x7F) {
+    $ r s64 = dsb(d)
+    dmncc(d, "j", (op & 15))
+    drel(d, d.base + d.pos + r)
+    ^
+  }
+  ? (op >= 0x91) && (op <= 0x97) {
+    $ sz s64 = osz(d)
+    dmn(d, "xchg")
+    dreg(d, sz, ((op & 7) | (rexb(d, 0) << 3)))
+    dreg(d, sz, 0)
+    ^
+  }
+  ? (op >= 0xB0) && (op <= 0xB7) {
+    dmn(d, "mov")
+    dreg(d, 1, ((op & 7) | (rexb(d, 0) << 3)))
+    dimm(d, 1, dbyte(d))
+    ^
+  }
+  ? (op >= 0xB8) && (op <= 0xBF) {
+    $ r s64 = ((op & 7) | (rexb(d, 0) << 3))
+    ? (d.rex & 8) != 0 {
+      dmn(d, "movabs")
+      dreg(d, 8, r)
+      dimm(d, 8, dle(d, 8))
+      ^
+    }
+    $ sz s64 = osz(d)
+    dmn(d, "mov")
+    dreg(d, sz, r)
+    dimm(d, sz, dle(d, sz))
+    ^
+  }
+  ? (op >= 0xD8) && (op <= 0xDF) {
+    d.bad = b(1)
+    ^
+  }
+  ? (op >= 0xE0) && (op <= 0xE3) {
+    d.bad = b(1)
+    ^
+  }
+  $ sz s64 = osz(d)
+  ? (op == 0x63) {
+    dmodrm(d)
+    dmn(d, "movsxd")
+    dG(d, sz)
+    dE(d, 4, 4)
+    ^
+  }
+  ? (op == 0x68) {
+    dmn(d, "push")
+    dimm(d, 8, dsd(d))
+    ^
+  }
+  ? (op == 0x6A) {
+    dmn(d, "push")
+    dimm(d, 8, dsb(d))
+    ^
+  }
+  ? (op == 0x69) || (op == 0x6B) {
+    dmodrm(d)
+    dmn(d, "imul")
+    dG(d, sz)
+    dE(d, sz, sz)
+    ? op == 0x69 {
+      dimm(d, sz, dimmz(d, sz))
+    } : {
+      dimm(d, sz, dsb(d))
+    }
+    ^
+  }
+  ? (op == 0x80) || (op == 0x81) || (op == 0x83) {
+    $~ bsz1 s64 = sz
+    ? op == 0x80 {
+      bsz1 = 1
+    }
+    dmodrm(d)
+    dmn(d, ALUN[d.reg & 7])
+    dE(d, bsz1, bsz1)
+    ? op == 0x80 {
+      dimm(d, 1, dbyte(d))
+    } : ? op == 0x81 {
+      dimm(d, sz, dimmz(d, sz))
+    } : {
+      dimm(d, sz, dsb(d))
+    }
+    ^
+  }
+  ? (op == 0x84) || (op == 0x85) || (op == 0x86) || (op == 0x87) || (op == 0x88) || (op == 0x89) || (op == 0x8A) || (op == 0x8B) {
+    $~ w1 s64 = 1
+    ? (op & 1) == 1 {
+      w1 = sz
+    }
+    dmodrm(d)
+    ? op <= 0x87 {
+      ? (op == 0x84) || (op == 0x85) {
+        dmn(d, "test")
+      } : {
+        dmn(d, "xchg")
+      }
+      dE(d, w1, w1)
+      dG(d, w1)
+    } : ? op <= 0x89 {
+      dmn(d, "mov")
+      dE(d, w1, w1)
+      dG(d, w1)
+    } : {
+      dmn(d, "mov")
+      dG(d, w1)
+      dE(d, w1, w1)
+    }
+    ^
+  }
+  ? op == 0x8D {
+    dmodrm(d)
+    ? !d.mem {
+      d.bad = b(1)
+      ^
+    }
+    dmn(d, "lea")
+    dG(d, sz)
+    dmem(d, 0)
+    ^
+  }
+  ? op == 0x8F {
+    dmodrm(d)
+    dmn(d, "pop")
+    dE(d, 8, 8)
+    ^
+  }
+  ? op == 0x90 {
+    ? rexb(d, 0) == 1 {
+      dmn(d, "xchg")
+      dreg(d, sz, 8)
+      dreg(d, sz, 0)
+    } : ? dpf(d) == 2 {
+      dmn(d, "pause")
+    } : ? d.last66 >= 0 {
+      dmn(d, "xchg")
+      dreg(d, 2, 0)
+      dreg(d, 2, 0)
+    } : {
+      dmn(d, "nop")
+    }
+    ^
+  }
+  ? op == 0x98 {
+    ? (d.rex & 8) != 0 {
+      dmn(d, "cdqe")
+    } : ? d.last66 >= 0 {
+      dmn(d, "cbw")
+    } : {
+      dmn(d, "cwde")
+    }
+    ^
+  }
+  ? op == 0x99 {
+    ? (d.rex & 8) != 0 {
+      dmn(d, "cqo")
+    } : ? d.last66 >= 0 {
+      dmn(d, "cwd")
+    } : {
+      dmn(d, "cdq")
+    }
+    ^
+  }
+  ? op == 0xA4 {
+    dmnstr(d, "movs")
+    dstr(d, 1, "es:", "rdi")
+    dstr(d, 1, "ds:", "rsi")
+    ^
+  }
+  ? op == 0xA5 {
+    dmnstr(d, "movs")
+    dstr(d, sz, "es:", "rdi")
+    dstr(d, sz, "ds:", "rsi")
+    ^
+  }
+  ? op == 0xA8 {
+    dmn(d, "test")
+    dreg(d, 1, 0)
+    dimm(d, 1, dbyte(d))
+    ^
+  }
+  ? op == 0xA9 {
+    dmn(d, "test")
+    dreg(d, sz, 0)
+    dimm(d, sz, dimmz(d, sz))
+    ^
+  }
+  ? op == 0xAA {
+    dmnstr(d, "stos")
+    dstr(d, 1, "es:", "rdi")
+    dreg(d, 1, 0)
+    ^
+  }
+  ? op == 0xAB {
+    dmnstr(d, "stos")
+    dstr(d, sz, "es:", "rdi")
+    dreg(d, sz, 0)
+    ^
+  }
+  ? op == 0xC2 {
+    dmn(d, "ret")
+    dimm(d, 2, dle(d, 2))
+    ^
+  }
+  ? op == 0xC3 {
+    dmn(d, "ret")
+    ^
+  }
+  ? (op == 0xC0) || (op == 0xC1) || (op == 0xD0) || (op == 0xD1) || (op == 0xD2) || (op == 0xD3) {
+    $~ ss1 s64 = sz
+    ? (op & 1) == 0 {
+      ss1 = 1
+    }
+    dmodrm(d)
+    dmn(d, SHFN[d.reg & 7])
+    dE(d, ss1, ss1)
+    ? (op == 0xC0) || (op == 0xC1) {
+      dimm(d, 1, dbyte(d))
+    } : ? (op == 0xD0) || (op == 0xD1) {
+      dlit(d, "1")
+    } : {
+      dreg(d, 1, 1)
+    }
+    ^
+  }
+  ? op == 0xC6 {
+    dmodrm(d)
+    dmn(d, "mov")
+    dE(d, 1, 1)
+    dimm(d, 1, dbyte(d))
+    ^
+  }
+  ? op == 0xC7 {
+    dmodrm(d)
+    dmn(d, "mov")
+    dE(d, sz, sz)
+    dimm(d, sz, dimmz(d, sz))
+    ^
+  }
+  ? op == 0xC9 {
+    dmn(d, "leave")
+    ^
+  }
+  ? op == 0xCC {
+    dmn(d, "int3")
+    ^
+  }
+  ? op == 0xE8 {
+    $ r s64 = dsd(d)
+    dmn(d, "call")
+    drel(d, d.base + d.pos + r)
+    ^
+  }
+  ? op == 0xE9 {
+    $ r s64 = dsd(d)
+    dmn(d, "jmp")
+    drel(d, d.base + d.pos + r)
+    ^
+  }
+  ? op == 0xEB {
+    $ r s64 = dsb(d)
+    dmn(d, "jmp")
+    drel(d, d.base + d.pos + r)
+    ^
+  }
+  ? op == 0xF4 {
+    dmn(d, "hlt")
+    ^
+  }
+  ? (op == 0xF6) || (op == 0xF7) {
+    $~ g3 s64 = sz
+    ? op == 0xF6 {
+      g3 = 1
+    }
+    dmodrm(d)
+    $ dg s64 = (d.reg & 7)
+    dmn(d, G3N[dg])
+    dE(d, g3, g3)
+    ? dg < 2 {
+      ? op == 0xF6 {
+        dimm(d, 1, dbyte(d))
+      } : {
+        dimm(d, sz, dimmz(d, sz))
+      }
+    }
+    ^
+  }
+  ? op == 0xF8 {
+    dmn(d, "clc")
+    ^
+  }
+  ? op == 0xF9 {
+    dmn(d, "stc")
+    ^
+  }
+  ? op == 0xFC {
+    dmn(d, "cld")
+    ^
+  }
+  ? op == 0xFD {
+    dmn(d, "std")
+    ^
+  }
+  ? op == 0xFE {
+    dmodrm(d)
+    ? (d.reg & 7) == 0 {
+      dmn(d, "inc")
+    } : ? (d.reg & 7) == 1 {
+      dmn(d, "dec")
+    } : {
+      d.bad = b(1)
+      ^
+    }
+    dE(d, 1, 1)
+    ^
+  }
+  ? op == 0xFF {
+    dmodrm(d)
+    $ dg s64 = (d.reg & 7)
+    ? dg == 0 {
+      dmn(d, "inc")
+      dE(d, sz, sz)
+    } : ? dg == 1 {
+      dmn(d, "dec")
+      dE(d, sz, sz)
+    } : ? dg == 2 {
+      dmn(d, "call")
+      dE(d, 8, 8)
+    } : ? dg == 4 {
+      dmn(d, "jmp")
+      dE(d, 8, 8)
+    } : ? dg == 6 {
+      dmn(d, "push")
+      dE(d, 8, 8)
+    } : {
+      d.bad = b(1)
+    }
+    ^
+  }
+  d.bad = b(1)
+  ^
+}
+
+; the size of the scalar or packed memory operand of an SSE op with pf (0 ps, 1 pd, 2 ss, 3 sd)
+@ msz_of (pf s64) s64 {
+  ? pf == 2 {
+    ^ 4
+  }
+  ? pf == 3 {
+    ^ 8
+  }
+  ^ 16
+}
+
+; the memory size of a ucomis or comis operand: 8 for sd (pf 1), else 4 for ss
+@ cmsz (pf s64) s64 {
+  ? pf == 1 {
+    ^ 8
+  }
+  ^ 4
+}
+
+; the integer size of a scalar conversion: 8 with REX.W, else 4
+@ isz (d *%Dis) s64 {
+  ? (d.rex & 8) != 0 {
+    ^ 8
+  }
+  ^ 4
+}
+
+; ---- the two-byte opcodes, 0F xx ------------------------------------------------------------
+
+; a two-operand SSE op: name, the prefix suffix, reg operand of size rsz and r/m of size msz
+@ dsse2 (d *%Dis, name %Str, rsz s64, msz s64) v {
+  dmodrm(d)
+  dmn(d, name)
+  dG(d, rsz)
+  dE(d, rsz, msz)
+  ^
+}
+
+@ d0f (d *%Dis) v {
+  $ op s64 = dbyte(d)
+  ? op == 0x05 {
+    dmn(d, "syscall")
+    ^
+  }
+  ? op == 0x0B {
+    dmn(d, "ud2")
+    ^
+  }
+  ? op == 0x31 {
+    dmn(d, "rdtsc")
+    ^
+  }
+  ? op == 0xA2 {
+    dmn(d, "cpuid")
+    ^
+  }
+  ? (op == 0x1E) && (dpf(d) == 2) && (dpeek(d) == 0xFA) {
+    dbyte(d)
+    dmn(d, "endbr64")
+    ^
+  }
+  ? (op == 0x1E) || (op == 0x1F) {
+    dmodrm(d)
+    $ nsz s64 = osz(d)
+    dmn(d, "nop")
+    dE(d, nsz, nsz)
+    ^
+  }
+  ? (op == 0x10) || (op == 0x11) {
+    $ pf s64 = dpf(d)
+    dmodrm(d)
+    $ msz s64 = msz_of(pf)
+    ? pf == 0 {
+      dmn(d, "movups")
+    } : ? pf == 1 {
+      dmn(d, "movupd")
+    } : ? pf == 2 {
+      dmn(d, "movss")
+    } : {
+      dmn(d, "movsd")
+    }
+    ? op == 0x10 {
+      dG(d, 16)
+      dE(d, 16, msz)
+    } : {
+      dE(d, 16, msz)
+      dG(d, 16)
+    }
+    ^
+  }
+  ? (op == 0x14) || (op == 0x15) {
+    $ pf s64 = dpf(d)
+    ? pf >= 2 {
+      d.bad = b(1)
+      ^
+    }
+    dmodrm(d)
+    ? op == 0x14 {
+      dmn(d, "unpckl")
+    } : {
+      dmn(d, "unpckh")
+    }
+    bps(&d.tx, SFX[pf])
+    dG(d, 16)
+    dE(d, 16, 16)
+    ^
+  }
+  ? (op == 0x28) || (op == 0x29) {
+    $ pf s64 = dpf(d)
+    ? pf >= 2 {
+      d.bad = b(1)
+      ^
+    }
+    dmodrm(d)
+    ? pf == 0 {
+      dmn(d, "movaps")
+    } : {
+      dmn(d, "movapd")
+    }
+    ? op == 0x28 {
+      dG(d, 16)
+      dE(d, 16, 16)
+    } : {
+      dE(d, 16, 16)
+      dG(d, 16)
+    }
+    ^
+  }
+  ? op == 0x2A {
+    $ pf s64 = dpf(d)
+    ? pf < 2 {
+      d.bad = b(1)
+      ^
+    }
+    dmodrm(d)
+    ? pf == 2 {
+      dmn(d, "cvtsi2ss")
+    } : {
+      dmn(d, "cvtsi2sd")
+    }
+    dG(d, 16)
+    dE(d, isz(d), isz(d))
+    ^
+  }
+  ? (op == 0x2C) || (op == 0x2D) {
+    $ pf s64 = dpf(d)
+    ? pf < 2 {
+      d.bad = b(1)
+      ^
+    }
+    dmodrm(d)
+    ? op == 0x2C {
+      dmn(d, "cvtt")
+    } : {
+      dmn(d, "cvt")
+    }
+    bps(&d.tx, SFX[pf])
+    bps(&d.tx, "2si")
+    dG(d, isz(d))
+    dE(d, 16, msz_of(pf))
+    ^
+  }
+  ? (op == 0x2E) || (op == 0x2F) {
+    $ pf s64 = dpf(d)
+    ? pf >= 2 {
+      d.bad = b(1)
+      ^
+    }
+    dmodrm(d)
+    ? op == 0x2E {
+      dmn(d, "ucomis")
+    } : {
+      dmn(d, "comis")
+    }
+    ? pf == 1 {
+      bps(&d.tx, "d")
+    } : {
+      bps(&d.tx, "s")
+    }
+    dG(d, 16)
+    dE(d, 16, cmsz(pf))
+    ^
+  }
+  ? (op >= 0x40) && (op <= 0x4F) {
+    dmodrm(d)
+    $ csz s64 = osz(d)
+    dmncc(d, "cmov", (op & 15))
+    dG(d, csz)
+    dE(d, csz, csz)
+    ^
+  }
+  ? (op == 0x5A) {
+    $ pf s64 = dpf(d)
+    dmodrm(d)
+    ? pf == 0 {
+      dmn(d, "cvtps2pd")
+      dG(d, 16)
+      dE(d, 16, 8)
+    } : ? pf == 1 {
+      dmn(d, "cvtpd2ps")
+      dG(d, 16)
+      dE(d, 16, 16)
+    } : ? pf == 2 {
+      dmn(d, "cvtss2sd")
+      dG(d, 16)
+      dE(d, 16, 4)
+    } : {
+      dmn(d, "cvtsd2ss")
+      dG(d, 16)
+      dE(d, 16, 8)
+    }
+    ^
+  }
+  ? (op >= 0x50) && (op <= 0x5F) {
+    $ nm %Str = ARITH[(op & 15)]
+    $ pf s64 = dpf(d)
+    ? (nm.n == 0) || ((op >= 0x54) && (op <= 0x57) && (pf >= 2)) {
+      d.bad = b(1)
+      ^
+    }
+    dmodrm(d)
+    dmn(d, nm)
+    bps(&d.tx, SFX[pf])
+    dG(d, 16)
+    dE(d, 16, msz_of(pf))
+    ^
+  }
+  ? (op == 0x60) || (op == 0x61) || (op == 0x62) || (op == 0x6C) || (op == 0x6D) {
+    ? dpf(d) != 1 {
+      d.bad = b(1)
+      ^
+    }
+    ? op == 0x60 {
+      dsse2(d, "punpcklbw", 16, 16)
+    } : ? op == 0x61 {
+      dsse2(d, "punpcklwd", 16, 16)
+    } : ? op == 0x62 {
+      dsse2(d, "punpckldq", 16, 16)
+    } : ? op == 0x6C {
+      dsse2(d, "punpcklqdq", 16, 16)
+    } : {
+      dsse2(d, "punpckhqdq", 16, 16)
+    }
+    ^
+  }
+  ? op == 0x6E {
+    ? dpf(d) != 1 {
+      d.bad = b(1)
+      ^
+    }
+    dmodrm(d)
+    ? (d.rex & 8) != 0 {
+      dmn(d, "movq")
+    } : {
+      dmn(d, "movd")
+    }
+    dG(d, 16)
+    dE(d, isz(d), isz(d))
+    ^
+  }
+  ? op == 0x6F {
+    $ pf s64 = dpf(d)
+    ? pf == 1 {
+      dsse2(d, "movdqa", 16, 16)
+    } : ? pf == 2 {
+      dsse2(d, "movdqu", 16, 16)
+    } : {
+      d.bad = b(1)
+    }
+    ^
+  }
+  ? op == 0x70 {
+    $ pf s64 = dpf(d)
+    dmodrm(d)
+    ? pf == 1 {
+      dmn(d, "pshufd")
+    } : ? pf == 2 {
+      dmn(d, "pshufhw")
+    } : ? pf == 3 {
+      dmn(d, "pshuflw")
+    } : {
+      d.bad = b(1)
+      ^
+    }
+    dG(d, 16)
+    dE(d, 16, 16)
+    dimm(d, 1, dbyte(d))
+    ^
+  }
+  ? op == 0x7E {
+    $ pf s64 = dpf(d)
+    dmodrm(d)
+    ? pf == 1 {
+      ? (d.rex & 8) != 0 {
+        dmn(d, "movq")
+      } : {
+        dmn(d, "movd")
+      }
+      dE(d, isz(d), isz(d))
+      dG(d, 16)
+    } : ? pf == 2 {
+      dmn(d, "movq")
+      dG(d, 16)
+      dE(d, 16, 8)
+    } : {
+      d.bad = b(1)
+    }
+    ^
+  }
+  ? op == 0x7F {
+    $ pf s64 = dpf(d)
+    ? pf == 1 {
+      dmodrm(d)
+      dmn(d, "movdqa")
+      dE(d, 16, 16)
+      dG(d, 16)
+    } : ? pf == 2 {
+      dmodrm(d)
+      dmn(d, "movdqu")
+      dE(d, 16, 16)
+      dG(d, 16)
+    } : {
+      d.bad = b(1)
+    }
+    ^
+  }
+  ? (op >= 0x80) && (op <= 0x8F) {
+    $ r s64 = dsd(d)
+    dmncc(d, "j", (op & 15))
+    drel(d, d.base + d.pos + r)
+    ^
+  }
+  ? (op >= 0x90) && (op <= 0x9F) {
+    dmodrm(d)
+    dmncc(d, "set", (op & 15))
+    dE(d, 1, 1)
+    ^
+  }
+  ? op == 0xAF {
+    dmodrm(d)
+    $ isz2 s64 = osz(d)
+    dmn(d, "imul")
+    dG(d, isz2)
+    dE(d, isz2, isz2)
+    ^
+  }
+  ? (op == 0xB0) || (op == 0xB1) {
+    $~ csz s64 = 1
+    ? op == 0xB1 {
+      csz = osz(d)
+    }
+    dmodrm(d)
+    dmn(d, "cmpxchg")
+    dE(d, csz, csz)
+    dG(d, csz)
+    ^
+  }
+  ? (op == 0xB6) || (op == 0xB7) || (op == 0xBE) || (op == 0xBF) {
+    $ csz s64 = osz(d)
+    $~ ssz s64 = 1
+    ? (op & 1) == 1 {
+      ssz = 2
+    }
+    dmodrm(d)
+    ? op < 0xB8 {
+      dmn(d, "movzx")
+    } : {
+      dmn(d, "movsx")
+    }
+    dG(d, csz)
+    dE(d, ssz, ssz)
+    ^
+  }
+  ? op == 0xB8 {
+    ? dpf(d) != 2 {
+      d.bad = b(1)
+      ^
+    }
+    dmodrm(d)
+    $ csz s64 = osz(d)
+    dmn(d, "popcnt")
+    dG(d, csz)
+    dE(d, csz, csz)
+    ^
+  }
+  ? (op == 0xBC) || (op == 0xBD) {
+    $ csz s64 = osz(d)
+    $ tz b = (dpf(d) == 2)
+    dmodrm(d)
+    ? op == 0xBC {
+      ? tz {
+        dmn(d, "tzcnt")
+      } : {
+        dmn(d, "bsf")
+      }
+    } : ? tz {
+      dmn(d, "lzcnt")
+    } : {
+      dmn(d, "bsr")
+    }
+    dG(d, csz)
+    dE(d, csz, csz)
+    ^
+  }
+  ? (op == 0xC0) || (op == 0xC1) {
+    $~ csz s64 = 1
+    ? op == 0xC1 {
+      csz = osz(d)
+    }
+    dmodrm(d)
+    dmn(d, "xadd")
+    dE(d, csz, csz)
+    dG(d, csz)
+    ^
+  }
+  ? op == 0xC6 {
+    $ pf s64 = dpf(d)
+    ? pf >= 2 {
+      d.bad = b(1)
+      ^
+    }
+    dmodrm(d)
+    ? pf == 0 {
+      dmn(d, "shufps")
+    } : {
+      dmn(d, "shufpd")
+    }
+    dG(d, 16)
+    dE(d, 16, 16)
+    dimm(d, 1, dbyte(d))
+    ^
+  }
+  ? (op >= 0xC8) && (op <= 0xCF) {
+    $~ bsz s64 = osz(d)
+    ? bsz == 2 {
+      bsz = 4
+    }
+    dmn(d, "bswap")
+    dreg(d, bsz, ((op & 7) | (rexb(d, 0) << 3)))
+    ^
+  }
+  ? op == 0x38 {
+    $ op3 s64 = dbyte(d)
+    ? dpf(d) != 1 {
+      d.bad = b(1)
+      ^
+    }
+    ? op3 == 0x02 {
+      dsse2(d, "phaddd", 16, 16)
+    } : ? op3 == 0x39 {
+      dsse2(d, "pminsd", 16, 16)
+    } : ? op3 == 0x3D {
+      dsse2(d, "pmaxsd", 16, 16)
+    } : ? op3 == 0x40 {
+      dsse2(d, "pmulld", 16, 16)
+    } : {
+      d.bad = b(1)
+    }
+    ^
+  }
+  ? op == 0x7C {
+    $ pf s64 = dpf(d)
+    ? pf == 3 {
+      dsse2(d, "haddps", 16, 16)
+    } : ? pf == 1 {
+      dsse2(d, "haddpd", 16, 16)
+    } : {
+      d.bad = b(1)
+    }
+    ^
+  }
+  ? (op == 0xD6) {
+    ? dpf(d) != 1 {
+      d.bad = b(1)
+      ^
+    }
+    dmodrm(d)
+    dmn(d, "movq")
+    dE(d, 16, 8)
+    dG(d, 16)
+    ^
+  }
+  ? (op == 0xDB) || (op == 0xEB) || (op == 0xEF) || (op == 0xFA) || (op == 0xFE) {
+    ? dpf(d) != 1 {
+      d.bad = b(1)
+      ^
+    }
+    ? op == 0xDB {
+      dsse2(d, "pand", 16, 16)
+    } : ? op == 0xEB {
+      dsse2(d, "por", 16, 16)
+    } : ? op == 0xEF {
+      dsse2(d, "pxor", 16, 16)
+    } : ? op == 0xFA {
+      dsse2(d, "psubd", 16, 16)
+    } : {
+      dsse2(d, "paddd", 16, 16)
+    }
+    ^
+  }
+  d.bad = b(1)
+  ^
+}
+
+; ---- VEX (AVX) forms: C5 and C4 ---------------------------------------------------------------
+
+; the VEX prefix (first is C5 or C4), then the opcode; the map is 1 (0F) or 2 (0F 38)
+@ dvex (d *%Dis, first s64) v {
+  $ b1 s64 = dbyte(d)
+  $~ map s64 = 1
+  $~ w s64 = 0
+  $~ rr s64 = 0
+  $~ xx s64 = 0
+  $~ bb s64 = 0
+  ? first == 0xC5 {
+    rr = (((b1 >> 7) & 1) ^ 1)
+    d.vv = (((b1 >> 3) & 15) ^ 15)
+    d.vl = ((b1 >> 2) & 1)
+    d.vpp = (b1 & 3)
+  } : {
+    $ b2 s64 = dbyte(d)
+    rr = (((b1 >> 7) & 1) ^ 1)
+    xx = (((b1 >> 6) & 1) ^ 1)
+    bb = (((b1 >> 5) & 1) ^ 1)
+    map = (b1 & 31)
+    w = ((b2 >> 7) & 1)
+    d.vv = (((b2 >> 3) & 15) ^ 15)
+    d.vl = ((b2 >> 2) & 1)
+    d.vpp = (b2 & 3)
+  }
+  d.vex = b(1)
+  d.rex = (0x40 | (w << 3) | (rr << 2) | (xx << 1) | bb)
+  $ op s64 = dbyte(d)
+  ? map == 1 {
+    dvex1(d, op)
+  } : ? map == 2 {
+    dvex2(d, op)
+  } : {
+    d.bad = b(1)
+  }
+  ^
+}
+
+; the VEX vector size: 32 for ymm (VEX.L 1), else 16
+@ vsz (d *%Dis) s64 {
+  ? d.vl == 1 {
+    ^ 32
+  }
+  ^ 16
+}
+
+; a three-operand VEX op: dst reg, vvvv, r/m
+@ dvex3 (d *%Dis, name %Str, sz s64, msz s64) v {
+  dmodrm(d)
+  dmn(d, name)
+  dG(d, sz)
+  dreg(d, sz, d.vv)
+  dE(d, sz, msz)
+  ^
+}
+
+; the VEX forms of map 0F
+@ dvex1 (d *%Dis, op s64) v {
+  $ pf s64 = d.vpp
+  $ vs s64 = vsz(d)
+  ? op == 0x77 {
+    ? d.vl == 1 {
+      dmn(d, "vzeroall")
+    } : {
+      dmn(d, "vzeroupper")
+    }
+    ^
+  }
+  ? (op == 0x10) && (pf >= 2) {
+    dmodrm(d)
+    $ msz s64 = msz_of(pf)
+    ? pf == 2 {
+      ? d.mem {
+        dmn(d, "vmovss")
+        dG(d, 16)
+        dE(d, 16, msz)
+      } : {
+        dmn(d, "vmovss")
+        dG(d, 16)
+        dreg(d, 16, d.vv)
+        dE(d, 16, 16)
+      }
+    } : {
+      ? d.mem {
+        dmn(d, "vmovsd")
+        dG(d, 16)
+        dE(d, 16, msz)
+      } : {
+        dmn(d, "vmovsd")
+        dG(d, 16)
+        dreg(d, 16, d.vv)
+        dE(d, 16, 16)
+      }
+    }
+    ^
+  }
+  ? (op == 0x11) && (pf >= 2) {
+    dmodrm(d)
+    $ msz s64 = msz_of(pf)
+    ? pf == 2 {
+      dmn(d, "vmovss")
+    } : {
+      dmn(d, "vmovsd")
+    }
+    ? d.mem {
+      dE(d, 16, msz)
+      dG(d, 16)
+    } : {
+      dE(d, 16, 16)
+      dreg(d, 16, d.vv)
+      dG(d, 16)
+    }
+    ^
+  }
+  ? (op == 0x10) || (op == 0x11) {
+    ? pf >= 2 {
+      d.bad = b(1)
+      ^
+    }
+    dmodrm(d)
+    ? pf == 0 {
+      dmn(d, "vmovups")
+    } : {
+      dmn(d, "vmovupd")
+    }
+    ? op == 0x10 {
+      dG(d, vs)
+      dE(d, vs, vs)
+    } : {
+      dE(d, vs, vs)
+      dG(d, vs)
+    }
+    ^
+  }
+  ? (op == 0x28) || (op == 0x29) {
+    ? pf >= 2 {
+      d.bad = b(1)
+      ^
+    }
+    dmodrm(d)
+    ? pf == 0 {
+      dmn(d, "vmovaps")
+    } : {
+      dmn(d, "vmovapd")
+    }
+    ? op == 0x28 {
+      dG(d, vs)
+      dE(d, vs, vs)
+    } : {
+      dE(d, vs, vs)
+      dG(d, vs)
+    }
+    ^
+  }
+  ? (op == 0x2E) || (op == 0x2F) {
+    ? pf >= 2 {
+      d.bad = b(1)
+      ^
+    }
+    dmodrm(d)
+    ? op == 0x2E {
+      dmn(d, "vucomis")
+    } : {
+      dmn(d, "vcomis")
+    }
+    ? pf == 1 {
+      bps(&d.tx, "d")
+    } : {
+      bps(&d.tx, "s")
+    }
+    dG(d, 16)
+    dE(d, 16, cmsz(pf))
+    ^
+  }
+  ? op == 0x2A {
+    ? pf < 2 {
+      d.bad = b(1)
+      ^
+    }
+    ? pf == 2 {
+      dvex3(d, "vcvtsi2ss", 16, isz(d))
+    } : {
+      dvex3(d, "vcvtsi2sd", 16, isz(d))
+    }
+    ^
+  }
+  ? op == 0x2C {
+    ? pf < 2 {
+      d.bad = b(1)
+      ^
+    }
+    dmodrm(d)
+    ? pf == 2 {
+      dmn(d, "vcvttss2si")
+    } : {
+      dmn(d, "vcvttsd2si")
+    }
+    dG(d, isz(d))
+    dE(d, 16, msz_of(pf))
+    ^
+  }
+  ? (op >= 0x51) && (op <= 0x5F) && (op != 0x5A) && (op != 0x5B) {
+    $ nm %Str = ARITH[(op & 15)]
+    ? (nm.n == 0) || ((op >= 0x54) && (op <= 0x57) && (pf >= 2)) {
+      d.bad = b(1)
+      ^
+    }
+    dmodrm(d)
+    dmn(d, "v")
+    bps(&d.tx, nm)
+    bps(&d.tx, SFX[pf])
+    ? (pf < 2) && (op == 0x51) {
+      dG(d, vs)
+      dE(d, vs, vs)
+    } : ? pf < 2 {
+      dG(d, vs)
+      dreg(d, vs, d.vv)
+      dE(d, vs, vs)
+    } : {
+      dG(d, 16)
+      dreg(d, 16, d.vv)
+      dE(d, 16, msz_of(pf))
+    }
+    ^
+  }
+  ? (op == 0x14) || (op == 0x15) {
+    ? pf != 1 {
+      d.bad = b(1)
+      ^
+    }
+    ? op == 0x14 {
+      dvex3(d, "vunpcklpd", vs, vs)
+    } : {
+      dvex3(d, "vunpckhpd", vs, vs)
+    }
+    ^
+  }
+  ? (op == 0x60) || (op == 0x61) || (op == 0x62) {
+    ? pf != 1 {
+      d.bad = b(1)
+      ^
+    }
+    ? op == 0x60 {
+      dvex3(d, "vpunpcklbw", vs, vs)
+    } : ? op == 0x61 {
+      dvex3(d, "vpunpcklwd", vs, vs)
+    } : {
+      dvex3(d, "vpunpckldq", vs, vs)
+    }
+    ^
+  }
+  ? op == 0x6E {
+    ? pf != 1 {
+      d.bad = b(1)
+      ^
+    }
+    dmodrm(d)
+    ? (d.rex & 8) != 0 {
+      dmn(d, "vmovq")
+    } : {
+      dmn(d, "vmovd")
+    }
+    dG(d, 16)
+    dE(d, isz(d), isz(d))
+    ^
+  }
+  ? op == 0x6F {
+    ? pf == 1 {
+      dmodrm(d)
+      dmn(d, "vmovdqa")
+      dG(d, vs)
+      dE(d, vs, vs)
+    } : ? pf == 2 {
+      dmodrm(d)
+      dmn(d, "vmovdqu")
+      dG(d, vs)
+      dE(d, vs, vs)
+    } : {
+      d.bad = b(1)
+    }
+    ^
+  }
+  ? op == 0x70 {
+    ? pf < 1 {
+      d.bad = b(1)
+      ^
+    }
+    dmodrm(d)
+    ? pf == 1 {
+      dmn(d, "vpshufd")
+    } : ? pf == 2 {
+      dmn(d, "vpshufhw")
+    } : {
+      dmn(d, "vpshuflw")
+    }
+    dG(d, vs)
+    dE(d, vs, vs)
+    dimm(d, 1, dbyte(d))
+    ^
+  }
+  ? op == 0x7E {
+    dmodrm(d)
+    ? pf == 1 {
+      ? (d.rex & 8) != 0 {
+        dmn(d, "vmovq")
+      } : {
+        dmn(d, "vmovd")
+      }
+      dE(d, isz(d), isz(d))
+      dG(d, 16)
+    } : ? pf == 2 {
+      dmn(d, "vmovq")
+      dG(d, 16)
+      dE(d, 16, 8)
+    } : {
+      d.bad = b(1)
+    }
+    ^
+  }
+  ? op == 0x7F {
+    ? (pf != 1) && (pf != 2) {
+      d.bad = b(1)
+      ^
+    }
+    dmodrm(d)
+    ? pf == 1 {
+      dmn(d, "vmovdqa")
+    } : {
+      dmn(d, "vmovdqu")
+    }
+    dE(d, vs, vs)
+    dG(d, vs)
+    ^
+  }
+  ? (op == 0xD6) && (pf == 1) {
+    dmodrm(d)
+    dmn(d, "vmovq")
+    dE(d, 16, 8)
+    dG(d, 16)
+    ^
+  }
+  ? (pf == 1) && ((op == 0xDB) || (op == 0xEB) || (op == 0xEF) || (op == 0xFA) || (op == 0xFE)) {
+    ? op == 0xDB {
+      dvex3(d, "vpand", vs, vs)
+    } : ? op == 0xEB {
+      dvex3(d, "vpor", vs, vs)
+    } : ? op == 0xEF {
+      dvex3(d, "vpxor", vs, vs)
+    } : ? op == 0xFA {
+      dvex3(d, "vpsubd", vs, vs)
+    } : {
+      dvex3(d, "vpaddd", vs, vs)
+    }
+    ^
+  }
+  d.bad = b(1)
+  ^
+}
+
+; the VEX forms of map 0F 38
+@ dvex2 (d *%Dis, op s64) v {
+  $ vs s64 = vsz(d)
+  ? d.vpp != 1 {
+    d.bad = b(1)
+    ^
+  }
+  ? (op == 0x78) || (op == 0x79) || (op == 0x58) || (op == 0x59) {
+    dmodrm(d)
+    ? op == 0x78 {
+      dmn(d, "vpbroadcastb")
+      dG(d, vs)
+      dE(d, 16, 1)
+    } : ? op == 0x79 {
+      dmn(d, "vpbroadcastw")
+      dG(d, vs)
+      dE(d, 16, 2)
+    } : ? op == 0x58 {
+      dmn(d, "vpbroadcastd")
+      dG(d, vs)
+      dE(d, 16, 4)
+    } : {
+      dmn(d, "vpbroadcastq")
+      dG(d, vs)
+      dE(d, 16, 8)
+    }
+    ^
+  }
+  ? op == 0x02 {
+    dvex3(d, "vphaddd", vs, vs)
+    ^
+  }
+  ? op == 0x39 {
+    dvex3(d, "vpminsd", vs, vs)
+    ^
+  }
+  ? op == 0x3D {
+    dvex3(d, "vpmaxsd", vs, vs)
+    ^
+  }
+  ? op == 0x40 {
+    dvex3(d, "vpmulld", vs, vs)
+    ^
+  }
+  d.bad = b(1)
+  ^
+}
+
+; ---- one instruction ---------------------------------------------------------------------------
+
+; the prefixes, then the opcode and its operands, into d.tx; d.pos is left after the instruction
+@ dis_one (d *%Dis) v {
+  d.start = d.pos
+  d.npre = 0
+  d.last66 = -1
+  d.seg = 0
+  d.rex = 0
+  d.vex = b(0)
+  d.nops = 0
+  d.mrip = b(0)
+  d.bad = b(0)
+  d.tx.n = 0
+  $~ more b = b(1)
+  * more {
+    $ p s64 = dpeek(d)
+    ? (p == 0x66) || (p == 0xF2) || (p == 0xF3) || (p == 0xF0) || (p == 0x2E) || (p == 0x36) || (p == 0x3E) || (p == 0x26) || (p == 0x64) || (p == 0x65) {
+      dbyte(d)
+      dpre(d, p)
+    } : {
+      more = b(0)
+    }
+  }
+  ? (dpeek(d) >= 0x40) && (dpeek(d) <= 0x4F) {
+    d.rex = dbyte(d)
+  }
+  $ op s64 = dbyte(d)
+  ? (op == 0xC4) || (op == 0xC5) {
+    dvex(d, op)
+  } : ? op == 0x0F {
+    d0f(d)
+  } : {
+    d1b(d, op)
+  }
+  ? d.bad {
+    d.tx.n = 0
+    bps(&d.tx, "(bad)")
+    d.pos = d.start + 1
+    ^
+  }
+  ? d.mrip {
+    bps(&d.tx, "        # ")
+    dadr(d, d.base + d.pos + d.mdisp)
+  }
+  ^
+}
+
+; a prefix byte: its place in the list, and the 66 and segment marks
+@ dpre (d *%Dis, p s64) v {
+  ? d.npre < 16 {
+    d.pre[d.npre] = p
+  }
+  ? p == 0x66 {
+    d.last66 = d.npre
+  }
+  ? (p == 0x64) || (p == 0x65) {
+    d.seg = p
+  }
+  d.npre += 1
+  ^
+}
+
+; ---- listing -----------------------------------------------------------------------------------
+
+; the decoded text of [lo, hi) (offsets into the section): a label line before each address with a
+; symbol (syms: the symbols of the section, sorted by address), then one line per instruction. At
+; the start of the section with no symbol there, the label names the symbol above it, or is the
+; section name when the section has no symbol. Labels after the first are preceded by a blank line.
+@ list_range (d *%Dis, ob *%Buf, syms *%Vec<%Sym>, secname %Str, lo s64, hi s64, nbad *s64) v {
+  $~ si s64 = 0
+  $~ pos s64 = lo
+  $~ first b = b(1)
+  * pos < hi {
+    $ addr s64 = d.base + pos
+    * (si < syms.n) && (syms.p[si].addr < addr) {
+      si += 1
+    }
+    ? (si < syms.n) && (syms.p[si].addr == addr) {
+      * ((si + 1) < syms.n) && (syms.p[si + 1].addr == addr) {
+        si += 1
+      }
+      ? !first {
+        bps(ob, "\n")
+      }
+      first = b(0)
+      bphex(ob, u64(addr), 16)
+      bps(ob, " <")
+      bps(ob, syms.p[si].name)
+      bps(ob, ">:\n")
+    } : ? pos == 0 {
+      bphex(ob, u64(addr), 16)
+      bps(ob, " <")
+      ? syms.n > 0 {
+        $ s0 %Sym = syms.p[0]
+        dlab(ob, s0, addr)
+      } : {
+        bps(ob, secname)
+      }
+      bps(ob, ">:\n")
+      first = b(0)
+    }
+    d.pos = pos
+    dis_one(d)
+    ? d.bad {
+      nbad' += 1
+    }
+    bps(ob, "  ")
+    ; the address is at least six columns wide, padded with spaces
+    $~ nd s64 = 1
+    $~ t u64 = (u64(addr) >> 4)
+    * t != 0 {
+      nd += 1
+      t = (t >> 4)
+    }
+    * nd < 6 {
+      bps(ob, " ")
+      nd += 1
+    }
+    bphex(ob, u64(addr), 1)
+    bps(ob, ":\t")
+    $~ k s64 = pos
+    * k < d.pos {
+      bphex(ob, u64(s64(d.code[k])), 2)
+      bps(ob, " ")
+      k += 1
+    }
+    $~ w s64 = (d.pos - pos)
+    * w < 7 {
+      bps(ob, "   ")
+      w += 1
+    }
+    bps(ob, "\t")
+    bpb(ob, d.tx.p, d.tx.n)
+    bps(ob, "\n")
+    pos = d.pos
+    ? ob.n > 1048576 {
+      ps(bstr(ob))
+      ob.n = 0
+    }
+  }
+  ^
+}
+
+; ---- the ELF file --------------------------------------------------------------------------------
+
+; a section header (the fields of Elf64_Shdr that are used)
+%Shdr { noff s64, typ s64, flags s64, addr s64, off s64, size s64, link s64, info s64, ent s64, name %Str }
+
+; symbols by address. At one address the label is the last one: the one of the highest rank, and
+; of equal rank the one with the smallest name (objdump's choice). So equal ranks sort by name, backwards.
+@ sym_lt (c *u8, a %Sym, b %Sym) b {
+  ? a.addr != b.addr {
+    ^ a.addr < b.addr
+  }
+  ? a.rank != b.rank {
+    ^ a.rank < b.rank
+  }
+  ^ sort_lt_str(c, b.name, a.name)
+}
+
+; the rank of a symbol of type typ and binding bind: FUNC above OBJECT above the other types, then
+; GLOBAL (and UNIQUE) above WEAK above LOCAL
+@ symrank (typ s64, bind s64) s64 {
+  $~ tc s64 = 0
+  ? typ == 2 {
+    tc = 2
+  } : ? typ == 1 {
+    tc = 1
+  }
+  $~ bc s64 = 0
+  ? (bind == 1) || (bind == 10) {
+    bc = 2
+  } : ? bind == 2 {
+    bc = 1
+  }
+  ^ ((tc * 4) + bc)
+}
+
+; a little endian number of k bytes at offset o of s (the caller checks the bounds)
+@ rdle (s %Str, o s64, k s64) s64 {
+  $~ v s64 = 0
+  * i 0 k {
+    v = (v | (s64(s.p[o + i]) << (i * 8)))
+  }
+  ^ v
+}
+
+; the NUL-terminated name at offset o of s, without the NUL
+@ cstr_at (s %Str, o s64) %Str {
+  $~ k s64 = 0
+  * (((o + k) < s.n) && (s.p[o + k] != 0)) {
+    k += 1
+  }
+  ^ %Str{ p: &s.p[o], n: k }
+}
+
+; disassembles the .text of the ELF file img into ob. named: only the function want.
+; Returns 0, or 1 after a message on stderr (file names the input in the messages).
+; the version name with index vi: "" when there is none
+@ verof (vers *%Vec<%Ver>, vi s64) %Str {
+  * i 0 vers.n {
+    ? vers.p[i].idx == vi {
+      ^ vers.p[i].name
+    }
+  }
+  ^ %Str{ p: *u8(0), n: 0 }
+}
+
+; the name of a dynamic symbol as objdump prints it: name@Ver for an undefined one, name@@Ver for
+; a defined one (name@Ver when hidden). Version 1 with no version entry is Base. With no version
+; index, the plain name.
+@ dynname (vers *%Vec<%Ver>, nm %Str, shn s64, vs s64) %Str {
+  $ vi s64 = (vs & 0x7FFF)
+  $ hid s64 = (vs & 0x8000)
+  $ ver %Str = verof(vers, vi)
+  ? vi == 0 {
+    ^ nm
+  }
+  ? (ver.n == 0) && (vi != 1) {
+    ^ nm
+  }
+  $~ o %Buf = bnew()
+  bps(&o, nm)
+  ? (shn == 0) || (hid != 0) {
+    bps(&o, "@")
+  } : {
+    bps(&o, "@@")
+  }
+  ? ver.n > 0 {
+    bpb(&o, ver.p, ver.n)
+  } : {
+    bps(&o, "Base")
+  }
+  ^ bstr(&o)
+}
+
+; a followed by s
+@ joins (a %Str, s %Str) %Str {
+  $~ o %Buf = bnew()
+  bps(&o, a)
+  bps(&o, s)
+  ^ bstr(&o)
+}
+
+; the version names of a verneed section (the needed versions)
+@ read_verneed (img %Str, secs *%Vec<%Shdr>, i s64, vers *%Vec<%Ver>) v {
+  $ sc %Shdr = secs.p[i]
+  $ strs s64 = secs.p[sc.link].off
+  $~ off s64 = sc.off
+  * k 0 sc.info {
+    $ cnt s64 = rdle(img, off + 2, 2)
+    $ aux s64 = rdle(img, off + 8, 4)
+    $ nxt s64 = rdle(img, off + 12, 4)
+    $~ a s64 = (off + aux)
+    * j 0 cnt {
+      $ oth s64 = rdle(img, a + 6, 2)
+      $ nmo s64 = rdle(img, a + 8, 4)
+      vpush(vers, %Ver{ idx: oth, name: cstr_at(img, (strs + nmo)) })
+      a += rdle(img, a + 12, 4)
+    }
+    off += nxt
+  }
+  ^
+}
+
+; the version names of a verdef section (the defined versions, the first name of each)
+@ read_verdef (img %Str, secs *%Vec<%Shdr>, i s64, vers *%Vec<%Ver>) v {
+  $ sc %Shdr = secs.p[i]
+  $ strs s64 = secs.p[sc.link].off
+  $~ off s64 = sc.off
+  * k 0 sc.info {
+    $ ndx s64 = rdle(img, off + 4, 2)
+    $ aux s64 = rdle(img, off + 12, 4)
+    $ nxt s64 = rdle(img, off + 16, 4)
+    vpush(vers, %Ver{ idx: ndx, name: cstr_at(img, (strs + rdle(img, off + aux, 4))) })
+    off += nxt
+  }
+  ^
+}
+
+; the dynamic symbols (no .symtab): the defined ones with their versions, and the relocations of
+; GOT slots (JUMP_SLOT and GLOB_DAT), which name GOT addresses in the listing
+@ load_dyn (img %Str, secs *%Vec<%Shdr>, dyn_i s64, syms *%Vec<%Sym>, rels *%Vec<%Rel>, add b) v {
+  $ dyn %Shdr = secs.p[dyn_i]
+  $ dstr %Shdr = secs.p[dyn.link]
+  $~ vers %Vec<%Ver> = vnew<%Ver>()
+  $~ vs_i s64 = -1
+  * i 0 secs.n {
+    ? secs.p[i].typ == 0x6FFFFFFF {
+      vs_i = i
+    }
+    ? secs.p[i].typ == 0x6FFFFFFE {
+      read_verneed(img, secs, i, &vers)
+    }
+    ? secs.p[i].typ == 0x6FFFFFFD {
+      read_verdef(img, secs, i, &vers)
+    }
+  }
+  $ nsym s64 = (dyn.size / 24)
+  $~ ds %Vec<%Dsym> = vnew<%Dsym>()
+  * i 0 nsym {
+    $ o s64 = (dyn.off + (i * 24))
+    $ shn s64 = rdle(img, o + 6, 2)
+    $ info s64 = s64(img.p[o + 4])
+    $~ vs s64 = 0
+    ? (vs_i >= 0) && ((secs.p[vs_i].off + (2 * i) + 2) <= img.n) {
+      vs = rdle(img, (secs.p[vs_i].off + (2 * i)), 2)
+    }
+    $ plain %Str = cstr_at(img, (dstr.off + rdle(img, o, 4)))
+    vpush(&ds, %Dsym{ plain: plain, full: dynname(&vers, plain, shn, vs), val: rdle(img, o + 8, 8), size: rdle(img, o + 16, 8), shn: shn, typ: (info & 15), bind: (info >> 4) })
+  }
+  ; the defined ones are the labels only with no .symtab (objdump takes the .symtab names)
+  ? add {
+    * i 1 nsym {
+      $ d0 %Dsym = ds.p[i]
+      ? (d0.shn != 0) && (d0.shn < 0xFF00) && (d0.shn < secs.n) && (d0.typ != 3) && (d0.typ != 4) && (d0.plain.n > 0) {
+        $ wk s64 = symrank(d0.typ, d0.bind)
+        vpush(syms, %Sym{ addr: d0.val, size: d0.size, name: d0.full, sec: d0.shn, rank: wk, synth: 0 })
+      }
+    }
+  }
+  * i 0 secs.n {
+    ? (secs.p[i].typ == 4) && ((secs.p[i].off + secs.p[i].size) <= img.n) {
+      $ nr s64 = (secs.p[i].size / 24)
+      * j 0 nr {
+        $ o s64 = (secs.p[i].off + (j * 24))
+        $ info s64 = rdle(img, o + 8, 8)
+        $ typ s64 = (info & 0xFFFFFFFF)
+        $ si s64 = (info >> 32)
+        ? ((typ == 6) || (typ == 7)) && (si > 0) && (si < nsym) {
+          vpush(rels, %Rel{ off: rdle(img, o, 8), name: ds.p[si].full, plain: ds.p[si].plain })
+        }
+      }
+    }
+  }
+  ^
+}
+
+; true for a PLT section (.plt, .plt.sec, .plt.got, .plt.bnd)
+@ is_plt (nm %Str) b {
+  ^ seq(nm, ".plt") || seq(nm, ".plt.sec") || seq(nm, ".plt.got") || seq(nm, ".plt.bnd")
+}
+
+; the PLT entries as objdump names them, name@plt: an entry whose indirect jump (ff 25) goes
+; through a GOT slot with a dynamic relocation takes the relocation's plain name
+@ plt_syms (img %Str, secs *%Vec<%Shdr>, rels *%Vec<%Rel>, syms *%Vec<%Sym>) v {
+  * i 0 secs.n {
+    $ sc %Shdr = secs.p[i]
+    ? (sc.typ == 1) && is_plt(sc.name) && ((sc.off + sc.size) <= img.n) {
+      $~ ent s64 = sc.ent
+      ? ent <= 0 {
+        ent = 16
+      }
+      $~ e s64 = 0
+      * e < sc.size {
+        $~ k s64 = 0
+        $~ seen b = b(0)
+        * ((k + 6) <= ent) && ((e + k + 6) <= sc.size) && (!seen) {
+          ? (img.p[(sc.off + e + k)] == 0xFF) && (img.p[(sc.off + e + k + 1)] == 0x25) {
+            seen = b(1)
+            $~ disp s64 = rdle(img, (sc.off + e + k + 2), 4)
+            ? disp >= 0x80000000 {
+              disp = (disp - 0x100000000)
+            }
+            $ ri s64 = drelfind(rels, (sc.addr + e + k + 6 + disp))
+            ? ri >= 0 {
+              vpush(syms, %Sym{ addr: (sc.addr + e), size: 0, name: joins(rels.p[ri].plain, "@plt"), sec: i, rank: 10, synth: 1 })
+            }
+          } : {
+            k += 1
+          }
+        }
+        e += ent
+      }
+    }
+  }
+  ^
+}
+
+; lists section x of the file with the labels of its symbols (from syms, all sections)
+@ list_sec (img %Str, secs *%Vec<%Shdr>, x s64, syms *%Vec<%Sym>, d *%Dis, ob *%Buf, lo s64, hi s64, nbad *s64) v {
+  $ sc %Shdr = secs.p[x]
+  ? sc.size == 0 {
+    ^
+  }
+  d.code = &img.p[sc.off]
+  d.n = sc.size
+  d.base = sc.addr
+  d.sec = x
+  $~ labx %Vec<%Sym> = vnew<%Sym>()
+  * i 0 syms.n {
+    ? syms.p[i].sec == x {
+      vpush(&labx, syms.p[i])
+    }
+  }
+  list_range(d, ob, &labx, sc.name, lo, hi, nbad)
+  ^
+}
+
+@ disasm_elf (img %Str, file %Str, want %Str, named b, ob *%Buf, nbad *s64) s64 {
+  ? (img.n < 64) || (img.p[0] != 0x7F) || (img.p[1] != `E) || (img.p[2] != `L) || (img.p[3] != `F) {
+    pe("disasm.vibe: ")
+    pe(file)
+    pe(": not an ELF file\n")
+    ^ 1
+  }
+  ? (img.p[4] != 2) || (img.p[5] != 1) || (rdle(img, 18, 2) != 62) {
+    pe("disasm.vibe: ")
+    pe(file)
+    pe(": not an x86-64 ELF64 file\n")
+    ^ 1
+  }
+  $ shoff s64 = rdle(img, 0x28, 8)
+  $ shnum s64 = rdle(img, 0x3C, 2)
+  $ shstrndx s64 = rdle(img, 0x3E, 2)
+  ? (rdle(img, 0x3A, 2) != 64) || ((shoff + (shnum * 64)) > img.n) || (shstrndx >= shnum) {
+    pe("disasm.vibe: ")
+    pe(file)
+    pe(": bad section table\n")
+    ^ 1
+  }
+  $~ secs %Vec<%Shdr> = vnew<%Shdr>()
+  * i 0 shnum {
+    $ o s64 = (shoff + (i * 64))
+    vpush(&secs, %Shdr{ noff: rdle(img, o, 4), typ: rdle(img, o + 4, 4), flags: rdle(img, o + 8, 8), addr: rdle(img, o + 16, 8), off: rdle(img, o + 24, 8), size: rdle(img, o + 32, 8), link: rdle(img, o + 40, 4), info: rdle(img, o + 44, 4), ent: rdle(img, o + 56, 8), name: %Str{ p: *u8(0), n: 0 } })
+  }
+  $ shstr s64 = secs.p[shstrndx].off
+  * i 0 shnum {
+    secs.p[i].name = cstr_at(img, (shstr + secs.p[i].noff))
+  }
+  $~ text_i s64 = -1
+  $~ sym_i s64 = -1
+  $~ dyn_i s64 = -1
+  * i 0 shnum {
+    ? seq(secs.p[i].name, ".text") && (text_i < 0) {
+      text_i = i
+    }
+    ? (secs.p[i].typ == 2) && (sym_i < 0) {
+      sym_i = i
+    }
+    ? (secs.p[i].typ == 11) && (dyn_i < 0) {
+      dyn_i = i
+    }
+  }
+  ? text_i < 0 {
+    pe("disasm.vibe: ")
+    pe(file)
+    pe(": no .text section\n")
+    ^ 1
+  }
+  $ text %Shdr = secs.p[text_i]
+  ? (text.off + text.size) > img.n {
+    pe("disasm.vibe: ")
+    pe(file)
+    pe(": truncated .text\n")
+    ^ 1
+  }
+  $~ syms %Vec<%Sym> = vnew<%Sym>()
+  $~ rels %Vec<%Rel> = vnew<%Rel>()
+  ? sym_i >= 0 {
+    $ st %Shdr = secs.p[sym_i]
+    ? (st.link >= shnum) || ((st.off + st.size) > img.n) {
+      pe("disasm.vibe: ")
+      pe(file)
+      pe(": bad symbol table\n")
+      ^ 1
+    }
+    $ strtab %Shdr = secs.p[st.link]
+    $ nsym s64 = (st.size / 24)
+    * i 0 nsym {
+      $ o s64 = (st.off + (i * 24))
+      $ shn s64 = rdle(img, o + 6, 2)
+      $ typ s64 = (s64(img.p[o + 4]) & 15)
+      $ wk s64 = symrank(typ, (s64(img.p[o + 4]) >> 4))
+      ? (shn != 0) && (shn < 0xFF00) && (shn < shnum) && (typ != 3) && (typ != 4) {
+        $ nm %Str = cstr_at(img, (strtab.off + rdle(img, o, 4)))
+        ? nm.n > 0 {
+          vpush(&syms, %Sym{ addr: rdle(img, o + 8, 8), size: rdle(img, o + 16, 8), name: nm, sec: shn, rank: wk, synth: 0 })
+        }
+      }
+    }
+  }
+  ? dyn_i >= 0 {
+    ? (secs.p[dyn_i].link >= shnum) || ((secs.p[dyn_i].off + secs.p[dyn_i].size) > img.n) {
+      pe("disasm.vibe: ")
+      pe(file)
+      pe(": bad dynamic symbol table\n")
+      ^ 1
+    }
+    load_dyn(img, &secs, dyn_i, &syms, &rels, sym_i < 0)
+  }
+  plt_syms(img, &secs, &rels, &syms)
+  sort(&syms, @sym_lt, *u8(0))
+  ; the code sections, in file order
+  $~ xs %Vec<s64> = vnew<s64>()
+  * i 0 shnum {
+    ? (secs.p[i].typ == 1) && ((secs.p[i].flags & 4) != 0) && (secs.p[i].size > 0) {
+      ? (secs.p[i].off + secs.p[i].size) > img.n {
+        pe("disasm.vibe: ")
+        pe(file)
+        pe(": truncated section\n")
+        ^ 1
+      }
+      vpush(&xs, i)
+    }
+  }
+  $~ d %Dis
+  d.syms = &syms
+  d.rels = &rels
+  d.tx = bnew()
+  ? named {
+    $~ fx s64 = -1
+    $~ fa s64 = 0
+    * i 0 syms.n {
+      ? (fx < 0) && seq(syms.p[i].name, want) && (syms.p[i].sec < shnum) {
+        ? (secs.p[syms.p[i].sec].flags & 4) != 0 {
+          fx = syms.p[i].sec
+          fa = syms.p[i].addr
+        }
+      }
+    }
+    ; no symbol of that name: a code section of that name lists the whole section (objdump's <.init>)
+    * i 0 shnum {
+      ? (fx < 0) && seq(secs.p[i].name, want) && ((secs.p[i].flags & 4) != 0) && (secs.p[i].typ == 1) {
+        fx = i
+        fa = secs.p[i].addr
+      }
+    }
+    ? fx < 0 {
+      pe("disasm.vibe: no such function: ")
+      pe(want)
+      pe("\n")
+      ^ 1
+    }
+    $~ lo s64 = (fa - secs.p[fx].addr)
+    $~ hi s64 = secs.p[fx].size
+    * j 0 syms.n {
+      ? (syms.p[j].sec == fx) && (syms.p[j].addr > fa) && ((syms.p[j].addr - secs.p[fx].addr) < hi) {
+        hi = (syms.p[j].addr - secs.p[fx].addr)
+      }
+    }
+    list_sec(img, &secs, fx, &syms, &d, ob, lo, hi, nbad)
+  } : {
+    * k 0 xs.n {
+      ? k > 0 {
+        bps(ob, "\n")
+      }
+      bps(ob, "Disassembly of section ")
+      bps(ob, secs.p[xs.p[k]].name)
+      bps(ob, ":\n\n")
+      list_sec(img, &secs, xs.p[k], &syms, &d, ob, 0, secs.p[xs.p[k]].size, nbad)
+    }
+  }
+  ^ 0
+}
+
+; ---- the command line ----------------------------------------------------------------------------
+
+@ usage_err () s64 {
+  pe("usage: disasm.vibe BINARY [NAME]\n       disasm.vibe prog.vibe [NAME] [-O0]\n")
+  ^ 2
+}
+
+; the current folder
+@ cwd_str () %Str {
+  $ buf *u8 = alloc(4096)
+  $ r s64 = \79(buf, 4096)
+  ? r < 0 {
+    pe("tools/disasm.vibe: cannot read the current folder\n")
+    ex(1)
+  }
+  ^ %Str{ p: buf, n: ln(buf) }
+}
+
+; the nearest folder, from dir up, that holds vibec, or "" when none does
+@ find_root (dir %Str) %Str {
+  $~ d %Str = dir
+  * 1 {
+    ? exists(pjoin(d, "vibec")) {
+      ^ d
+    }
+    ? d.n <= 1 {
+      *<
+    }
+    d = dirname(d)
+  }
+  ^ %Str{ p: *u8(0), n: 0 }
+}
+
+; the repo's vibec: VIBE_ROOT when set, else the nearest folder above the current one that holds it
+@ compiler_path () %Str {
+  $~ d %Str = env("VIBE_ROOT")
+  ? d.n == 0 {
+    d = find_root(cwd_str())
+  }
+  ? d.n == 0 {
+    pe("tools/disasm.vibe: no folder above this one holds vibec; run it from the repo or set VIBE_ROOT\n")
+    ex(1)
+  }
+  ^ fs_cat(d, "/vibec")
+}
+
+; compiles src with the repo's vibec into a temp folder, and returns the bytes of the program
+@ compile_prog (src %Str, opt0 b) %Str {
+  $~ base %Str = env("TMPDIR")
+  ? base.n == 0 {
+    base = "/tmp"
+  }
+  $ dir %Str = pjoin(base, fs_cat("disasm-", fs_dec(pid())))
+  ?? mkdirp(dir) {
+    |Ok(r) {
+    }
+    |Err(e) {
+      pe("disasm.vibe: cannot make a temp folder\n")
+      ex(1)
+    }
+  }
+  $ out %Str = pjoin(dir, "prog")
+  $~ av [6]%Str
+  av[0] = compiler_path()
+  av[1] = src
+  $~ na s64 = 2
+  ? opt0 {
+    av[na] = "-O0"
+    na += 1
+  }
+  av[na] = "-o"
+  av[na + 1] = out
+  na += 2
+  ?? run(&av[0], na, 120000) {
+    |Ok(r) {
+      ? (r.sig != 0) || (r.code != 0) {
+        pe(r.err)
+        rmtree(dir)
+        ex(1)
+      }
+    }
+    |Err(e) {
+      pe("disasm.vibe: cannot start the compiler\n")
+      rmtree(dir)
+      ex(1)
+    }
+  }
+  ?? read_file(out) {
+    |Ok(bytes) {
+      rmtree(dir)
+      ^ bytes
+    }
+    |Err(e) {
+      rmtree(dir)
+      pe("disasm.vibe: cannot read the compiled program\n")
+      ex(1)
+    }
+  }
+  ^ %Str{ p: *u8(0), n: 0 }
+}
+
+@! () s64 {
+  $ n s64 = argc()
+  ? n < 2 {
+    ^ usage_err()
+  }
+  $~ file %Str = %Str{ p: *u8(0), n: 0 }
+  $~ want %Str = %Str{ p: *u8(0), n: 0 }
+  $~ npos s64 = 0
+  $~ opt0 b = b(0)
+  $~ named b = b(0)
+  * i 1 n {
+    $ a %Str = arg(i)
+    ? seq(a, "-O0") {
+      opt0 = b(1)
+    } : ? (a.n > 0) && (a.p[0] == `-) {
+      ^ usage_err()
+    } : ? npos == 0 {
+      file = a
+      npos = 1
+    } : ? npos == 1 {
+      want = a
+      named = b(1)
+      npos = 2
+    } : {
+      ^ usage_err()
+    }
+  }
+  ? npos == 0 {
+    ^ usage_err()
+  }
+  $~ img %Str = %Str{ p: *u8(0), n: 0 }
+  ? sends(file, ".vibe") {
+    img = compile_prog(file, opt0)
+  } : {
+    ? opt0 {
+      ^ usage_err()
+    }
+    ?? read_file(file) {
+      |Ok(bytes) {
+        img = bytes
+      }
+      |Err(e) {
+        pe("disasm.vibe: cannot read ")
+        pe(file)
+        pe("\n")
+        ^ 1
+      }
+    }
+  }
+  $~ ob %Buf = bnew()
+  $~ nbad s64 = 0
+  $ rc s64 = disasm_elf(img, file, want, named, &ob, &nbad)
+  ? rc != 0 {
+    ^ rc
+  }
+  ps(bstr(&ob))
+  ? nbad > 0 {
+    \eprint("disasm.vibe: {} instruction(s) printed as (bad)\n", nbad)
+  }
+  ^ 0
+}

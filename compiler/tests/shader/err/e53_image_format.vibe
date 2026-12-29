@@ -1,0 +1,9 @@
+; err: e53_image_format.vibe:3:1: a storage image format is rgba8unorm, rgba16float, rgba32float, r32float, r32uint or rg32float, got rgba8snorm
+; exit: 1
+\image(2, 0, rgba8snorm) out image2d
+@\fragment fs (o f32 \loc(0)) vec4 {
+  ^ vec4(o)
+}
+@! () s64 {
+  ^ 0
+}

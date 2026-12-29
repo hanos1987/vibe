@@ -1,0 +1,302 @@
+; swarm.vibe: 10,000 small cubes in a box, through WebGPU. The CPU does the simulation.
+;
+;   vibec examples/web/swarm.vibe --target=web -o swarm-web
+;
+; Each cube has a position, a velocity (it bounces off the walls) and a spin: an orientation
+; quaternion turned by a fixed quaternion each frame. Every frame the CPU advances all of
+; them and rebuilds each model matrix (scaled rotation and translation) into one buffer.
+; One write sends the buffer, and one instanced draw puts the cubes on screen. Each cube
+; has the face colours of cube.vibe. The step is 1/60 s per frame, so frame N is the same
+; on every run.
+
+<<"web.vibe"
+<<"gfx.vibe"
+
+; compile the Vibe shader to WGSL with the host
+$ shader_src %Str = \wgsl("../shaders/swarm.vibe")
+
+; 24 corners, four per face: x y z, then the face colour (as in cube.vibe)
+$ cube_verts [144]f32 = [
+  -0.5, -0.5, 0.5, 1.0, 0.0, 0.0,
+  0.5, -0.5, 0.5, 1.0, 0.0, 0.0,
+  0.5, 0.5, 0.5, 1.0, 0.0, 0.0,
+  -0.5, 0.5, 0.5, 1.0, 0.0, 0.0,
+  0.5, -0.5, -0.5, 0.0, 1.0, 0.0,
+  -0.5, -0.5, -0.5, 0.0, 1.0, 0.0,
+  -0.5, 0.5, -0.5, 0.0, 1.0, 0.0,
+  0.5, 0.5, -0.5, 0.0, 1.0, 0.0,
+  0.5, -0.5, 0.5, 0.0, 0.0, 1.0,
+  0.5, -0.5, -0.5, 0.0, 0.0, 1.0,
+  0.5, 0.5, -0.5, 0.0, 0.0, 1.0,
+  0.5, 0.5, 0.5, 0.0, 0.0, 1.0,
+  -0.5, -0.5, -0.5, 1.0, 1.0, 0.0,
+  -0.5, -0.5, 0.5, 1.0, 1.0, 0.0,
+  -0.5, 0.5, 0.5, 1.0, 1.0, 0.0,
+  -0.5, 0.5, -0.5, 1.0, 1.0, 0.0,
+  -0.5, 0.5, 0.5, 1.0, 0.0, 1.0,
+  0.5, 0.5, 0.5, 1.0, 0.0, 1.0,
+  0.5, 0.5, -0.5, 1.0, 0.0, 1.0,
+  -0.5, 0.5, -0.5, 1.0, 0.0, 1.0,
+  -0.5, -0.5, -0.5, 0.0, 1.0, 1.0,
+  0.5, -0.5, -0.5, 0.0, 1.0, 1.0,
+  0.5, -0.5, 0.5, 0.0, 1.0, 1.0,
+  -0.5, -0.5, 0.5, 0.0, 1.0, 1.0
+]
+
+; two triangles per face
+$ cube_idx [36]u16 = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10, 8, 10, 11, 12, 13, 14, 12, 14, 15, 16, 17, 18, 16, 18, 19, 20, 21, 22, 20, 22, 23]
+
+$$ CUBES s32 = 10000
+$$ BLOCKS s32 = 2500         ; CUBES / 4, the four-cube blocks of step_all
+$$ CUBES64 s64 = 10000
+$$ HALF f32 = 5.0          ; the box is [-HALF, HALF] on each axis
+$$ SCALE f32 = 0.25        ; edge length of one cube
+$$ CAM_Z f32 = 18.0        ; the camera is on the Z axis, looking at the origin
+$$ DT f32 = 0.016666668    ; 1/60 s
+$$ SEED s64 = 12345
+
+; the cubes: position, velocity, orientation (x y z w) and the spin turned each frame
+$~ px [10000]f32
+$~ py [10000]f32
+$~ pz [10000]f32
+$~ vx [10000]f32
+$~ vy [10000]f32
+$~ vz [10000]f32
+$~ qx [10000]f32
+$~ qy [10000]f32
+$~ qz [10000]f32
+$~ qw [10000]f32
+$~ dx [10000]f32
+$~ dy [10000]f32
+$~ dz [10000]f32
+$~ dw [10000]f32
+
+; 10,000 model matrices, 16 f32 each, sent to the GPU as one buffer
+$~ inst [160000]f32
+
+; the matrix elements of one four-cube block of step_all: nine rows of four lanes
+$~ mtx [36]f32
+
+$~ rng s64 = 12345
+$~ pipe s32 = 0
+$~ vbuf s32 = 0
+$~ ibuf s32 = 0
+$~ ibuf2 s32 = 0
+$~ ubo s32 = 0
+$~ bind s32 = 0
+
+$~ view [16]f32
+$~ proj [16]f32
+$~ vp [16]f32
+
+; a number in [0, 1): the same generator as the three.js scene (a 31-bit LCG)
+@ rnd () f32 {
+  rng = ((rng * 1103515245) + 12345) & 0x7fffffff
+  ^ f32(rng) / 2147483648.0
+}
+
+; a number in [-1, 1)
+@ rnd2 () f32 {
+  ^ (rnd() * 2.0) - 1.0
+}
+
+; the start state of every cube, in a fixed order of rnd() calls
+@ start () v {
+  * i 0 CUBES {
+    px[i] = rnd2() * HALF
+    py[i] = rnd2() * HALF
+    pz[i] = rnd2() * HALF
+    vx[i] = rnd2() * 1.5
+    vy[i] = rnd2() * 1.5
+    vz[i] = rnd2() * 1.5
+    ; a random start orientation
+    $ ox f32 = rnd2()
+    $ oy f32 = rnd2()
+    $ oz f32 = rnd2()
+    $ ow f32 = rnd2()
+    $ on f32 = f32(\sqrt(f64(((ox * ox) + (oy * oy)) + ((oz * oz) + (ow * ow)))))
+    qx[i] = ox / on
+    qy[i] = oy / on
+    qz[i] = oz / on
+    qw[i] = ow / on
+    ; a random axis and a spin of 0.5 to 3.5 rad/s, as the quaternion for one frame
+    $ ax f32 = rnd2()
+    $ ay f32 = rnd2()
+    $ az f32 = rnd2()
+    $ an f32 = f32(\sqrt(f64(((ax * ax) + (ay * ay)) + (az * az))))
+    $ w f32 = 0.5 + (rnd() * 3.0)
+    $ half f64 = f64(w * DT) / 2.0
+    $ sn f32 = f32(sin(half)) / an
+    dx[i] = ax * sn
+    dy[i] = ay * sn
+    dz[i] = az * sn
+    dw[i] = f32(cos(half))
+  }
+  ; the fourth column of every model matrix: 0, 0, 0, 1
+  * i 0 CUBES {
+    inst[(i * 16) + 3] = 0.0
+    inst[(i * 16) + 7] = 0.0
+    inst[(i * 16) + 11] = 0.0
+    inst[(i * 16) + 15] = 1.0
+  }
+  ^
+}
+
+; one simulation step for every cube, then the model matrices. The bounces need a branch
+; per cube, so the move comes first, one cube at a time. The orientation and the matrix are
+; plain arithmetic, so they run four cubes at a time in f32x4 lanes, with the float
+; operations kept in a fixed order in every lane, so each cube's matrix is
+; the same bit for bit. The matrix goes to mtx (one row of CUBES values per element), and
+; a last loop writes each cube's 16 values into inst.
+@ step_all () v {
+  * i 0 CUBES {
+    ; move, then bounce off each wall: the position is reflected and the velocity flips
+    $~ nx f32 = px[i] + (vx[i] * DT)
+    ? nx > HALF {
+      nx = (HALF * 2.0) - nx
+      vx[i] = -vx[i]
+    }
+    ? nx < -HALF {
+      nx = (-HALF * 2.0) - nx
+      vx[i] = -vx[i]
+    }
+    $~ ny f32 = py[i] + (vy[i] * DT)
+    ? ny > HALF {
+      ny = (HALF * 2.0) - ny
+      vy[i] = -vy[i]
+    }
+    ? ny < -HALF {
+      ny = (-HALF * 2.0) - ny
+      vy[i] = -vy[i]
+    }
+    $~ nz f32 = pz[i] + (vz[i] * DT)
+    ? nz > HALF {
+      nz = (HALF * 2.0) - nz
+      vz[i] = -vz[i]
+    }
+    ? nz < -HALF {
+      nz = (-HALF * 2.0) - nz
+      vz[i] = -vz[i]
+    }
+    px[i] = nx
+    py[i] = ny
+    pz[i] = nz
+  }
+
+  * b 0 BLOCKS {
+    $ i s64 = s64(b) * 4
+    ; orientation = spin * orientation (Hamilton product), then normalised, for four cubes
+    $ x1 f32x4 = *f32x4(&dx[i])'
+    $ y1 f32x4 = *f32x4(&dy[i])'
+    $ z1 f32x4 = *f32x4(&dz[i])'
+    $ w1 f32x4 = *f32x4(&dw[i])'
+    $ x2 f32x4 = *f32x4(&qx[i])'
+    $ y2 f32x4 = *f32x4(&qy[i])'
+    $ z2 f32x4 = *f32x4(&qz[i])'
+    $ w2 f32x4 = *f32x4(&qw[i])'
+    $~ x f32x4 = (((w1 * x2) + (x1 * w2)) + (y1 * z2)) - (z1 * y2)
+    $~ y f32x4 = (((w1 * y2) - (x1 * z2)) + (y1 * w2)) + (z1 * x2)
+    $~ z f32x4 = (((w1 * z2) + (x1 * y2)) - (y1 * x2)) + (z1 * w2)
+    $~ w f32x4 = (((w1 * w2) - (x1 * x2)) - (y1 * y2)) - (z1 * z2)
+    $ n f32x4 = \vsqrt(((x * x) + (y * y)) + ((z * z) + (w * w)))
+    x = x / n
+    y = y / n
+    z = z / n
+    w = w / n
+    *f32x4(&qx[i])' = x
+    *f32x4(&qy[i])' = y
+    *f32x4(&qz[i])' = z
+    *f32x4(&qw[i])' = w
+
+    ; the model matrix: the rotation columns scaled by SCALE. Row e of mtx holds element e of
+    ; the four cubes (lanes); the fourth column (0, 0, 0, 1) never changes, so start() sets it once.
+    $ xx f32x4 = x * x
+    $ yy f32x4 = y * y
+    $ zz f32x4 = z * z
+    $ xy f32x4 = x * y
+    $ xz f32x4 = x * z
+    $ yz f32x4 = y * z
+    $ wx f32x4 = w * x
+    $ wy f32x4 = w * y
+    $ wz f32x4 = w * z
+    $ sc f32x4 = f32x4(SCALE)
+    *f32x4(&mtx[0])' = sc * (1.0 - (2.0 * (yy + zz)))
+    *f32x4(&mtx[4])' = sc * (2.0 * (xy + wz))
+    *f32x4(&mtx[8])' = sc * (2.0 * (xz - wy))
+    *f32x4(&mtx[12])' = sc * (2.0 * (xy - wz))
+    *f32x4(&mtx[16])' = sc * (1.0 - (2.0 * (xx + zz)))
+    *f32x4(&mtx[20])' = sc * (2.0 * (yz + wx))
+    *f32x4(&mtx[24])' = sc * (2.0 * (xz + wy))
+    *f32x4(&mtx[28])' = sc * (2.0 * (yz - wx))
+    *f32x4(&mtx[32])' = sc * (1.0 - (2.0 * (xx + yy)))
+
+    ; the 16 values of each of the four cubes go to inst, from mtx (in cache)
+    * k 0 4 {
+      $ c s32 = s32(i + k)
+      $ o s32 = c * 16
+      inst[o] = mtx[k]
+      inst[o + 1] = mtx[4 + k]
+      inst[o + 2] = mtx[8 + k]
+      inst[o + 4] = mtx[12 + k]
+      inst[o + 5] = mtx[16 + k]
+      inst[o + 6] = mtx[20 + k]
+      inst[o + 8] = mtx[24 + k]
+      inst[o + 9] = mtx[28 + k]
+      inst[o + 10] = mtx[32 + k]
+      inst[o + 12] = px[c]
+      inst[o + 13] = py[c]
+      inst[o + 14] = pz[c]
+    }
+  }
+  ^
+}
+
+@ setup () v {
+  gsrc(shader_src)
+  $ sh s32 = gpu_shader()
+  gpu_attr(0, VF_F32X3, 0)
+  gpu_attr(1, VF_F32X3, 12)
+  gpu_vlayout(24, 0)
+  gpu_attr(2, VF_F32X4, 0)
+  gpu_attr(3, VF_F32X4, 16)
+  gpu_attr(4, VF_F32X4, 32)
+  gpu_attr(5, VF_F32X4, 48)
+  gpu_vlayout(64, 1)
+  pipe = gpu_pipeline(sh, TOPO_TRI, CULL_BACK, 1)
+  vbuf = gpu_buffer(576, BUF_VERTEX)
+  gput(vbuf, 0, *u8(&cube_verts), 576)
+  ibuf = gpu_buffer(72, BUF_INDEX)
+  gput(ibuf, 0, *u8(&cube_idx), 72)
+  ibuf2 = gpu_buffer(640000, BUF_VERTEX)
+  ubo = gpu_buffer(64, BUF_UNIFORM)
+  bind = gpu_bind(pipe, 0, 0, ubo)
+  rng = SEED
+  start()
+  ^
+}
+
+@ frame (t f64, dt f64) v {
+  step_all()
+  gput(ibuf2, 0, *u8(&inst), 640000)
+
+  m4_translate(view, 0.0, 0.0, -CAM_Z)
+  m4_perspective(proj, 1.0, 1.3333333, 0.1, 100.0)
+  m4_mul(vp, proj, view)
+  gput(ubo, 0, *u8(&vp), 64)
+
+  gpu_frame_begin(0.04, 0.08, 0.22)
+  gpu_pipe(pipe)
+  gpu_bindg(0, bind)
+  gpu_vbuf(0, vbuf)
+  gpu_vbuf(1, ibuf2)
+  gpu_ibuf(ibuf)
+  gpu_draw_idx(36, CUBES)
+  gpu_frame_end()
+  ^
+}
+
+@! () s64 {
+  setup()
+  frame_loop(@frame)
+  ^ 0
+}

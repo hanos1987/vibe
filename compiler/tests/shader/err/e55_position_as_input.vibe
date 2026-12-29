@@ -1,0 +1,8 @@
+; err: e55_position_as_input.vibe:3:21: \position is for a vertex output or a fragment input, not a vertex input
+; exit: 1
+@\vertex vs (p vec4 \position) vec4 \position {
+  ^ p
+}
+@! () s64 {
+  ^ 0
+}

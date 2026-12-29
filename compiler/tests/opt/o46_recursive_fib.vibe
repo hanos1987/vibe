@@ -1,0 +1,21 @@
+; edge case: recursion stays out of the inliner
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@ fib (n s64) s64 {
+  ? (n < 2) {
+    ^ n
+  }
+  ^ (fib((n - 1)) + fib((n - 2)))
+}
+
+@! () s64 {
+  chk(fib(20), 6765)
+  ^ 0
+}

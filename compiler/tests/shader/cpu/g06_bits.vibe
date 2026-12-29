@@ -1,0 +1,38 @@
+; g06_bits.vibe: countOneBits, reverseBits, firstLeadingBit and firstTrailingBit on the CPU
+; in a vertex entry, on u32, s32 and their vectors. Hand values: countOneBits
+; of uvec2(240, 0xFFFFFFFF) = (4, 32), of ivec2(-1, 7) = (32, 3); reverseBits(uvec2(1, 15)) =
+; (0x80000000, 0xF0000000), reverseBits(ivec2(1, 0)) = (-2147483648, 0); firstLeadingBit(ivec2(-1, 0))
+; = (-1, -1) (a negative value finds the highest bit that differs from its sign), firstLeadingBit(
+; ivec2(-2, 1024)) = (0, 10); firstLeadingBit(uvec2(0, 0x80000000)) = (0xFFFFFFFF, 31);
+; firstTrailingBit(uvec2(8, 0)) = (3, 0xFFFFFFFF), firstTrailingBit(ivec2(-8, 0)) = (3, -1),
+; firstTrailingBit(ivec2(12, 1)) = (2, 0).
+; run:
+; out: a 4 32 2147483648 4026531840
+; out: b 32 3 -2147483648 0
+; out: c -1 -1 0 10
+; out: d 4294967295 31 3 4294967295
+; out: e 3 -1 2 0
+<<"heap.vibe"
+
+%POut { pos vec4 \position, a uvec4 \loc(0, flat), b ivec4 \loc(1, flat), c ivec4 \loc(2, flat), d uvec4 \loc(3, flat), e ivec4 \loc(4, flat) }
+
+@\vertex probe (i u32 \vertex_index) %POut {
+  $~ o %POut
+  o.pos = vec4(0.0, 0.0, 0.0, 1.0)
+  o.a = uvec4(\countOneBits(uvec2(240, 4294967295)), \reverseBits(uvec2(1, 15)))
+  o.b = ivec4(\countOneBits(ivec2(-1, 7)), \reverseBits(ivec2(1, 0)))
+  o.c = ivec4(\firstLeadingBit(ivec2(-1, 0)), \firstLeadingBit(ivec2(-2, 1024)))
+  o.d = uvec4(\firstLeadingBit(uvec2(0, 2147483648)), \firstTrailingBit(uvec2(8, 0)))
+  o.e = ivec4(\firstTrailingBit(ivec2(-8, 0)), \firstTrailingBit(ivec2(12, 1)))
+  ^ o
+}
+
+@! () s64 {
+  $ o %POut = probe(0)
+  \print("a {} {} {} {}\n", o.a.x, o.a.y, o.a.z, o.a.w)
+  \print("b {} {} {} {}\n", o.b.x, o.b.y, o.b.z, o.b.w)
+  \print("c {} {} {} {}\n", o.c.x, o.c.y, o.c.z, o.c.w)
+  \print("d {} {} {} {}\n", o.d.x, o.d.y, o.d.z, o.d.w)
+  \print("e {} {} {} {}\n", o.e.x, o.e.y, o.e.z, o.e.w)
+  ^ 0
+}

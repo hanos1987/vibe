@@ -1,0 +1,696 @@
+; opt_fold.vibe: the folding and rewriting passes of the optimiser, in VIBE.
+; The port of fold_constants, fold_unary, copy_propagate, fold_addresses,
+; use_immediates, fuse_index, fold_index_offsets, dce, skip_narrow, coalesce_movs,
+; clean_labels and fuse_branches in vibelang/opt.py. Each takes the function k and its run L,
+; and returns whether it changed the run (opt.py's return value). See opt_util.vibe for the
+; operands. Included by opt.vibe.
+;
+; Unbounded integers (opt.py uses Python ints, which never wrap):
+;   fold_constants  + - * & | ^ << are done on the low 64 bits. The result is masked to 64 bits
+;                   in opt.py too, and the low 64 bits of a sum, product or shift do not depend on
+;                   the high bits. A shift count outside 0..63 is not folded (opt.py: None).
+;   fold_unary      -a and ~a on the low 64 bits; a narrow signed result is a negative integer
+;                   (kept as a Big, printed with a minus sign, as opt.py does).
+;   fold_index_offsets   k * scale is done in Big (k is any integer, scale 1..8).
+;   use_immediates, fold_addresses   a constant is range-checked with the signed 64-bit value.
+
+<<"heap.vibe"
+<<"coll.vibe"
+<<"opt_util.vibe"
+
+$$ OPT_LIM32 s64 = 2147483648
+
+; the values of the constant operands in the range of an immediate: -2^31 <= k < 2^31
+@ opt_imm32 (k s64) b {
+  ^ (k >= -OPT_LIM32) && (k < OPT_LIM32)
+}
+
+; _wraps_mod_2_64 (opt.py): a sum of this type wraps modulo 2^32 or 2^64
+@ opt_wraps (f *%Front, t s64) b {
+  ? t < 0 {
+    ^ 1
+  }
+  $ k s64 = f.tys.p[t].k
+  ? k == TY_PTR {
+    ^ 1
+  }
+  ^ (k == TY_INT) && (f.tys.p[t].size >= 4)
+}
+
+; fold_constants: a bin of two single-def constants becomes a const (4 rounds at most)
+@ opt_fold_consts (f *%Front, k s64, L *%Vec<%Ins>) b {
+  $~ changed b = 0
+  $~ rnd s64 = 0
+  * rnd < 4 {
+    rnd += 1
+    $ cnt %Vec<s64> = opt_defcnt(f, k, L)
+    $ cv %Vec<s64> = opt_consts(f, L, &cnt)
+    $~ lc b = 0
+    * i 0 L.n {
+      ? !(L.p[i].k == OP_BIN) {
+        *>
+      }
+      ? cnt.p[ivn(f, L.p[i].o1)] != 1 {
+        *>
+      }
+      $ ca s64 = ivn(f, L.p[i].o3)
+      $ cb s64 = ivn(f, L.p[i].o4)
+      ? (cv.p[ca] == OPT_NOV) || (cv.p[cb] == OPT_NOV) {
+        *>
+      }
+      $ opn %Str = ivt(f, L.p[i].o2)
+      $ x s64 = ivn(f, cv.p[ca])
+      $ y s64 = ivn(f, cv.p[cb])
+      $~ r u64 = 0
+      $~ known b = 1
+      ? seq(opn, "+") {
+        r = u64(x) + u64(y)
+      } : ? seq(opn, "-") {
+        r = u64(x) - u64(y)
+      } : ? seq(opn, "*") {
+        r = u64(x) * u64(y)
+      } : ? seq(opn, "&") {
+        r = u64(x) & u64(y)
+      } : ? seq(opn, "|") {
+        r = u64(x) | u64(y)
+      } : ? seq(opn, "^") {
+        r = u64(x) ^ u64(y)
+      } : ? seq(opn, "<<") && (y >= 0) && (y < 64) {
+        r = u64(x) << u64(y)
+      } : {
+        known = 0
+      }
+      ? !known {
+        *>
+      }
+      $ ty s64 = ivty(f, L.p[i].o5)
+      ? ty >= 0 {
+        ? f.tys.p[ty].size < 8 {
+          $ bits s64 = f.tys.p[ty].size * 8
+          r = r & ((u64(1) << u64(bits)) - u64(1))
+          ? f.tys.p[ty].signed && (((r >> u64(bits - 1)) & u64(1)) == u64(1)) {
+            r = r - (u64(1) << u64(bits))
+          }
+        }
+      }
+      ins_setop(&L.p[i], "const")
+      L.p[i].o2 = kbig(f, bg_u64(r))
+      L.p[i].o3 = 0
+      L.p[i].o4 = 0
+      L.p[i].o5 = 0
+      lc = 1
+      changed = 1
+    }
+    ? !lc {
+      *<
+    }
+  }
+  ^ changed
+}
+
+; fold_unary: a un of a single-def constant becomes a const. A narrow signed result is negative.
+@ opt_fold_unary (f *%Front, k s64, L *%Vec<%Ins>) b {
+  $~ changed b = 0
+  $ cnt %Vec<s64> = opt_defcnt(f, k, L)
+  $ cv %Vec<s64> = opt_consts(f, L, &cnt)
+  * i 0 L.n {
+    ? !(L.p[i].k == OP_UN) {
+      *>
+    }
+    ? cnt.p[ivn(f, L.p[i].o1)] != 1 {
+      *>
+    }
+    $ ca s64 = ivn(f, L.p[i].o3)
+    ? cv.p[ca] == OPT_NOV {
+      *>
+    }
+    $ a s64 = ivn(f, cv.p[ca])
+    $~ r u64 = 0
+    ? seq(ivt(f, L.p[i].o2), "-") {
+      r = u64(0) - u64(a)
+    } : {
+      r = ~u64(a)
+    }
+    $ ty s64 = ivty(f, L.p[i].o4)
+    $~ neg b = 0
+    $~ bits s64 = 64
+    ? ty >= 0 {
+      ? f.tys.p[ty].size < 8 {
+        bits = f.tys.p[ty].size * 8
+        r = r & ((u64(1) << u64(bits)) - u64(1))
+        ? f.tys.p[ty].signed && (r >= (u64(1) << u64(bits - 1))) {
+          neg = 1
+        }
+      }
+    }
+    ins_setop(&L.p[i], "const")
+    ? neg {
+      L.p[i].o2 = kbig(f, bg_s64(s64(r) - (s64(1) << s64(bits))))
+    } : {
+      L.p[i].o2 = kbig(f, bg_u64(r))
+    }
+    L.p[i].o3 = 0
+    L.p[i].o4 = 0
+    L.p[i].o5 = 0
+    changed = 1
+  }
+  ^ changed
+}
+
+; copy_propagate: `mov d, s` where d and s are both defined once: the uses of d read s
+@ opt_copy_prop (f *%Front, k s64, L *%Vec<%Ins>) b {
+  $ cnt %Vec<s64> = opt_defcnt(f, k, L)
+  ivec_to(&f.osc.mt, cnt.n, OPT_NOV)
+  $~ mt %Vec<s64> = f.osc.mt
+  $~ nmap s64 = 0
+  * i 0 L.n {
+    ? (L.p[i].k == OP_MOV) && (cnt.p[ivn(f, L.p[i].o1)] == 1) && (cnt.p[ivn(f, L.p[i].o2)] == 1) {
+      $ dst s64 = ivn(f, L.p[i].o1)
+      $~ src s64 = ivn(f, L.p[i].o2)
+      * mt.p[src] != OPT_NOV {
+        src = mt.p[src]
+      }
+      ? src != dst {
+        mt.p[dst] = src
+        nmap += 1
+      }
+    }
+  }
+  ? nmap == 0 {
+    ^ 0
+  }
+  opt_replace_uses(f, L, &mt)
+  ^ 1
+}
+
+; fold_addresses: `t = base + K` (K a 32-bit constant) feeding a load or store becomes a displacement
+@ opt_fold_addr (f *%Front, k s64, L *%Vec<%Ins>) b {
+  $ cnt %Vec<s64> = opt_defcnt(f, k, L)
+  $ cv %Vec<s64> = opt_consts(f, L, &cnt)
+  ivec_to(&f.osc.has, cnt.n, 0)
+  ivec_to(&f.osc.dbase, cnt.n, 0)
+  ivec_to(&f.osc.dk, cnt.n, 0)
+  $~ has %Vec<s64> = f.osc.has
+  $~ dbase %Vec<s64> = f.osc.dbase
+  $~ dk %Vec<s64> = f.osc.dk
+  $~ any b = 0
+  * i 0 L.n {
+    ? (L.p[i].k == OP_BIN) && seq(ivt(f, L.p[i].o2), "+") && (cnt.p[ivn(f, L.p[i].o1)] == 1) {
+      $ cb s64 = ivn(f, L.p[i].o4)
+      ? cv.p[cb] != OPT_NOV {
+        $ kk s64 = ivn(f, cv.p[cb])
+        ? opt_imm32(kk) {
+          $ dv s64 = ivn(f, L.p[i].o1)
+          has.p[dv] = 1
+          dbase.p[dv] = L.p[i].o3
+          dk.p[dv] = kk
+          any = 1
+        }
+      }
+    }
+  }
+  ? !any {
+    ^ 0
+  }
+  $~ changed b = 0
+  * i 0 L.n {
+    ? (L.p[i].k == OP_LOAD) && (has.p[ivn(f, L.p[i].o2)] == 1) {
+      $ av s64 = ivn(f, L.p[i].o2)
+      $~ tu %Vec<s64> = vnew<s64>()
+      vpush(&tu, L.p[i].o3)
+      vpush(&tu, L.p[i].o4)
+      vpush(&tu, L.p[i].o5)
+      $ tp s64 = ktup(f, tu)
+      vfree(&tu)
+      ins_setop(&L.p[i], "loadd")
+      L.p[i].o2 = dbase.p[av]
+      L.p[i].o3 = kint(f, dk.p[av])
+      L.p[i].o4 = tp
+      L.p[i].o5 = 0
+      changed = 1
+    } : ? (L.p[i].k == OP_STORE) && (has.p[ivn(f, L.p[i].o1)] == 1) {
+      $ av s64 = ivn(f, L.p[i].o1)
+      $~ tu %Vec<s64> = vnew<s64>()
+      vpush(&tu, L.p[i].o3)
+      vpush(&tu, L.p[i].o4)
+      $ tp s64 = ktup(f, tu)
+      vfree(&tu)
+      $ val s64 = L.p[i].o2
+      ins_setop(&L.p[i], "stored")
+      L.p[i].o1 = dbase.p[av]
+      L.p[i].o2 = kint(f, dk.p[av])
+      L.p[i].o3 = val
+      L.p[i].o4 = tp
+      L.p[i].o5 = 0
+      changed = 1
+    }
+  }
+  ^ changed
+}
+
+; use_immediates: `op a, K` becomes an immediate form, bini or cmpi, when K is a 32-bit constant
+@ opt_imm (f *%Front, k s64, L *%Vec<%Ins>, native b) b {
+  $ cnt %Vec<s64> = opt_defcnt(f, k, L)
+  $ cv %Vec<s64> = opt_consts(f, L, &cnt)
+  $~ changed b = 0
+  * i 0 L.n {
+    $ op %Str = L.p[i].op
+    ? seq(op, "bin") && (cv.p[ivn(f, L.p[i].o4)] != OPT_NOV) {
+      $ kk s64 = ivn(f, cv.p[ivn(f, L.p[i].o4)])
+      $ opn %Str = ivt(f, L.p[i].o2)
+      ? opt_imm32(kk) {
+        ? native && seq(opn, "/") {
+          ; The native writer has a shift sequence for a positive power of two.
+          $ ty s64 = ivty(f, L.p[i].o5)
+          ? (ty < 0) || (f.tys.p[ty].k != TY_INT) || (f.tys.p[ty].size != 8) || (kk <= 0) || ((kk & (kk - 1)) != 0) {
+            *>
+          }
+        } : ? seq(opn, "<<") || seq(opn, ">>") {
+          ? (kk < 0) || (kk >= 64) {
+            *>
+          }
+        } : ? !(seq(opn, "+") || seq(opn, "-") || seq(opn, "&") || seq(opn, "|") || seq(opn, "^") || seq(opn, "*")) {
+          *>
+        }
+        ins_setop(&L.p[i], "bini")
+        L.p[i].o4 = kint(f, kk)
+        changed = 1
+      }
+    } : ? seq(op, "cmp") && (cv.p[ivn(f, L.p[i].o4)] != OPT_NOV) {
+      $ kk s64 = ivn(f, cv.p[ivn(f, L.p[i].o4)])
+      ? opt_imm32(kk) {
+        ins_setop(&L.p[i], "cmpi")
+        L.p[i].o4 = kint(f, kk)
+        changed = 1
+      }
+    }
+  }
+  ^ changed
+}
+
+; fuse_index: `base + (i * K)` feeding a load or store, K 1, 2, 4 or 8, becomes a scaled index
+@ opt_fuse_index (f *%Front, k s64, L *%Vec<%Ins>) b {
+  $ cnt %Vec<s64> = opt_defcnt(f, k, L)
+  ivec_to(&f.osc.shas, cnt.n, 0)
+  ivec_to(&f.osc.sbase, cnt.n, 0)
+  ivec_to(&f.osc.sk, cnt.n, 0)
+  $~ shas %Vec<s64> = f.osc.shas
+  $~ sbase %Vec<s64> = f.osc.sbase
+  $~ sk %Vec<s64> = f.osc.sk
+  * i 0 L.n {
+    ? (L.p[i].k == OP_BINI) && seq(ivt(f, L.p[i].o2), "*") && (cnt.p[ivn(f, L.p[i].o1)] == 1) {
+      $ sc s64 = ivn(f, L.p[i].o4)
+      ? (sc == 1) || (sc == 2) || (sc == 4) || (sc == 8) {
+        $ sv s64 = ivn(f, L.p[i].o1)
+        shas.p[sv] = 1
+        sbase.p[sv] = L.p[i].o3
+        sk.p[sv] = sc
+      }
+    }
+  }
+  ivec_to(&f.osc.ihas, cnt.n, 0)
+  ivec_to(&f.osc.ibase, cnt.n, 0)
+  ivec_to(&f.osc.ii, cnt.n, 0)
+  ivec_to(&f.osc.ik, cnt.n, 0)
+  $~ ihas %Vec<s64> = f.osc.ihas
+  $~ ibase %Vec<s64> = f.osc.ibase
+  $~ ii %Vec<s64> = f.osc.ii
+  $~ ik %Vec<s64> = f.osc.ik
+  $~ any b = 0
+  * i 0 L.n {
+    ? (L.p[i].k == OP_BIN) && seq(ivt(f, L.p[i].o2), "+") && (cnt.p[ivn(f, L.p[i].o1)] == 1) {
+      $ dv s64 = ivn(f, L.p[i].o1)
+      $ sd s64 = ivn(f, L.p[i].o4)
+      $ sc s64 = ivn(f, L.p[i].o3)
+      ? shas.p[sd] == 1 {
+        ihas.p[dv] = 1
+        ibase.p[dv] = L.p[i].o3
+        ii.p[dv] = sbase.p[sd]
+        ik.p[dv] = sk.p[sd]
+        any = 1
+      } : ? shas.p[sc] == 1 {
+        ihas.p[dv] = 1
+        ibase.p[dv] = L.p[i].o4
+        ii.p[dv] = sbase.p[sc]
+        ik.p[dv] = sk.p[sc]
+        any = 1
+      }
+    }
+  }
+  ? !any {
+    ^ 0
+  }
+  $~ changed b = 0
+  * i 0 L.n {
+    ? (L.p[i].k == OP_LOAD) && (ihas.p[ivn(f, L.p[i].o2)] == 1) {
+      $ av s64 = ivn(f, L.p[i].o2)
+      $~ tu %Vec<s64> = vnew<s64>()
+      vpush(&tu, ii.p[av])
+      vpush(&tu, kint(f, ik.p[av]))
+      vpush(&tu, kint(f, 0))
+      $ tx s64 = ktup(f, tu)
+      vfree(&tu)
+      $~ tu2 %Vec<s64> = vnew<s64>()
+      vpush(&tu2, L.p[i].o3)
+      vpush(&tu2, L.p[i].o4)
+      vpush(&tu2, L.p[i].o5)
+      $ tp s64 = ktup(f, tu2)
+      vfree(&tu2)
+      ins_setop(&L.p[i], "loadx")
+      L.p[i].o2 = ibase.p[av]
+      L.p[i].o3 = tx
+      L.p[i].o4 = tp
+      L.p[i].o5 = 0
+      changed = 1
+    } : ? (L.p[i].k == OP_STORE) && (ihas.p[ivn(f, L.p[i].o1)] == 1) {
+      $ av s64 = ivn(f, L.p[i].o1)
+      $~ tu %Vec<s64> = vnew<s64>()
+      vpush(&tu, ii.p[av])
+      vpush(&tu, kint(f, ik.p[av]))
+      vpush(&tu, kint(f, 0))
+      $ tx s64 = ktup(f, tu)
+      vfree(&tu)
+      $~ tu2 %Vec<s64> = vnew<s64>()
+      vpush(&tu2, L.p[i].o3)
+      vpush(&tu2, L.p[i].o4)
+      $ tp s64 = ktup(f, tu2)
+      vfree(&tu2)
+      $ val s64 = L.p[i].o2
+      ins_setop(&L.p[i], "storex")
+      L.p[i].o1 = ibase.p[av]
+      L.p[i].o2 = tx
+      L.p[i].o3 = val
+      L.p[i].o4 = tp
+      L.p[i].o5 = 0
+      changed = 1
+    }
+  }
+  ^ changed
+}
+
+; fold_index_offsets: an index `x + k` (k a constant) read by a loadx or storex in the same
+; straight-line run is replaced by x, and k * scale moves into the displacement, when the sum
+; stays in 0 .. 2^31 - 1
+@ opt_index_offsets (f *%Front, k s64, L *%Vec<%Ins>) b {
+  $ cnt %Vec<s64> = opt_defcnt(f, k, L)
+  $ cv %Vec<s64> = opt_consts(f, L, &cnt)
+  ivec_to(&f.osc.avx, cnt.n, -1)
+  $~ avx %Vec<s64> = f.osc.avx
+  $~ avk %Vec<%Big> = vnew<%Big>()
+  vreserve(&avk, cnt.n)
+  * i 0 cnt.n {
+    vpush(&avk, bg_zero())
+  }
+  $~ act %Vec<s64> = vnew<s64>()
+  $~ dv %Vec<s64> = vnew<s64>()
+  $~ changed b = 0
+  * i 0 L.n {
+    $ kc s64 = L.p[i].k
+    ? (kc == OP_LABEL) || (kc == OP_JMP) || (kc == OP_BR) || (kc == OP_BRC) || (kc == OP_FBRC) || (kc == OP_RET) || (kc == OP_TRAP) {
+      * q 0 act.n {
+        avx.p[act.p[q]] = -1
+      }
+      act.n = 0
+      *>
+    }
+    ? (kc == OP_LOADX) || (kc == OP_STOREX) {
+      $~ tu s64 = L.p[i].o3
+      ? kc == OP_STOREX {
+        tu = L.p[i].o2
+      }
+      $ idx s64 = ivn(f, ivitem(f, tu, 0))
+      $ sc s64 = ivn(f, ivitem(f, tu, 1))
+      $ disp s64 = ivn(f, ivitem(f, tu, 2))
+      ? (avx.p[idx] != -1) && (sc > 0) {
+        $ sb %Big = bg_s64(sc)
+        $ mm %Big = bg_mul(&avk.p[idx], &sb)
+        $ db %Big = bg_s64(disp)
+        $ nd %Big = bg_add(&mm, &db)
+        $ lo %Big = bg_zero()
+        $ lim %Big = bg_s64(OPT_LIM32)
+        ? (bg_cmp(&nd, &lo) >= 0) && (bg_cmp(&nd, &lim) < 0) {
+          $~ nt %Vec<s64> = vnew<s64>()
+          vpush(&nt, kint(f, avx.p[idx]))
+          vpush(&nt, kint(f, sc))
+          vpush(&nt, kbig(f, nd))
+          $ np s64 = ktup(f, nt)
+          vfree(&nt)
+          ? kc == OP_LOADX {
+            L.p[i].o3 = np
+          } : {
+            L.p[i].o2 = np
+          }
+          changed = 1
+        }
+      }
+    }
+    ; the vregs this instruction defines lose their entry, and so does any entry reading one of them
+    dv.n = 0
+    defs_of(f, L.p[i], &dv)
+    * q 0 dv.n {
+      avx.p[dv.p[q]] = -1
+      * t 0 act.n {
+        ? avx.p[act.p[t]] == dv.p[q] {
+          avx.p[act.p[t]] = -1
+        }
+      }
+    }
+    ? (kc == OP_BINI) && seq(ivt(f, L.p[i].o2), "+") && (ivn(f, L.p[i].o3) != ivn(f, L.p[i].o1)) && opt_wraps(f, ivty(f, L.p[i].o5)) {
+      $ a s64 = ivn(f, L.p[i].o1)
+      avx.p[a] = ivn(f, L.p[i].o3)
+      avk.p[a] = ivbig(f, L.p[i].o4)
+      vpush(&act, a)
+    } : ? (kc == OP_BIN) && seq(ivt(f, L.p[i].o2), "+") && opt_wraps(f, ivty(f, L.p[i].o5)) {
+      $ a s64 = ivn(f, L.p[i].o1)
+      $ ca s64 = ivn(f, L.p[i].o3)
+      $ cb s64 = ivn(f, L.p[i].o4)
+      ? (cv.p[cb] != OPT_NOV) && (ca != a) {
+        avx.p[a] = ca
+        avk.p[a] = bg_s64(ivn(f, cv.p[cb]))
+        vpush(&act, a)
+      } : ? (cv.p[ca] != OPT_NOV) && (cb != a) {
+        avx.p[a] = cb
+        avk.p[a] = bg_s64(ivn(f, cv.p[ca]))
+        vpush(&act, a)
+      }
+    }
+  }
+  vfree(&act)
+  vfree(&dv)
+  vfree(&avk)
+  ^ changed
+}
+
+; dce: drop the pure instructions whose result nothing reads, until none is dropped
+@ opt_dce (f *%Front, k s64, L *%Vec<%Ins>) b {
+  $~ changed b = 0
+  $~ uv %Vec<s64> = vnew<s64>()
+  $~ dv %Vec<s64> = vnew<s64>()
+  $~ again b = 1
+  * again {
+    again = 0
+    $ used %Vec<s64> = opt_usecnt(f, L, f.funcs.p[k].nvreg)
+    $~ w s64 = 0
+    * i 0 L.n {
+      $~ keep b = 1
+      ? opt_pure(L.p[i].k) {
+        dv.n = 0
+        defs_of(f, L.p[i], &dv)
+        ? (dv.n > 0) && (used.p[dv.p[0]] == 0) {
+          keep = 0
+        }
+      }
+      ? keep {
+        L.p[w] = L.p[i]
+        w += 1
+      } : {
+        again = 1
+      }
+    }
+    ? again {
+      L.n = w
+      changed = 1
+    }
+  }
+  vfree(&uv)
+  vfree(&dv)
+  ^ changed
+}
+
+; skip_narrow: a narrow result that only feeds low-bits operations of its own width, or a
+; conversion to no wider type, need not be extended after each step: its type becomes None
+@ opt_skip_narrow (f *%Front, k s64, L *%Vec<%Ins>) b {
+  $~ nv s64 = f.funcs.p[k].nvreg
+  ivec_to(&f.osc.head, nv, -1)
+  $~ head %Vec<s64> = f.osc.head
+  $~ nxt %Vec<s64> = vnew<s64>()
+  $~ who %Vec<s64> = vnew<s64>()
+  $~ uv %Vec<s64> = vnew<s64>()
+  vreserve(&nxt, 3 * L.n)
+  vreserve(&who, 3 * L.n)
+  * i 0 L.n {
+    uv.n = 0
+    uses_of(f, L.p[i], &uv)
+    * j 0 uv.n {
+      vpush(&who, i)
+      vpush(&nxt, head.p[uv.p[j]])
+      head.p[uv.p[j]] = who.n - 1
+    }
+  }
+  $~ changed b = 0
+  * i 0 L.n {
+    ? !((L.p[i].k == OP_BIN) || (L.p[i].k == OP_BINI)) || !opt_low_only(ivt(f, L.p[i].o2)) {
+      *>
+    }
+    $ ty s64 = ivty(f, L.p[i].o5)
+    ? ty < 0 {
+      *>
+    }
+    ? (f.tys.p[ty].k != TY_INT) || (f.tys.p[ty].size == 8) {
+      *>
+    }
+    $ e0 s64 = head.p[ivn(f, L.p[i].o1)]
+    ? e0 == -1 {
+      *>
+    }
+    $~ good b = 1
+    $~ e s64 = e0
+    * good && (e != -1) {
+      $ u s64 = who.p[e]
+      $~ ok b = 0
+      $ uop %Str = L.p[u].op
+      ? (seq(uop, "bin") || seq(uop, "bini")) && opt_low_only(ivt(f, L.p[u].o2)) {
+        $ ut s64 = ivty(f, L.p[u].o5)
+        ? (ut >= 0) && (f.tys.p[ut].k == TY_INT) && (f.tys.p[ut].size == f.tys.p[ty].size) && (f.tys.p[ut].signed == f.tys.p[ty].signed) {
+          ok = 1
+        }
+      }
+      ? !ok && seq(uop, "cvt") {
+        $ dt s64 = ivty(f, L.p[u].o4)
+        ? (dt >= 0) && (f.tys.p[dt].k == TY_INT) && (f.tys.p[dt].size <= f.tys.p[ty].size) {
+          ok = 1
+        }
+      }
+      ? !ok {
+        good = 0
+      }
+      e = nxt.p[e]
+    }
+    ? good {
+      L.p[i].o5 = 0
+      changed = 1
+    }
+  }
+  vfree(&nxt)
+  vfree(&who)
+  vfree(&uv)
+  ^ changed
+}
+
+; coalesce_movs: `op d, ...` followed by `mov v, d`, with d read nowhere else: the op writes v
+@ opt_coalesce (f *%Front, k s64, L *%Vec<%Ins>) b {
+  $ uses %Vec<s64> = opt_usecnt(f, L, f.funcs.p[k].nvreg)
+  $~ dv %Vec<s64> = vnew<s64>()
+  $~ w s64 = 0
+  $~ i s64 = 0
+  $~ n s64 = L.n
+  $~ changed b = 0
+  * i < n {
+    $ cur %Ins = L.p[i]
+    ? ((i + 1) < n) && (L.p[i + 1].k == OP_MOV) && opt_coalesce_op(cur.op) {
+      $ nxt %Ins = L.p[i + 1]
+      dv.n = 0
+      defs_of(f, cur, &dv)
+      ? (dv.n == 1) && (dv.p[0] == ivn(f, nxt.o2)) && (uses.p[ivn(f, nxt.o2)] == 1) && (ivn(f, nxt.o1) != ivn(f, nxt.o2)) {
+        L.p[i].o1 = nxt.o1
+        L.p[w] = L.p[i]
+        w += 1
+        i += 2
+        changed = 1
+        *>
+      }
+    }
+    L.p[w] = L.p[i]
+    w += 1
+    i += 1
+  }
+  L.n = w
+  vfree(&dv)
+  ^ changed
+}
+
+; the operations coalesce_movs may write into their destination (opt.py COALESCE)
+@ opt_coalesce_op (op %Str) b {
+  ^ seq(op, "bin") || seq(op, "bini") || seq(op, "un") || seq(op, "cvt") || seq(op, "fbin") || seq(op, "fun") || seq(op, "load") || seq(op, "loadd") || seq(op, "loadx") || seq(op, "const") || seq(op, "fconst") || seq(op, "lea") || seq(op, "leag") || seq(op, "leas") || seq(op, "leaf")
+}
+
+; clean_labels: `jmp L` directly followed by `label L` is dropped
+@ opt_clean_labels (f *%Front, L *%Vec<%Ins>) b {
+  $~ w s64 = 0
+  $~ changed b = 0
+  * i 0 L.n {
+    ? (L.p[i].k == OP_JMP) && ((i + 1) < L.n) && (L.p[i + 1].k == OP_LABEL) && seq(ivt(f, L.p[i + 1].o1), ivt(f, L.p[i].o1)) {
+      changed = 1
+      *>
+    }
+    L.p[w] = L.p[i]
+    w += 1
+  }
+  L.n = w
+  ^ changed
+}
+
+; fuse_branches: a compare right before the br that reads it (and nothing else does) becomes one
+; brc or fbrc
+@ opt_fuse_br (f *%Front, k s64, L *%Vec<%Ins>) b {
+  $ uses %Vec<s64> = opt_usecnt(f, L, f.funcs.p[k].nvreg)
+  $~ out %Vec<%Ins> = vnew<%Ins>()
+  vreserve(&out, L.n)
+  $~ changed b = 0
+  $~ n s64 = L.n
+  $~ i s64 = 0
+  * i < n {
+    $ cur %Ins = L.p[i]
+    $~ fused b = 0
+    ? ((i + 1) < n) && (L.p[i + 1].k == OP_BR) && (ivn(f, L.p[i + 1].o1) == ivn(f, cur.o1)) && (uses.p[ivn(f, cur.o1)] == 1) {
+      $ nxt %Ins = L.p[i + 1]
+      $~ lp %Vec<s64> = opt_pair(nxt.o2, nxt.o3)
+      $ labs s64 = ktup(f, lp)
+      vfree(&lp)
+      ? (cur.k == OP_FCMP) {
+        vpush(&out, ins_new("fbrc", cur.o2, cur.o3, cur.o4, cur.o5, labs))
+        fused = 1
+      } : ? (cur.k == OP_CMP) {
+        $~ cp %Vec<s64> = opt_pair(cur.o5, 0)
+        vpush(&out, ins_new("brc", cur.o2, cur.o3, cur.o4, ktup(f, cp), labs))
+        vfree(&cp)
+        fused = 1
+      } : ? (cur.k == OP_CMPI) {
+        $~ cp %Vec<s64> = opt_pair(cur.o5, cur.o4)
+        vpush(&out, ins_new("brc", cur.o2, cur.o3, 0, ktup(f, cp), labs))
+        vfree(&cp)
+        fused = 1
+      }
+    }
+    ? fused {
+      i += 2
+      changed = 1
+    } : {
+      vpush(&out, cur)
+      i += 1
+    }
+  }
+  vfree(L)
+  L.p = out.p
+  L.n = out.n
+  L.cap = out.cap
+  ^ changed
+}
+
+; a two-item vector of pool indexes
+@ opt_pair (a s64, b s64) %Vec<s64> {
+  $~ r %Vec<s64> = vnew<s64>()
+  vpush(&r, a)
+  vpush(&r, b)
+  ^ r
+}

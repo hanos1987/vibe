@@ -1,5 +1,7 @@
 """fuzz4: differential fuzzer -O vs -O0 vs C backend, richer feature set.
-usage: fuzz4.py A B [outdir]"""
+usage: fuzz4.py A B [outdir] [--wasm]
+  --wasm   also build each program for --target=wasm (run by node) and
+           compare its output and exit code with the native builds"""
 import random, sys, os, subprocess
 sys.dont_write_bytecode = True
 ROOT = os.environ.get("VIBEROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -7,8 +9,10 @@ sys.path.insert(0, ROOT)
 from vibelang.front import build
 from vibelang.codegen import compile_program
 from vibelang.cback import compile_program_c
+from vibelang.wasm import compile_program_wasm
 from vibelang.cli import stdlib_dir
 USEC = os.environ.get("NOC") is None
+WASMRUN = os.path.join(ROOT, "tools", "wasmrun.mjs")
 ITYPES = ["s64", "u64", "s32", "u32", "s16", "u16", "s8", "u8"]
 FTYPES = ["f64", "f32"]
 BITS = {"s64": 64, "u64": 64, "s32": 32, "u32": 32, "s16": 16, "u16": 16, "s8": 8, "u8": 8}
@@ -317,7 +321,13 @@ def gen(seed):
 def run(path, mode):
     prog = build(path, include_dirs=[stdlib_dir()])
     if mode == "c": blob = compile_program_c(prog)
+    elif mode.startswith("w"): blob = compile_program_wasm(prog, mode == "w1")
     else: blob = compile_program(prog, mode == "o1")
+    if mode.startswith("w"):
+        out = path + "." + mode + ".wasm"
+        open(out, "wb").write(blob)
+        p = subprocess.run(["node", WASMRUN, out], capture_output=True, timeout=20)
+        return p.returncode, p.stdout
     out = path + "." + mode
     open(out, "wb").write(blob); os.chmod(out, 0o755)
     p = subprocess.run([out], capture_output=True, timeout=10)
@@ -325,21 +335,24 @@ def run(path, mode):
 
 
 if __name__ == "__main__":
-    a, b = int(sys.argv[1]), int(sys.argv[2])
-    od = sys.argv[3] if len(sys.argv) > 3 else "fz4"
+    WASM = "--wasm" in sys.argv[1:]
+    args = [x for x in sys.argv[1:] if x != "--wasm"]
+    a, b = int(args[0]), int(args[1])
+    od = args[2] if len(args) > 2 else "fz4"
     os.makedirs(od, exist_ok=True)
     bad = 0
+    modes = ["o1", "o0"] + (["c"] if USEC else []) + (["w1", "w0"] if WASM else [])
     for seed in range(a, b):
         src = gen(seed); path = "%s/s%d.vibe" % (od, seed)
         open(path, "w").write(src)
         try:
-            rs = [run(path, m) for m in (["o1", "o0", "c"] if USEC else ["o1", "o0"])]
+            rs = [run(path, m) for m in modes]
         except Exception as e:
             print("seed", seed, "EXC", type(e).__name__, str(e)[:300].replace("\n", " | ")); bad += 1; sys.stdout.flush(); continue
         if any(x != rs[0] for x in rs):
             print("seed", seed, "MISMATCH", rs); bad += 1
         else:
-            for m in ("", ".o1", ".o0", ".c"):
+            for m in ("", ".o1", ".o0", ".c", ".w1.wasm", ".w0.wasm"):
                 try: os.remove(path + m)
                 except OSError: pass
         sys.stdout.flush()

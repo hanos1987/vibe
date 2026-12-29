@@ -1,0 +1,46 @@
+; memory through the wasm backend: a struct through a pointer, an array indexed in a loop, a global
+; counter written through a pointer, and a growable vector on the heap
+; out: 30
+; out: 45
+; out: 8
+; out: 103
+; out: 3
+<<"std.vibe"
+<<"heap.vibe"
+
+%Pt { x s64, y s64 }
+
+$~ counter s64 = 100
+
+@ bump (p *s64) v {
+  p' = p' + 3
+  ^
+}
+
+@! () s64 {
+  $~ pt %Pt = %Pt{ x: 10, y: 20 }
+  $~ pp *%Pt = &pt
+  pnl(pp.x + pp.y)
+  $~ arr [10]s64
+  $~ i s64 = 0
+  * i < 10 {
+    arr[i] = i
+    i += 1
+  }
+  $~ total s64 = 0
+  $~ j s64 = 0
+  * j < 10 {
+    total += arr[j]
+    j += 1
+  }
+  pnl(total)
+  pnl(arr[8])
+  bump(&counter)
+  pnl(counter)
+  $~ v %Vec<s64> = vnew()
+  vpush(&v, 1)
+  vpush(&v, 2)
+  vpush(&v, 3)
+  pnl(v.n)
+  ^ 0
+}

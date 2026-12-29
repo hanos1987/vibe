@@ -1,0 +1,221 @@
+; UTC dates from Unix time, written in VIBE. Include it yourself: <<"date.vibe"
+;
+;   date_iso (t s64) %Str              "2026-12-20T13:05:09Z", a heap %Str; del(r.p) when done
+;   date_fmt (t s64, fmt %Str) %Str    the text of t in UTC, laid out by fmt; a heap %Str
+;   days_from_civil (y s64, m s64, d s64) s64    days since 1970-01-01 of a civil date
+;   civil_from_days (z s64) %Civil               the civil date of a day number
+;
+; Times are seconds since 1970-01-01T00:00:00Z, and may be negative. The calendar is the
+; proleptic Gregorian one. date_fmt takes these conversions (C's strftime, in UTC):
+;   %Y year, at least four digits      %y year mod 100, two digits
+;   %m month 01-12                     %d day 01-31        %e day, a space before one digit
+;   %H hour 00-23                      %M minute           %S second
+;   %j day of the year 001-366         %a Sun..Sat         %A Sunday..Saturday
+;   %b Jan..Dec                        %B January..December
+;   %w weekday 0-6, Sunday 0           %u weekday 1-7, Monday 1
+;   %F %Y-%m-%d    %T %H:%M:%S    %R %H:%M    %D %m/%d/%y    %s seconds since the epoch
+;   %Z UTC         %z +0000           %n newline    %t tab    %% percent sign
+; Any other %x is copied as it is.
+
+<<"heap.vibe"
+
+$ DATE_WDAY [7]%Str = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+$ DATE_MON [12]%Str = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+%Civil { y s64, m s64, d s64 }
+
+%Tm { c %Civil, h s64, mi s64, sec s64, wd s64, yd s64, t s64 }
+
+; days since 1970-01-01 of the civil date y-m-d (H. Hinnant's days_from_civil)
+@ days_from_civil (y0 s64, m s64, d s64) s64 {
+  $~ y = y0
+  ? m <= 2 {
+    y = y - 1
+  }
+  $~ era s64 = 0
+  ? y >= 0 {
+    era = y / 400
+  } : {
+    era = (y - 399) / 400
+  }
+  $ yoe = y - (era * 400)
+  $~ mp s64 = 0
+  ? m > 2 {
+    mp = m - 3
+  } : {
+    mp = m + 9
+  }
+  $ doy = ((((153 * mp) + 2) / 5) + (d - 1))
+  $ doe = (((yoe * 365) + (yoe / 4)) - (yoe / 100)) + doy
+  ^ (era * 146097) + (doe - 719468)
+}
+
+; the civil date of day number z (H. Hinnant's civil_from_days)
+@ civil_from_days (z0 s64) %Civil {
+  $ z = z0 + 719468
+  $~ era s64 = 0
+  ? z >= 0 {
+    era = z / 146097
+  } : {
+    era = (z - 146096) / 146097
+  }
+  $ doe = z - (era * 146097)
+  $ t1 = (doe - (doe / 1460)) + (doe / 36524)
+  $ yoe = (t1 - (doe / 146096)) / 365
+  $ doy = doe - (((365 * yoe) + (yoe / 4)) - (yoe / 100))
+  $ mp = ((5 * doy) + 2) / 153
+  $ d = (doy - (((153 * mp) + 2) / 5)) + 1
+  $~ m s64 = 0
+  ? mp < 10 {
+    m = mp + 3
+  } : {
+    m = mp - 9
+  }
+  $~ y = yoe + (era * 400)
+  ? m <= 2 {
+    y += 1
+  }
+  ^ %Civil{ y: y, m: m, d: d }
+}
+
+; the fields of t in UTC
+@ date_parts (t s64) %Tm {
+  $~ days = t / 86400
+  $~ rem = t % 86400
+  ? rem < 0 {
+    rem += 86400
+    days -= 1
+  }
+  $ c = civil_from_days(days)
+  $ wd = (((days + 4) % 7) + 7) % 7
+  $ yd = (days - days_from_civil(c.y, 1, 1)) + 1
+  ^ %Tm{ c: c, h: rem / 3600, mi: (rem % 3600) / 60, sec: rem % 60, wd: wd, yd: yd, t: t }
+}
+
+; the decimal digits of x, at least width of them, padded on the left with pad
+@ dpad (b *%Buf, x s64, width s64, pad u8) v {
+  $~ v u64 = 0
+  ? x < 0 {
+    v = u64(0) - u64(x)
+  } : {
+    v = u64(x)
+  }
+  $~ dig [24]u8
+  $~ n s64 = 0
+  $~ more b = 1
+  * more {
+    dig[n] = u8(v % 10) + `0
+    n += 1
+    v = v / 10
+    ? v == 0 {
+      more = 0
+    }
+  }
+  ? x < 0 {
+    bpc(b, `-)
+  }
+  * k n width {
+    bpc(b, pad)
+  }
+  * k 0 n {
+    bpc(b, dig[n - (k + 1)])
+  }
+}
+
+; one conversion letter e of date_fmt
+@ date_conv (b *%Buf, e u8, tm %Tm) v {
+  ? e == `Y {
+    dpad(b, tm.c.y, 4, `0)
+  } : ? e == `y {
+    dpad(b, tm.c.y % 100, 2, `0)
+  } : ? e == `m {
+    dpad(b, tm.c.m, 2, `0)
+  } : ? e == `d {
+    dpad(b, tm.c.d, 2, `0)
+  } : ? e == `e {
+    dpad(b, tm.c.d, 2, ` )
+  } : ? e == `H {
+    dpad(b, tm.h, 2, `0)
+  } : ? e == `M {
+    dpad(b, tm.mi, 2, `0)
+  } : ? e == `S {
+    dpad(b, tm.sec, 2, `0)
+  } : ? e == `j {
+    dpad(b, tm.yd, 3, `0)
+  } : ? e == `a {
+    bps(b, ssub(DATE_WDAY[tm.wd], 0, 3))
+  } : ? e == `A {
+    bps(b, DATE_WDAY[tm.wd])
+  } : ? e == `b {
+    bps(b, ssub(DATE_MON[tm.c.m - 1], 0, 3))
+  } : ? e == `B {
+    bps(b, DATE_MON[tm.c.m - 1])
+  } : ? e == `w {
+    dpad(b, tm.wd, 1, `0)
+  } : ? e == `u {
+    ? tm.wd == 0 {
+      dpad(b, 7, 1, `0)
+    } : {
+      dpad(b, tm.wd, 1, `0)
+    }
+  } : ? e == `F {
+    date_conv(b, `Y, tm)
+    bpc(b, `-)
+    date_conv(b, `m, tm)
+    bpc(b, `-)
+    date_conv(b, `d, tm)
+  } : ? e == `T {
+    date_conv(b, `H, tm)
+    bpc(b, `:)
+    date_conv(b, `M, tm)
+    bpc(b, `:)
+    date_conv(b, `S, tm)
+  } : ? e == `R {
+    date_conv(b, `H, tm)
+    bpc(b, `:)
+    date_conv(b, `M, tm)
+  } : ? e == `D {
+    date_conv(b, `m, tm)
+    bpc(b, `/)
+    date_conv(b, `d, tm)
+    bpc(b, `/)
+    date_conv(b, `y, tm)
+  } : ? e == `s {
+    dpad(b, tm.t, 1, `0)
+  } : ? e == `Z {
+    bps(b, "UTC")
+  } : ? e == `z {
+    bps(b, "+0000")
+  } : ? e == `n {
+    bpc(b, 10)
+  } : ? e == `t {
+    bpc(b, 9)
+  } : ? e == `% {
+    bpc(b, `%)
+  } : {
+    bpc(b, `%)
+    bpc(b, e)
+  }
+}
+
+; t laid out by fmt, a heap %Str; free it with del(r.p)
+@ date_fmt (t s64, fmt %Str) %Str {
+  $ tm = date_parts(t)
+  $~ b = bnew()
+  $~ i s64 = 0
+  * i < fmt.n {
+    $ c = fmt.p[i]
+    ? (c == `%) && ((i + 1) < fmt.n) {
+      date_conv(&b, fmt.p[i + 1], tm)
+      i += 2
+    } : {
+      bpc(&b, c)
+      i += 1
+    }
+  }
+  ^ bstr(&b)
+}
+
+@ date_iso (t s64) %Str {
+  ^ date_fmt(t, "%Y-%m-%dT%H:%M:%SZ")
+}

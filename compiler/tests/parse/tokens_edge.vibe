@@ -1,0 +1,5 @@
+; comment only
+$ a s64 = 1 ; trailing
+
+
+$ b s64 = "x" ; more

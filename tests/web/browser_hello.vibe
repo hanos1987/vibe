@@ -1,0 +1,362 @@
+; browser_hello.vibe: the Vibe driver for browser_hello.mjs. The same jobs, the same output line.
+;
+;   vibec tests/web/browser_hello.vibe -o browser_hello
+;   browser_hello <multi-dir> <single-file-dir> <out-dir>
+;
+; The multi-file build is served over HTTP on 127.0.0.1 by a static server written here (a thread per
+; connection; threads use new() and del(), never alloc()). The
+; single-file build is opened as file://. Both pages run in one headless Chrome, on the CPU only
+; (--disable-gpu), with the switches cdp.vibe takes from Playwright. Set VIBE_CHROME to use another
+; binary. Prints one JSON line on stdout: {"multi":{...},"single":{...}}. Exit 1 when a page fails.
+
+<<"cdp.vibe"
+<<"thread.vibe"
+
+$~ SRV_ROOT %Str
+
+$ SRV_TYPES [3]%Str = [".html", ".js", ".wasm"]
+$ SRV_MIME [3]%Str = ["text/html; charset=utf-8", "text/javascript; charset=utf-8", "application/wasm"]
+
+; true when the n bytes at buf end the request head (a blank line)
+@ srv_has_end (buf *u8, n s64) b {
+  * i 0 (n - 3) {
+    ? (buf[i] == 13) && (buf[i + 1] == 10) && (buf[i + 2] == 13) && (buf[i + 3] == 10) {
+      ^ 1
+    }
+  }
+  ^ 0
+}
+
+; the request head into buf, up to cap bytes: its length, or -1
+@ srv_head (fd s64, buf *u8, cap s64) s64 {
+  $~ n s64 = 0
+  * 1 {
+    ? n >= cap {
+      ^ -1
+    }
+    $ r %Res<s64, s64> = tcp_read(fd, &buf[n], (cap - n), 5000)
+    ?? r {
+      |Err(e) {
+        ^ -1
+      }
+      |Ok(k) {
+        ? k == 0 {
+          ^ -1
+        }
+        n += k
+      }
+    }
+    ? srv_has_end(buf, n) {
+      ^ n
+    }
+  }
+  ^ -1
+}
+
+; out[at..] gets s; the new position
+@ srv_put (out *u8, at s64, s *u8, n s64) s64 {
+  cp(&out[at], s, n)
+  ^ at + n
+}
+
+; out[at..] gets the text s; the new position
+@ srv_puts (out *u8, at s64, s %Str) s64 {
+  ^ srv_put(out, at, s.p, s.n)
+}
+
+; send the text s on fd
+@ srv_sends (fd s64, s %Str) v {
+  srv_send(fd, s.p, s.n)
+  ^
+}
+
+; out[at..] gets the decimal digits of x; the new position
+@ srv_num (out *u8, at s64, x s64) s64 {
+  $~ tmp [20]u8
+  $~ k s64 = 0
+  $~ v s64 = x
+  * 1 {
+    tmp[k] = u8(48 + (v % 10))
+    k += 1
+    v = v / 10
+    ? v == 0 {
+      *<
+    }
+  }
+  * j 0 k {
+    out[at + j] = tmp[(k - 1) - j]
+  }
+  ^ at + k
+}
+
+; send the whole block p (n bytes) on fd
+@ srv_send (fd s64, p *u8, n s64) v {
+  $~ at s64 = 0
+  * (at < n) {
+    $ r %Res<s64, s64> = tcp_send(fd, &p[at], (n - at), 10000)
+    ?? r {
+      |Err(e) {
+        ^
+      }
+      |Ok(k) {
+        at += k
+      }
+    }
+  }
+  ^
+}
+
+; the answer for a GET of the path in buf (the request head, n bytes)
+@ srv_answer (fd s64, buf *u8, n s64) v {
+  ? (n < 5) || (buf[0] != `G) || (buf[1] != `E) || (buf[2] != `T) || (buf[3] != 32) {
+    srv_sends(fd, "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nConnection: close\r\n\r\n")
+    ^
+  }
+  $~ e s64 = 4
+  * (e < n) && (buf[e] != 32) {
+    e += 1
+  }
+  $~ tl s64 = 4
+  * (tl < e) && (buf[tl] != `?) {
+    tl += 1
+  }
+  ? (tl <= 4) || (buf[4] != `/) {
+    srv_sends(fd, "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found")
+    ^
+  }
+  ; the target, with the query dropped and a folder's index.html added; ".." is refused
+  $~ tgt s64 = tl - 4
+  $ rl s64 = SRV_ROOT.n
+  $~ extra s64 = 0
+  ? buf[tl - 1] == `/ {
+    extra = 10
+  }
+  $ path *u8 = new(rl + tgt + extra + 1)
+  cp(path, SRV_ROOT.p, rl)
+  cp(&path[rl], &buf[4], tgt)
+  ? extra > 0 {
+    cp(&path[rl + tgt], "index.html".p, 10)
+  }
+  path[(rl + tgt) + extra] = 0
+  $~ dots s64 = 0
+  * i 0 ((rl + tgt) + extra) {
+    ? (path[i] == `.) && (path[i + 1] == `.) {
+      dots = 1
+    }
+  }
+  $~ fd2 s64 = -1
+  ? dots == 0 {
+    fd2 = fo(path, O_RDONLY | O_CLOEXEC, 0)
+  }
+  $~ st [144]u8
+  $~ ok s64 = 0
+  ? fd2 >= 0 {
+    ? \5(fd2, &st[0]) == 0 {
+      $ mode u32 = *u32(&st[24])'
+      ? (mode & 0xF000) == 0x8000 {
+        ok = 1
+      }
+    }
+  }
+  ? ok == 0 {
+    srv_sends(fd, "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found")
+    ? fd2 >= 0 {
+      fc(fd2)
+    }
+    del(path)
+    ^
+  }
+  $ size s64 = fsz(fd2)
+  $~ mime %Str = "application/octet-stream"
+  * i 0 3 {
+    ? endswith_at(path, rl + tgt + extra, SRV_TYPES[i]) {
+      mime = SRV_MIME[i]
+    }
+  }
+  $ hd *u8 = new(512)
+  $~ hn s64 = 0
+  hn = srv_puts(hd, hn, "HTTP/1.1 200 OK\r\nContent-Type: ")
+  hn = srv_put(hd, hn, mime.p, mime.n)
+  hn = srv_puts(hd, hn, "\r\nContent-Length: ")
+  hn = srv_num(hd, hn, size)
+  hn = srv_puts(hd, hn, "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+  srv_send(fd, hd, hn)
+  $ body *u8 = new(65536)
+  * 1 {
+    $ k s64 = rd(fd2, body, 65536)
+    ? k <= 0 {
+      *<
+    }
+    srv_send(fd, body, k)
+  }
+  del(body)
+  del(hd)
+  fc(fd2)
+  del(path)
+  ^
+}
+
+; does the n-byte path at p end with the bytes of suffix? (the path is compared with its end at len)
+@ endswith_at (p *u8, len s64, suffix %Str) b {
+  ? len < suffix.n {
+    ^ 0
+  }
+  * i 0 suffix.n {
+    ? p[(len - suffix.n) + i] != suffix.p[i] {
+      ^ 0
+    }
+  }
+  ^ 1
+}
+
+; one connection: one request, one answer, then the socket is closed
+@ srv_conn (fd s64) v {
+  $ cap s64 = 8192
+  $ buf *u8 = new(cap)
+  $ n s64 = srv_head(fd, buf, cap)
+  ? n < 0 {
+    srv_sends(fd, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+  } : {
+    srv_answer(fd, buf, n)
+  }
+  del(buf)
+  fc(fd)
+  ^
+}
+
+; the listening loop, in its own thread: one thread per connection
+@ srv_accept (lfd s64) v {
+  * 1 {
+    $ a %Res<s64, s64> = tcp_accept(lfd, 0)
+    ?? a {
+      |Err(e) {
+        *<
+      }
+      |Ok(fd) {
+        $ t *%Thread = spawn(@srv_conn, fd)
+      }
+    }
+  }
+  ^
+}
+
+; the page object: text, exit, title, errors, screenshot
+@ hello_obj (tree *%JV, errs %Vec<%Str>, shot %Str) %Str {
+  $~ b %Buf = bnew()
+  bps(&b, "{\"text\":")
+  bps(&b, jstr(cdp_get(tree, "text")))
+  bps(&b, ",\"exit\":")
+  bps(&b, jstr(cdp_get(tree, "exit")))
+  bps(&b, ",\"title\":")
+  bps(&b, jstr(cdp_get(tree, "title")))
+  bps(&b, ",\"errors\":[")
+  * i 0 errs.n {
+    ? i > 0 {
+      bpc(&b, `,)
+    }
+    jesc(&b, errs.p[i])
+  }
+  bps(&b, "],\"screenshot\":")
+  jesc(&b, shot)
+  bpc(&b, `})
+  ^ bstr(&b)
+}
+
+; open url in a new page, wait for the page to finish, and take its screenshot
+@ hello_page (c *%Cdp, url %Str, shot %Str) %Res<%Str, %Str> {
+  $ np s64 = cdp_new_page(c, 1280, 720)!
+  $ gt s64 = cdp_goto(c, url, 30000)!
+  $ wt s64 = cdp_wait_true(c, "document.body.hasAttribute('data-exit')", 30000)!
+  $ st %Str = cdp_eval_str(c, "JSON.stringify({text: document.querySelector('#out') ? document.querySelector('#out').textContent : null, exit: document.body.getAttribute('data-exit'), title: document.title})")!
+  $ tree *%JV = cdp_json(st)!
+  $ sz s64 = cdp_shot(c, shot, "")!
+  $ obj %Str = hello_obj(tree, c.errors, shot)
+  cdp_close_page(c)
+  ^ %Res|Ok(obj)
+}
+
+; the value of r, or its message on stderr and exit 1 (for main, which returns s64)
+@ must (r %Res<s64, %Str>, what %Str) s64 {
+  ?? r {
+    |Ok(x) {
+      ^ x
+    }
+    |Err(e) {
+      \eprint("browser_hello: {}: {}\n", what, e)
+      ex(1)
+    }
+  }
+  ^ 0
+}
+
+@! () s64 {
+  ? argc() < 4 {
+    \eprint("usage: browser_hello <multi-dir> <single-dir> <out-dir>\n")
+    ^ 2
+  }
+  $ multi %Str = cdp_abs(arg(1))
+  $ single %Str = cdp_abs(arg(2))
+  $ out %Str = cdp_abs(arg(3))
+  $ mo s64 = must(cdp_e(mkdirp(out), "mkdir"), "mkdir")
+  SRV_ROOT = multi
+
+  $ lfd s64 = must(cdp_e(tcp_listen("127.0.0.1", 0), "listen"), "listen")
+  $ port s64 = must(cdp_e(tcp_port(lfd), "port"), "port")
+  $ st *%Thread = spawn(@srv_accept, lfd)
+
+  $~ chrome %Str = env("VIBE_CHROME")
+  ? chrome.n == 0 {
+    ? exists("/usr/bin/chromium") {
+      chrome = "/usr/bin/chromium"
+    } : ? exists("/usr/bin/chromium-browser") {
+      chrome = "/usr/bin/chromium-browser"
+    } : ? exists("/usr/bin/google-chrome") {
+      chrome = "/usr/bin/google-chrome"
+    } : {
+      pe("browser_hello: set VIBE_CHROME to a Chrome or Chromium binary\n")
+      ex(2)
+    }
+  }
+  $~ extra %Vec<%Str> = vnew<%Str>()
+  vpush(&extra, "--disable-gpu")
+  $~ c %Cdp
+  $ oc %Res<%Cdp, %Str> = cdp_open(cdp_abs(chrome), extra, 60000)
+  ?? oc {
+    |Ok(x) {
+      c = x
+    }
+    |Err(e) {
+      \eprint("browser_hello: {}\n", e)
+      ^ 1
+    }
+  }
+  ~ cdp_close(&c)
+
+  $ url %Str = \fmt("http://127.0.0.1:{}/index.html", port)
+  $ furl %Str = \fmt("file://{}/index.html", single)
+  $ mres %Res<%Str, %Str> = hello_page(&c, url, pjoin(out, "hello-browser.png"))
+  $~ multi_obj %Str = ""
+  ?? mres {
+    |Ok(x) {
+      multi_obj = x
+    }
+    |Err(e) {
+      \eprint("browser_hello: multi page: {}\n", e)
+      ^ 1
+    }
+  }
+  $ sres %Res<%Str, %Str> = hello_page(&c, furl, pjoin(out, "hello-browser-single.png"))
+  $~ single_obj %Str = ""
+  ?? sres {
+    |Ok(x) {
+      single_obj = x
+    }
+    |Err(e) {
+      \eprint("browser_hello: single page: {}\n", e)
+      ^ 1
+    }
+  }
+  ps(\fmt("{{\"multi\":{},\"single\":{}}}", multi_obj, single_obj))
+  nl()
+  ^ 0
+}

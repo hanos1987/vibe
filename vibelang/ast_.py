@@ -71,6 +71,7 @@ FltLit = _mk("FltLit", ["v"])
 StrLit = _mk("StrLit", ["v"])
 Ident = _mk("Ident", ["name"])
 Intrinsic = _mk("Intrinsic", ["name", "args"])   # \sqrt(x)
+Embed = _mk("Embed", ["path", "base"])    # \embed("f"): the bytes of a file, at compile time
 Bin = _mk("Bin", ["op", "a", "b"])
 Un = _mk("Un", ["op", "a"])
 Call = _mk("Call", ["name", "args", "targs"])

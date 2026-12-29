@@ -1,0 +1,10 @@
+@ lits (v vec3, h uvec2, i ivec2) vec3 {
+  $ a uvec2 = h * 1664525
+  $ b uvec2 = h >> 16
+  $ c ivec2 = i * -2
+  $ d vec3 = v * -1.0
+  ^ d + vec3(0.5)
+}
+@! () s64 {
+  ^ 0
+}

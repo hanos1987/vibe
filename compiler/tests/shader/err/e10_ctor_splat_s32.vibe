@@ -1,0 +1,8 @@
+; err: e10_ctor_splat_s32.vibe:4:10: vec3(x) takes a f32 (a splat) or a vector of 3 lanes to convert, got s32
+; exit: 1
+@ f (i s32) vec3 {
+  ^ vec3(i)
+}
+@! () s64 {
+  ^ 0
+}

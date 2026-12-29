@@ -1,0 +1,6 @@
+@ roots (v vec2, s f32) vec2 {
+  ^ \sqrt(v) + vec2(\sqrt(s))
+}
+@! () s64 {
+  ^ 0
+}

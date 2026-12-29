@@ -1,0 +1,2564 @@
+; lower.vibe: the lowering of the front end to the IR, in VIBE.
+; The port of vibelang/front.py from lower_all to lower_call and lower_indirect: the statements,
+; the lvalues and rvalues, the casts, the operators and the calls. Each function keeps the name
+; of its Python method, with the front end state as its first argument (f *%Front), and emits the
+; same instructions in the same order, so the same vreg, slot and label numbers come out.
+;
+; The defer stack (run_defers, dpop), match (lower_match) and `!` (lower_try) are here too (S4d).
+; The intrinsics, \fmt, \print, \eprint, \embed, vector splats, generic calls and method calls
+; are in lower_intr.vibe, lower_fmt.vibe and lower_gen.vibe.
+;
+; Errors: front_fail(f, msg) in front.vibe. While lowering, the first error of a function is
+; kept and the rest of that function is skipped (f.dead), as Python does; the next function is
+; lowered, and lower_all joins all the messages with "\n" into one error, the way cli.report_error
+; does. Generic instance errors get " (in <key>)" added.
+;
+;   lower_all(f)            the program: every function, in order; then the startup code of the
+;                           entry function is built in lower_fn
+
+<<"ir.vibe"
+<<"front.vibe"
+<<"lower_intr.vibe"
+<<"lower_fmt.vibe"
+<<"lower_gen.vibe"
+<<"lower_shd.vibe"
+<<"lower_cpu.vibe"
+<<"shader_pass.vibe"
+
+$$ IR_DEFER s64 = 1
+
+; an argument lowered already (Front.lower_call's pre): on 0 is an argument still to lower; v and t
+; are its register and type
+%Pre { on b, v s64, t s64 }
+
+; a method call's result: ok 0 when the call is not a method call (Front.method_call's None), else r
+%MC { ok b, r %RV }
+
+; ---- small helpers ----------------------------------------------------------------
+
+; the kind of a type (TY_...), and the type helpers of Python's Type objects
+@ tk (f *%Front, t s64) s64 {
+  ^ f.tys.p[t].k
+}
+
+@ tsz (f *%Front, t s64) s64 {
+  ^ ty_size(&f.tys, t)
+}
+
+@ tal (f *%Front, t s64) s64 {
+  ^ ty_align(&f.tys, t)
+}
+
+@ tagg (f *%Front, t s64) b {
+  ^ ty_is_agg(&f.tys, t)
+}
+
+; Type.__eq__: the same text
+@ teq (f *%Front, a s64, b s64) b {
+  ^ ty_eq(&f.tys, a, b)
+}
+
+; str(t)
+@ ts (f *%Front, t s64) %Str {
+  ^ ty_str(&f.tys, t)
+}
+
+; a primitive type by its name (VOID, BOOL, S64 ...)
+@ tp (f *%Front, name %Str) s64 {
+  ^ smget(&f.prims, name, -1)
+}
+
+; the field of a struct type by name: its index in the fields, or -1 (StructT.field)
+@ tfld (f *%Front, t s64, name %Str) s64 {
+  * i 0 f.tys.p[t].fields.n {
+    ? seq(f.tys.p[t].fields.p[i].name, name) {
+      ^ i
+    }
+  }
+  ^ -1
+}
+
+; the variant of a sum type by name: its index, or -1 (SumT.variant)
+@ tvar (f *%Front, t s64, name %Str) s64 {
+  * i 0 f.tys.p[t].vars.n {
+    ? seq(f.tys.p[t].vars.p[i].name, name) {
+      ^ i
+    }
+  }
+  ^ -1
+}
+
+; isfp: a value that travels in an xmm register (float or vec)
+@ isfp_t (f *%Front, t s64) b {
+  $ k s64 = tk(f, t)
+  ^ (k == TY_FLOAT) || (k == TY_VEC)
+}
+
+@ is_cmp (op %Str) b {
+  ^ (op == "==") || (op == "!=") || (op == "<") || (op == ">") || (op == "<=") || (op == ">=")
+}
+
+@ is_int_bin (op %Str) b {
+  ^ (op == "+") || (op == "-") || (op == "*") || (op == "/") || (op == "%") || (op == "&") || (op == "|") || (op == "^") || (op == "<<") || (op == ">>")
+}
+
+@ is_flt_bin (op %Str) b {
+  ^ (op == "+") || (op == "-") || (op == "*") || (op == "/")
+}
+
+; the RV of a value: its vreg and its type
+@ rv (v s64, t s64) %RV {
+  ^ %RV{ v: v, t: t }
+}
+
+; ---- the AST, read ----------------------------------------------------------------
+
+; the node held by field name of node n, or -1 when the field is None
+@ fnode_opt (a *%Ast, n s64, name %Str) s64 {
+  $ v s64 = nd_val(a, n, name)
+  ? a.vals.p[v].k == V_NONE {
+    ^ -1
+  }
+  ^ a.vals.p[v].n
+}
+
+; a bool field
+@ fbool (a *%Ast, n s64, name %Str) b {
+  ^ a.vals.p[nd_val(a, n, name)].n == 1
+}
+
+; the nodes of a list val, in order (the items of a list whose items are nodes)
+@ node_items (a *%Ast, v s64) %Vec<s64> {
+  $~ out %Vec<s64> = vnew<s64>()
+  $ its %Vec<s64> = items_of(a, v)
+  * i 0 its.n {
+    vpush(&out, a.vals.p[its.p[i]].n)
+  }
+  ^ out
+}
+
+; the item vals of a list val (not nodes), in order
+@ val_items (a *%Ast, v s64) %Vec<s64> {
+  ^ items_of(a, v)
+}
+
+; the text of a V_INT val, as a decimal Big
+@ int_of (a *%Ast, v s64) %Big {
+  ^ bg_dec(a.vals.p[v].t)
+}
+
+; is the int literal node e the value text
+@ lit_is (a *%Ast, e s64, text %Str) b {
+  ^ seq(a.vals.p[nd_val(a, e, "v")].t, text)
+}
+
+; a node made for the lowering (an Ident, a Call, a TName, a Cast) at the place of node e
+@ nd_at (a *%Ast, k s64, e s64) s64 {
+  ^ nd_new(a, k, a.nodes.p[e].line, a.nodes.p[e].col)
+}
+
+; ---- the program -----------------------------------------------------------------
+
+; Front.lower_all: each function declaration, in order, into the program, then the generic
+; instances queued on the way (f.pend, in the order they were queued). An error ends the function it
+; is in: the lowering goes on with the next one, and the messages come out together, one per line.
+@ lower_all (f *%Front) v {
+  $ a *%Ast = f.ast
+  ; pool index 0 is None: the first value pushed after it is index 1
+  vpush(&f.ivs, %IV{ k: IV_NONE, n: 0 })
+  f.lowering = 1
+  ; the shader functions (entries and what they call) are known before any is lowered
+  ? f.shader {
+    sh_fn_set(f)
+  }
+  * i 0 f.decls.n {
+    $ dc %Decl = f.decls.p[i]
+    f.file = dc.file
+    ? (a.nodes.p[dc.node].kind == K_FN) || (a.nodes.p[dc.node].kind == K_ENTRY) {
+      f.dead = 0
+      $~ lname %Str = fstr(a, dc.node, "name")
+      ? a.nodes.p[dc.node].kind == K_ENTRY {
+        lname = \fmt("@{}", lname)
+      }
+      lower_fn(f, dc.node, lname)
+      ? f.dead {
+        vpush(&f.errs, f.errmsg)
+      }
+    }
+  }
+  $~ pi s64 = 0
+  * pi < f.pend.n {
+    $ pe %Pend = f.pend.p[pi]
+    pi += 1
+    f.file = pe.file
+    f.tbind = pe.bind
+    f.dead = 0
+    lower_fn(f, pe.node, pe.key)
+    ? f.dead {
+      ; a long key is cut to 57 bytes and "..." (Python's key[:57] + "...", for 60 or more)
+      $~ kt %Str = pe.key
+      ? pe.key.n >= 60 {
+        kt = \fmt("{}...", ssub(pe.key, 0, 57))
+      }
+      vpush(&f.errs, \fmt("{} (in {})", f.errmsg, kt))
+    }
+    f.tbind = smnew<s64>()
+  }
+  f.lowering = 0
+  ; the shader pass runs on a shader program that type checked
+  ? f.shader && (f.errs.n == 0) {
+    shader_pass(f)
+  }
+  ? f.errs.n > 0 {
+    $~ eb = bnew()
+    * k 0 f.errs.n {
+      ? k > 0 {
+        bpc(&eb, 0x0a)
+      }
+      bps(&eb, f.errs.p[k])
+    }
+    front_fail(f, bstr(&eb))
+    ^
+  }
+  ; the shader code generation: a checked program is done here (--check). The CPU build (f.shcpu)
+  ; stops for what it does not build yet (f.shnot). Wasm stops here (no shader target yet); the C
+  ; backend, wide types and C functions build the same CPU code (G2c)
+  ? f.shader && (!f.check) && (!f.shwgsl) {
+    ? f.shcpu && (f.shnot.n > 0) {
+      \eprint("vibec: {}\n", f.shnot)
+      ex(1)
+    }
+    ? !f.shcpu {
+      \eprint("vibec: not built yet: shader types on this target\n")
+      ex(1)
+    }
+  }
+  ^
+}
+
+; the names whose address is taken anywhere in the tree under node v (Front.addr_taken)
+@ taken_walk (a *%Ast, v s64, out *%SMap<s64>) v {
+  $ x %Val = a.vals.p[v]
+  ? x.k == V_NODE {
+    $ n s64 = x.n
+    ? a.nodes.p[n].kind == K_ADDR {
+      $ e s64 = fnode_opt(a, n, "e")
+      ? (e >= 0) && (a.nodes.p[e].kind == K_IDENT) {
+        smset(out, fstr(a, e, "name"), 1)
+      }
+    }
+    $ nv %Vec<s64> = a.nodes.p[n].fv
+    * i 0 nv.n {
+      taken_walk(a, nv.p[i], out)
+    }
+  } : ? (x.k == V_LIST) || (x.k == V_TUP) {
+    $ its *%Vec<s64> = v_items(a, v)
+    * i 0 its.n {
+      taken_walk(a, its.p[i], out)
+    }
+  }
+  ^
+}
+
+; the names of a function body whose address is taken (Front.addr_taken)
+@ addr_taken (a *%Ast, body s64) %SMap<s64> {
+  $~ out %SMap<s64> = smnew<s64>()
+  taken_walk(a, body, &out)
+  ^ out
+}
+
+; Front.lower_fn: one function declaration d, lowered under name (the declaration's name)
+@ lower_fn (f *%Front, d s64, name %Str) v {
+  $ a *%Ast = f.ast
+  $ sig s64 = omget(&f.fns, name, -1)
+  $ ret s64 = f.tys.p[sig].ret
+  $ sret b = tagg(f, ret)
+  fn_begin(f, name, ret, sret)
+  f.cur_shf = smhas(&f.shfn, name)
+  f.cur_scope = scope_new(f, -1)
+  f.cur_loops = vnew<%Loop>()
+  f.dl = vnew<s64>()
+  f.dsc = vnew<s64>()
+  f.dn = 1
+  $ body s64 = nd_val(a, d, "body")
+  f.cur_taken = addr_taken(a, body)
+
+  $ pv_nodes %Vec<s64> = items_of(a, nd_val(a, d, "params"))
+  $ pl %Vec<s64> = f.tys.p[sig].params
+  ? sret {
+    $ sv s64 = fv_new(f, 0)
+    par_add(f, "$sret", ptr_to(f, ret), sv)
+    f.cur_sret = sv
+  }
+  * k 0 pv_nodes.n {
+    $ pname %Str = a.vals.p[tup_item(a, pv_nodes.p[k], 0)].t
+    $ pty s64 = pl.p[k]
+    ? tagg(f, pty) {
+      $ pv s64 = fv_new(f, 0)
+      par_add(f, pname, ptr_to(f, pty), pv)
+      $ s s64 = fs_new(f, tsz(f, pty), tal(f, pty), pname)
+      $ dst s64 = fv_new(f, 0)
+      em(f, "lea", kint(f, dst), kslot(f, s), 0, 0, 0)
+      em(f, "memcpy", kint(f, dst), kint(f, pv), kint(f, tsz(f, pty)), 0, 0)
+      scope_put(f, f.cur_scope, pname, ent_new(f, EK_SLOT, s, pty, 0))
+    } : {
+      $ pv s64 = newv(f, pty)
+      par_add(f, pname, pty, pv)
+      ? smhas(&f.cur_taken, pname) {
+        $ s s64 = fs_new(f, tsz(f, pty), tal(f, pty), pname)
+        $ av s64 = fv_new(f, 0)
+        em(f, "lea", kint(f, av), kslot(f, s), 0, 0, 0)
+        st(f, av, pv, pty)
+        scope_put(f, f.cur_scope, pname, ent_new(f, EK_SLOT, s, pty, 1))
+      } : {
+        scope_put(f, f.cur_scope, pname, ent_new(f, EK_VREG, pv, pty, 1))
+      }
+    }
+  }
+
+  ? (a.nodes.p[d].kind == K_FN) && (a.vals.p[nd_val(a, d, "entry")].n == 1) {
+    $ st_list %Vec<%Reloc> = f.startup
+    * k 0 st_list.n {
+      $ rl %Reloc = st_list.p[k]
+      $ g s64 = fv_new(f, 0)
+      em(f, "leag", kint(f, g), kstr(f, rl.label), 0, 0, 0)
+      $ o s64 = fv_new(f, 0)
+      em(f, "const", kint(f, o), kint(f, rl.at), 0, 0, 0)
+      $ a2 s64 = fv_new(f, 0)
+      em(f, "bin", kint(f, a2), kstr(f, "+"), kint(f, g), kint(f, o), kty(f, tp(f, "u64")))
+      $ v s64 = fv_new(f, 0)
+      ? rl.kind == "ro" {
+        em(f, "leas", kint(f, v), kstr(f, rl.what), 0, 0, 0)
+      } : {
+        ? (!omhas(&f.fns, rl.what)) || omhas(&f.externs, rl.what) {
+          front_at(f, rl.gd, \fmt("unknown function {}", pyrepr(rl.what)))
+          ^
+        }
+        em(f, "leaf", kint(f, v), kstr(f, rl.what), 0, 0, 0)
+      }
+      em(f, "store", kint(f, a2), kint(f, v), kint(f, 8), kbool(f, 0), 0)
+    }
+  }
+  $ body_nodes %Vec<s64> = node_items(a, body)
+  * k 0 body_nodes.n {
+    stmt(f, body_nodes.p[k])
+  }
+
+  ? (!teq(f, ret, tp(f, "v"))) && (!returns(f, body)) {
+    front_at(f, d, \fmt("function {} can reach its end without returning a {}", pyrepr(fstr(a, d, "name")), ts(f, ret)))
+    ^
+  }
+  run_defers(f, 0)
+  ? teq(f, ret, tp(f, "v")) {
+    em(f, "ret", 0, kbool(f, 0), 0, 0, 0)
+  } : {
+    em(f, "trap", 0, 0, 0, 0, 0)
+  }
+  fn_end(f)
+  ? (a.nodes.p[d].kind == K_FN) && (a.vals.p[nd_val(a, d, "entry")].n == 1) {
+    f.entry = f.funcs.n - 1
+  }
+  ^
+}
+
+; ---- statements -------------------------------------------------------------------
+
+; Front.block: the statements in a new scope
+@ block (f *%Front, stmts %Vec<s64>) v {
+  $ saved s64 = f.cur_scope
+  f.cur_scope = scope_new(f, saved)
+  f.dn += 1
+  * k 0 stmts.n {
+    stmt(f, stmts.p[k])
+  }
+  run_defers(f, f.dn - 1)
+  dpop(f)
+  f.cur_scope = saved
+  ^
+}
+
+; the defer stack (Front.defers): dl holds the deferred statements of every open scope, oldest
+; first, and dsc the scope index of each one; dn is the number of open scopes
+@ dpop (f *%Front) v {
+  $~ top s64 = f.dn - 1
+  * f.dsc.n > 0 {
+    ? f.dsc.p[f.dsc.n - 1] != top {
+      *<
+    }
+    f.dl.n -= 1
+    f.dsc.n -= 1
+  }
+  f.dn = top
+  ^
+}
+
+; a copy of a list of pool indexes
+@ dl_copy (v *%Vec<s64>) %Vec<s64> {
+  $~ out %Vec<s64> = vnew<s64>()
+  * i 0 v.n {
+    vpush(&out, v.p[i])
+  }
+  ^ out
+}
+
+; Front.run_defers: the deferred statements of the open scopes from the innermost down to scope
+; down_to, newest first. A deferred statement sees only the scopes below its own, and an empty
+; scope of its own (Python: self.defers = pending[:k] + [[]]). The stack is put back afterwards.
+@ run_defers (f *%Front, down_to s64) v {
+  $ sdl %Vec<s64> = dl_copy(&f.dl)
+  $ sdsc %Vec<s64> = dl_copy(&f.dsc)
+  $ sdn s64 = f.dn
+  $~ i s64 = sdl.n - 1
+  * i >= 0 {
+    $ k s64 = sdsc.p[i]
+    ? k < down_to {
+      *<
+    }
+    ; the entries of scope k start at p; the entries before p are in the scopes below k
+    $~ p s64 = i
+    * p > 0 {
+      ? sdsc.p[p - 1] != k {
+        *<
+      }
+      p -= 1
+    }
+    f.dl.n = p
+    f.dsc.n = p
+    f.dn = k + 1
+    stmt(f, sdl.p[i])
+    i -= 1
+  }
+  f.dl = sdl
+  f.dsc = sdsc
+  f.dn = sdn
+  ^
+}
+
+; Front.returns: true when control cannot fall out of the bottom of the statements
+@ returns (f *%Front, body s64) b {
+  $ a *%Ast = f.ast
+  $ stmts %Vec<s64> = node_items(a, body)
+  * k 0 stmts.n {
+    $ s s64 = stmts.p[k]
+    $ kd s64 = a.nodes.p[s].kind
+    ? kd == K_RETURN {
+      ^ 1
+    }
+    ? kd == K_IF {
+      $ elsv s64 = nd_val(a, s, "els")
+      ? a.vals.p[elsv].k != V_NONE {
+        ? returns(f, nd_val(a, s, "then")) && returns(f, elsv) {
+          ^ 1
+        }
+      }
+    }
+    ? kd == K_MATCH {
+      $ arms %Vec<s64> = items_of(a, nd_val(a, s, "arms"))
+      ? arms.n > 0 {
+        $~ all b = 1
+        * j 0 arms.n {
+          $ body_v s64 = tup_item(a, arms.p[j], 1)
+          ? !returns(f, body_v) {
+            all = 0
+          }
+        }
+        ? all {
+          ^ 1
+        }
+      }
+    }
+    ? kd == K_WHILE {
+      $ cn s64 = fnode_opt(a, s, "cond")
+      ? a.nodes.p[cn].kind == K_INTLIT {
+        ? lit_is(a, cn, "1") && (!has_break(f, nd_val(a, s, "body"))) {
+          ^ 1
+        }
+      }
+    }
+    ? kd == K_EXPRSTMT {
+      $ en s64 = fnode_opt(a, s, "expr")
+      ? a.nodes.p[en].kind == K_CALL {
+        $ nm %Str = fstr(a, en, "name")
+        ? seq(nm, "ex") || seq(nm, "exit") {
+          ^ 1
+        }
+      }
+    }
+  }
+  ^ 0
+}
+
+; Front.has_break: a break in the statements, not counting one in a nested loop
+@ has_break (f *%Front, body s64) b {
+  $ a *%Ast = f.ast
+  $ stmts %Vec<s64> = node_items(a, body)
+  * k 0 stmts.n {
+    $ s s64 = stmts.p[k]
+    $ kd s64 = a.nodes.p[s].kind
+    ? kd == K_BREAK {
+      ^ 1
+    }
+    ? kd == K_IF {
+      $ els s64 = nd_val(a, s, "els")
+      ? has_break(f, nd_val(a, s, "then")) {
+        ^ 1
+      }
+      ? (a.vals.p[els].k != V_NONE) && has_break(f, els) {
+        ^ 1
+      }
+    }
+    ? kd == K_MATCH {
+      $ arms %Vec<s64> = items_of(a, nd_val(a, s, "arms"))
+      * j 0 arms.n {
+        ? has_break(f, tup_item(a, arms.p[j], 1)) {
+          ^ 1
+        }
+      }
+    }
+  }
+  ^ 0
+}
+
+; Front.stmt, for each statement kind
+@ stmt (f *%Front, s s64) v {
+  ? f.dead {
+    ^
+  }
+  $ a *%Ast = f.ast
+  $ kd s64 = a.nodes.p[s].kind
+  ? kd == K_LET {
+    st_let(f, s)
+    ^
+  }
+  ? kd == K_ASSIGN {
+    st_assign(f, s)
+    ^
+  }
+  ? kd == K_RETURN {
+    st_return(f, s)
+    ^
+  }
+  ? kd == K_IF {
+    st_if(f, s)
+    ^
+  }
+  ? kd == K_WHILE {
+    st_while(f, s)
+    ^
+  }
+  ? kd == K_FOR {
+    st_for(f, s)
+    ^
+  }
+  ? kd == K_DEFER {
+    vpush(&f.dl, fnode(a, s, "stmt"))
+    vpush(&f.dsc, f.dn - 1)
+    ^
+  }
+  ? kd == K_BREAK {
+    ? f.cur_loops.n == 0 {
+      front_at(f, s, "*< outside a loop")
+      ^
+    }
+    run_defers(f, f.cur_loops.p[f.cur_loops.n - 1].dd)
+    em(f, "jmp", kstr(f, f.cur_loops.p[f.cur_loops.n - 1].brk), 0, 0, 0, 0)
+    ^
+  }
+  ? kd == K_CONTINUE {
+    ? f.cur_loops.n == 0 {
+      front_at(f, s, "*> outside a loop")
+      ^
+    }
+    run_defers(f, f.cur_loops.p[f.cur_loops.n - 1].dd)
+    em(f, "jmp", kstr(f, f.cur_loops.p[f.cur_loops.n - 1].cont), 0, 0, 0, 0)
+    ^
+  }
+  ? kd == K_MATCH {
+    lower_match(f, s)
+    ^
+  }
+  ? kd == K_EXPRSTMT {
+    $ er RV = rval(f, fnode_opt(a, s, "expr"), -1)
+    ^
+  }
+  ? kd == K_ASMBYTES {
+    $ vals %Vec<s64> = items_of(a, nd_val(a, s, "values"))
+    $~ bb = bnew()
+    * k 0 vals.n {
+      $ bv %Big = bg_dec(a.vals.p[vals.p[k]].t)
+      bpc(&bb, u8(bg_low64(&bv)))
+    }
+    em(f, "rawbytes", kbytes(f, bstr(&bb)), 0, 0, 0, 0)
+    ^
+  }
+  front_fail(f, "internal: unhandled statement")
+  ^
+}
+
+; a let: the $ and $~ bindings, with and without an initial value
+@ st_let (f *%Front, s s64) v {
+  $ a *%Ast = f.ast
+  $ name %Str = fstr(a, s, "name")
+  $ ismut b = fbool(a, s, "mut")
+  $~ ty s64 = -1
+  $ tn s64 = fnode_opt(a, s, "ty")
+  ? tn >= 0 {
+    ty = fe_resolve(f, tn)
+  }
+  $ ival s64 = fnode_opt(a, s, "init")
+  ? ival < 0 {
+    ? f.shwgsl && f.cur_shf {
+      a.nodes.p[s].ty = ty
+    }
+    ? smhas(&f.scopes.p[f.cur_scope].names, name) {
+      front_at(f, s, \fmt("{} is already bound in this block", pyrepr(name)))
+      ^
+    }
+    ? tagg(f, ty) {
+      $ slot s64 = fs_new(f, tsz(f, ty), tal(f, ty), name)
+      $ av s64 = fv_new(f, 0)
+      em(f, "lea", kint(f, av), kslot(f, slot), 0, 0, 0)
+      em(f, "memzero", kint(f, av), kint(f, tsz(f, ty)), 0, 0, 0)
+      scope_put(f, f.cur_scope, name, ent_new(f, EK_SLOT, slot, ty, ismut))
+      ^
+    }
+    $ z s64 = newv(f, ty)
+    ? tk(f, ty) == TY_VEC {
+      em(f, "intr", kint(f, z), kstr(f, "vzero"), klist(f, vnew<s64>()), 0, kty(f, ty))
+    } : ? tk(f, ty) == TY_FLOAT {
+      em(f, "fconst", kint(f, z), kflt(f, 0.0), kint(f, f.tys.p[ty].bits), 0, 0)
+    } : {
+      em(f, "const", kint(f, z), kint(f, 0), 0, 0, 0)
+    }
+    ? smhas(&f.cur_taken, name) {
+      $ slot s64 = fs_new(f, tsz(f, ty), tal(f, ty), name)
+      $ av s64 = fv_new(f, 0)
+      em(f, "lea", kint(f, av), kslot(f, slot), 0, 0, 0)
+      st(f, av, z, ty)
+      scope_put(f, f.cur_scope, name, ent_new(f, EK_SLOT, slot, ty, ismut))
+    } : {
+      scope_put(f, f.cur_scope, name, ent_new(f, EK_VREG, z, ty, ismut))
+    }
+    ^
+  }
+  $ r RV = rval(f, ival, ty)
+  $~ vt s64 = r.t
+  ? ty < 0 {
+    ty = vt
+  } : {
+    assignable(f, s, ty, vt)
+  }
+  ? f.shwgsl && f.cur_shf {
+    a.nodes.p[s].ty = ty
+  }
+  ? teq(f, ty, tp(f, "v")) {
+    front_at(f, s, "cannot bind a value of type v")
+    ^
+  }
+  ? smhas(&f.scopes.p[f.cur_scope].names, name) {
+    front_at(f, s, \fmt("{} is already bound in this block", pyrepr(name)))
+    ^
+  }
+  ? tagg(f, ty) {
+    $ slot s64 = fs_new(f, tsz(f, ty), tal(f, ty), name)
+    $ dst s64 = fv_new(f, 0)
+    em(f, "lea", kint(f, dst), kslot(f, slot), 0, 0, 0)
+    em(f, "memcpy", kint(f, dst), kint(f, r.v), kint(f, tsz(f, ty)), 0, 0)
+    scope_put(f, f.cur_scope, name, ent_new(f, EK_SLOT, slot, ty, ismut))
+  } : ? smhas(&f.cur_taken, name) {
+    $ slot s64 = fs_new(f, tsz(f, ty), tal(f, ty), name)
+    $ av s64 = fv_new(f, 0)
+    em(f, "lea", kint(f, av), kslot(f, slot), 0, 0, 0)
+    st(f, av, r.v, ty)
+    scope_put(f, f.cur_scope, name, ent_new(f, EK_SLOT, slot, ty, ismut))
+  } : {
+    $ nv s64 = newv(f, ty)
+    em(f, "mov", kint(f, nv), kint(f, r.v), 0, 0, 0)
+    scope_put(f, f.cur_scope, name, ent_new(f, EK_VREG, nv, ty, ismut))
+  }
+  ^
+}
+
+@ st_assign (f *%Front, s s64) v {
+  $ a *%Ast = f.ast
+  $ target s64 = fnode_opt(a, s, "target")
+  $ value s64 = fnode_opt(a, s, "value")
+  ? a.nodes.p[target].kind == K_IDENT {
+    $ tname %Str = fstr(a, target, "name")
+    $ ent s64 = scope_get(f, f.cur_scope, tname)
+    ? ent >= 0 {
+      ? !f.ents.p[ent].mut {
+        front_at(f, s, \fmt("{} is immutable; declare it with $~ to assign", pyrepr(tname)))
+        ^
+      }
+      ? f.ents.p[ent].kind == EK_VREG {
+        ? f.shwgsl && f.cur_shf {
+          a.nodes.p[target].ty = f.ents.p[ent].ty
+        }
+        $ r RV = rval(f, value, f.ents.p[ent].ty)
+        assignable(f, s, f.ents.p[ent].ty, r.t)
+        em(f, "mov", kint(f, f.ents.p[ent].val), kvr(f, r.v), 0, 0, 0)
+        ^
+      }
+    } : {
+      ? omhas(&f.constants, tname) {
+        front_at(f, s, \fmt("{} is a $$ constant and cannot be assigned", pyrepr(tname)))
+        ^
+      }
+      ? omhas(&f.globals, tname) {
+        $ g %Glob = omget(&f.globals, tname, %Glob{ ty: -1, label: "", mut: 0 })
+        ? !g.mut {
+          front_at(f, s, \fmt("{} is immutable; declare it with $~ to assign", pyrepr(tname)))
+          ^
+        }
+      }
+    }
+  }
+  ? a.nodes.p[target].kind == K_FIELD {
+    $ tb s64 = fnode_opt(a, target, "base")
+    ? (tb >= 0) && (a.nodes.p[tb].kind == K_IDENT) {
+      $ tbn %Str = fstr(a, tb, "name")
+      $ tent s64 = scope_get(f, f.cur_scope, tbn)
+      ? (tent >= 0) && (tk(f, f.ents.p[tent].ty) == TY_SHVEC) && (!f.ents.p[tent].mut) {
+        front_at(f, s, \fmt("{} is immutable; declare it with $~ to assign", pyrepr(tbn)))
+        ^
+      }
+    }
+  }
+  $ lv RV = lval(f, target)
+  $ r RV = rval(f, value, lv.t)
+  assignable(f, s, lv.t, r.t)
+  $~ v s64 = r.v
+  ; a write to a binding in shader code is skipped after \discard() (lower_cpu.vibe, 12.9 item 4)
+  $~ skip %Str = ""
+  ? sh_guarded(f, target) {
+    skip = sh_guard_open(f)
+  }
+  ? tagg(f, lv.t) {
+    $ vk s64 = a.nodes.p[value].kind
+    $ tk2 s64 = a.nodes.p[target].kind
+    ? ((vk == K_DEREF) || (vk == K_INDEX) || (vk == K_FIELD)) && ((tk2 == K_DEREF) || (tk2 == K_INDEX) || (tk2 == K_FIELD)) {
+      $ ts2 s64 = fs_new(f, tsz(f, lv.t), tal(f, lv.t), "asgn")
+      $ ta s64 = fv_new(f, 0)
+      em(f, "lea", kint(f, ta), kslot(f, ts2), 0, 0, 0)
+      em(f, "memcpy", kint(f, ta), kint(f, v), kint(f, tsz(f, lv.t)), 0, 0)
+      v = ta
+    }
+    em(f, "memcpy", kint(f, lv.v), kint(f, v), kint(f, tsz(f, lv.t)), 0, 0)
+  } : {
+    st(f, lv.v, v, lv.t)
+  }
+  ? skip.n > 0 {
+    sh_guard_close(f, skip)
+  }
+  ^
+}
+
+@ st_return (f *%Front, s s64) v {
+  $ a *%Ast = f.ast
+  $ value s64 = fnode_opt(a, s, "value")
+  ? value < 0 {
+    ? !teq(f, f.cur_ret, tp(f, "v")) {
+      front_at(f, s, \fmt("this function must return {}", ts(f, f.cur_ret)))
+      ^
+    }
+    run_defers(f, 0)
+    em(f, "ret", 0, kbool(f, 0), 0, 0, 0)
+    ^
+  }
+  $~ r RV = rval(f, value, f.cur_ret)
+  assignable(f, s, f.cur_ret, r.t)
+  ? tagg(f, f.cur_ret) {
+    em(f, "memcpy", kint(f, f.cur_sret), kvr(f, r.v), kint(f, tsz(f, f.cur_ret)), 0, 0)
+    run_defers(f, 0)
+    em(f, "ret", kint(f, f.cur_sret), kbool(f, 0), 0, 0, 0)
+  } : {
+    ? f.dl.n > 0 {
+      ; the value is fixed before the deferred code runs
+      $ keep s64 = newv(f, f.cur_ret)
+      em(f, "mov", kint(f, keep), kint(f, r.v), 0, 0, 0)
+      r.v = keep
+    }
+    run_defers(f, 0)
+    em(f, "ret", kvr(f, r.v), kbool(f, isfp_t(f, f.cur_ret)), 0, 0, 0)
+  }
+  ^
+}
+
+@ st_if (f *%Front, s s64) v {
+  $ a *%Ast = f.ast
+  $ c RV = rval(f, fnode_opt(a, s, "cond"), tp(f, "b"))
+  ? !teq(f, c.t, tp(f, "b")) {
+    front_at(f, s, \fmt("condition must be b, got {}", ts(f, c.t)))
+    ^
+  }
+  $ lt %Str = lab_new(f, "then")
+  $ le %Str = lab_new(f, "else")
+  $ lx %Str = lab_new(f, "endif")
+  $ elsv s64 = nd_val(a, s, "els")
+  $ has_els b = (a.vals.p[elsv].k != V_NONE) && (items_of(a, elsv).n > 0)
+  $~ fall %Str = lx
+  ? has_els {
+    fall = le
+  }
+  em(f, "br", kint(f, c.v), kstr(f, lt), kstr(f, fall), 0, 0)
+  em(f, "label", kstr(f, lt), 0, 0, 0, 0)
+  block(f, node_items(a, nd_val(a, s, "then")))
+  em(f, "jmp", kstr(f, lx), 0, 0, 0, 0)
+  ? has_els {
+    em(f, "label", kstr(f, le), 0, 0, 0, 0)
+    block(f, node_items(a, elsv))
+    em(f, "jmp", kstr(f, lx), 0, 0, 0, 0)
+  }
+  em(f, "label", kstr(f, lx), 0, 0, 0, 0)
+  ^
+}
+
+@ st_while (f *%Front, s s64) v {
+  $ a *%Ast = f.ast
+  $ lc %Str = lab_new(f, "cond")
+  $ lb %Str = lab_new(f, "body")
+  $ lx %Str = lab_new(f, "endloop")
+  em(f, "jmp", kstr(f, lc), 0, 0, 0, 0)
+  em(f, "label", kstr(f, lb), 0, 0, 0, 0)
+  vpush(&f.cur_loops, %Loop{ cont: lc, brk: lx, dd: f.dn })
+  block(f, node_items(a, nd_val(a, s, "body")))
+  f.cur_loops.n = f.cur_loops.n - 1
+  em(f, "jmp", kstr(f, lc), 0, 0, 0, 0)
+  em(f, "label", kstr(f, lc), 0, 0, 0, 0)
+  $ c RV = rval(f, fnode_opt(a, s, "cond"), tp(f, "b"))
+  ? !teq(f, c.t, tp(f, "b")) {
+    front_at(f, s, \fmt("loop condition must be b, got {}", ts(f, c.t)))
+    ^
+  }
+  em(f, "br", kint(f, c.v), kstr(f, lb), kstr(f, lx), 0, 0)
+  em(f, "label", kstr(f, lx), 0, 0, 0, 0)
+  ^
+}
+
+@ st_for (f *%Front, s s64) v {
+  $ a *%Ast = f.ast
+  $ saved s64 = f.cur_scope
+  f.cur_scope = scope_new(f, saved)
+  $ name %Str = fstr(a, s, "name")
+  $ lo s64 = fnode_opt(a, s, "lo")
+  $ hi s64 = fnode_opt(a, s, "hi")
+  $~ lr RV = %RV{ v: -1, t: -1 }
+  $~ hr RV = %RV{ v: -1, t: -1 }
+  ? is_lit(a, lo) {
+    hr = rval(f, hi, -1)
+    ? tk(f, hr.t) != TY_INT {
+      front_at(f, s, \fmt("loop bound must be an integer, got {}", ts(f, hr.t)))
+      ^
+    }
+    lr = rval(f, lo, hr.t)
+  } : {
+    lr = rval(f, lo, -1)
+    ? tk(f, lr.t) != TY_INT {
+      front_at(f, s, \fmt("loop start must be an integer, got {}", ts(f, lr.t)))
+      ^
+    }
+    hr = rval(f, hi, lr.t)
+  }
+  ? !teq(f, lr.t, hr.t) {
+    front_at(f, s, \fmt("loop bounds differ in type: {} and {}", ts(f, lr.t), ts(f, hr.t)))
+    ^
+  }
+  $ iv s64 = fv_new(f, 0)
+  em(f, "mov", kint(f, iv), kint(f, lr.v), 0, 0, 0)
+  $ hk s64 = fv_new(f, 0)
+  em(f, "mov", kint(f, hk), kint(f, hr.v), 0, 0, 0)
+  $ hv s64 = hk
+  ? smhas(&f.cur_taken, name) {
+    front_at(f, s, "the address of a loop counter cannot be taken")
+    ^
+  }
+  scope_put(f, f.cur_scope, name, ent_new(f, EK_VREG, iv, lr.t, 0))
+  $ lc %Str = lab_new(f, "cond")
+  $ lb %Str = lab_new(f, "body")
+  $ ls %Str = lab_new(f, "step")
+  $ lx %Str = lab_new(f, "endloop")
+  em(f, "jmp", kstr(f, lc), 0, 0, 0, 0)
+  em(f, "label", kstr(f, lb), 0, 0, 0, 0)
+  vpush(&f.cur_loops, %Loop{ cont: ls, brk: lx, dd: f.dn })
+  block(f, node_items(a, nd_val(a, s, "body")))
+  f.cur_loops.n = f.cur_loops.n - 1
+  em(f, "jmp", kstr(f, ls), 0, 0, 0, 0)
+  em(f, "label", kstr(f, ls), 0, 0, 0, 0)
+  $ one s64 = fv_new(f, 0)
+  em(f, "const", kint(f, one), kint(f, 1), 0, 0, 0)
+  $ nv s64 = fv_new(f, 0)
+  em(f, "bin", kint(f, nv), kstr(f, "+"), kint(f, iv), kint(f, one), kty(f, lr.t))
+  em(f, "mov", kint(f, iv), kint(f, nv), 0, 0, 0)
+  em(f, "jmp", kstr(f, lc), 0, 0, 0, 0)
+  em(f, "label", kstr(f, lc), 0, 0, 0, 0)
+  $ c s64 = fv_new(f, 0)
+  em(f, "cmp", kint(f, c), kstr(f, "<"), kint(f, iv), kint(f, hv), kbool(f, f.tys.p[lr.t].signed))
+  em(f, "br", kint(f, c), kstr(f, lb), kstr(f, lx), 0, 0)
+  em(f, "label", kstr(f, lx), 0, 0, 0, 0)
+  f.cur_scope = saved
+  ^
+}
+
+; the last part of a type's template name (ns.Res is Res), or "" for a type with no template
+@ tmpl_last (f *%Front, t s64) %Str {
+  ? !f.tys.p[t].has_tmpl {
+    ^ ""
+  }
+  $ tm %Str = f.tys.p[t].tmpl
+  $~ i s64 = tm.n - 1
+  * i >= 0 {
+    ? tm.p[i] == 0x2e {
+      ^ ssub(tm, i + 1, tm.n)
+    }
+    i -= 1
+  }
+  ^ tm
+}
+
+; Front.lower_match: a ?? statement. The subject is a sum in memory, and its tag picks the arm. An arm
+; with binds reads each payload into a name of its own; |_ takes the rest and must come last.
+@ lower_match (f *%Front, s s64) v {
+  $ a *%Ast = f.ast
+  $ subj RV = rval(f, fnode(a, s, "subject"), -1)
+  ? f.dead {
+    ^
+  }
+  $ addr s64 = subj.v
+  $ ty s64 = subj.t
+  ? tk(f, ty) != TY_SUM {
+    front_at(f, s, \fmt("?? needs a sum type, got {}", ts(f, ty)))
+    ^
+  }
+  $ tag s64 = fv_new(f, 0)
+  em(f, "load", kint(f, tag), kint(f, addr), kint(f, 8), kbool(f, 1), kbool(f, 0))
+  $ lx %Str = lab_new(f, "endmatch")
+  $ arms %Vec<s64> = items_of(a, nd_val(a, s, "arms"))
+  $~ arm_labels %Vec<%Str> = vnew<%Str>()
+  * k 0 arms.n {
+    vpush(&arm_labels, lab_new(f, "arm"))
+  }
+  $~ covered %SMap<s64> = smnew<s64>()
+  $~ ncov s64 = 0
+  $~ has_wild b = 0
+  * k 0 arms.n {
+    $ pat s64 = a.vals.p[tup_item(a, arms.p[k], 0)].n
+    ? a.nodes.p[pat].kind == K_PWILD {
+      has_wild = 1
+      ? k != (arms.n - 1) {
+        front_at(f, pat, "|_ must be the final arm")
+        ^
+      }
+      em(f, "jmp", kstr(f, arm_labels.p[k]), 0, 0, 0, 0)
+      *<
+    }
+    $ vn %Str = fstr(a, pat, "variant")
+    $ idx s64 = tvar(f, ty, vn)
+    ? idx < 0 {
+      front_at(f, pat, \fmt("{} has no variant {}", ts(f, ty), pyrepr(vn)))
+      ^
+    }
+    ? smhas(&covered, vn) {
+      front_at(f, pat, \fmt("variant {} matched twice", pyrepr(vn)))
+      ^
+    }
+    smset(&covered, vn, 1)
+    ncov += 1
+    $ vr %Var = f.tys.p[ty].vars.p[idx]
+    $ binds %Vec<s64> = items_of(a, nd_val(a, pat, "binds"))
+    ? binds.n != vr.tys.n {
+      front_at(f, pat, \fmt("variant {} binds {} value(s), got {}", pyrepr(vn), vr.tys.n, binds.n))
+      ^
+    }
+    $ c s64 = fv_new(f, 0)
+    $ k2 s64 = fv_new(f, 0)
+    em(f, "const", kint(f, k2), kint(f, idx), 0, 0, 0)
+    em(f, "cmp", kint(f, c), kstr(f, "=="), kint(f, tag), kint(f, k2), kbool(f, 1))
+    $ nxt %Str = lab_new(f, "next")
+    em(f, "br", kint(f, c), kstr(f, arm_labels.p[k]), kstr(f, nxt), 0, 0)
+    em(f, "label", kstr(f, nxt), 0, 0, 0, 0)
+  }
+  ? (!has_wild) && (ncov != f.tys.p[ty].vars.n) {
+    $~ miss = bnew()
+    $~ nmiss s64 = 0
+    * i 0 f.tys.p[ty].vars.n {
+      $ vnm %Str = f.tys.p[ty].vars.p[i].name
+      ? !smhas(&covered, vnm) {
+        ? nmiss > 0 {
+          bps(&miss, ", ")
+        }
+        bps(&miss, vnm)
+        nmiss += 1
+      }
+    }
+    front_at(f, s, \fmt("?? is not exhaustive; missing {} (add |_ to ignore)", bstr(&miss)))
+    ^
+  }
+  ? !has_wild {
+    em(f, "jmp", kstr(f, lx), 0, 0, 0, 0)
+  }
+  * k 0 arms.n {
+    em(f, "label", kstr(f, arm_labels.p[k]), 0, 0, 0, 0)
+    $ saved s64 = f.cur_scope
+    f.cur_scope = scope_new(f, saved)
+    $ pat s64 = a.vals.p[tup_item(a, arms.p[k], 0)].n
+    ? a.nodes.p[pat].kind == K_PVAR {
+      $ idx s64 = tvar(f, ty, fstr(a, pat, "variant"))
+      $ vr %Var = f.tys.p[ty].vars.p[idx]
+      $ binds %Vec<s64> = items_of(a, nd_val(a, pat, "binds"))
+      * j 0 binds.n {
+        $ bname %Str = a.vals.p[binds.p[j]].t
+        $ bty s64 = vr.tys.p[j]
+        $ off s64 = fv_new(f, 0)
+        em(f, "const", kint(f, off), kint(f, vr.offs.p[j]), 0, 0, 0)
+        $ pa s64 = fv_new(f, 0)
+        em(f, "bin", kint(f, pa), kstr(f, "+"), kint(f, addr), kint(f, off), kty(f, tp(f, "u64")))
+        ? tagg(f, bty) {
+          ; a private copy: the binder must not alias the subject
+          $ cs s64 = fs_new(f, tsz(f, bty), tal(f, bty), bname)
+          $ ca s64 = fv_new(f, 0)
+          em(f, "lea", kint(f, ca), kslot(f, cs), 0, 0, 0)
+          em(f, "memcpy", kint(f, ca), kint(f, pa), kint(f, tsz(f, bty)), 0, 0)
+          scope_put(f, f.cur_scope, bname, ent_new(f, EK_ADDR, ca, bty, 0))
+        } : {
+          $ bv s64 = ld(f, pa, bty)
+          scope_put(f, f.cur_scope, bname, ent_new(f, EK_VREG, bv, bty, 0))
+        }
+      }
+    }
+    $ body %Vec<s64> = node_items(a, tup_item(a, arms.p[k], 1))
+    f.dn += 1
+    * j 0 body.n {
+      stmt(f, body.p[j])
+    }
+    run_defers(f, f.dn - 1)
+    dpop(f)
+    f.cur_scope = saved
+    em(f, "jmp", kstr(f, lx), 0, 0, 0, 0)
+  }
+  em(f, "label", kstr(f, lx), 0, 0, 0, 0)
+  ^
+}
+
+; Front.lower_try: x! on a %Res<T,E> gives the T, or on an Err returns it from the function; on a
+; %Opt it gives the T, or returns None. The failure is built in the return slot, and the deferred
+; statements run before the return.
+@ lower_try (f *%Front, e s64) %RV {
+  $ a *%Ast = f.ast
+  $ inner RV = rval(f, fnode(a, e, "e"), -1)
+  ? f.dead {
+    ^ dead_rv(f)
+  }
+  $ v s64 = inner.v
+  $ ty s64 = inner.t
+  $ tmpl %Str = tmpl_last(f, ty)
+  ? (!seq(tmpl, "Res")) && (!seq(tmpl, "Opt")) {
+    front_at(f, e, \fmt("! applies to a %Res or %Opt value, not {}", ts(f, ty)))
+    ^ dead_rv(f)
+  }
+  $ rt s64 = f.cur_ret
+  ? !seq(tmpl_last(f, rt), tmpl) {
+    front_at(f, e, \fmt("! returns a {} failure, but this function returns {}", ts(f, ty), ts(f, rt)))
+    ^ dead_rv(f)
+  }
+  $ isres b = seq(tmpl, "Res")
+  ? isres && (!teq(f, f.tys.p[ty].targs.p[1], f.tys.p[rt].targs.p[1])) {
+    front_at(f, e, \fmt("! would return an {} error from a function whose error type is {}", ts(f, f.tys.p[ty].targs.p[1]), ts(f, f.tys.p[rt].targs.p[1])))
+    ^ dead_rv(f)
+  }
+  $~ good_name %Str = "Some"
+  ? isres {
+    good_name = "Ok"
+  }
+  $ gi s64 = tvar(f, ty, good_name)
+  $ gv %Var = f.tys.p[ty].vars.p[gi]
+  $ tag s64 = fv_new(f, 0)
+  em(f, "load", kint(f, tag), kint(f, v), kint(f, 8), kbool(f, 0), kbool(f, 0))
+  $ z s64 = fv_new(f, 0)
+  em(f, "const", kint(f, z), kint(f, 0), 0, 0, 0)
+  $ okv s64 = fv_new(f, 0)
+  em(f, "cmp", kint(f, okv), kstr(f, "=="), kint(f, tag), kint(f, z), kbool(f, 0))
+  $ lok %Str = lab_new(f, "try_ok")
+  $ lbad %Str = lab_new(f, "try_bad")
+  em(f, "br", kint(f, okv), kstr(f, lok), kstr(f, lbad), 0, 0)
+  em(f, "label", kstr(f, lbad), 0, 0, 0, 0)
+  $ one s64 = fv_new(f, 0)
+  em(f, "const", kint(f, one), kint(f, 1), 0, 0, 0)
+  em(f, "store", kint(f, f.cur_sret), kint(f, one), kint(f, 8), kbool(f, 0), 0)
+  ? isres {
+    $ ev %Var = f.tys.p[ty].vars.p[tvar(f, ty, "Err")]
+    $ rvr %Var = f.tys.p[rt].vars.p[tvar(f, rt, "Err")]
+    $ src s64 = fv_new(f, 0)
+    $ o1 s64 = fv_new(f, 0)
+    em(f, "const", kint(f, o1), kint(f, ev.offs.p[0]), 0, 0, 0)
+    em(f, "bin", kint(f, src), kstr(f, "+"), kint(f, v), kint(f, o1), kty(f, tp(f, "u64")))
+    $ dst s64 = fv_new(f, 0)
+    $ o2 s64 = fv_new(f, 0)
+    em(f, "const", kint(f, o2), kint(f, rvr.offs.p[0]), 0, 0, 0)
+    em(f, "bin", kint(f, dst), kstr(f, "+"), kint(f, f.cur_sret), kint(f, o2), kty(f, tp(f, "u64")))
+    em(f, "memcpy", kint(f, dst), kint(f, src), kint(f, tsz(f, ev.tys.p[0])), 0, 0)
+  }
+  run_defers(f, 0)
+  em(f, "ret", kint(f, f.cur_sret), kbool(f, 0), 0, 0, 0)
+  em(f, "label", kstr(f, lok), 0, 0, 0, 0)
+  $ pt s64 = gv.tys.p[0]
+  $ pa s64 = fv_new(f, 0)
+  $ po s64 = fv_new(f, 0)
+  em(f, "const", kint(f, po), kint(f, gv.offs.p[0]), 0, 0, 0)
+  em(f, "bin", kint(f, pa), kstr(f, "+"), kint(f, v), kint(f, po), kty(f, tp(f, "u64")))
+  ? tagg(f, pt) {
+    ^ %RV{ v: pa, t: pt }
+  }
+  ^ %RV{ v: ld(f, pa, pt), t: pt }
+}
+
+; ---- values in memory -------------------------------------------------------------
+
+; a pointer to type t (PtrT)
+@ ptr_to (f *%Front, t s64) s64 {
+  ^ ty_ptr(&f.tys, t)
+}
+
+; a fresh register for a value of type ty (Front.newv)
+@ newv (f *%Front, ty s64) s64 {
+  ? f.dead {
+    ^ 0
+  }
+  ? tk(f, ty) == TY_VEC {
+    $ v s64 = fv_vec(f, ty)
+    ? tsz(f, ty) > 16 {
+      f.wide = 1
+    }
+    ^ v
+  }
+  ^ fv_new(f, tk(f, ty) == TY_FLOAT)
+}
+
+; a one-item list of pool indexes
+@ klist1 (f *%Front, x s64) s64 {
+  $~ items %Vec<s64> = vnew<s64>()
+  vpush(&items, x)
+  $ r s64 = klist(f, items)
+  vfree(&items)
+  ^ r
+}
+
+; an operand for a register that may be None (-1)
+@ kvr (f *%Front, v s64) s64 {
+  ? v < 0 {
+    ^ 0
+  }
+  ^ kint(f, v)
+}
+
+; a load of a value of type ty from addr (Front.ld)
+@ ld (f *%Front, addr s64, ty s64) s64 {
+  $ v s64 = newv(f, ty)
+  ? tk(f, ty) == TY_VEC {
+    em(f, "intr", kint(f, v), kstr(f, "vload"), klist1(f, kint(f, addr)), 0, kty(f, ty))
+  } : {
+    em(f, "load", kint(f, v), kint(f, addr), kint(f, tsz(f, ty)), kbool(f, (tk(f, ty) == TY_INT) && f.tys.p[ty].signed), kbool(f, tk(f, ty) == TY_FLOAT))
+  }
+  ^ v
+}
+
+; a store of v, of type ty, at addr (Front.st)
+@ st (f *%Front, addr s64, v s64, ty s64) v {
+  ? tk(f, ty) == TY_VEC {
+    $~ pair %Vec<s64> = vnew<s64>()
+    vpush(&pair, kint(f, addr))
+    vpush(&pair, kint(f, v))
+    em(f, "intr", 0, kstr(f, "vstore"), klist(f, pair), 0, kty(f, ty))
+    vfree(&pair)
+  } : {
+    em(f, "store", kint(f, addr), kint(f, v), kint(f, tsz(f, ty)), kbool(f, tk(f, ty) == TY_FLOAT), 0)
+  }
+  ^
+}
+
+; Front.assignable: a value of type got where want is expected
+@ assignable (f *%Front, node s64, want s64, got s64) v {
+  ? teq(f, want, got) {
+    ^
+  }
+  ? (tk(f, want) == TY_PTR) && (tk(f, got) == TY_ARR) && teq(f, f.tys.p[want].to, f.tys.p[got].to) {
+    ^
+  }
+  ? (tk(f, want) == TY_PTR) && (tk(f, got) == TY_PTR) {
+    ? ts(f, f.tys.p[got].to) == "v" {
+      ^
+    }
+    ? ts(f, f.tys.p[want].to) == "v" {
+      ^
+    }
+  }
+  front_at(f, node, \fmt("type mismatch: expected {}, got {}", ts(f, want), ts(f, got)))
+  ^
+}
+
+; ---- lvalues and rvalues ----------------------------------------------------------
+
+; the name g.name, for g an include namespace and not a local, as a new Ident node; a call of it
+; as a new Call node (Front.ns_fold). Otherwise the node itself.
+@ ns_fold (f *%Front, e s64) s64 {
+  $ a *%Ast = f.ast
+  $~ q %Str = ""
+  $~ has_q b = 0
+  $ kd s64 = a.nodes.p[e].kind
+  ? kd == K_FIELD {
+    $ base s64 = fnode_opt(a, e, "base")
+    ? (a.nodes.p[base].kind == K_IDENT) && smhas(&f.namespaces, fstr(a, base, "name")) && (scope_get(f, f.cur_scope, fstr(a, base, "name")) < 0) {
+      q = \fmt("{}.{}", fstr(a, base, "name"), fstr(a, e, "name"))
+      has_q = 1
+    }
+  }
+  ? has_q {
+    $ n s64 = nd_at(a, K_IDENT, e)
+    nd_put(a, n, "name", v_str(a, q))
+    ^ n
+  }
+  ? kd == K_CALLP {
+    $ callee s64 = fnode_opt(a, e, "callee")
+    ? a.nodes.p[callee].kind == K_FIELD {
+      $ base2 s64 = fnode_opt(a, callee, "base")
+      ? (a.nodes.p[base2].kind == K_IDENT) && smhas(&f.namespaces, fstr(a, base2, "name")) && (scope_get(f, f.cur_scope, fstr(a, base2, "name")) < 0) {
+        $ n2 s64 = nd_at(a, K_CALL, e)
+        nd_put(a, n2, "name", v_str(a, \fmt("{}.{}", fstr(a, base2, "name"), fstr(a, callee, "name"))))
+        nd_put(a, n2, "args", nd_val(a, e, "args"))
+        nd_put(a, n2, "targs", v_none())
+        ^ n2
+      }
+    }
+  }
+  ^ e
+}
+
+; Front.no_bool_call: b(...) is the bool cast, never a call
+@ no_bool_call (f *%Front, e s64) v {
+  $ ent s64 = scope_get(f, f.cur_scope, "b")
+  ? ((ent >= 0) && (tk(f, f.ents.p[ent].ty) == TY_FN)) || omhas(&f.fns, "b") {
+    front_at(f, e, "`b(...)` is the bool cast, so the function or function pointer named b cannot be called here; `b` is the bool type, pick another name")
+    ^
+  }
+  ^
+}
+
+; Front.str_value: a %Str on the stack that points at the read-only bytes lbl, n long
+@ str_value (f *%Front, lbl %Str, n s64) %RV {
+  $ st_t s64 = f.str_t
+  $ s s64 = fs_new(f, tsz(f, st_t), tal(f, st_t), "str")
+  $ base s64 = fv_new(f, 0)
+  em(f, "lea", kint(f, base), kslot(f, s), 0, 0, 0)
+  $ p s64 = fv_new(f, 0)
+  em(f, "leas", kint(f, p), kstr(f, lbl), 0, 0, 0)
+  em(f, "store", kint(f, base), kint(f, p), kint(f, 8), kbool(f, 0), 0)
+  $ off s64 = fv_new(f, 0)
+  em(f, "const", kint(f, off), kint(f, 8), 0, 0, 0)
+  $ a2 s64 = fv_new(f, 0)
+  em(f, "bin", kint(f, a2), kstr(f, "+"), kint(f, base), kint(f, off), kty(f, tp(f, "u64")))
+  $ nv s64 = fv_new(f, 0)
+  em(f, "const", kint(f, nv), kint(f, n), 0, 0, 0)
+  em(f, "store", kint(f, a2), kint(f, nv), kint(f, 8), kbool(f, 0), 0)
+  ^ %RV{ v: base, t: st_t }
+}
+
+; Front.guard: under --check, when okv is false, print file:line:col: what and exit 134
+@ guard (f *%Front, node s64, okv s64, what %Str) v {
+  $ a *%Ast = f.ast
+  $ good %Str = lab_new(f, "ok")
+  $ bad %Str = lab_new(f, "bad")
+  em(f, "br", kint(f, okv), kstr(f, good), kstr(f, bad), 0, 0)
+  em(f, "label", kstr(f, bad), 0, 0, 0, 0)
+  $ msg %Str = \fmt("{}:{}:{}: {}\n", f.file, a.nodes.p[node].line, a.nodes.p[node].col, what)
+  $ p s64 = fv_new(f, 0)
+  em(f, "leas", kint(f, p), kstr(f, add_ro(f, msg)), 0, 0, 0)
+  $ fd s64 = fv_new(f, 0)
+  em(f, "const", kint(f, fd), kint(f, 2), 0, 0, 0)
+  $ n s64 = fv_new(f, 0)
+  em(f, "const", kint(f, n), kint(f, msg.n), 0, 0, 0)
+  $ r1 s64 = fv_new(f, 0)
+  em(f, "syscall", kint(f, r1), kint(f, 1), klist(f, items3(kint(f, fd), kint(f, p), kint(f, n))), 0, 0)
+  $ code s64 = fv_new(f, 0)
+  em(f, "const", kint(f, code), kint(f, 134), 0, 0, 0)
+  $ r2 s64 = fv_new(f, 0)
+  em(f, "syscall", kint(f, r2), kint(f, 60), klist1(f, kint(f, code)), 0, 0)
+  em(f, "trap", 0, 0, 0, 0, 0)
+  em(f, "label", kstr(f, good), 0, 0, 0, 0)
+  f.cur_calls = 1
+  ^
+}
+
+; three pool indexes as a list
+@ items3 (x s64, y s64, z s64) %Vec<s64> {
+  $~ items %Vec<s64> = vnew<s64>()
+  vpush(&items, x)
+  vpush(&items, y)
+  vpush(&items, z)
+  ^ items
+}
+
+; Front.lval: the address of an assignable expression, and its type
+@ lval (f *%Front, e0 s64) %RV {
+  $ r RV = lval_body(f, e0)
+  ? f.cur_shf && (!f.dead) {
+    f.ast.nodes.p[e0].ty = r.t
+  }
+  ^ r
+}
+
+@ lval_body (f *%Front, e0 s64) %RV {
+  ? f.dead {
+    ^ dead_rv(f)
+  }
+  $ a *%Ast = f.ast
+  $ e s64 = ns_fold(f, e0)
+  $ kd s64 = a.nodes.p[e].kind
+  ? kd == K_IDENT {
+    $ name %Str = fstr(a, e, "name")
+    $ ent s64 = scope_get(f, f.cur_scope, name)
+    ? ent < 0 {
+      ? omhas(&f.constants, name) {
+        ? omhas(&f.shc, name) {
+          $ sc %Const = omget(&f.constants, name, %Const{ ty: -1, isf: 0, iv: bg_zero(), fv: 0.0 })
+          ^ sh_const_rv(f, name, sc.ty)
+        }
+        front_at(f, e, \fmt("{} is a $$ constant and has no address", pyrepr(name)))
+        ^ dead_rv(f)
+      }
+      ? omhas(&f.binds, name) {
+        ? f.shwgsl && f.cur_shf {
+          a.nodes.p[e].shbinding = 1
+        }
+        ^ bind_rv(f, name, b(0))
+      }
+      ? omhas(&f.globals, name) {
+        $ g %Glob = omget(&f.globals, name, %Glob{ ty: -1, label: "", mut: 0 })
+        $ v s64 = fv_new(f, 0)
+        em(f, "leag", kint(f, v), kstr(f, g.label), 0, 0, 0)
+        ^ %RV{ v: v, t: g.ty }
+      }
+      front_at(f, e, \fmt("unknown name {}", pyrepr(name)))
+      ^ dead_rv(f)
+    }
+    $ en %Binding = f.ents.p[ent]
+    ? en.kind == EK_SLOT {
+      $ v s64 = fv_new(f, 0)
+      em(f, "lea", kint(f, v), kslot(f, en.val), 0, 0, 0)
+      ^ %RV{ v: v, t: en.ty }
+    }
+    ? en.kind == EK_ADDR {
+      ^ %RV{ v: en.val, t: en.ty }
+    }
+    front_at(f, e, \fmt("{} has no address here", pyrepr(name)))
+    ^ dead_rv(f)
+  }
+  ? kd == K_DEREF {
+    $ r RV = rval(f, fnode_opt(a, e, "p"), -1)
+    ? tk(f, r.t) != TY_PTR {
+      front_at(f, e, \fmt("cannot dereference {}", ts(f, r.t)))
+      ^ dead_rv(f)
+    }
+    ^ %RV{ v: r.v, t: f.tys.p[r.t].to }
+  }
+  ? kd == K_FIELD {
+    ^ field_rv(f, e, 0)
+  }
+  ? kd == K_INDEX {
+    $ bs RV = rval(f, fnode_opt(a, e, "base"), -1)
+    $~ elem s64 = -1
+    ? (tk(f, bs.t) == TY_ARR) || (tk(f, bs.t) == TY_MAT) || (tk(f, bs.t) == TY_SHVEC) {
+      elem = f.tys.p[bs.t].to
+    } : ? tk(f, bs.t) == TY_PTR {
+      elem = f.tys.p[bs.t].to
+    } : {
+      front_at(f, e, \fmt("cannot index {}", ts(f, bs.t)))
+      ^ dead_rv(f)
+    }
+    $ ix RV = rval(f, fnode_opt(a, e, "idx"), tp(f, "s64"))
+    ? tk(f, ix.t) != TY_INT {
+      front_at(f, e, \fmt("index must be an integer, got {}", ts(f, ix.t)))
+      ^ dead_rv(f)
+    }
+    $~ ixv s64 = ix.v
+    ? sh_vec(f, bs.t) || sh_mat(f, bs.t) {
+      ; a constant index past the end is an error; a runtime one clamps in shader code (12.6)
+      $ ie s64 = fnode_opt(a, e, "idx")
+      ? (a.nodes.p[ie].kind == K_INTLIT) {
+        $ ib %Big = int_bg(a, ie)
+        $ lb %Big = bg_s64(f.tys.p[bs.t].n)
+        ? bg_cmp(&ib, &lb) >= 0 {
+          front_at(f, ie, \fmt("index out of range for {}: it has {} lanes or columns", ts(f, bs.t), f.tys.p[bs.t].n))
+          ^ dead_rv(f)
+        }
+      }
+      ? f.cur_shf && f.shcpu {
+        ixv = sh_clamp_index(f, ixv, ix.t, f.tys.p[bs.t].n)
+      }
+    }
+    ? f.check && ((tk(f, bs.t) == TY_ARR) || (tk(f, bs.t) == TY_MAT) || (tk(f, bs.t) == TY_SHVEC)) {
+      $ lim s64 = fv_new(f, 0)
+      em(f, "const", kint(f, lim), kint(f, f.tys.p[bs.t].n), 0, 0, 0)
+      $ okv s64 = fv_new(f, 0)
+      em(f, "cmp", kint(f, okv), kstr(f, "<"), kint(f, ix.v), kint(f, lim), kbool(f, 0))
+      guard(f, e, okv, \fmt("index out of range for {}", ts(f, bs.t)))
+    }
+    $ sz s64 = fv_new(f, 0)
+    em(f, "const", kint(f, sz), kint(f, ty_stride(&f.tys, elem)), 0, 0, 0)
+    $ off s64 = fv_new(f, 0)
+    em(f, "bin", kint(f, off), kstr(f, "*"), kint(f, ixv), kint(f, sz), kty(f, tp(f, "u64")))
+    $ r s64 = fv_new(f, 0)
+    em(f, "bin", kint(f, r), kstr(f, "+"), kint(f, bs.v), kint(f, off), kty(f, tp(f, "u64")))
+    ^ %RV{ v: r, t: elem }
+  }
+  front_at(f, e, "not assignable")
+  ^ %RV{ v: -1, t: -1 }
+}
+
+; Front.field_base: the address of the struct a field access applies to (auto-derefs *%S)
+@ field_base (f *%Front, e s64) %RV {
+  $ a *%Ast = f.ast
+  $ r RV = rval(f, fnode_opt(a, e, "base"), -1)
+  ? tk(f, r.t) == TY_SHVEC {
+    ^ r
+  }
+  ? (tk(f, r.t) == TY_PTR) && (tk(f, f.tys.p[r.t].to) == TY_STRUCT) {
+    ^ %RV{ v: r.v, t: f.tys.p[r.t].to }
+  }
+  ? tk(f, r.t) == TY_STRUCT {
+    ^ r
+  }
+  front_at(f, e, \fmt("{} has no fields", ts(f, r.t)))
+  ^ r
+}
+
+; a field of a value: a struct's field (its address), or a swizzle of a shader vector. A swizzle of
+; one component is its address; one of several is a new vector (val, as a value), and an error as
+; an address (a swizzle can't be assigned in G1)
+@ field_rv (f *%Front, e s64, val s64) %RV {
+  $ r RV = field_rv_body(f, e, val)
+  ? f.cur_shf && (!f.dead) {
+    f.ast.nodes.p[e].ty = r.t
+  }
+  ^ r
+}
+
+@ field_rv_body (f *%Front, e s64, val s64) %RV {
+  $ a *%Ast = f.ast
+  $ fb RV = field_base(f, e)
+  ? tk(f, fb.t) == TY_SHVEC {
+    ^ swizzle_rv(f, e, fb, val)
+  }
+  ? tk(f, fb.t) != TY_STRUCT {
+    front_at(f, e, \fmt("{} has no fields", ts(f, fb.t)))
+    ^ dead_rv(f)
+  }
+  $ fi s64 = tfld(f, fb.t, fstr(a, e, "name"))
+  ? fi < 0 {
+    front_at(f, e, \fmt("{} has no field {}", ts(f, fb.t), pyrepr(fstr(a, e, "name"))))
+    ^ dead_rv(f)
+  }
+  $ off s64 = fv_new(f, 0)
+  em(f, "const", kint(f, off), kint(f, f.tys.p[fb.t].fields.p[fi].off), 0, 0, 0)
+  $ r s64 = fv_new(f, 0)
+  em(f, "bin", kint(f, r), kstr(f, "+"), kint(f, fb.v), kint(f, off), kty(f, tp(f, "u64")))
+  ^ %RV{ v: r, t: f.tys.p[fb.t].fields.p[fi].ty }
+}
+
+; the component index of a swizzle letter: x y z w, or r g b a (-1 for another letter)
+@ sw_index (c u8) s64 {
+  ? (c == 0x78) || (c == 0x72) {
+    ^ 0
+  } : ? (c == 0x79) || (c == 0x67) {
+    ^ 1
+  } : ? (c == 0x7a) || (c == 0x62) {
+    ^ 2
+  } : ? (c == 0x77) || (c == 0x61) {
+    ^ 3
+  }
+  ^ -1
+}
+
+; the set a swizzle letter is from: 0 for x y z w, 1 for r g b a
+@ sw_set (c u8) s64 {
+  ? (c == 0x72) || (c == 0x67) || (c == 0x62) || (c == 0x61) {
+    ^ 1
+  }
+  ^ 0
+}
+
+; a swizzle v.name of the shader vector fb: one component (its address, of the element type) or
+; several (val: a new vector, copied into a slot; not val: an error)
+@ swizzle_rv (f *%Front, e s64, fb RV, val s64) %RV {
+  $ a *%Ast = f.ast
+  $ name %Str = fstr(a, e, "name")
+  $ et s64 = f.tys.p[fb.t].to
+  $ nc s64 = f.tys.p[fb.t].n
+  $ esz s64 = tsz(f, et)
+  ? (name.n < 1) || (name.n > 4) {
+    front_at(f, e, \fmt("a swizzle has 1 to 4 letters, not {}", name.n))
+    ^ dead_rv(f)
+  }
+  $~ comps %Vec<s64> = vnew<s64>()
+  * i 0 name.n {
+    $ ci s64 = sw_index(name.p[i])
+    ? (ci < 0) || (sw_set(name.p[i]) != sw_set(name.p[0])) {
+      front_at(f, e, \fmt("{} is not a swizzle of {}: use x y z w, or r g b a, one set at a time", pyrepr(name), ts(f, fb.t)))
+      ^ dead_rv(f)
+    }
+    ? ci >= nc {
+      front_at(f, e, \fmt("{} has no component {}", ts(f, fb.t), pyrepr(ssub(name, i, i + 1))))
+      ^ dead_rv(f)
+    }
+    vpush(&comps, ci)
+  }
+  ? name.n == 1 {
+    $ off s64 = fv_new(f, 0)
+    em(f, "const", kint(f, off), kint(f, comps.p[0] * esz), 0, 0, 0)
+    $ r s64 = fv_new(f, 0)
+    em(f, "bin", kint(f, r), kstr(f, "+"), kint(f, fb.v), kint(f, off), kty(f, tp(f, "u64")))
+    ^ %RV{ v: r, t: et }
+  }
+  ? val == 0 {
+    front_at(f, e, "a swizzle of several components can't be assigned: assign each component on its own")
+    ^ dead_rv(f)
+  }
+  ; the result: the vector of the same kind with name.n components (vec3 -> vec2 ...)
+  $ base_name %Str = ts(f, fb.t)
+  $ rname %Str = \fmt("{}{}", ssub(base_name, 0, base_name.n - 1), name.n)
+  $ rt s64 = smget(&f.prims, rname, -1)
+  ? rt < 0 {
+    front_at(f, e, \fmt("no shader type {}", rname))
+    ^ dead_rv(f)
+  }
+  $ slot s64 = fs_new(f, tsz(f, rt), tal(f, rt), "swz")
+  $ dst s64 = fv_new(f, 0)
+  em(f, "lea", kint(f, dst), kslot(f, slot), 0, 0, 0)
+  * k 0 name.n {
+    $ soff s64 = fv_new(f, 0)
+    em(f, "const", kint(f, soff), kint(f, comps.p[k] * esz), 0, 0, 0)
+    $ sa s64 = fv_new(f, 0)
+    em(f, "bin", kint(f, sa), kstr(f, "+"), kint(f, fb.v), kint(f, soff), kty(f, tp(f, "u64")))
+    $ sv s64 = ld(f, sa, et)
+    $ doff s64 = fv_new(f, 0)
+    em(f, "const", kint(f, doff), kint(f, k * esz), 0, 0, 0)
+    $ da s64 = fv_new(f, 0)
+    em(f, "bin", kint(f, da), kstr(f, "+"), kint(f, dst), kint(f, doff), kty(f, tp(f, "u64")))
+    st(f, da, sv, et)
+  }
+  ^ %RV{ v: dst, t: rt }
+}
+
+; the type a binary operator's right side is lowered with: the left side's type, or none for a
+; comparison (lower_bin's `want if op not in CMP else None`)
+@ bwant (cmpop b, want s64) s64 {
+  ? cmpop {
+    ^ -1
+  }
+  ^ want
+}
+
+; is e a literal, or a minus on one (Front.is_lit)
+@ is_lit (a *%Ast, e s64) b {
+  $ kd s64 = a.nodes.p[e].kind
+  ? (kd == K_UN) && seq(fstr(a, e, "op"), "-") {
+    ^ is_lit(a, fnode_opt(a, e, "a"))
+  }
+  ^ (kd == K_INTLIT) || (kd == K_FLTLIT)
+}
+
+; Front.rval: the value of expression e0 (its vreg and type); want is the type it is expected
+; to have, or -1 for none
+@ rval (f *%Front, e0 s64, want s64) %RV {
+  $ r RV = rval_body(f, e0, want)
+  ? f.cur_shf && (!f.dead) {
+    f.ast.nodes.p[e0].ty = r.t
+  }
+  ^ r
+}
+
+@ rval_body (f *%Front, e0 s64, want s64) %RV {
+  ? f.dead {
+    ^ dead_rv(f)
+  }
+  $ a *%Ast = f.ast
+  $ e s64 = ns_fold(f, e0)
+  $ kd s64 = a.nodes.p[e].kind
+  ; a literal in a vector or matrix context takes the element type
+  ? (want >= 0) && ((kd == K_INTLIT) || (kd == K_FLTLIT)) && sh_any(f, want) {
+    ^ rval(f, e, sh_elem(f, want))
+  }
+  ? (want >= 0) && (tk(f, want) == TY_VEC) {
+    ; a splat of a literal or a $$ constant is one rodata constant; a splat of a value is vsplat
+    $ lbl %Str = splat_const(f, e, want, 0)
+    ? lbl.n > 0 {
+      ^ emit_vconst(f, lbl, want)
+    }
+    ? is_lit(a, e) {
+      $ vr RV = rval(f, e, f.tys.p[want].to)
+      ^ emit_vsplat(f, vr.v, want)
+    }
+  }
+  ? (kd == K_INTLIT) && (want >= 0) && (tk(f, want) == TY_FLOAT) {
+    $ bigv %Big = int_bg(a, e)
+    $ fv64 f64 = bg_to_f64(&bigv)
+    ? (f.tys.p[want].bits == 32) && (!f32_fits(fv64)) {
+      front_at(f, e, \fmt("{} does not fit in {}", bg_dec_text(&bigv), ts(f, want)))
+      ^ dead_rv(f)
+    }
+    $ v s64 = fv_new(f, 1)
+    em(f, "fconst", kint(f, v), kflt(f, fv64), kint(f, f.tys.p[want].bits), 0, 0)
+    ^ %RV{ v: v, t: want }
+  }
+  ? kd == K_INTLIT {
+    ^ rv_intlit(f, e, want)
+  }
+  ? kd == K_FLTLIT {
+    $~ ty s64 = tp(f, "f64")
+    ? (want >= 0) && (tk(f, want) == TY_FLOAT) {
+      ty = want
+    }
+    $ fv64 f64 = fnum(a, e)
+    ? (f.tys.p[ty].bits == 32) && (!f32_fits(fv64)) {
+      front_at(f, e, \fmt("{} does not fit in {}", fmt_g(fv64), ts(f, ty)))
+      ^ dead_rv(f)
+    }
+    $ v s64 = fv_new(f, 1)
+    em(f, "fconst", kint(f, v), kflt(f, fv64), kint(f, f.tys.p[ty].bits), 0, 0)
+    ^ %RV{ v: v, t: ty }
+  }
+  ? kd == K_STRLIT {
+    $ txt %Str = a.vals.p[nd_val(a, e, "v")].t
+    $~ bb = bnew()
+    bps(&bb, txt)
+    bpc(&bb, 0)
+    ^ str_value(f, add_ro(f, bstr(&bb)), txt.n)
+  }
+  ? (kd == K_EMBED) || (kd == K_WGSL) {
+    $~ data %Str = ""
+    ? kd == K_EMBED {
+      data = fe_embed(f, e)
+    } : {
+      data = fe_wgsl(f, e)
+    }
+    ? f.dead {
+      ^ dead_rv(f)
+    }
+    $~ bb = bnew()
+    bps(&bb, data)
+    bpc(&bb, 0)
+    ^ str_value(f, add_ro(f, bstr(&bb)), data.n)
+  }
+  ? kd == K_SIZEOF {
+    $ v s64 = fv_new(f, 0)
+    em(f, "const", kint(f, v), kint(f, tsz(f, fe_resolve(f, fnode_opt(a, e, "ty")))), 0, 0, 0)
+    ^ %RV{ v: v, t: tp(f, "s64") }
+  }
+  ? kd == K_TRY {
+    ^ lower_try(f, e)
+  }
+  ? kd == K_IDENT {
+    ^ rv_ident(f, e, want)
+  }
+  ? kd == K_ADDR {
+    $ r RV = lval(f, fnode_opt(a, e, "e"))
+    ^ %RV{ v: r.v, t: ptr_to(f, r.t) }
+  }
+  ? kd == K_DEREF {
+    $ r RV = lval(f, e)
+    ? tagg(f, r.t) {
+      ^ r
+    }
+    ^ %RV{ v: ld(f, r.v, r.t), t: r.t }
+  }
+  ? kd == K_FIELD {
+    $ fr RV = field_rv(f, e, 1)
+    ? tagg(f, fr.t) {
+      ^ fr
+    }
+    ^ %RV{ v: ld(f, fr.v, fr.t), t: fr.t }
+  }
+  ? kd == K_INDEX {
+    $ r2 RV = lval(f, e)
+    ? tagg(f, r2.t) {
+      ^ r2
+    }
+    ^ %RV{ v: ld(f, r2.v, r2.t), t: r2.t }
+  }
+  ? kd == K_CASTN {
+    ^ sh_ctor_node(f, e, want)
+  }
+  ? kd == K_INTRT {
+    ^ sh_intrt(f, e, want)
+  }
+  ? kd == K_CAST {
+    ^ lower_cast(f, e, want)
+  }
+  ? kd == K_UN {
+    ^ lower_un(f, e, want)
+  }
+  ? kd == K_BIN {
+    ^ lower_bin(f, e, want)
+  }
+  ? kd == K_CALL {
+    ^ lower_call(f, e, want)
+  }
+  ? kd == K_CALLP {
+    $ callee s64 = fnode_opt(a, e, "callee")
+    $ mc %MC = method_call(f, e, want)
+    ? mc.ok {
+      ^ mc.r
+    }
+    $ fr RV = rval(f, callee, -1)
+    ? tk(f, fr.t) != TY_FN {
+      front_at(f, e, \fmt("cannot call a value of type {}", ts(f, fr.t)))
+      ^ dead_rv(f)
+    }
+    ^ lower_indirect(f, e, fr.v, fr.t, nd_val(a, e, "args"))
+  }
+  ? kd == K_FNREF {
+    $ fname %Str = fstr(a, e, "name")
+    ? !omhas(&f.fns, fname) {
+      front_at(f, e, \fmt("unknown function {}", pyrepr(fname)))
+      ^ dead_rv(f)
+    }
+    ? omhas(&f.externs, fname) {
+      front_at(f, e, "the address of a C function cannot be taken; wrap it in a VIBE function")
+      ^ dead_rv(f)
+    }
+    $ v s64 = fv_new(f, 0)
+    em(f, "leaf", kint(f, v), kstr(f, fname), 0, 0, 0)
+    ^ %RV{ v: v, t: omget(&f.fns, fname, -1) }
+  }
+  ? kd == K_INTRINSIC {
+    ^ lower_intrinsic(f, e, want)
+  }
+  ? kd == K_SYSCALL {
+    ^ rv_syscall(f, e)
+  }
+  ? kd == K_STRUCTLIT {
+    ^ rv_structlit(f, e, want)
+  }
+  ? kd == K_SUMLIT {
+    ^ rv_sumlit(f, e, want)
+  }
+  ? kd == K_ARRLIT {
+    ^ rv_arrlit(f, e, want)
+  }
+  front_fail(f, "internal: unhandled expression")
+  ^ %RV{ v: -1, t: -1 }
+}
+
+; the value of an integer literal, as a Big
+@ int_bg (a *%Ast, e s64) %Big {
+  ^ bg_dec(a.vals.p[nd_val(a, e, "v")].t)
+}
+
+; the value of a float literal
+@ fnum (a *%Ast, e s64) f64 {
+  ^ a.vals.p[nd_val(a, e, "v")].f
+}
+
+; Front.rval for an integer literal: the type it takes, the range check, and the constant
+@ rv_intlit (f *%Front, e s64, want s64) %RV {
+  $ a *%Ast = f.ast
+  $ v %Big = int_bg(a, e)
+  $~ ty s64 = tp(f, "s64")
+  ? (want >= 0) && ((tk(f, want) == TY_INT) || (tk(f, want) == TY_PTR) || (tk(f, want) == TY_BOOL)) {
+    ty = want
+  }
+  ? (tk(f, ty) == TY_BOOL) && (!(lit_is(a, e, "0") || lit_is(a, e, "1"))) {
+    ty = tp(f, "s64")
+  }
+  $ p63 %Big = bg_pow2(63)
+  $ p64 %Big = bg_pow2(64)
+  ? (tk(f, ty) == TY_INT) && (tsz(f, ty) < 8) {
+    $ bits s64 = (tsz(f, ty)) * 8
+    $ one %Big = bg_s64(1)
+    $ p2 %Big = bg_pow2(bits)
+    $~ top %Big = bg_sub(&p2, &one)
+    ? f.tys.p[ty].signed {
+      $ p2s %Big = bg_pow2((bits) - 1)
+      top = bg_sub(&p2s, &one)
+    }
+    ? bg_cmp(&v, &top) > 0 {
+      front_at(f, e, \fmt("{} does not fit in {}", bg_dec_text(&v), ts(f, ty)))
+      ^ dead_rv(f)
+    }
+  } : ? (tk(f, ty) == TY_INT) && f.tys.p[ty].signed && (bg_cmp(&v, &p63) > 0) {
+    ? want < 0 {
+      ty = tp(f, "u64")
+    } : {
+      front_at(f, e, \fmt("{} does not fit in {}", bg_dec_text(&v), ts(f, ty)))
+      ^ dead_rv(f)
+    }
+  } : ? (tk(f, ty) == TY_INT) && (bg_cmp(&v, &p64) >= 0) {
+    front_at(f, e, \fmt("{} does not fit in {}", bg_dec_text(&v), ts(f, ty)))
+    ^ dead_rv(f)
+  }
+  $ r s64 = fv_new(f, 0)
+  ; a negative literal stays negative (Front.rval: e.v if e.v < 0, else e.v & 2**64-1)
+  $ zero %Big = bg_zero()
+  ? bg_cmp(&v, &zero) < 0 {
+    em(f, "const", kint(f, r), kbig(f, v), 0, 0, 0)
+  } : {
+    em(f, "const", kint(f, r), kbig(f, bg_u64(bg_low64(&v))), 0, 0, 0)
+  }
+  ^ %RV{ v: r, t: ty }
+}
+
+; Front.rval for an identifier: a $$ constant, a global, or a local
+@ rv_ident (f *%Front, e s64, want s64) %RV {
+  $ a *%Ast = f.ast
+  $ name %Str = fstr(a, e, "name")
+  $ ent s64 = scope_get(f, f.cur_scope, name)
+  ? ent < 0 {
+    ? omhas(&f.constants, name) {
+      ? f.shwgsl && f.cur_shf {
+        smset(&f.shrefs, name, 1)
+        a.nodes.p[e].shconst = 1
+      }
+      $ c %Const = omget(&f.constants, name, %Const{ ty: -1, isf: 0, iv: bg_zero(), fv: 0.0 })
+      ? omhas(&f.shc, name) {
+        ^ sh_const_rv(f, name, c.ty)
+      }
+      ? tk(f, c.ty) == TY_FLOAT {
+        $ cvr s64 = fv_new(f, 1)
+        em(f, "fconst", kint(f, cvr), kflt(f, c.fv), kint(f, f.tys.p[c.ty].bits), 0, 0)
+        ^ %RV{ v: cvr, t: c.ty }
+      }
+      $ cv s64 = fv_new(f, 0)
+      em(f, "const", kint(f, cv), kbig(f, bg_u64(bg_low64(&c.iv))), 0, 0, 0)
+      ^ %RV{ v: cv, t: c.ty }
+    }
+    ? f.shcpu && omhas(&f.binds, name) {
+      ? (tk(f, omget(&f.binds, name, -1)) == TY_RES) && (f.cur_shf || ((want >= 0) && (tk(f, want) == TY_RES))) {
+        ^ bind_rv(f, name, b(1))
+      }
+    }
+    ? omhas(&f.globals, name) {
+      ? f.shwgsl && f.cur_shf {
+        front_at(f, e, \fmt("shader code can't use the CPU global '{}'", name))
+        ^ dead_rv(f)
+      }
+      $ g %Glob = omget(&f.globals, name, %Glob{ ty: -1, label: "", mut: 0 })
+      $ ga s64 = fv_new(f, 0)
+      em(f, "leag", kint(f, ga), kstr(f, g.label), 0, 0, 0)
+      ? tagg(f, g.ty) {
+        ^ %RV{ v: ga, t: g.ty }
+      }
+      ^ %RV{ v: ld(f, ga, g.ty), t: g.ty }
+    }
+    ? omhas(&f.binds, name) {
+      ? f.shwgsl && f.cur_shf {
+        a.nodes.p[e].shbinding = 1
+      }
+      ^ bind_rv(f, name, b(1))
+    }
+    front_at(f, e, \fmt("unknown name {}", pyrepr(name)))
+    ^ dead_rv(f)
+  }
+  $ en %Binding = f.ents.p[ent]
+  ? en.kind == EK_VREG {
+    ^ %RV{ v: en.val, t: en.ty }
+  }
+  ? en.kind == EK_ADDR {
+    ? tagg(f, en.ty) {
+      ^ %RV{ v: en.val, t: en.ty }
+    }
+    ^ %RV{ v: ld(f, en.val, en.ty), t: en.ty }
+  }
+  $ sa s64 = fv_new(f, 0)
+  em(f, "lea", kint(f, sa), kslot(f, en.val), 0, 0, 0)
+  ? tagg(f, en.ty) {
+    ^ %RV{ v: sa, t: en.ty }
+  }
+  ^ %RV{ v: ld(f, sa, en.ty), t: en.ty }
+}
+
+; a cast: T(x). A vector target is a splat, which is not built yet
+@ lower_cast (f *%Front, e s64, want s64) %RV {
+  $ a *%Ast = f.ast
+  $ tyn s64 = fnode_opt(a, e, "ty")
+  ? (a.nodes.p[tyn].kind == K_TNAME) && word_in(fstr(a, tyn, "name"), SH_NAMES) {
+    ^ sh_ctor_node(f, e, want)
+  }
+  ? (a.nodes.p[tyn].kind == K_TNAME) && seq(fstr(a, tyn, "name"), "b") {
+    no_bool_call(f, e)
+  }
+  $ to s64 = fe_resolve(f, tyn)
+  $ ex s64 = fnode_opt(a, e, "e")
+  ? tk(f, to) == TY_VEC {
+    ; f32x4(x): every lane gets x; a constant x is one constant in rodata
+    $ lbl0 %Str = splat_const(f, ex, to, 1)
+    ? lbl0.n > 0 {
+      ^ emit_vconst(f, lbl0, to)
+    }
+    $ vr RV = rval(f, ex, f.tys.p[to].to)
+    ? teq(f, vr.t, to) {
+      ^ %RV{ v: vr.v, t: to }
+    }
+    ? !teq(f, vr.t, f.tys.p[to].to) {
+      front_at(f, e, \fmt("{}(...) broadcasts a {}, got {}", ts(f, to), ts(f, f.tys.p[to].to), ts(f, vr.t)))
+      ^ dead_rv(f)
+    }
+    ^ emit_vsplat(f, vr.v, to)
+  }
+  $ v RV = rval(f, ex, -1)
+  ? tk(f, v.t) == TY_VEC {
+    front_at(f, e, "a vector converts only to itself; use \\vget or \\vsum to get a scalar out")
+    ^ dead_rv(f)
+  }
+  ? tagg(f, v.t) || tagg(f, to) {
+    front_at(f, e, "cannot cast aggregates")
+    ^ dead_rv(f)
+  }
+  ? teq(f, to, v.t) {
+    ^ %RV{ v: v.v, t: to }
+  }
+  ? teq(f, to, tp(f, "b")) && ((tk(f, v.t) == TY_INT) || (tk(f, v.t) == TY_PTR)) {
+    $ z s64 = fv_new(f, 0)
+    em(f, "const", kint(f, z), kint(f, 0), 0, 0, 0)
+    $ d s64 = fv_new(f, 0)
+    em(f, "cmp", kint(f, d), kstr(f, "!="), kint(f, v.v), kint(f, z), kbool(f, 0))
+    ^ %RV{ v: d, t: to }
+  }
+  ? f.shcpu && f.cur_shf && (tk(f, v.t) == TY_FLOAT) && (tk(f, to) == TY_INT) {
+    ^ %RV{ v: sh_f2i(f, v.v, to), t: to }
+  }
+  $ d2 s64 = newv(f, to)
+  em(f, "cvt", kint(f, d2), kint(f, v.v), kty(f, v.t), kty(f, to), 0)
+  ^ %RV{ v: d2, t: to }
+}
+
+; a unary operator: -x, !x, ~x, and a negative literal of the smallest integer type
+@ lower_un (f *%Front, e s64, want s64) %RV {
+  $ a *%Ast = f.ast
+  $ op %Str = fstr(a, e, "op")
+  $ ae s64 = fnode_opt(a, e, "a")
+  ? seq(op, "-") && (a.nodes.p[ae].kind == K_INTLIT) && (want >= 0) && (tk(f, want) == TY_INT) && f.tys.p[want].signed && (tsz(f, want) < 8) {
+    $ lim %Big = bg_pow2((tsz(f, want) * 8) - 1)
+    $ av %Big = int_bg(a, ae)
+    ? bg_cmp(&av, &lim) == 0 {
+      $ nv s64 = fv_new(f, 0)
+      $ ng %Big = bg_neg(&av)
+      em(f, "const", kint(f, nv), kbig(f, ng), 0, 0, 0)
+      ^ %RV{ v: nv, t: want }
+    }
+  }
+  ? seq(op, "!") {
+    $ r RV = rval(f, ae, tp(f, "b"))
+    ? sh_bvec(f, r.t) {
+      ^ sh_un(f, e, op, r)
+    }
+    ? !teq(f, r.t, tp(f, "b")) {
+      front_at(f, e, \fmt("! needs b, got {}", ts(f, r.t)))
+      ^ dead_rv(f)
+    }
+    $ z s64 = fv_new(f, 0)
+    em(f, "const", kint(f, z), kint(f, 0), 0, 0, 0)
+    $ d s64 = fv_new(f, 0)
+    em(f, "cmp", kint(f, d), kstr(f, "=="), kint(f, r.v), kint(f, z), kbool(f, 0))
+    ^ %RV{ v: d, t: tp(f, "b") }
+  }
+  $ v RV = rval(f, ae, want)
+  ? seq(op, "-") && sh_any(f, v.t) {
+    ^ sh_un(f, e, op, v)
+  }
+  ? seq(op, "-") && (tk(f, v.t) == TY_VEC) {
+    $ z2 s64 = newv(f, v.t)
+    em(f, "intr", kint(f, z2), kstr(f, "vzero"), klist(f, vnew<s64>()), 0, kty(f, v.t))
+    $ d2 s64 = newv(f, v.t)
+    $~ zv %Vec<s64> = vnew<s64>()
+    vpush(&zv, kint(f, z2))
+    vpush(&zv, kint(f, v.v))
+    em(f, "intr", kint(f, d2), kstr(f, "vbin"), klist(f, zv), kstr(f, "-"), kty(f, v.t))
+    vfree(&zv)
+    ^ %RV{ v: d2, t: v.t }
+  }
+  ? seq(op, "-") {
+    ? tk(f, v.t) == TY_FLOAT {
+      $ d3 s64 = fv_new(f, 1)
+      em(f, "fun", kint(f, d3), kstr(f, "-"), kint(f, v.v), kint(f, f.tys.p[v.t].bits), 0)
+      ^ %RV{ v: d3, t: v.t }
+    }
+    ? tk(f, v.t) != TY_INT {
+      front_at(f, e, \fmt("- needs a number, got {}", ts(f, v.t)))
+      ^ dead_rv(f)
+    }
+    $ d4 s64 = fv_new(f, 0)
+    em(f, "un", kint(f, d4), kstr(f, "-"), kint(f, v.v), kty(f, v.t), 0)
+    ^ %RV{ v: d4, t: v.t }
+  }
+  ? seq(op, "~") {
+    ? tk(f, v.t) != TY_INT {
+      front_at(f, e, \fmt("~ needs an integer, got {}", ts(f, v.t)))
+      ^ dead_rv(f)
+    }
+    $ d5 s64 = fv_new(f, 0)
+    em(f, "un", kint(f, d5), kstr(f, "~"), kint(f, v.v), kty(f, v.t), 0)
+    ^ %RV{ v: d5, t: v.t }
+  }
+  front_fail(f, \fmt("internal: unary {}", pyrepr(op)))
+  ^ %RV{ v: -1, t: -1 }
+}
+
+; a binary operator: && and || short-circuit; the rest go through finish_bin
+@ lower_bin (f *%Front, e s64, want s64) %RV {
+  $ a *%Ast = f.ast
+  $ op %Str = fstr(a, e, "op")
+  $ la s64 = fnode_opt(a, e, "a")
+  $ lb s64 = fnode_opt(a, e, "b")
+  ? seq(op, "&&") || seq(op, "||") {
+    $ ar RV = rval(f, la, tp(f, "b"))
+    ? sh_bvec(f, ar.t) {
+      ^ sh_logic(f, e, op, ar, rval(f, lb, ar.t))
+    }
+    ? !teq(f, ar.t, tp(f, "b")) {
+      front_at(f, e, \fmt("{} needs b, got {}", op, ts(f, ar.t)))
+      ^ dead_rv(f)
+    }
+    $ d s64 = fv_new(f, 0)
+    $ lrhs %Str = lab_new(f, "sc")
+    $ lend %Str = lab_new(f, "scend")
+    em(f, "mov", kint(f, d), kint(f, ar.v), 0, 0, 0)
+    ? seq(op, "&&") {
+      em(f, "br", kint(f, ar.v), kstr(f, lrhs), kstr(f, lend), 0, 0)
+    } : {
+      em(f, "br", kint(f, ar.v), kstr(f, lend), kstr(f, lrhs), 0, 0)
+    }
+    em(f, "label", kstr(f, lrhs), 0, 0, 0, 0)
+    $ br2 RV = rval(f, lb, tp(f, "b"))
+    ? !teq(f, br2.t, tp(f, "b")) {
+      front_at(f, e, \fmt("{} needs b, got {}", op, ts(f, br2.t)))
+      ^ dead_rv(f)
+    }
+    em(f, "mov", kint(f, d), kint(f, br2.v), 0, 0, 0)
+    em(f, "jmp", kstr(f, lend), 0, 0, 0, 0)
+    em(f, "label", kstr(f, lend), 0, 0, 0, 0)
+    ^ %RV{ v: d, t: tp(f, "b") }
+  }
+  $ cmpop b = is_cmp(op)
+  ? is_lit(a, la) && (!is_lit(a, lb)) {
+    $ bv RV = rval(f, lb, bwant(cmpop, want))
+    $~ lwant s64 = bv.t
+    ? tk(f, bv.t) == TY_PTR {
+      lwant = tp(f, "s64")
+    }
+    $ av RV = rval(f, la, lwant)
+    ^ finish_bin(f, e, op, av, bv)
+  }
+  $ av2 RV = rval(f, la, bwant(cmpop, want))
+  $~ rwant s64 = av2.t
+  ? (tk(f, av2.t) == TY_PTR) && (!cmpop) {
+    rwant = tp(f, "s64")
+  }
+  $ bv2 RV = rval(f, lb, rwant)
+  ^ finish_bin(f, e, op, av2, bv2)
+}
+
+; the operator on two values of known types (Front.finish_bin)
+@ finish_bin (f *%Front, e s64, op %Str, x %RV, y %RV) %RV {
+  $ a *%Ast = f.ast
+  $ av s64 = x.v
+  $ at s64 = x.t
+  $ bv s64 = y.v
+  $ bt s64 = y.t
+  $ cmpop b = is_cmp(op)
+  ? sh_any(f, at) || sh_any(f, bt) {
+    ^ sh_bin(f, e, op, x, y)
+  }
+  ? (tk(f, at) == TY_VEC) || (tk(f, bt) == TY_VEC) {
+    ? !teq(f, at, bt) {
+      $~ scalar_side s64 = bt
+      ? tk(f, at) == TY_VEC {
+        scalar_side = at
+      }
+      front_at(f, e, \fmt("type mismatch: {} {} {} (broadcast a scalar with {}(x))", ts(f, at), op, ts(f, bt), ts(f, scalar_side)))
+      ^ dead_rv(f)
+    }
+    $~ okops b = is_flt_bin(op)
+    ? tk(f, f.tys.p[at].to) != TY_FLOAT {
+      okops = (op == "+") || (op == "-") || (op == "*") || (op == "&") || (op == "|") || (op == "^")
+    }
+    ? !okops {
+      front_at(f, e, \fmt("operator {} is not defined on {}", pyrepr(op), ts(f, at)))
+      ^ dead_rv(f)
+    }
+    $ d s64 = newv(f, at)
+    em(f, "intr", kint(f, d), kstr(f, "vbin"), klist(f, items2(kint(f, av), kint(f, bv))), kstr(f, op), kty(f, at))
+    ^ %RV{ v: d, t: at }
+  }
+  ? cmpop && (tagg(f, at) || tagg(f, bt)) {
+    ? teq(f, at, bt) && teq(f, at, f.str_t) && ((op == "==") || (op == "!=")) && omhas(&f.fns, "seq") {
+      $ d s64 = fv_new(f, 0)
+      em(f, "call", kint(f, d), kstr(f, "seq"), klist(f, items2(kint(f, av), kint(f, bv))), klist(f, items2(kbool(f, 0), kbool(f, 0))), kbool(f, 0))
+      f.cur_calls = 1
+      $~ res s64 = d
+      ? op == "!=" {
+        $ z s64 = fv_new(f, 0)
+        em(f, "const", kint(f, z), kint(f, 0), 0, 0, 0)
+        $ n s64 = fv_new(f, 0)
+        em(f, "cmp", kint(f, n), kstr(f, "=="), kint(f, d), kint(f, z), kbool(f, 0))
+        res = n
+      }
+      ^ %RV{ v: res, t: tp(f, "b") }
+    }
+    front_at(f, e, \fmt("{} cannot be applied to {}; compare the fields (strings: include std.vibe, or use seq)", op, ts(f, at)))
+    ^ dead_rv(f)
+  }
+  ? cmpop {
+    ? (tk(f, at) == TY_FLOAT) || (tk(f, bt) == TY_FLOAT) {
+      ? !teq(f, at, bt) {
+        front_at(f, e, \fmt("cannot compare {} with {}", ts(f, at), ts(f, bt)))
+        ^ dead_rv(f)
+      }
+      $ fd s64 = fv_new(f, 0)
+      em(f, "fcmp", kint(f, fd), kstr(f, op), kint(f, av), kint(f, bv), kint(f, f.tys.p[at].bits))
+      ^ %RV{ v: fd, t: tp(f, "b") }
+    }
+    $ okc b = teq(f, at, bt) || ((tk(f, at) == TY_PTR) && (tk(f, bt) == TY_PTR))
+    ? !okc {
+      front_at(f, e, \fmt("cannot compare {} with {}", ts(f, at), ts(f, bt)))
+      ^ dead_rv(f)
+    }
+    $ signed b = (tk(f, at) == TY_INT) && f.tys.p[at].signed
+    $ cd s64 = fv_new(f, 0)
+    em(f, "cmp", kint(f, cd), kstr(f, op), kint(f, av), kint(f, bv), kbool(f, signed))
+    ^ %RV{ v: cd, t: tp(f, "b") }
+  }
+  ? (tk(f, at) == TY_PTR) && (tk(f, bt) == TY_INT) && ((op == "+") || (op == "-")) {
+    $ sz s64 = fv_new(f, 0)
+    em(f, "const", kint(f, sz), kint(f, tsz(f, f.tys.p[at].to)), 0, 0, 0)
+    $ scaled s64 = fv_new(f, 0)
+    em(f, "bin", kint(f, scaled), kstr(f, "*"), kint(f, bv), kint(f, sz), kty(f, tp(f, "u64")))
+    $ pd s64 = fv_new(f, 0)
+    em(f, "bin", kint(f, pd), kstr(f, op), kint(f, av), kint(f, scaled), kty(f, tp(f, "u64")))
+    ^ %RV{ v: pd, t: at }
+  }
+  ? (tk(f, at) == TY_PTR) && (tk(f, bt) == TY_PTR) && seq(op, "-") {
+    $ diff s64 = fv_new(f, 0)
+    em(f, "bin", kint(f, diff), kstr(f, "-"), kint(f, av), kint(f, bv), kty(f, tp(f, "u64")))
+    $ sz2 s64 = fv_new(f, 0)
+    em(f, "const", kint(f, sz2), kint(f, tsz(f, f.tys.p[at].to)), 0, 0, 0)
+    $ qd s64 = fv_new(f, 0)
+    em(f, "bin", kint(f, qd), kstr(f, "/"), kint(f, diff), kint(f, sz2), kty(f, tp(f, "s64")))
+    ^ %RV{ v: qd, t: tp(f, "s64") }
+  }
+  ? tk(f, at) == TY_FLOAT {
+    ? !teq(f, at, bt) {
+      front_at(f, e, \fmt("type mismatch: {} {} {}", ts(f, at), op, ts(f, bt)))
+      ^ dead_rv(f)
+    }
+    ? !is_flt_bin(op) {
+      front_at(f, e, \fmt("operator {} is not defined on {}", pyrepr(op), ts(f, at)))
+      ^ dead_rv(f)
+    }
+    $ fb s64 = fv_new(f, 1)
+    em(f, "fbin", kint(f, fb), kstr(f, op), kint(f, av), kint(f, bv), kint(f, f.tys.p[at].bits))
+    ^ %RV{ v: fb, t: at }
+  }
+  ? (tk(f, at) != TY_INT) || (tk(f, bt) != TY_INT) {
+    front_at(f, e, \fmt("operator {} needs numbers, got {} and {}", pyrepr(op), ts(f, at), ts(f, bt)))
+    ^ dead_rv(f)
+  }
+  ? !teq(f, at, bt) {
+    front_at(f, e, \fmt("type mismatch: {} {} {} (VIBE never converts silently)", ts(f, at), op, ts(f, bt)))
+    ^ dead_rv(f)
+  }
+  ? !is_int_bin(op) {
+    front_at(f, e, \fmt("operator {} is not defined on {}", pyrepr(op), ts(f, at)))
+    ^ dead_rv(f)
+  }
+  ? f.check && ((op == "/") || (op == "%")) {
+    $ z2 s64 = fv_new(f, 0)
+    em(f, "const", kint(f, z2), kint(f, 0), 0, 0, 0)
+    $ nz s64 = fv_new(f, 0)
+    em(f, "cmp", kint(f, nz), kstr(f, "!="), kint(f, bv), kint(f, z2), kbool(f, 0))
+    guard(f, e, nz, "division by zero")
+  }
+  ; in shader code an integer / % << >> follows WGSL: the zero and MIN / -1 cases, and
+  ; the shift count taken & 31
+  ? f.shcpu && f.cur_shf && word_in(op, "/ % << >>") {
+    ^ %RV{ v: sh_lane(f, op, av, bv, at), t: at }
+  }
+  $ d3 s64 = fv_new(f, 0)
+  em(f, "bin", kint(f, d3), kstr(f, op), kint(f, av), kint(f, bv), kty(f, at))
+  ^ %RV{ v: d3, t: at }
+}
+
+; two pool indexes as a list
+@ items2 (x s64, y s64) %Vec<s64> {
+  $~ items %Vec<s64> = vnew<s64>()
+  vpush(&items, x)
+  vpush(&items, y)
+  ^ items
+}
+
+; Front.lower_call: a call of a named function (a function pointer or a value of fn type is
+; called through lower_indirect)
+@ lower_call (f *%Front, e s64, want s64) %RV {
+  $~ none %Vec<%Pre> = vnew<%Pre>()
+  ^ lower_call_pre(f, e, want, "", 0, none)
+}
+
+; Front.lower_call with its pre (the arguments lowered already, by index) and, when haskey, the
+; name key of a generic instance to call (Python's name=key)
+@ lower_call_pre (f *%Front, e s64, want s64, key %Str, haskey b, pre %Vec<%Pre>) %RV {
+  ? f.dead {
+    ^ dead_rv(f)
+  }
+  $ a *%Ast = f.ast
+  $~ name %Str = fstr(a, e, "name")
+  $ args %Vec<s64> = node_items(a, nd_val(a, e, "args"))
+  ? haskey {
+    name = key
+  } : ? smhas(&f.tbind, name) && (args.n == 1) {
+    $ tn s64 = nd_at(a, K_TNAME, e)
+    nd_put(a, tn, "name", v_str(a, name))
+    $ cn s64 = nd_at(a, K_CAST, e)
+    nd_put(a, cn, "ty", v_node(a, tn))
+    nd_put(a, cn, "e", v_node(a, args.p[0]))
+    ^ lower_cast(f, cn, want)
+  }
+  ? (!haskey) && omhas(&f.tfns, name) {
+    ^ generic_call(f, e, want, pre)
+  }
+  ; CPU code may call an entry as an ordinary function, under its symbol "@name"
+  ? (!omhas(&f.fns, name)) && (!f.cur_shf) && omhas(&f.fns, \fmt("@{}", name)) {
+    name = \fmt("@{}", name)
+  }
+  ? !omhas(&f.fns, name) {
+    $ ent s64 = scope_get(f, f.cur_scope, name)
+    ? (ent >= 0) || omhas(&f.globals, name) {
+      $ idn s64 = nd_at(a, K_IDENT, e)
+      nd_put(a, idn, "name", v_str(a, name))
+      $ fr RV = rval(f, idn, -1)
+      ? tk(f, fr.t) != TY_FN {
+        front_at(f, e, \fmt("{} is not callable (it is {})", pyrepr(name), ts(f, fr.t)))
+        ^ dead_rv(f)
+      }
+      ^ lower_indirect(f, e, fr.v, fr.t, nd_val(a, e, "args"))
+    }
+    ; an entry is no function Vibe code can call
+    ? omhas(&f.fns, \fmt("@{}", name)) {
+      front_at(f, e, \fmt("entry {} can't be called from Vibe code: it runs on the GPU", pyrepr(name)))
+      ^ dead_rv(f)
+    }
+    front_at(f, e, \fmt("unknown function {}", pyrepr(name)))
+    ^ dead_rv(f)
+  }
+  $ sig s64 = omget(&f.fns, name, -1)
+  $ params %Vec<s64> = f.tys.p[sig].params
+  $~ ext_var b = 0
+  ? omhas(&f.externs, name) {
+    $ ext %Ext = omget(&f.externs, name, %Ext{ lib: "", haslib: 0, ps: vnew<s64>(), rt: -1, variadic: 0, csym: "", hascsym: 0 })
+    ext_var = ext.variadic
+  }
+  $~ extra %Vec<s64> = vnew<s64>()
+  ? ext_var && (args.n > params.n) {
+    $ np s64 = params.n
+    * k np args.n {
+      vpush(&extra, args.p[k])
+    }
+  } : ? args.n != params.n {
+    front_at(f, e, \fmt("{} takes {} argument(s), got {}", fstr(a, e, "name"), params.n, args.n))
+    ^ dead_rv(f)
+  }
+  f.cur_calls = 1
+  $~ argv %Vec<s64> = vnew<s64>()
+  $~ argf %Vec<s64> = vnew<s64>()
+  $ ret s64 = f.tys.p[sig].ret
+  ? tagg(f, ret) {
+    $ rs s64 = fs_new(f, tsz(f, ret), tal(f, ret), "ret")
+    $ rv2 s64 = fv_new(f, 0)
+    em(f, "lea", kint(f, rv2), kslot(f, rs), 0, 0, 0)
+    vpush(&argv, kint(f, rv2))
+    vpush(&argf, kbool(f, 0))
+  }
+  * k 0 params.n {
+    $ pt s64 = params.p[k]
+    $~ ar RV = dead_rv(f)
+    ? (k < pre.n) && pre.p[k].on {
+      ar = %RV{ v: pre.p[k].v, t: pre.p[k].t }
+    } : {
+      ar = rval(f, args.p[k], pt)
+    }
+    assignable(f, e, pt, ar.t)
+    ? tagg(f, pt) {
+      $ cs s64 = fs_new(f, tsz(f, pt), tal(f, pt), "argcopy")
+      $ c s64 = fv_new(f, 0)
+      em(f, "lea", kint(f, c), kslot(f, cs), 0, 0, 0)
+      em(f, "memcpy", kint(f, c), kint(f, ar.v), kint(f, tsz(f, pt)), 0, 0)
+      vpush(&argv, kint(f, c))
+      vpush(&argf, kbool(f, 0))
+    } : {
+      vpush(&argv, kint(f, ar.v))
+      vpush(&argf, kbool(f, isfp_t(f, pt)))
+    }
+  }
+  * k 0 extra.n {
+    $ xr RV = rval(f, extra.p[k], -1)
+    ? teq(f, xr.t, f.str_t) {
+      front_at(f, e, "pass s.p, not a %Str, to a C function")
+      ^ dead_rv(f)
+    }
+    ? tagg(f, xr.t) {
+      front_at(f, e, \fmt("cannot pass {} to a variadic C function", ts(f, xr.t)))
+      ^ dead_rv(f)
+    }
+    $~ xv s64 = xr.v
+    ? teq(f, xr.t, tp(f, "f32")) {
+      $ d2 s64 = fv_new(f, 1)
+      em(f, "cvt", kint(f, d2), kint(f, xv), kty(f, tp(f, "f32")), kty(f, tp(f, "f64")), 0)
+      xv = d2
+    }
+    vpush(&argv, kint(f, xv))
+    vpush(&argf, kbool(f, isfp_t(f, xr.t)))
+  }
+  ? teq(f, ret, tp(f, "v")) {
+    em(f, "call", 0, kstr(f, name), klist(f, argv), klist(f, argf), kbool(f, 0))
+    vfree(&argv)
+    vfree(&argf)
+    ^ %RV{ v: -1, t: ret }
+  }
+  $ d s64 = newv(f, ret)
+  em(f, "call", kint(f, d), kstr(f, name), klist(f, argv), klist(f, argf), kbool(f, isfp_t(f, ret)))
+  vfree(&argv)
+  vfree(&argf)
+  ^ %RV{ v: d, t: ret }
+}
+
+; Front.lower_indirect: a call through the function pointer fv of type sig (the same ABI as a
+; direct call)
+@ lower_indirect (f *%Front, e s64, fv s64, sig s64, argexprs s64) %RV {
+  $ a *%Ast = f.ast
+  $ args %Vec<s64> = items_of(a, argexprs)
+  $ params %Vec<s64> = f.tys.p[sig].params
+  ? args.n != params.n {
+    front_at(f, e, \fmt("this function takes {} argument(s), got {}", params.n, args.n))
+    ^ dead_rv(f)
+  }
+  f.cur_calls = 1
+  $~ argv %Vec<s64> = vnew<s64>()
+  $~ argf %Vec<s64> = vnew<s64>()
+  $ ret s64 = f.tys.p[sig].ret
+  ? tagg(f, ret) {
+    $ rs s64 = fs_new(f, tsz(f, ret), tal(f, ret), "ret")
+    $ rv2 s64 = fv_new(f, 0)
+    em(f, "lea", kint(f, rv2), kslot(f, rs), 0, 0, 0)
+    vpush(&argv, kint(f, rv2))
+    vpush(&argf, kbool(f, 0))
+  }
+  * k 0 params.n {
+    $ pt s64 = params.p[k]
+    $ ar RV = rval(f, a.vals.p[args.p[k]].n, pt)
+    assignable(f, e, pt, ar.t)
+    ? tagg(f, pt) {
+      $ cs s64 = fs_new(f, tsz(f, pt), tal(f, pt), "argcopy")
+      $ c s64 = fv_new(f, 0)
+      em(f, "lea", kint(f, c), kslot(f, cs), 0, 0, 0)
+      em(f, "memcpy", kint(f, c), kint(f, ar.v), kint(f, tsz(f, pt)), 0, 0)
+      vpush(&argv, kint(f, c))
+      vpush(&argf, kbool(f, 0))
+    } : {
+      vpush(&argv, kint(f, ar.v))
+      vpush(&argf, kbool(f, isfp_t(f, pt)))
+    }
+  }
+  ? teq(f, ret, tp(f, "v")) {
+    em(f, "calli", 0, kint(f, fv), klist(f, argv), klist(f, argf), kbool(f, 0))
+    vfree(&argv)
+    vfree(&argf)
+    ^ %RV{ v: -1, t: ret }
+  }
+  $ d s64 = newv(f, ret)
+  em(f, "calli", kint(f, d), kint(f, fv), klist(f, argv), klist(f, argf), kbool(f, isfp_t(f, ret)))
+  vfree(&argv)
+  vfree(&argf)
+  ^ %RV{ v: d, t: ret }
+}
+
+; Front.rval for a syscall: at most six scalar arguments, the number as an integer
+@ rv_syscall (f *%Front, e s64) %RV {
+  $ a *%Ast = f.ast
+  $ nodes %Vec<s64> = node_items(a, nd_val(a, e, "args"))
+  ? nodes.n > 6 {
+    front_at(f, e, "a syscall takes at most 6 arguments")
+    ^ dead_rv(f)
+  }
+  $~ argl %Vec<s64> = vnew<s64>()
+  * k 0 nodes.n {
+    $ r RV = rval(f, nodes.p[k], tp(f, "s64"))
+    $ rk s64 = tk(f, r.t)
+    ? (rk != TY_INT) && (rk != TY_PTR) && (rk != TY_BOOL) {
+      ? rk != TY_ARR {
+        front_at(f, e, \fmt("syscall arguments must be scalar, got {}", ts(f, r.t)))
+        ^ dead_rv(f)
+      }
+    }
+    vpush(&argl, kint(f, r.v))
+  }
+  $ d s64 = fv_new(f, 0)
+  $ num %Big = bg_dec(a.vals.p[nd_val(a, e, "num")].t)
+  em(f, "syscall", kint(f, d), kbig(f, num), klist(f, argl), 0, 0)
+  vfree(&argl)
+  f.cur_calls = 1
+  ^ %RV{ v: d, t: tp(f, "s64") }
+}
+
+; the text of a list of names, joined by ", " (Python's ", ".join)
+@ join_names (names %Vec<%Str>) %Str {
+  $~ b = bnew()
+  * k 0 names.n {
+    ? k > 0 {
+      bps(&b, ", ")
+    }
+    bps(&b, names.p[k])
+  }
+  ^ bstr(&b)
+}
+
+; Front.rval for a struct literal: each field, in the struct's order, into a slot
+@ rv_structlit (f *%Front, e s64, want s64) %RV {
+  $ a *%Ast = f.ast
+  $ tyname %Str = fstr(a, e, "tyname")
+  $ ty s64 = fe_lit_type(f, e, want, TY_STRUCT)
+  $~ given %OMap<s64> = omnew<s64>()
+  $ inits %Vec<s64> = items_of(a, nd_val(a, e, "inits"))
+  * k 0 inits.n {
+    $ fname %Str = a.vals.p[tup_item(a, inits.p[k], 0)].t
+    $ fnode s64 = a.vals.p[tup_item(a, inits.p[k], 1)].n
+    ? omhas(&given, fname) {
+      front_at(f, e, \fmt("field {} initialised twice", pyrepr(fname)))
+      ^ dead_rv(f)
+    }
+    omset(&given, fname, fnode)
+  }
+  $~ missing %Vec<%Str> = vnew<%Str>()
+  * k 0 f.tys.p[ty].fields.n {
+    $ fn2 %Str = f.tys.p[ty].fields.p[k].name
+    ? !omhas(&given, fn2) {
+      vpush(&missing, fn2)
+    }
+  }
+  ? missing.n > 0 {
+    front_at(f, e, \fmt("struct literal missing field(s): {}", join_names(missing)))
+    ^ dead_rv(f)
+  }
+  $~ extra %Str = ""
+  $~ has_extra b = 0
+  $~ pos s64 = 0
+  $~ ge s64 = onext(&given, &pos)
+  * ge >= 0 {
+    $ kname %Str = okey(&given, ge)
+    ? (!has_extra) && (tfld(f, ty, kname) < 0) {
+      extra = kname
+      has_extra = 1
+    }
+    ge = onext(&given, &pos)
+  }
+  ? has_extra {
+    front_at(f, e, \fmt("{} has no field {}", ts(f, ty), pyrepr(extra)))
+    ^ dead_rv(f)
+  }
+  $ s s64 = fs_new(f, tsz(f, ty), tal(f, ty), tyname)
+  $ base s64 = fv_new(f, 0)
+  em(f, "lea", kint(f, base), kslot(f, s), 0, 0, 0)
+  * k 0 f.tys.p[ty].fields.n {
+    $ fld %Fld = f.tys.p[ty].fields.p[k]
+    $ gv s64 = omget(&given, fld.name, -1)
+    $ vr RV = rval(f, gv, fld.ty)
+    assignable(f, e, fld.ty, vr.t)
+    $ off s64 = fv_new(f, 0)
+    em(f, "const", kint(f, off), kint(f, fld.off), 0, 0, 0)
+    $ fa s64 = fv_new(f, 0)
+    em(f, "bin", kint(f, fa), kstr(f, "+"), kint(f, base), kint(f, off), kty(f, tp(f, "u64")))
+    ? tagg(f, fld.ty) {
+      em(f, "memcpy", kint(f, fa), kint(f, vr.v), kint(f, tsz(f, fld.ty)), 0, 0)
+    } : {
+      st(f, fa, vr.v, fld.ty)
+    }
+  }
+  ^ %RV{ v: base, t: ty }
+}
+
+; Front.rval for a sum literal: the variant's tag, then its values
+@ rv_sumlit (f *%Front, e s64, want s64) %RV {
+  $ a *%Ast = f.ast
+  $ tyname %Str = fstr(a, e, "tyname")
+  $ ty s64 = fe_lit_type(f, e, want, TY_SUM)
+  $ vname %Str = fstr(a, e, "variant")
+  $ idx s64 = tvar(f, ty, vname)
+  ? idx < 0 {
+    front_at(f, e, \fmt("{} has no variant {}", ts(f, ty), pyrepr(vname)))
+    ^ dead_rv(f)
+  }
+  $ vtys %Vec<s64> = f.tys.p[ty].vars.p[idx].tys
+  $ voffs %Vec<s64> = f.tys.p[ty].vars.p[idx].offs
+  $ args %Vec<s64> = node_items(a, nd_val(a, e, "args"))
+  ? args.n != vtys.n {
+    front_at(f, e, \fmt("variant {} takes {} value(s), got {}", pyrepr(vname), vtys.n, args.n))
+    ^ dead_rv(f)
+  }
+  $ s s64 = fs_new(f, tsz(f, ty), tal(f, ty), tyname)
+  $ base s64 = fv_new(f, 0)
+  em(f, "lea", kint(f, base), kslot(f, s), 0, 0, 0)
+  $ t s64 = fv_new(f, 0)
+  em(f, "const", kint(f, t), kint(f, idx), 0, 0, 0)
+  em(f, "store", kint(f, base), kint(f, t), kint(f, 8), kbool(f, 0), 0)
+  * k 0 args.n {
+    $ aty s64 = vtys.p[k]
+    $ av RV = rval(f, args.p[k], aty)
+    assignable(f, e, aty, av.t)
+    $ off s64 = fv_new(f, 0)
+    em(f, "const", kint(f, off), kint(f, voffs.p[k]), 0, 0, 0)
+    $ pa s64 = fv_new(f, 0)
+    em(f, "bin", kint(f, pa), kstr(f, "+"), kint(f, base), kint(f, off), kty(f, tp(f, "u64")))
+    ? tagg(f, aty) {
+      em(f, "memcpy", kint(f, pa), kint(f, av.v), kint(f, tsz(f, aty)), 0, 0)
+    } : {
+      st(f, pa, av.v, aty)
+    }
+  }
+  ^ %RV{ v: base, t: ty }
+}
+
+; Front.rval for an array literal: the elements, in a slot of the element type
+@ rv_arrlit (f *%Front, e s64, want s64) %RV {
+  $ a *%Ast = f.ast
+  $ items %Vec<s64> = node_items(a, nd_val(a, e, "items"))
+  ? items.n == 0 {
+    front_at(f, e, "empty array literal needs a declared type")
+    ^ dead_rv(f)
+  }
+  $~ elem s64 = -1
+  ? (want >= 0) && (tk(f, want) == TY_ARR) {
+    elem = f.tys.p[want].to
+  }
+  $~ vals %Vec<s64> = vnew<s64>()
+  * k 0 items.n {
+    $ vr RV = rval(f, items.p[k], elem)
+    ? elem < 0 {
+      elem = vr.t
+    } : {
+      assignable(f, e, elem, vr.t)
+    }
+    vpush(&vals, vr.v)
+  }
+  $ ty s64 = ty_arr(&f.tys, elem, vals.n)
+  $ s s64 = fs_new(f, tsz(f, ty), tal(f, ty), "arr")
+  $ base s64 = fv_new(f, 0)
+  em(f, "lea", kint(f, base), kslot(f, s), 0, 0, 0)
+  * k 0 vals.n {
+    $ off s64 = fv_new(f, 0)
+    em(f, "const", kint(f, off), kint(f, (k) * tsz(f, elem)), 0, 0, 0)
+    $ ea s64 = fv_new(f, 0)
+    em(f, "bin", kint(f, ea), kstr(f, "+"), kint(f, base), kint(f, off), kty(f, tp(f, "u64")))
+    ? tagg(f, elem) {
+      em(f, "memcpy", kint(f, ea), kint(f, vals.p[k]), kint(f, tsz(f, elem)), 0, 0)
+    } : {
+      st(f, ea, vals.p[k], elem)
+    }
+  }
+  ^ %RV{ v: base, t: ty }
+}

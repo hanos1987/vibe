@@ -1,0 +1,8 @@
+; err: e54_vertex_index_frag.vibe:3:37: \vertex_index is for a vertex input, not a fragment input
+; exit: 1
+@\fragment fs (o f32 \loc(0), i u32 \vertex_index) vec4 {
+  ^ vec4(o)
+}
+@! () s64 {
+  ^ 0
+}

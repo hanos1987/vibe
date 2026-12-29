@@ -1,0 +1,14 @@
+%V2 { x f64, y f64 }
+%Seg { a V2, b V2 }
+@ mid (s %Seg) %V2 {
+  ^ %V2{ x: (s.a.x + s.b.x) / 2.0, y: (s.a.y + s.b.y) / 2.0 }
+}
+@ len2 (v *%V2) f64 {
+  ^ (v.x * v.x) + (v.y * v.y)
+}
+@! () s64 {
+  $ s %Seg = %Seg{ a: %V2{ x: 0.0, y: 0.0 }, b: %V2{ x: 4.0, y: 2.0 } }
+  $~ m %V2 = mid(s)
+  m.x = m.x + 1.0
+  ^ s64(len2(&m))
+}

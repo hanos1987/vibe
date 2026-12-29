@@ -1,0 +1,8 @@
+; err: e67_refract_vec_eta.vibe:4:10: \refract: eta must be an f32 scalar, got vec3
+; exit: 1
+@\fragment fs (i vec3 \loc(0), n vec3 \loc(1), e vec3 \loc(2)) vec4 {
+  ^ vec4(\refract(i, n, e), 1.0)
+}
+@! () s64 {
+  ^ 0
+}

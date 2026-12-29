@@ -1,0 +1,17 @@
+; edge case: multiply by negative and large constants
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  $~ x s64 = 7
+  chk((x * -3), -21)
+  chk((x * 2147483647), 15032385529)
+  chk((x * -2147483648), -15032385536)
+  ^ 0
+}

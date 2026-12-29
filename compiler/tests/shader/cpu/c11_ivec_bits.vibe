@@ -1,0 +1,34 @@
+; c11_ivec_bits.vibe: row 2 of the operator table: ivec3 % & | ^ on each component, in a vertex
+; entry. a = (7, -7, 12), b = (3, 3, 10). Remainders truncate toward zero: (1, -1, 2). And: (3, 1, 8).
+; Or: (7, -5, 14). Xor: (4, -6, 6).
+; run:
+; out: mod 1 -1 2
+; out: and 3 1 8
+; out: or 7 -5 14
+; out: xor 4 -6 6
+<<"heap.vibe"
+
+%PIn { a ivec3 \loc(0, flat), b ivec3 \loc(1, flat) }
+%POut { pos vec4 \position, m ivec3 \loc(0, flat), n ivec3 \loc(1, flat), o1 ivec3 \loc(2, flat), x ivec3 \loc(3, flat) }
+
+@\vertex probe (i %PIn) %POut {
+  $~ o %POut
+  o.pos = vec4(0.0, 0.0, 0.0, 1.0)
+  o.m = i.a % i.b
+  o.n = i.a & i.b
+  o.o1 = i.a | i.b
+  o.x = i.a ^ i.b
+  ^ o
+}
+
+@! () s64 {
+  $~ i %PIn
+  i.a = ivec3(7, -7, 12)
+  i.b = ivec3(3, 3, 10)
+  $ o %POut = probe(i)
+  \print("mod {} {} {}\n", o.m.x, o.m.y, o.m.z)
+  \print("and {} {} {}\n", o.n.x, o.n.y, o.n.z)
+  \print("or {} {} {}\n", o.o1.x, o.o1.y, o.o1.z)
+  \print("xor {} {} {}\n", o.x.x, o.x.y, o.x.z)
+  ^ 0
+}

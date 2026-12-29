@@ -1,0 +1,1262 @@
+; opt_loop.vibe: the control-flow and loop passes of the optimiser, in VIBE.
+; The port of build_blocks (regalloc.py), dominators, cse, find_loops, licm,
+; strength_reduce and reduce_addresses in vibelang/opt.py. Each takes the function k and its run L
+; (see opt_util.vibe for the operands and the pools). Included by opt.vibe.
+;
+; The dicts of opt.py keyed by a tuple (cse's tables and its per-block local table) are KT tables
+; keyed by integers (cse_key): each token is an integer or the intern id of its text, so two keys
+; are equal exactly when their tokens are. A float constant's token is its 64 bits, as opt.py keys
+; it by struct.pack("<d"): 0.0 and -0.0 have different bits, so they are not merged, and two NaNs
+; with the same bits are merged.
+;
+; Order: where opt.py keeps a dict in insertion order, the groups, the inserted instructions
+; and the loop list keep that order too. A loop list is sorted by span with a stable sort, as
+; list.sort does.
+
+<<"lower.vibe"
+<<"opt_util.vibe"
+
+%Cfg { nb s64, bs %Vec<s64>, be %Vec<s64>, sc %Vec<s64>, nsc %Vec<s64> }
+
+; a cse table entry of one block: its key, the vreg it defines, the vregs it reads, and whether it
+; is still alive (a kill clears it)
+%CE { d s64, ops %Vec<s64>, alive b }
+
+; an inserted instruction, and the index of the instruction it goes after
+%AI { at s64, ins %Ins }
+
+; a reduce_addresses or strength_reduce group: its base, its other operand a (-1 for none), the
+; counter v, the scale kk (reduce) or the multiplier K (strength, isk set), and w (strength, a
+; vreg multiplier); ks are the instructions it covers, des their type operands
+%RG { base s64, a s64, v s64, kk s64, w s64, isk b, K %Big, ks %Vec<s64>, des %Vec<s64> }
+
+
+; ---- basic blocks ------------------------------------------------------------------
+
+; the basic blocks of L, as opt.py's build_blocks (regalloc.py): a block is a run of
+; instructions that starts at a label, or after a jump, a branch or a ret. Its successors are
+; in the order opt.py lists them: at most two.
+<<"heap.vibe"
+<<"coll.vibe"
+<<"fparse.vibe"
+@ cfg_build (f *%Front, L *%Vec<%Ins>) %Cfg {
+  $~ c %Cfg = %Cfg{ nb: 0, bs: vnew<s64>(), be: vnew<s64>(), sc: vnew<s64>(), nsc: vnew<s64>() }
+  $ n s64 = L.n
+  ? n == 0 {
+    ^ c
+  }
+  $~ isst %Vec<s64> = ivec(n, 0)
+  isst.p[0] = 1
+  $~ lat %SMap<s64> = smnew<s64>()
+  * i 0 n {
+    ? (L.p[i].k == OP_LABEL) {
+      isst.p[i] = 1
+      smset(&lat, ivt(f, L.p[i].o1), i)
+    }
+    ? (L.p[i].k == OP_JMP) || (L.p[i].k == OP_BR) || (L.p[i].k == OP_BRC) || (L.p[i].k == OP_FBRC) || (L.p[i].k == OP_RET) {
+      $ nx s64 = i + 1
+      ? nx < n {
+        isst.p[nx] = 1
+      }
+    }
+  }
+  $~ idxof %Vec<s64> = ivec(n, -1)
+  * i 0 n {
+    ? isst.p[i] == 1 {
+      idxof.p[i] = c.nb
+      vpush(&c.bs, i)
+      c.nb += 1
+    }
+  }
+  * b 0 c.nb {
+    $~ e s64 = n - 1
+    $ b1 s64 = b + 1
+    ? b1 < c.nb {
+      e = c.bs.p[b1] - 1
+    }
+    vpush(&c.be, e)
+    vpush(&c.nsc, 0)
+    vpush(&c.sc, -1)
+    vpush(&c.sc, -1)
+  }
+  * b 0 c.nb {
+    $ last %Ins = L.p[c.be.p[b]]
+    $ b1 s64 = b + 1
+    ? (last.k == OP_JMP) {
+      $ t s64 = smget(&lat, ivt(f, last.o1), -1)
+      ? t != -1 {
+        opt_sc_add(&c, b, idxof.p[t])
+      }
+    } : ? (last.k == OP_BR) {
+      $ t1 s64 = smget(&lat, ivt(f, last.o2), -1)
+      ? t1 != -1 {
+        opt_sc_add(&c, b, idxof.p[t1])
+      }
+      $ t2 s64 = smget(&lat, ivt(f, last.o3), -1)
+      ? t2 != -1 {
+        opt_sc_add(&c, b, idxof.p[t2])
+      }
+    } : ? (last.k == OP_BRC) || (last.k == OP_FBRC) {
+      * q 0 ivlen(f, last.o5) {
+        $ t3 s64 = smget(&lat, ivt(f, ivitem(f, last.o5, q)), -1)
+        ? t3 != -1 {
+          opt_sc_add(&c, b, idxof.p[t3])
+        }
+      }
+    } : ? (last.k == OP_RET) {
+      ; no successor
+    } : {
+      ? b1 < c.nb {
+        opt_sc_add(&c, b, b1)
+      }
+    }
+  }
+  smfree(&lat)
+  vfree(&isst)
+  vfree(&idxof)
+  ^ c
+}
+
+@ opt_sc_add (c *%Cfg, b s64, s s64) v {
+  c.sc.p[(2 * b) + c.nsc.p[b]] = s
+  c.nsc.p[b] += 1
+  ^
+}
+
+; the immediate dominator of each block (block 0 is its own), -1 for a block not reached from 0.
+; The Cooper-Harvey-Kennedy iteration of opt.py dominators, with the same predecessor order.
+@ cfg_dominators (c *%Cfg) %Vec<s64> {
+  $ n s64 = c.nb
+  $~ pc %Vec<s64> = ivec(n, 0)
+  * b 0 n {
+    * q 0 c.nsc.p[b] {
+      pc.p[c.sc.p[(2 * b) + q]] += 1
+    }
+  }
+  $~ pst %Vec<s64> = ivec(n + 1, 0)
+  * b 0 n {
+    pst.p[b + 1] = pst.p[b] + pc.p[b]
+  }
+  $~ pfill %Vec<s64> = ivec(n, 0)
+  $~ pl %Vec<s64> = ivec(pst.p[n], 0)
+  * b 0 n {
+    * q 0 c.nsc.p[b] {
+      $ s s64 = c.sc.p[(2 * b) + q]
+      pl.p[pst.p[s] + pfill.p[s]] = b
+      pfill.p[s] += 1
+    }
+  }
+  $~ seen %Vec<s64> = ivec(n, 0)
+  $~ order %Vec<s64> = vnew<s64>()
+  cfg_dfs(c, 0, &seen, &order)
+  $~ pos %Vec<s64> = ivec(n, -1)
+  $ on s64 = order.n
+  * q 0 on {
+    pos.p[order.p[(on - 1) - q]] = q
+  }
+  $~ idom %Vec<s64> = ivec(n, -1)
+  idom.p[0] = 0
+  $~ changed b = 1
+  * changed {
+    changed = 0
+    * r 1 on {
+      $ bb s64 = order.p[(on - 1) - r]
+      $ p0 s64 = pst.p[bb]
+      $ p1 s64 = pst.p[bb + 1]
+      $~ nw s64 = -1
+      $~ first b = 1
+      * q p0 p1 {
+        $ p s64 = pl.p[q]
+        ? idom.p[p] != -1 {
+          ? first {
+            nw = p
+            first = 0
+          } : {
+            $~ x s64 = p
+            $~ y s64 = nw
+            * x != y {
+              * pos.p[x] > pos.p[y] {
+                x = idom.p[x]
+              }
+              * pos.p[y] > pos.p[x] {
+                y = idom.p[y]
+              }
+            }
+            nw = x
+          }
+        }
+      }
+      ? nw != -1 {
+        ? idom.p[bb] != nw {
+          idom.p[bb] = nw
+          changed = 1
+        }
+      }
+    }
+  }
+  vfree(&pc)
+  vfree(&pst)
+  vfree(&pfill)
+  vfree(&pl)
+  vfree(&seen)
+  vfree(&order)
+  vfree(&pos)
+  ^ idom
+}
+
+@ cfg_dfs (c *%Cfg, i s64, seen *%Vec<s64>, order *%Vec<s64>) v {
+  seen.p[i] = 1
+  * q 0 c.nsc.p[i] {
+    $ s s64 = c.sc.p[(2 * i) + q]
+    ? seen.p[s] == 0 {
+      cfg_dfs(c, s, seen, order)
+    }
+  }
+  vpush(order, i)
+  ^
+}
+
+; ---- cse ---------------------------------------------------------------------------
+
+; The key of a cse-able instruction is nine integers in kw: its op code (ins.k, one per op text),
+; then four tokens of two words each, (space, value). Two keys are equal exactly when the string
+; keys of opt.py were equal, because each token is the one-to-one image of its text:
+;   space 0, value: an integer, when its decimal text is canonical and its magnitude is below 2^63
+;   space 2, value: the id in the intern table of the text, for every other text
+; An operand's text is: _ for None, T or F for a flag, the decimal text of an integer
+; (a vreg too), the type name, s<n> for a slot, and the str otherwise. So an integer operand is its
+; value, and the text "7" of a str is the same token as the integer 7. The operation's own text
+; (bin, cvt, ...) is not a token: ins.k is its code, and each op takes the tokens of the string key.
+; A float constant's token is its 64 bits (space 0), so 0.0 and -0.0 are apart and equal-bit NaNs
+; are together. A token's place is fixed by the op, so tokens never meet across ops.
+
+; the key of one instruction into kw; ok is 0 for an operation that is not keyed
+@ cse_key (f *%Front, itx *%Intern, ins %Ins, kw *%Vec<s64>) b {
+  $~ ok b = 1
+  kw.p[0] = ins.k
+  * i 1 9 {
+    kw.p[i] = 0
+  }
+  ? (ins.k == OP_BIN) || (ins.k == OP_BINI) || (ins.k == OP_CMP) || (ins.k == OP_FCMP) || (ins.k == OP_FBIN) || (ins.k == OP_CMPI) {
+    cse_raw(itx, ivt(f, ins.o2), kw, 1)
+    cse_opnd(f, itx, ins.o3, kw, 3)
+    cse_opnd(f, itx, ins.o4, kw, 5)
+    cse_opnd(f, itx, ins.o5, kw, 7)
+  } : ? (ins.k == OP_UN) || (ins.k == OP_FUN) {
+    cse_raw(itx, ivt(f, ins.o2), kw, 1)
+    cse_opnd(f, itx, ins.o3, kw, 3)
+    cse_opnd(f, itx, ins.o4, kw, 5)
+  } : ? (ins.k == OP_CVT) {
+    cse_opnd(f, itx, ins.o2, kw, 1)
+    cse_opnd(f, itx, ins.o3, kw, 3)
+    cse_opnd(f, itx, ins.o4, kw, 5)
+  } : ? (ins.k == OP_CONST) {
+    cse_opnd(f, itx, ins.o2, kw, 1)
+  } : ? (ins.k == OP_FCONST) {
+    $ x f64 = ivfv(f, ins.o2)
+    kw.p[1] = 0
+    kw.p[2] = s64(f64bits(x))
+    cse_opnd(f, itx, ins.o3, kw, 3)
+  } : ? (ins.k == OP_LEAG) || (ins.k == OP_LEAS) || (ins.k == OP_LEAF) || (ins.k == OP_LEA) {
+    cse_opnd(f, itx, ins.o2, kw, 1)
+  } : {
+    ok = 0
+  }
+  ^ ok
+}
+
+; the token of an op's own text (its raw str, as ivt gives it): its intern id
+@ cse_raw (itx *%Intern, t %Str, kw *%Vec<s64>, at s64) v {
+  kw.p[at] = 2
+  kw.p[at + 1] = intern(itx, t)
+  ^
+}
+
+; the token of operand i: the token of its text, from its kind
+@ cse_opnd (f *%Front, itx *%Intern, i s64, kw *%Vec<s64>, at s64) v {
+  $ kd s64 = ivk(f, i)
+  ? kd == IV_NONE {
+    cse_text(itx, "_", kw, at)
+  } : ? kd == IV_BOOL {
+    ? ivnum(f, i) == 1 {
+      cse_text(itx, "T", kw, at)
+    } : {
+      cse_text(itx, "F", kw, at)
+    }
+  } : ? kd == IV_INT {
+    ; inline and not the least s64 (|v| < 2^63, the old mg_bits test): the same keys as before
+    ? ivsmall(f, i) && (ivn(f, i) != (-9223372036854775807 - 1)) {
+      kw.p[at] = 0
+      kw.p[at + 1] = ivn(f, i)
+    } : {
+      $ bg %Big = ivbig(f, i)
+      kw.p[at] = 2
+      kw.p[at + 1] = intern(itx, bg_dec_text(&bg))
+    }
+  } : ? kd == IV_TYPE {
+    cse_text(itx, ts(f, ivnum(f, i)), kw, at)
+  } : ? kd == IV_SLOT {
+    cse_text(itx, \fmt("s{}", ivnum(f, i)), kw, at)
+  } : {
+    cse_text(itx, ivt(f, i), kw, at)
+  }
+  ^
+}
+
+; the token of a text: an integer when the text is a canonical decimal integer below 2^63 (the same
+; token as that integer), otherwise its intern id
+@ cse_text (itx *%Intern, t %Str, kw *%Vec<s64>, at s64) v {
+  ? cse_canon(t) {
+    $ x %Big = bg_dec(t)
+    ? mg_bits(&x.d) <= 63 {
+      kw.p[at] = 0
+      kw.p[at + 1] = s64(bg_low64(&x))
+      ^
+    }
+  }
+  kw.p[at] = 2
+  kw.p[at + 1] = intern(itx, t)
+  ^
+}
+
+; is t a decimal integer as bg_dec_text writes it: an optional -, then digits with no leading zero
+@ cse_canon (t %Str) b {
+  $~ i s64 = 0
+  ? (t.n > 0) && (t.p[0] == `-) {
+    i = 1
+  }
+  ? i >= t.n {
+    ^ 0
+  }
+  ? t.p[i] == `0 {
+    ? ((t.n - i) > 1) || (i > 0) {
+      ^ 0
+    }
+  }
+  * j i t.n {
+    ? (t.p[j] < `0) || (t.p[j] > `9) {
+      ^ 0
+    }
+  }
+  ^ 1
+}
+
+; ---- int-keyed tables for cse ------------------------------------------------------
+;
+; A table maps a key (nine words, read from a %Vec<s64> at an offset) to one s64 value. The caller
+; hashes a key once (ktmix) and passes the hash in; the table keeps it with the entry, so growing
+; and copying a table never hashes again. Entries sit in the order they were added: w holds the
+; nine words of each, v its value, h its hash. The index table ix holds entry numbers (-1 when
+; empty) and is kept at most 70% full, as the intern table in coll.vibe. A table never deletes:
+; ktset overwrites a value, ktadd adds a key that is not there.
+
+%KT { w %Vec<s64>, v %Vec<s64>, h %Vec<s64>, ix *s64, icap s64 }
+
+@ ktnew () %KT {
+  $~ t %KT
+  t.w = vnew<s64>()
+  t.v = vnew<s64>()
+  t.h = vnew<s64>()
+  t.ix = *s64(0)
+  t.icap = 0
+  ^ t
+}
+
+@ ktfree (t *%KT) v {
+  vfree(&t.w)
+  vfree(&t.v)
+  vfree(&t.h)
+  del(*u8(t.ix))
+  t.ix = *s64(0)
+  t.icap = 0
+}
+
+; the hash of the nine words at off in w
+@ ktmix (w *%Vec<s64>, off s64) s64 {
+  $~ h u64 = 14695981039346656037
+  * j 0 9 {
+    h = (h ^ u64(w.p[off + j])) * 1099511628211
+  }
+  ^ s64(h >> 17)
+}
+
+; do the nine words at off in w equal the key kw
+@ ktsame (w *%Vec<s64>, off s64, kw *%Vec<s64>) b {
+  * j 0 9 {
+    ? w.p[off + j] != kw.p[j] {
+      ^ 0
+    }
+  }
+  ^ 1
+}
+
+; the entry number of key kw, whose hash is hh, or -1
+@ ktfind (t *%KT, kw *%Vec<s64>, hh s64) s64 {
+  ? t.icap == 0 {
+    ^ -1
+  }
+  $ mask = t.icap - 1
+  $~ i = hh & mask
+  * t.ix[i] != -1 {
+    $ e = t.ix[i]
+    ? t.h.p[e] == hh {
+      ? ktsame(&t.w, e * 9, kw) {
+        ^ e
+      }
+    }
+    i = (i + 1) & mask
+  }
+  ^ -1
+}
+
+; put entry e into the first free slot on its probe path
+@ ktplace (t *%KT, e s64) v {
+  $ mask = t.icap - 1
+  $~ i = t.h.p[e] & mask
+  * t.ix[i] != -1 {
+    i = (i + 1) & mask
+  }
+  t.ix[i] = e
+  ^
+}
+
+@ ktgrow (t *%KT) v {
+  $~ c = (t.icap * 2)
+  ? c < 16 {
+    c = 16
+  }
+  del(*u8(t.ix))
+  t.ix = *s64(new(c * 8))
+  set(*u8(t.ix), 255, (c * 8))
+  t.icap = c
+  * e 0 t.v.n {
+    ktplace(t, e)
+  }
+  ^
+}
+
+; add the key at off in w, with hash hh and value val (the key must not be in the table)
+@ ktadd (t *%KT, w *%Vec<s64>, off s64, hh s64, val s64) v {
+  ? ((t.v.n + 1) * 10) > (t.icap * 7) {
+    ktgrow(t)
+  }
+  $ e = t.v.n
+  vreserve(&t.w, (e + 1) * 9)
+  * j 0 9 {
+    t.w.p[(e * 9) + j] = w.p[off + j]
+  }
+  t.w.n = (e + 1) * 9
+  vreserve(&t.v, e + 1)
+  t.v.p[e] = val
+  t.v.n = e + 1
+  vreserve(&t.h, e + 1)
+  t.h.p[e] = hh
+  t.h.n = e + 1
+  ktplace(t, e)
+  ^
+}
+
+; the value of key kw, or dflt when it is not there
+@ ktget (t *%KT, kw *%Vec<s64>, hh s64, dflt s64) s64 {
+  $ e = ktfind(t, kw, hh)
+  ? e < 0 {
+    ^ dflt
+  }
+  ^ t.v.p[e]
+}
+
+; key kw gets value val: overwritten when it is there, added when not
+@ ktset (t *%KT, kw *%Vec<s64>, hh s64, val s64) v {
+  $ e = ktfind(t, kw, hh)
+  ? e >= 0 {
+    t.v.p[e] = val
+    ^
+  }
+  ktadd(t, kw, 0, hh, val)
+  ^
+}
+
+; drop the entries past the first n, last added first: the last entry's slot is the first one on its
+; probe path that holds it, and every entry added after it is already gone, so its clearing leaves
+; the table as it was before it was added. The index table keeps its size.
+@ ktundo (t *%KT, n s64) v {
+  * t.v.n > n {
+    $ e s64 = t.v.n - 1
+    $ mask = t.icap - 1
+    $~ i = t.h.p[e] & mask
+    * t.ix[i] != e {
+      i = (i + 1) & mask
+    }
+    t.ix[i] = -1
+    t.v.n = e
+    t.h.n = e
+    t.w.n = e * 9
+  }
+  ^
+}
+
+; A repeated load can share the earlier value in the same block until a
+; store, call, syscall or intrinsic might write its source.
+@ cse_load_barrier (op s64) b {
+  ^ (op == OP_STORE) || (op == OP_STORED) || (op == OP_STOREX) || (op == OP_CALL) || (op == OP_CALLI) || (op == OP_SYSCALL) || (op == OP_INTR) || (op == OP_MEMCPY) || (op == OP_MEMZERO)
+}
+
+@ cse_same_loadd (f *%Front, a %Ins, b0 %Ins) b {
+  ? (ivn(f, a.o2) != ivn(f, b0.o2)) || (ivn(f, a.o3) != ivn(f, b0.o3)) {
+    ^ 0
+  }
+  * k 0 3 {
+    ? ivnum(f, ivitem(f, a.o4, k)) != ivnum(f, ivitem(f, b0.o4, k)) { ^ 0 }
+  }
+  ^ 1
+}
+
+; cse: a pure operation whose operands are each defined once is replaced by the same value,
+; computed in a dominating block, or earlier in its own block while its operands do not change
+@ opt_cse (f *%Front, k s64, L *%Vec<%Ins>) b {
+  $ cnt %Vec<s64> = opt_defcnt(f, k, L)
+  $ cfg %Cfg = cfg_build(f, L)
+  ? cfg.nb == 0 {
+    cfg_free(&cfg)
+    ^ 0
+  }
+  $ idom %Vec<s64> = cfg_dominators(&cfg)
+  $~ chead %Vec<s64> = ivec(cfg.nb, -1)
+  $~ cnext %Vec<s64> = ivec(cfg.nb, -1)
+  * b 1 cfg.nb {
+    ? idom.p[b] != -1 {
+      cnext.p[b] = chead.p[idom.p[b]]
+      chead.p[idom.p[b]] = b
+    }
+  }
+  ; the stable entries of the dominator tree, in one table: a block's entries are added while it is
+  ; processed and dropped when its exit mark is popped, so a block sees its dominators' entries only
+  $~ tab %KT = ktnew()
+  ivec_to(&f.osc.mt, cnt.n, OPT_NOV)
+  $~ mt %Vec<s64> = f.osc.mt
+  $~ drop %Vec<s64> = ivec(L.n, 0)
+  $~ nmap s64 = 0
+  $~ stack %Vec<s64> = vnew<s64>()
+  vpush(&stack, 0)
+  $~ uv %Vec<s64> = vnew<s64>()
+  $~ dv %Vec<s64> = vnew<s64>()
+  $~ itx %Intern = intern_new()
+  $~ kw %Vec<s64> = ivec(9, 0)
+  * stack.n > 0 {
+    $ b s64 = vpop(&stack)
+    ? b < 0 {
+      ktundo(&tab, -1 - b)
+      *>
+    }
+    $ mk s64 = tab.v.n
+    $~ lmap %KT = ktnew()
+    $~ lent %Vec<%CE> = vnew<%CE>()
+    $ bs0 s64 = cfg.bs.p[b]
+    $ be1 s64 = cfg.be.p[b] + 1
+    $~ last_load s64 = -1
+    * k2 bs0 be1 {
+      $ ins %Ins = L.p[k2]
+      ? ins.k == OP_LOADD {
+        $ dst s64 = ivn(f, ins.o1)
+        $ base s64 = ivn(f, ins.o2)
+        ? (cnt.p[dst] == 1) && (cnt.p[base] == 1) {
+          ? (last_load >= 0) && cse_same_loadd(f, L.p[last_load], ins) {
+            mt.p[dst] = ivn(f, L.p[last_load].o1)
+            nmap += 1
+            drop.p[k2] = 1
+          } : {
+            last_load = k2
+          }
+        }
+      } : ? (last_load >= 0) && cse_load_barrier(ins.k) {
+        last_load = -1
+      }
+      $ keyed b = cse_key(f, &itx, ins, &kw)
+      dv.n = 0
+      defs_of(f, ins, &dv)
+      ? dv.n > 0 {
+        $ dd s64 = dv.p[0]
+        * e 0 lent.n {
+          ? lent.p[e].alive {
+            $~ hit b = 0
+            * q 0 lent.p[e].ops.n {
+              ? lent.p[e].ops.p[q] == dd {
+                hit = 1
+              }
+            }
+            ? hit {
+              lent.p[e].alive = 0
+            }
+          }
+        }
+      }
+      ? !keyed {
+        *>
+      }
+      $ hk s64 = ktmix(&kw, 0)
+      $ d s64 = dv.p[0]
+      ? cnt.p[d] != 1 {
+        *>
+      }
+      uv.n = 0
+      uses_of(f, ins, &uv)
+      $~ stable b = 1
+      ? (ins.k == OP_CONST) || (ins.k == OP_FCONST) {
+        stable = 0
+      }
+      * q 0 uv.n {
+        ? cnt.p[uv.p[q]] != 1 {
+          stable = 0
+        }
+      }
+      $~ prev s64 = -1
+      ? stable {
+        prev = ktget(&tab, &kw, hk, -1)
+      }
+      ? prev == -1 {
+        $ at s64 = ktget(&lmap, &kw, hk, -1)
+        ? at >= 0 {
+          ? lent.p[at].alive {
+            prev = lent.p[at].d
+          }
+        }
+      }
+      ? prev != -1 {
+        mt.p[d] = prev
+        nmap += 1
+        drop.p[k2] = 1
+      } : ? stable {
+        ktset(&tab, &kw, hk, d)
+      } : {
+        $~ ce %CE = %CE{ d: d, ops: vnew<s64>(), alive: 1 }
+        * q 0 uv.n {
+          vpush(&ce.ops, uv.p[q])
+        }
+        ktset(&lmap, &kw, hk, lent.n)
+        vpush(&lent, ce)
+      }
+    }
+    vpush(&stack, -1 - mk)
+    $~ ch s64 = chead.p[b]
+    * ch != -1 {
+      vpush(&stack, ch)
+      ch = cnext.p[ch]
+    }
+    ktfree(&lmap)
+    * e 0 lent.n {
+      vfree(&lent.p[e].ops)
+    }
+    vfree(&lent)
+  }
+  ktfree(&tab)
+  vfree(&stack)
+  vfree(&uv)
+  vfree(&dv)
+  vfree(&kw)
+  intern_free(&itx)
+  vfree(&chead)
+  vfree(&cnext)
+  vfree(&idom)
+  cfg_free(&cfg)
+  ? nmap == 0 {
+    vfree(&drop)
+    ^ 0
+  }
+  opt_drop_ins(L, &drop)
+  opt_replace_uses(f, L, &mt)
+  vfree(&drop)
+  ^ 1
+}
+
+; remove the instructions whose flag in drop is set (in place)
+@ opt_drop_ins (L *%Vec<%Ins>, drop *%Vec<s64>) v {
+  $~ w s64 = 0
+  * i 0 L.n {
+    ? drop.p[i] == 0 {
+      L.p[w] = L.p[i]
+      w += 1
+    }
+  }
+  L.n = w
+  ^
+}
+
+; ---- loops -------------------------------------------------------------------------
+
+; the loops of L as pairs (header, last): one per header, the one with the furthest back edge,
+; in header order. A back edge is a jump or a branch to a label above it.
+@ opt_loops (f *%Front, L *%Vec<%Ins>) %Vec<s64> {
+  $~ lat %SMap<s64> = smnew<s64>()
+  * i 0 L.n {
+    ? L.p[i].k == OP_LABEL {
+      smset(&lat, ivt(f, L.p[i].o1), i)
+    }
+  }
+  $~ best %Vec<s64> = ivec(L.n, -1)
+  $~ tg %Vec<%Str> = vnew<%Str>()
+  * i 0 L.n {
+    tg.n = 0
+    $ kc s64 = L.p[i].k
+    ? kc == OP_JMP {
+      vpush(&tg, ivt(f, L.p[i].o1))
+    } : ? (kc == OP_BRC) || (kc == OP_FBRC) {
+      * q 0 ivlen(f, L.p[i].o5) {
+        vpush(&tg, ivt(f, ivitem(f, L.p[i].o5, q)))
+      }
+    } : ? kc == OP_BR {
+      vpush(&tg, ivt(f, L.p[i].o2))
+      vpush(&tg, ivt(f, L.p[i].o3))
+    }
+    * q 0 tg.n {
+      $ j s64 = smget(&lat, tg.p[q], -1)
+      ? (j != -1) && (j < i) {
+        ? best.p[j] < i {
+          best.p[j] = i
+        }
+      }
+    }
+  }
+  vfree(&tg)
+  $~ out %Vec<s64> = vnew<s64>()
+  * j 0 L.n {
+    ? best.p[j] != -1 {
+      vpush(&out, j)
+      vpush(&out, best.p[j])
+    }
+  }
+  smfree(&lat)
+  vfree(&best)
+  ^ out
+}
+
+; sort the loop pairs by their span (last - header), stably: an insertion sort, which keeps
+; equal spans in their order
+@ opt_sort_span (lp *%Vec<s64>) v {
+  $ n s64 = lp.n / 2
+  * a 1 n {
+    $~ b s64 = a
+    * b > 0 {
+      $ sb s64 = lp.p[(2 * b) + 1] - lp.p[(2 * b)]
+      $ sp s64 = lp.p[(2 * (b - 1)) + 1] - lp.p[(2 * (b - 1))]
+      ? sb >= sp {
+        *<
+      }
+      $ t0 s64 = lp.p[(2 * b)]
+      $ t1 s64 = lp.p[(2 * b) + 1]
+      lp.p[(2 * b)] = lp.p[(2 * (b - 1))]
+      lp.p[(2 * b) + 1] = lp.p[(2 * (b - 1)) + 1]
+      lp.p[(2 * (b - 1))] = t0
+      lp.p[(2 * (b - 1)) + 1] = t1
+      b -= 1
+    }
+  }
+  ^
+}
+
+; the instructions of out replace the run L
+@ opt_adopt (L *%Vec<%Ins>, out *%Vec<%Ins>) v {
+  vfree(L)
+  L.p = out.p
+  L.n = out.n
+  L.cap = out.cap
+  ^
+}
+
+; the insertions of a pass: the pre list goes in front of instruction pz, and each aft entry goes
+; right after the instruction at its index. rref marks each instruction replaced by rep2.
+@ opt_weave (L *%Vec<%Ins>, pre *%Vec<%Ins>, pz s64, aft *%Vec<%AI>, rref *%Vec<s64>, rep2 *%Vec<%Ins>) %Vec<%Ins> {
+  ; a stable insertion sort of aft by its index, so each index keeps its own order
+  * a 1 aft.n {
+    $~ b s64 = a
+    * b > 0 {
+      ? aft.p[b].at >= aft.p[b - 1].at {
+        *<
+      }
+      $ t %AI = aft.p[b]
+      aft.p[b] = aft.p[b - 1]
+      aft.p[b - 1] = t
+      b -= 1
+    }
+  }
+  $~ out %Vec<%Ins> = vnew<%Ins>()
+  vreserve(&out, L.n + pre.n + aft.n)
+  $~ ai s64 = 0
+  * q 0 L.n {
+    ? q == pz {
+      * t 0 pre.n {
+        vpush(&out, pre.p[t])
+      }
+    }
+    ? rref.p[q] != -1 {
+      vpush(&out, rep2.p[rref.p[q]])
+    } : {
+      vpush(&out, L.p[q])
+    }
+    $~ go b = 1
+    * go {
+      ? (ai < aft.n) && (aft.p[ai].at == q) {
+        vpush(&out, aft.p[ai].ins)
+        ai += 1
+      } : {
+        go = 0
+      }
+    }
+  }
+  ^ out
+}
+
+; the copy of v that its one definition reads, when v is only ever a copy `v = u` made in the
+; loop; -1 for none
+@ opt_copy_of (f *%Front, L *%Vec<%Ins>, whole *%Vec<s64>, dcount *%Vec<s64>, dpos *%Vec<s64>, v s64) s64 {
+  ? (whole.p[v] == 1) && (dcount.p[v] == 1) {
+    $ dk s64 = dpos.p[v]
+    ? (L.p[dk].k == OP_MOV) {
+      ^ ivn(f, L.p[dk].o2)
+    }
+  }
+  ^ -1
+}
+
+; add the instruction q (its type de) to the reduce group of (base, a, v, kk), or start one
+@ opt_rg_reduce (gs *%Vec<%RG>, base s64, a s64, v s64, kk s64, q s64, de s64) v {
+  * g 0 gs.n {
+    ? (gs.p[g].base == base) && (gs.p[g].a == a) && (gs.p[g].v == v) && (gs.p[g].kk == kk) {
+      vpush(&gs.p[g].ks, q)
+      vpush(&gs.p[g].des, de)
+      ^
+    }
+  }
+  $~ ng %RG = %RG{ base: base, a: a, v: v, kk: kk, w: 0, isk: 0, K: bg_zero(), ks: vnew<s64>(), des: vnew<s64>() }
+  vpush(&ng.ks, q)
+  vpush(&ng.des, de)
+  vpush(gs, ng)
+  ^
+}
+
+; add the instruction q to the strength group of (v, K or w), or start one
+@ opt_rg_strength (gs *%Vec<%RG>, v s64, isk b, K %Big, w s64, q s64, de s64) v {
+  * g 0 gs.n {
+    $~ same b = 0
+    ? isk {
+      same = gs.p[g].isk && (bg_cmp(&K, &gs.p[g].K) == 0)
+    } : {
+      same = !gs.p[g].isk && (gs.p[g].w == w)
+    }
+    ? same && (gs.p[g].v == v) {
+      vpush(&gs.p[g].ks, q)
+      vpush(&gs.p[g].des, de)
+      ^
+    }
+  }
+  $~ ng %RG = %RG{ base: 0, a: -1, v: v, kk: 0, w: w, isk: isk, K: K, ks: vnew<s64>(), des: vnew<s64>() }
+  vpush(&ng.ks, q)
+  vpush(&ng.des, de)
+  vpush(gs, ng)
+  ^
+}
+
+; find_loops' pairs are read by opt_loops. _plain_int: opt_util.vibe's opt_plain_int.
+
+; licm: a pure computation inside a loop, whose one definition is the only one in the function and
+; which reads no vreg the loop defines, moves to the pre-header. Division and remainder stay.
+@ opt_licm (f *%Front, k s64, L *%Vec<%Ins>) b {
+  $~ changed b = 0
+  $~ lsc %LScr = lsc_new(f, k)
+  * rep 0 8 {
+    $~ lp %Vec<s64> = opt_loops(f, L)
+    ? lp.n == 0 {
+      vfree(&lp)
+      *<
+    }
+    opt_sort_span(&lp)
+    $ whole %Vec<s64> = opt_defcnt(f, k, L)
+    $~ did b = 0
+    $ nl s64 = lp.n / 2
+    * li 0 nl {
+      $ j s64 = lp.p[(2 * li)]
+      $ i s64 = lp.p[(2 * li) + 1]
+      $ e1 s64 = i + 1
+      lsc_grow(f, k, &lsc)
+      lsc_reset(&lsc)
+      $~ dv %Vec<s64> = vnew<s64>()
+      * q j e1 {
+        dv.n = 0
+        defs_of(f, L.p[q], &dv)
+        * t 0 dv.n {
+          lsc.dcount.p[dv.p[t]] += 1
+          vpush(&lsc.touched, dv.p[t])
+        }
+      }
+      $~ mv %Vec<s64> = vnew<s64>()
+      $~ uv %Vec<s64> = vnew<s64>()
+      * q j e1 {
+        $ x %Ins = L.p[q]
+        ? !opt_hoistable(x.k) {
+          *>
+        }
+        ? ((x.k == OP_BIN) || (x.k == OP_BINI)) && (seq(ivt(f, x.o2), "/") || seq(ivt(f, x.o2), "%")) {
+          *>
+        }
+        dv.n = 0
+        defs_of(f, x, &dv)
+        ? dv.n != 1 {
+          *>
+        }
+        ? whole.p[dv.p[0]] != 1 {
+          *>
+        }
+        uv.n = 0
+        uses_of(f, x, &uv)
+        $~ inloop b = 0
+        * t 0 uv.n {
+          ? lsc.dcount.p[uv.p[t]] != 0 {
+            inloop = 1
+          }
+        }
+        ? inloop {
+          *>
+        }
+        vpush(&mv, q)
+      }
+      vfree(&dv)
+      vfree(&uv)
+      ? mv.n == 0 {
+        vfree(&mv)
+        *>
+      }
+      $ pz s64 = opt_preheader(f, L, j, i)
+      $~ mark %Vec<s64> = ivec(L.n, 0)
+      * t 0 mv.n {
+        mark.p[mv.p[t]] = 1
+      }
+      $~ out %Vec<%Ins> = vnew<%Ins>()
+      vreserve(&out, L.n)
+      * q 0 L.n {
+        ? q == pz {
+          * t 0 mv.n {
+            vpush(&out, L.p[mv.p[t]])
+          }
+        }
+        ? mark.p[q] == 0 {
+          vpush(&out, L.p[q])
+        }
+      }
+      opt_adopt(L, &out)
+      vfree(&mv)
+      vfree(&mark)
+      did = 1
+      changed = 1
+      *<
+    }
+    vfree(&lp)
+    ? !did {
+      *<
+    }
+  }
+  lsc_free(&lsc)
+  ^ changed
+}
+
+; strength_reduce: `t = i * K` (or `i * w`) inside a loop whose counter i steps by a constant becomes
+; a running value u, stepped by step * K next to the counter: one add instead of a multiply
+@ opt_strength (f *%Front, k s64, L *%Vec<%Ins>) b {
+  $~ changed b = 0
+  $~ lsc %LScr = lsc_new(f, k)
+  * rep 0 8 {
+    $~ lp %Vec<s64> = opt_loops(f, L)
+    ? lp.n == 0 {
+      vfree(&lp)
+      *<
+    }
+    opt_sort_span(&lp)
+    $ whole %Vec<s64> = opt_defcnt(f, k, L)
+    $~ did b = 0
+    $ nl s64 = lp.n / 2
+    * li 0 nl {
+      $ j s64 = lp.p[(2 * li)]
+      $ i s64 = lp.p[(2 * li) + 1]
+      $ e1 s64 = i + 1
+      lsc_grow(f, k, &lsc)
+      lsc_reset(&lsc)
+      $~ dv %Vec<s64> = vnew<s64>()
+      * q j e1 {
+        dv.n = 0
+        defs_of(f, L.p[q], &dv)
+        * t 0 dv.n {
+          lsc.dcount.p[dv.p[t]] += 1
+          vpush(&lsc.touched, dv.p[t])
+        }
+      }
+      $~ anyc b = 0
+      * q j e1 {
+        $ x %Ins = L.p[q]
+        ? (x.k == OP_BINI) && seq(ivt(f, x.o2), "+") && (ivn(f, x.o3) == ivn(f, x.o1)) && (lsc.dcount.p[ivn(f, x.o1)] == 1) {
+          lsc.kat.p[ivn(f, x.o1)] = q
+          lsc.bix.p[ivn(f, x.o1)] = lsc.big.n
+          vpush(&lsc.big, ivbig(f, x.o4))
+          anyc = 1
+        }
+      }
+      $~ gs %Vec<%RG> = vnew<%RG>()
+      ? anyc {
+        * q j e1 {
+          $ x %Ins = L.p[q]
+          $~ hit b = 0
+          $~ gv s64 = -1
+          $~ gw s64 = -1
+          $~ gisk b = 0
+          $~ gK %Big = bg_zero()
+          ? (x.k == OP_BINI) && seq(ivt(f, x.o2), "*") && (lsc.kat.p[ivn(f, x.o3)] != -1) && (whole.p[ivn(f, x.o1)] == 1) {
+            hit = 1
+            gv = ivn(f, x.o3)
+            gisk = 1
+            gK = ivbig(f, x.o4)
+          } : ? (x.k == OP_BIN) && seq(ivt(f, x.o2), "*") && (whole.p[ivn(f, x.o1)] == 1) {
+            ? (lsc.kat.p[ivn(f, x.o3)] != -1) && (whole.p[ivn(f, x.o4)] == 1) && (lsc.dcount.p[ivn(f, x.o4)] == 0) {
+              hit = 1
+              gv = ivn(f, x.o3)
+              gw = ivn(f, x.o4)
+            } : ? (lsc.kat.p[ivn(f, x.o4)] != -1) && (whole.p[ivn(f, x.o3)] == 1) && (lsc.dcount.p[ivn(f, x.o3)] == 0) {
+              hit = 1
+              gv = ivn(f, x.o4)
+              gw = ivn(f, x.o3)
+            }
+          }
+          ? hit {
+            opt_rg_strength(&gs, gv, gisk, gK, gw, q, x.o5)
+          }
+        }
+      }
+      vfree(&dv)
+      ? gs.n == 0 {
+        vfree(&gs)
+        *>
+      }
+      $ pz s64 = opt_preheader(f, L, j, i)
+      $~ pre %Vec<%Ins> = vnew<%Ins>()
+      $~ aft %Vec<%AI> = vnew<%AI>()
+      $~ rref %Vec<s64> = ivec(L.n, -1)
+      $~ rep2 %Vec<%Ins> = vnew<%Ins>()
+      * g 0 gs.n {
+        $ ty s64 = L.p[gs.p[g].ks.p[0]].o5
+        $ u s64 = ov_new(f, k, 0)
+        $ gv2 s64 = gs.p[g].v
+        $ cidx s64 = lsc.kat.p[gv2]
+        $ step %Big = lsc.big.p[lsc.bix.p[gv2]]
+        ? gs.p[g].isk {
+          $ kb %Big = gs.p[g].K
+          vpush(&pre, ins_new("bini", kint(f, u), kstr(f, "*"), kint(f, gv2), kbig(f, kb), ty))
+          $ pm %Big = bg_mul(&step, &kb)
+          vpush(&aft, %AI{ at: cidx, ins: ins_new("bini", kint(f, u), kstr(f, "+"), kint(f, u), kbig(f, pm), ty) })
+        } : {
+          $ wv s64 = gs.p[g].w
+          vpush(&pre, ins_new("bin", kint(f, u), kstr(f, "*"), kint(f, gv2), kint(f, wv), ty))
+          $ sv s64 = ov_new(f, k, 0)
+          vpush(&pre, ins_new("bini", kint(f, sv), kstr(f, "*"), kint(f, wv), kbig(f, step), ty))
+          vpush(&aft, %AI{ at: cidx, ins: ins_new("bin", kint(f, u), kstr(f, "+"), kint(f, u), kint(f, sv), ty) })
+        }
+        * r 0 gs.p[g].ks.n {
+          $ kr s64 = gs.p[g].ks.p[r]
+          rref.p[kr] = rep2.n
+          vpush(&rep2, ins_new("mov", L.p[kr].o1, kint(f, u), 0, 0, 0))
+        }
+      }
+      $ out2 %Vec<%Ins> = opt_weave(L, &pre, pz, &aft, &rref, &rep2)
+      opt_adopt(L, &out2)
+      vfree(&pre)
+      vfree(&aft)
+      vfree(&rref)
+      vfree(&rep2)
+      vfree(&gs)
+      vfree(&lp)
+      did = 1
+      changed = 1
+      *<
+    }
+    ? !did {
+      *<
+    }
+  }
+  lsc_free(&lsc)
+  ^ changed
+}
+
+; reduce_addresses: an indexed access in a loop, a[x] with x = A + v (or v) and v a counter, becomes
+; an access at a running pointer p; p starts before the loop and steps by s * K after the counter's
+; step. The access keeps its displacement.
+@ opt_reduce (f *%Front, k s64, L *%Vec<%Ins>) b {
+  $~ changed b = 0
+  $~ lsc %LScr = lsc_new(f, k)
+  * rep 0 8 {
+    $~ lp %Vec<s64> = opt_loops(f, L)
+    ? lp.n == 0 {
+      vfree(&lp)
+      *<
+    }
+    opt_sort_span(&lp)
+    $ whole %Vec<s64> = opt_defcnt(f, k, L)
+    $~ did b = 0
+    $ nl s64 = lp.n / 2
+    * li 0 nl {
+      $ j s64 = lp.p[(2 * li)]
+      $ i s64 = lp.p[(2 * li) + 1]
+      $ e1 s64 = i + 1
+      lsc_grow(f, k, &lsc)
+      lsc_reset(&lsc)
+      $~ dv %Vec<s64> = vnew<s64>()
+      * q j e1 {
+        dv.n = 0
+        defs_of(f, L.p[q], &dv)
+        * t 0 dv.n {
+          lsc.dcount.p[dv.p[t]] += 1
+          lsc.dpos.p[dv.p[t]] = q
+          vpush(&lsc.touched, dv.p[t])
+        }
+      }
+      $~ anyv b = 0
+      * q j e1 {
+        $ x %Ins = L.p[q]
+        ? (x.k == OP_BINI) && seq(ivt(f, x.o2), "+") && (ivn(f, x.o3) == ivn(f, x.o1)) && (lsc.dcount.p[ivn(f, x.o1)] == 1) && opt_plain_int(f, ivty(f, x.o5)) {
+          lsc.kat.p[ivn(f, x.o1)] = q
+          lsc.bix.p[ivn(f, x.o1)] = lsc.big.n
+          vpush(&lsc.big, ivbig(f, x.o4))
+          anyv = 1
+        }
+      }
+      $~ gs %Vec<%RG> = vnew<%RG>()
+      ? anyv {
+        * q j e1 {
+          $ x %Ins = L.p[q]
+          $~ base s64 = -1
+          $~ tup s64 = 0
+          ? (x.k == OP_LOADX) {
+            base = ivn(f, x.o2)
+            tup = x.o3
+          } : ? (x.k == OP_STOREX) {
+            base = ivn(f, x.o1)
+            tup = x.o2
+          }
+          ? base >= 0 {
+            ? lsc.dcount.p[base] == 0 {
+              $ idx s64 = ivn(f, ivitem(f, tup, 0))
+              $ ks s64 = ivn(f, ivitem(f, tup, 1))
+              ? lsc.kat.p[idx] != -1 {
+                ? q < lsc.kat.p[idx] {
+                  opt_rg_reduce(&gs, base, -1, idx, ks, q, 0)
+                }
+              } : ? (whole.p[idx] == 1) && (lsc.dcount.p[idx] == 1) {
+                $ dk s64 = lsc.dpos.p[idx]
+                $ dx %Ins = L.p[dk]
+                ? (dx.k == OP_BIN) && seq(ivt(f, dx.o2), "+") && (dk < q) && opt_plain_int(f, ivty(f, dx.o5)) {
+                  $~ pass s64 = 0
+                  * pass < 2 {
+                    $~ inv s64 = ivn(f, dx.o3)
+                    $~ var s64 = ivn(f, dx.o4)
+                    ? pass == 1 {
+                      inv = ivn(f, dx.o4)
+                      var = ivn(f, dx.o3)
+                    }
+                    pass += 1
+                    $~ vv s64 = -1
+                    $~ mvv s64 = -1
+                    ? lsc.kat.p[var] != -1 {
+                      vv = var
+                    } : ? (opt_copy_of(f, L, &whole, &lsc.dcount, &lsc.dpos, var) != -1) && (lsc.kat.p[opt_copy_of(f, L, &whole, &lsc.dcount, &lsc.dpos, var)] != -1) {
+                      vv = opt_copy_of(f, L, &whole, &lsc.dcount, &lsc.dpos, var)
+                      mvv = lsc.dpos.p[var]
+                    } : {
+                      *>
+                    }
+                    $~ aa s64 = -1
+                    ? lsc.dcount.p[inv] == 0 {
+                      aa = inv
+                    } : ? (opt_copy_of(f, L, &whole, &lsc.dcount, &lsc.dpos, inv) != -1) && (lsc.dcount.p[opt_copy_of(f, L, &whole, &lsc.dcount, &lsc.dpos, inv)] == 0) {
+                      aa = opt_copy_of(f, L, &whole, &lsc.dcount, &lsc.dpos, inv)
+                    } : {
+                      *>
+                    }
+                    $ stp s64 = lsc.kat.p[vv]
+                    $~ mx s64 = q
+                    ? dk > mx {
+                      mx = dk
+                    }
+                    ? mvv > mx {
+                      mx = mvv
+                    }
+                    ? (aa == vv) || (mx >= stp) {
+                      *>
+                    }
+                    opt_rg_reduce(&gs, base, aa, vv, ks, q, dx.o5)
+                    *<
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      vfree(&dv)
+      ? gs.n == 0 {
+        vfree(&gs)
+        *>
+      }
+      $ pz s64 = opt_preheader(f, L, j, i)
+      $~ pre %Vec<%Ins> = vnew<%Ins>()
+      $~ aft %Vec<%AI> = vnew<%AI>()
+      $~ rref %Vec<s64> = ivec(L.n, -1)
+      $~ rep2 %Vec<%Ins> = vnew<%Ins>()
+      * g 0 gs.n {
+        $ stp s64 = lsc.kat.p[gs.p[g].v]
+        $ step %Big = lsc.big.p[lsc.bix.p[gs.p[g].v]]
+        $ ty s64 = L.p[stp].o5
+        $ pv s64 = ov_new(f, k, 0)
+        $~ t s64 = gs.p[g].v
+        ? gs.p[g].a != -1 {
+          $ tt s64 = ov_new(f, k, 0)
+          vpush(&pre, ins_new("bin", kint(f, tt), kstr(f, "+"), kint(f, gs.p[g].a), kint(f, gs.p[g].v), ty))
+          t = tt
+        }
+        ? gs.p[g].kk != 1 {
+          $ t2 s64 = ov_new(f, k, 0)
+          vpush(&pre, ins_new("bini", kint(f, t2), kstr(f, "*"), kint(f, t), kint(f, gs.p[g].kk), ty))
+          t = t2
+        }
+        vpush(&pre, ins_new("bin", kint(f, pv), kstr(f, "+"), kint(f, gs.p[g].base), kint(f, t), ty))
+        $ sk %Big = bg_s64(gs.p[g].kk)
+        $ pm %Big = bg_mul(&step, &sk)
+        vpush(&aft, %AI{ at: stp, ins: ins_new("bini", kint(f, pv), kstr(f, "+"), kint(f, pv), kbig(f, pm), ty) })
+        * r 0 gs.p[g].ks.n {
+          $ kr s64 = gs.p[g].ks.p[r]
+          $ x %Ins = L.p[kr]
+          $~ tup2 s64 = x.o3
+          ? (x.k == OP_STOREX) {
+            tup2 = x.o2
+          }
+          $ disp s64 = ivitem(f, tup2, 2)
+          rref.p[kr] = rep2.n
+          ? (x.k == OP_LOADX) {
+            vpush(&rep2, ins_new("loadd", x.o1, kint(f, pv), disp, x.o4, x.o5))
+          } : {
+            vpush(&rep2, ins_new("stored", kint(f, pv), disp, x.o3, x.o4, x.o5))
+          }
+        }
+      }
+      $ out2 %Vec<%Ins> = opt_weave(L, &pre, pz, &aft, &rref, &rep2)
+      opt_adopt(L, &out2)
+      vfree(&pre)
+      vfree(&aft)
+      vfree(&rref)
+      vfree(&rep2)
+      vfree(&gs)
+      vfree(&lp)
+      did = 1
+      changed = 1
+      *<
+    }
+    ? !did {
+      *<
+    }
+  }
+  lsc_free(&lsc)
+  ^ changed
+}

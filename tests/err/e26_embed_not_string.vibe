@@ -1,0 +1,5 @@
+; err: \embed takes a file name in quotes
+@! () s64 {
+  $ s %Str = \embed(12)
+  ^ 0
+}

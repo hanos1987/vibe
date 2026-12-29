@@ -1,0 +1,26 @@
+; edge case: break leaves the inner loop only, continue skips a row
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  $~ n s64 = 0
+  $~ i s64 = 0
+  * (i < 5) {
+    i = (i + 1)
+    ? (i == 2) { *> }
+    $~ j s64 = 0
+    * (j < 10) {
+      j = (j + 1)
+      ? (j == 3) { *< }
+      n = (n + 1)
+    }
+  }
+  chk(n, 8)
+  ^ 0
+}

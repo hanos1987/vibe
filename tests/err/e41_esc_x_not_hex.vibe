@@ -1,0 +1,3 @@
+; err: bad \x escape: needs two hex digits
+; zz is not hex (Python's int() crashed with a ValueError here)
+$ s %Str = "\xzz"

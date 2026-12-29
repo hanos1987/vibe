@@ -1,0 +1,11 @@
+; err: e34_heap_call.vibe:6:8: shader 'fs': shader code can't use pointers or the heap ('vpush' allocates)
+; exit: 1
+<<"heap.vibe"
+$~ gv %Vec<s64>
+@\fragment fs (o f32 \loc(0)) vec4 {
+  vpush(&gv, 1)
+  ^ vec4(o)
+}
+@! () s64 {
+  ^ 0
+}

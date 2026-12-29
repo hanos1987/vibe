@@ -1,0 +1,10 @@
+@ bad<T> (x T) s64 {
+  ^ x
+}
+@ plain () s64 {
+  ^ nope
+}
+@! () s64 {
+  $ a s64 = bad(1.5)
+  ^ a + plain()
+}

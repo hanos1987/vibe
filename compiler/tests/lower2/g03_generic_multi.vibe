@@ -1,0 +1,11 @@
+@ pick<A, B> (a A, b B, first b) A {
+  ? first {
+    ^ a
+  }
+  ^ a
+}
+@! () s64 {
+  $ x s64 = pick(1, 2.5, 1)
+  $ y s64 = pick<s64, f64>(2, 3.0, 0)
+  ^ x + y
+}

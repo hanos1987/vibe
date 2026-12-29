@@ -1,0 +1,21 @@
+; edge case: infinities and inf minus inf
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  $ z f64 = 0.0
+  $ p f64 = (1.0 / z)
+  $ n f64 = (-1.0 / z)
+  ? (p < 1.0e308) { ^ 1 }
+  ? (n > -1.0e308) { ^ 2 }
+  $ d f64 = (p - p)
+  ? (d == d) { ^ 3 }
+  ? (p != (1.0 / z)) { ^ 4 }
+  ^ 0
+}

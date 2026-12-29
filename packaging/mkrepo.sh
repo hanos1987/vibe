@@ -4,13 +4,17 @@
 #   packaging/mkrepo.sh                       unsigned (needs [trusted=yes])
 #   packaging/mkrepo.sh --sign <gpg-key-id>   signed, the normal case
 #
-# Upload packaging/apt/ to a static host, e.g. https://benjiapps.com/vibe/apt
+# The repo is for amd64, the architecture of the vibe package (see mkdeb.sh). For a scratch test:
+#   VIBE_DEB_OUT=/some/folder VIBE_REPO_OUT=/some/folder packaging/mkrepo.sh
+# reads the .deb from the first folder and writes the repo into the second, not packaging/.
+#
+# Upload packaging/apt/ to a static host, e.g. https://example.org/vibe/apt
 # Then, on a user's machine:
 #
-#   curl -fsSL https://benjiapps.com/vibe/apt/vibe.gpg \
+#   curl -fsSL https://example.org/vibe/apt/vibe.gpg \
 #     | sudo tee /usr/share/keyrings/vibe.gpg >/dev/null
 #   echo "deb [signed-by=/usr/share/keyrings/vibe.gpg] \
-#     https://benjiapps.com/vibe/apt stable main" \
+#     https://example.org/vibe/apt stable main" \
 #     | sudo tee /etc/apt/sources.list.d/vibe.list
 #   sudo apt update && sudo apt install vibe
 
@@ -18,7 +22,8 @@ set -eu
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$HERE")"
-REPO="$HERE/apt"
+REPO="${VIBE_REPO_OUT:-$HERE/apt}"
+DEBS="${VIBE_DEB_OUT:-$HERE/out}"
 SIGNKEY=""
 ORIGIN="${VIBE_ORIGIN:-vibe}"
 SUITE="${VIBE_SUITE:-stable}"
@@ -36,29 +41,31 @@ command -v apt-ftparchive >/dev/null 2>&1 || {
     exit 1
 }
 
-sh "$HERE/mkdeb.sh" >/dev/null
-DEB="$(ls -1 "$HERE/out"/vibe_*_all.deb | tail -1)"
+VIBE_DEB_OUT="$DEBS" sh "$HERE/mkdeb.sh" >/dev/null
+DEB="$(ls -1 "$DEBS"/vibe_*_amd64.deb | tail -1)"
 
 rm -rf "$REPO"
-mkdir -p "$REPO/pool/main/v/vibe" "$REPO/dists/$SUITE/main/binary-all"
+mkdir -p "$REPO/pool/main/v/vibe" "$REPO/dists/$SUITE/main/binary-amd64"
 cp "$DEB" "$REPO/pool/main/v/vibe/"
 
 cd "$REPO"
-apt-ftparchive packages pool > "dists/$SUITE/main/binary-all/Packages"
-gzip -9kfn "dists/$SUITE/main/binary-all/Packages"
+apt-ftparchive packages pool > "dists/$SUITE/main/binary-amd64/Packages"
+gzip -9kfn "dists/$SUITE/main/binary-amd64/Packages"
 
-cat > /tmp/vibe-apt-release.conf <<CONF
+RELCONF="$(mktemp)"
+trap 'rm -f "$RELCONF"' EXIT
+cat > "$RELCONF" <<CONF
 APT::FTPArchive::Release::Origin "$ORIGIN";
 APT::FTPArchive::Release::Label "VIBE";
 APT::FTPArchive::Release::Suite "$SUITE";
 APT::FTPArchive::Release::Codename "$SUITE";
-APT::FTPArchive::Release::Architectures "all";
+APT::FTPArchive::Release::Architectures "amd64";
 APT::FTPArchive::Release::Components "main";
 APT::FTPArchive::Release::Description "The VIBE programming language";
 CONF
-apt-ftparchive -c /tmp/vibe-apt-release.conf release "dists/$SUITE" \
+apt-ftparchive -c "$RELCONF" release "dists/$SUITE" \
     > "dists/$SUITE/Release"
-rm -f /tmp/vibe-apt-release.conf
+rm -f "$RELCONF"
 
 if [ -n "$SIGNKEY" ]; then
     rm -f "dists/$SUITE/Release.gpg" "dists/$SUITE/InRelease"

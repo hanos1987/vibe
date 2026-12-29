@@ -1,0 +1,332 @@
+; VIBE network library: TCP with timeouts, and a buffered connection.
+; Include it yourself: <<"net.vibe". It needs Linux (poll, accept4).
+;
+;   tcp_dial(host, port, ms)    connect; the fd
+;   tcp_listen(host, port)      listen; port 0 picks a free port (tcp_port says which)
+;   tcp_accept(lfd, ms)         accept one connection; the fd
+;   tcp_send(fd, p, n, ms)      write all n bytes
+;   tcp_read(fd, p, n, ms)      read up to n bytes; 0 at end of stream
+;   conn_dial, conn_accept      the same, with a read buffer: a %Conn
+;   conn_line, conn_read, conn_send, conn_close
+;
+; host is an IPv4 address in dotted form, "localhost", or "0.0.0.0" to listen on
+; every address. ms is the wait in milliseconds, 0 for no limit. A call that times
+; out gives Err(NET_ETIME). Errors are negative errnos, as in fs.vibe. A %Conn
+; owns its fd and its buffer: conn_close releases both, once.
+
+<<"std.vibe"
+<<"fs.vibe"
+
+$$ NET_POLLIN  s64 = 1
+$$ NET_POLLOUT s64 = 4
+$$ NET_EAGAIN  s64 = -11
+$$ NET_ENOMEM  s64 = -12
+$$ NET_ETIME   s64 = -110
+$$ NET_EINPROG s64 = -115
+$$ NET_EPROTO  s64 = -71
+$$ NET_EOVER   s64 = -75
+$$ CONN_SIZE   s64 = 16384
+$$ CONN_EOF    s64 = 0      ; conn_line's Err at the end of the stream
+
+%NetPoll { fd s32, ev s16, rev s16 }
+
+; ---- waiting -------------------------------------------------------------------
+
+; poll's timeout for a call's ms: 0 means no limit
+@ net_ms (ms s64) s64 {
+  ? ms > 0 {
+    ^ ms
+  }
+  ^ -1
+}
+
+; wait until fd is ready for ev (NET_POLLIN or NET_POLLOUT): 1 when ready, 0 when
+; the time ran out, or the negative errno
+@ net_wait (fd s64, ev s64, ms s64) s64 {
+  * 1 {
+    $~ pf %NetPoll = %NetPoll{ fd: s32(fd), ev: s16(ev), rev: s16(0) }
+    $ r s64 = \7(&pf, 1, ms)
+    ? r != EINTR {
+      ^ r
+    }
+  }
+  ^ 0
+}
+
+; ---- addresses ------------------------------------------------------------------
+
+; equal ignoring ASCII case
+@ sieq (a %Str, b %Str) b {
+  ? a.n != b.n {
+    ^ 0
+  }
+  * i 0 a.n {
+    ? lo8(a.p[i]) != lo8(b.p[i]) {
+      ^ 0
+    }
+  }
+  ^ 1
+}
+
+@ lo8 (c u8) u8 {
+  ? (c >= `A) && (c <= `Z) {
+    ^ (c + 32)
+  }
+  ^ c
+}
+
+; the IPv4 address of dotted text ("127.0.0.1") or "localhost"; Err(-22) otherwise
+@ ip_parse (s %Str) %Res<u32, s64> {
+  ? sieq(s, "localhost") {
+    ^ %Res|Ok(ip4(127, 0, 0, 1))
+  }
+  $~ part [4]s64
+  $~ k s64 = 0
+  $~ cur s64 = -1
+  $ n s64 = s.n
+  * i 0 n {
+    $ c u8 = s.p[i]
+    ? (c >= `0) && (c <= `9) {
+      ? cur < 0 {
+        cur = 0
+      }
+      cur = ((cur * 10) + s64(c - `0))
+      ? cur > 255 {
+        ^ %Res|Err(-22)
+      }
+    } : ? (c == `.) && (cur >= 0) && (k < 3) {
+      part[k] = cur
+      k += 1
+      cur = -1
+    } : {
+      ^ %Res|Err(-22)
+    }
+  }
+  ? (cur < 0) || (k != 3) {
+    ^ %Res|Err(-22)
+  }
+  part[3] = cur
+  ^ %Res|Ok(ip4(part[0], part[1], part[2], part[3]))
+}
+
+; the local port of a socket, or the negative errno
+@ tcp_port (fd s64) %Res<s64, s64> {
+  $ p s64 = sock_port(fd)
+  ? p < 0 {
+    ^ %Res|Err(p)
+  }
+  ^ %Res|Ok(p)
+}
+
+; ---- TCP -----------------------------------------------------------------------
+
+; connect to host:port; the socket is non-blocking afterwards, and it is closed on failure
+@ tcp_dial (host %Str, port s64, ms s64) %Res<s64, s64> {
+  $ addr u32 = ip_parse(host)!
+  $ fd s64 = \41(AF_INET, ((SOCK_STREAM | SOCK_NONBLOCK) | SOCK_CLOEXEC), 0)
+  ? fd < 0 {
+    ^ %Res|Err(fd)
+  }
+  $~ e s64 = sock_connect(fd, addr, port)
+  ? e == NET_EINPROG {
+    $ w s64 = net_wait(fd, NET_POLLOUT, net_ms(ms))
+    ? w == 0 {
+      e = NET_ETIME
+    } : ? w < 0 {
+      e = w
+    } : {
+      e = sock_error(fd)
+    }
+  }
+  ? e != 0 {
+    fc(fd)
+    ^ %Res|Err(e)
+  }
+  ^ %Res|Ok(fd)
+}
+
+; a listening socket on host:port (port 0 picks a free port)
+@ tcp_listen (host %Str, port s64) %Res<s64, s64> {
+  $ addr u32 = ip_parse(host)!
+  $ fd s64 = srv_at(addr, port, 16)
+  ? fd < 0 {
+    ^ %Res|Err(fd)
+  }
+  ^ %Res|Ok(fd)
+}
+
+; the next connection on lfd, as a non-blocking fd
+@ tcp_accept (lfd s64, ms s64) %Res<s64, s64> {
+  * 1 {
+    $ w s64 = net_wait(lfd, NET_POLLIN, net_ms(ms))
+    ? w == 0 {
+      ^ %Res|Err(NET_ETIME)
+    }
+    ? w < 0 {
+      ^ %Res|Err(w)
+    }
+    $ c s64 = \288(lfd, 0, 0, (SOCK_NONBLOCK | SOCK_CLOEXEC))
+    ? (c == EINTR) || (c == NET_EAGAIN) {
+      *>
+    }
+    ? c < 0 {
+      ^ %Res|Err(c)
+    }
+    ^ %Res|Ok(c)
+  }
+  ^ %Res|Err(NET_ETIME)
+}
+
+; write all n bytes of p; the count written, or the error
+@ tcp_send (fd s64, p *u8, n s64, ms s64) %Res<s64, s64> {
+  $~ done s64 = 0
+  * done < n {
+    $ k s64 = \44(fd, &p[done], (n - done), MSG_NOSIGNAL, 0, 0)
+    ? (k == EINTR) {
+      *>
+    }
+    ? k == NET_EAGAIN {
+      $ w s64 = net_wait(fd, NET_POLLOUT, net_ms(ms))
+      ? w == 0 {
+        ^ %Res|Err(NET_ETIME)
+      }
+      ? w < 0 {
+        ^ %Res|Err(w)
+      }
+      *>
+    }
+    ? k < 0 {
+      ^ %Res|Err(k)
+    }
+    ? k == 0 {
+      ^ %Res|Err(EIO)
+    }
+    done += k
+  }
+  ^ %Res|Ok(done)
+}
+
+; read up to n bytes into p: the count (at least 1), or 0 when the peer has closed
+@ tcp_read (fd s64, p *u8, n s64, ms s64) %Res<s64, s64> {
+  * 1 {
+    $ k s64 = \0(fd, p, n)
+    ? k == EINTR {
+      *>
+    }
+    ? k != NET_EAGAIN {
+      ? k < 0 {
+        ^ %Res|Err(k)
+      }
+      ^ %Res|Ok(k)
+    }
+    $ w s64 = net_wait(fd, NET_POLLIN, net_ms(ms))
+    ? w == 0 {
+      ^ %Res|Err(NET_ETIME)
+    }
+    ? w < 0 {
+      ^ %Res|Err(w)
+    }
+  }
+  ^ %Res|Err(NET_ETIME)
+}
+
+; ---- buffered connections ----------------------------------------------------------
+;
+; A %Conn reads ahead into its buffer, so lines and small pieces are cheap.
+; Its strings from conn_line point into the buffer and stay valid until the next
+; read on the same connection.
+
+%Conn { fd s64, ms s64, buf *u8, pos s64, end s64 }
+
+; take ownership of fd, with a buffer; the fd is closed if there is no memory
+@ conn_open (fd s64, ms s64) %Res<%Conn, s64> {
+  $ buf *u8 = mm(CONN_SIZE)
+  ? buf == *u8(0) {
+    fc(fd)
+    ^ %Res|Err(NET_ENOMEM)
+  }
+  ^ %Res|Ok(%Conn{ fd: fd, ms: ms, buf: buf, pos: 0, end: 0 })
+}
+
+@ conn_dial (host %Str, port s64, ms s64) %Res<%Conn, s64> {
+  $ fd s64 = tcp_dial(host, port, ms)!
+  ^ conn_open(fd, ms)
+}
+
+@ conn_accept (lfd s64, ms s64) %Res<%Conn, s64> {
+  $ fd s64 = tcp_accept(lfd, ms)!
+  ^ conn_open(fd, ms)
+}
+
+; close the fd and give the buffer back
+@ conn_close (c *%Conn) v {
+  mu(c.buf, CONN_SIZE)
+  fc(c.fd)
+  c.buf = *u8(0)
+  ^
+}
+
+; move the unread bytes to the front, then read more after them; 0 at end of stream
+@ conn_fill (c *%Conn) %Res<s64, s64> {
+  $ keep s64 = (c.end - c.pos)
+  cp(c.buf, &c.buf[c.pos], keep)
+  c.pos = 0
+  c.end = keep
+  $ k s64 = tcp_read(c.fd, &c.buf[keep], (CONN_SIZE - keep), c.ms)!
+  c.end = (keep + k)
+  ^ %Res|Ok(k)
+}
+
+; the next line without its CR LF or LF. Err(CONN_EOF) at the end of the stream,
+; and Err(NET_EOVER) for a line longer than the buffer
+@ conn_line (c *%Conn) %Res<%Str, s64> {
+  * 1 {
+    $~ i s64 = c.pos
+    * (i < c.end) && (c.buf[i] != `\n) {
+      i += 1
+    }
+    ? i < c.end {
+      $~ n s64 = (i - c.pos)
+      ? (n > 0) && (c.buf[((c.pos + n) - 1)] == `\r) {
+        n -= 1
+      }
+      $ line %Str = %Str{ p: &c.buf[c.pos], n: n }
+      c.pos = (i + 1)
+      ^ %Res|Ok(line)
+    }
+    ? (c.end - c.pos) >= CONN_SIZE {
+      ^ %Res|Err(NET_EOVER)
+    }
+    $ k s64 = conn_fill(c)!
+    ? k == 0 {
+      ? c.end == c.pos {
+        ^ %Res|Err(CONN_EOF)
+      }
+      $ rest %Str = %Str{ p: &c.buf[c.pos], n: (c.end - c.pos) }
+      c.pos = c.end
+      ^ %Res|Ok(rest)
+    }
+  }
+  ^ %Res|Err(CONN_EOF)
+}
+
+; up to n bytes: what is buffered first, then the socket. 0 at the end of the stream
+@ conn_read (c *%Conn, p *u8, n s64) %Res<s64, s64> {
+  ? n <= 0 {
+    ^ %Res|Ok(0)
+  }
+  ? c.pos == c.end {
+    $ k s64 = conn_fill(c)!
+    ? k == 0 {
+      ^ %Res|Ok(0)
+    }
+  }
+  $ m s64 = min(n, (c.end - c.pos))
+  cp(p, &c.buf[c.pos], m)
+  c.pos += m
+  ^ %Res|Ok(m)
+}
+
+@ conn_send (c *%Conn, p *u8, n s64) %Res<s64, s64> {
+  ^ tcp_send(c.fd, p, n, c.ms)
+}

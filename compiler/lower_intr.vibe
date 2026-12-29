@@ -1,0 +1,384 @@
+; lower_intr.vibe: the intrinsics, the vector splats and the \embed value of the lowering, in VIBE.
+; The port of Front.lower_intrinsic, Front.splat_const and
+; the \embed case of Front.rval. Included by lower.vibe.
+;
+; After an error in the function being lowered (f.dead, see front_fail) every helper here returns
+; a harmless value and emits nothing, as Python's CheckError stops the lowering at that point.
+
+<<"heap.vibe"
+<<"front.vibe"
+
+; a placeholder rvalue after an error: void, with no register (its use emits nothing)
+@ dead_rv (f *%Front) %RV {
+  ^ %RV{ v: 0, t: tp(f, "v") }
+}
+
+; the argument count of an intrinsic (Front.INTRINSICS), -1 for the formats (\fmt, \print, \eprint)
+; and -2 when there is no such intrinsic
+@ intr_argn (name %Str) s64 {
+  ? seq(name, "sqrt") || seq(name, "bits") || seq(name, "fbits") || seq(name, "popcnt") || seq(name, "clz") || seq(name, "ctz") || seq(name, "bswap") || seq(name, "vsum") || seq(name, "vsqrt") || seq(name, "load") {
+    ^ 1
+  }
+  ? seq(name, "rdtsc") || seq(name, "pause") {
+    ^ 0
+  }
+  ? seq(name, "cas") || seq(name, "clone") {
+    ? seq(name, "cas") {
+      ^ 3
+    }
+    ^ 4
+  }
+  ? seq(name, "xadd") || seq(name, "store") || seq(name, "vget") || seq(name, "vmin") || seq(name, "vmax") {
+    ^ 2
+  }
+  ? seq(name, "fmt") || seq(name, "print") || seq(name, "eprint") {
+    ^ -1
+  }
+  ^ -2
+}
+
+; the names the unknown-intrinsic error lists, sorted (Python's sorted(INTRINSICS))
+@ intr_have () %Str {
+  ^ "bits, bswap, cas, clone, clz, ctz, eprint, fbits, fmt, load, pause, popcnt, print, rdtsc, sqrt, store, vget, vmax, vmin, vsqrt, vsum, xadd"
+}
+
+; the value of an integer literal node as a small lane number, or -1 when it is not a plain literal
+@ lit_lane (a *%Ast, e s64) s64 {
+  ? a.nodes.p[e].kind != K_INTLIT {
+    ^ -1
+  }
+  $ t %Str = a.vals.p[nd_val(a, e, "v")].t
+  ? (t.n == 0) || (t.n > 3) {
+    ^ -1
+  }
+  $~ v s64 = 0
+  * i 0 t.n {
+    v = (v * 10) + (s64(t.p[i]) - 48)
+  }
+  ^ v
+}
+
+; the lanes of the vector type t are floats
+@ intr_vec_elem_float (f *%Front, t s64) b {
+  ^ tk(f, f.tys.p[t].to) == TY_FLOAT
+}
+
+; Front.lower_intrinsic: \name(args) for every intrinsic but the formats, which are lower_format
+@ lower_intrinsic (f *%Front, e s64, want s64) %RV {
+  ? f.dead {
+    ^ dead_rv(f)
+  }
+  $ a *%Ast = f.ast
+  $ name %Str = fstr(a, e, "name")
+  $ args %Vec<s64> = node_items(a, nd_val(a, e, "args"))
+  ? sh_intr_known(name) {
+    ^ sh_intrinsic(f, e, name)
+  }
+  $ n s64 = intr_argn(name)
+  ? n == -2 {
+    front_at(f, e, \fmt("unknown intrinsic \\{} (have: {})", name, intr_have()))
+    ^ dead_rv(f)
+  }
+  ? n == -1 {
+    ^ lower_format(f, e)
+  }
+  ? args.n != n {
+    front_at(f, e, \fmt("\\{} takes {} argument(s)", name, n))
+    ^ dead_rv(f)
+  }
+  ? seq(name, "vsum") || seq(name, "vget") || seq(name, "vsqrt") || seq(name, "vmin") || seq(name, "vmax") {
+    $~ wantv s64 = want
+    ? seq(name, "vsum") || seq(name, "vget") {
+      wantv = -1
+    }
+    $ vr RV = rval(f, args.p[0], wantv)
+    $ t s64 = vr.t
+    ? tk(f, t) == TY_FLOAT {
+      ? seq(name, "vsqrt") {
+        $ d s64 = fv_new(f, 1)
+        em(f, "intr", kint(f, d), kstr(f, "sqrt"), klist1(f, kint(f, vr.v)), 0, kint(f, f.tys.p[t].bits))
+        ^ %RV{ v: d, t: t }
+      }
+      ? seq(name, "vmin") || seq(name, "vmax") {
+        $ w RV = rval(f, args.p[1], t)
+        ? !teq(f, t, w.t) {
+          front_at(f, e, \fmt("\\{}: expected {}, got {}", name, ts(f, t), ts(f, w.t)))
+          ^ dead_rv(f)
+        }
+        $~ cmp %Str = "<"
+        ? seq(name, "vmax") { cmp = ">" }
+        $ test s64 = fv_new(f, 0)
+        $ d s64 = fv_new(f, 1)
+        $ take %Str = lab_new(f, "minmax_take")
+        $ end %Str = lab_new(f, "minmax_end")
+        em(f, "mov", kint(f, d), kint(f, w.v), 0, 0, 0)
+        em(f, "fcmp", kint(f, test), kstr(f, cmp), kint(f, vr.v), kint(f, w.v), kint(f, f.tys.p[t].bits))
+        em(f, "br", kint(f, test), kstr(f, take), kstr(f, end), 0, 0)
+        em(f, "label", kstr(f, take), 0, 0, 0, 0)
+        em(f, "mov", kint(f, d), kint(f, vr.v), 0, 0, 0)
+        em(f, "label", kstr(f, end), 0, 0, 0, 0)
+        ^ %RV{ v: d, t: t }
+      }
+    }
+    ? tk(f, t) != TY_VEC {
+      front_at(f, e, \fmt("\\{} needs a vector, got {}", name, ts(f, t)))
+      ^ dead_rv(f)
+    }
+    ? seq(name, "vsum") {
+      $ d s64 = newv(f, f.tys.p[t].to)
+      em(f, "intr", kint(f, d), kstr(f, name), klist1(f, kint(f, vr.v)), 0, kty(f, t))
+      ^ %RV{ v: d, t: f.tys.p[t].to }
+    }
+    ? seq(name, "vget") {
+      $ lane s64 = lit_lane(a, args.p[1])
+      ? (lane < 0) || (lane >= f.tys.p[t].n) {
+        front_at(f, e, \fmt("\\vget takes a literal lane 0..{}", f.tys.p[t].n - 1))
+        ^ dead_rv(f)
+      }
+      $ d s64 = newv(f, f.tys.p[t].to)
+      em(f, "intr", kint(f, d), kstr(f, name), klist1(f, kint(f, vr.v)), kint(f, lane), kty(f, t))
+      ^ %RV{ v: d, t: f.tys.p[t].to }
+    }
+    ? seq(name, "vsqrt") {
+      ? !intr_vec_elem_float(f, t) {
+        front_at(f, e, \fmt("\\vsqrt needs a float vector, got {}", ts(f, t)))
+        ^ dead_rv(f)
+      }
+      $ d s64 = newv(f, t)
+      em(f, "intr", kint(f, d), kstr(f, name), klist1(f, kint(f, vr.v)), 0, kty(f, t))
+      ^ %RV{ v: d, t: t }
+    }
+    $ w RV = rval(f, args.p[1], t)
+    ? !teq(f, w.t, t) {
+      front_at(f, e, \fmt("\\{}: expected {}, got {}", name, ts(f, t), ts(f, w.t)))
+      ^ dead_rv(f)
+    }
+    $ d2 s64 = newv(f, t)
+    $ pair %Vec<s64> = vnew<s64>()
+    vpush(&pair, kint(f, vr.v))
+    vpush(&pair, kint(f, w.v))
+    em(f, "intr", kint(f, d2), kstr(f, name), klist(f, pair), 0, kty(f, t))
+    vfree(&pair)
+    ^ %RV{ v: d2, t: t }
+  }
+  ? seq(name, "sqrt") {
+    $ vr RV = rval(f, args.p[0], want)
+    $ t s64 = vr.t
+    ? sh_vec(f, t) {
+      ^ sh_sqrt_vec(f, e, t, vr.v)
+    }
+    ? tk(f, t) != TY_FLOAT {
+      front_at(f, e, \fmt("\\sqrt needs a float, got {}", ts(f, t)))
+      ^ dead_rv(f)
+    }
+    $ d s64 = fv_new(f, 1)
+    em(f, "intr", kint(f, d), kstr(f, name), klist1(f, kint(f, vr.v)), 0, kint(f, f.tys.p[t].bits))
+    ^ %RV{ v: d, t: t }
+  }
+  ? seq(name, "bits") {
+    $ vr RV = rval(f, args.p[0], tp(f, "f64"))
+    ? !teq(f, vr.t, tp(f, "f64")) {
+      front_at(f, e, \fmt("\\bits needs an f64, got {}", ts(f, vr.t)))
+      ^ dead_rv(f)
+    }
+    $ d s64 = fv_new(f, 0)
+    em(f, "intr", kint(f, d), kstr(f, name), klist1(f, kint(f, vr.v)), 0, 0)
+    ^ %RV{ v: d, t: tp(f, "u64") }
+  }
+  ? seq(name, "fbits") {
+    $ vr RV = rval(f, args.p[0], tp(f, "u64"))
+    ? !teq(f, vr.t, tp(f, "u64")) {
+      front_at(f, e, \fmt("\\fbits needs a u64, got {}", ts(f, vr.t)))
+      ^ dead_rv(f)
+    }
+    $ d s64 = fv_new(f, 1)
+    em(f, "intr", kint(f, d), kstr(f, name), klist1(f, kint(f, vr.v)), 0, 0)
+    ^ %RV{ v: d, t: tp(f, "f64") }
+  }
+  ? seq(name, "popcnt") || seq(name, "clz") || seq(name, "ctz") || seq(name, "bswap") {
+    $~ wantv s64 = tp(f, "u64")
+    ? (want >= 0) && (tk(f, want) == TY_INT) && (tsz(f, want) == 8) {
+      wantv = want
+    }
+    $ vr RV = rval(f, args.p[0], wantv)
+    $ t s64 = vr.t
+    ? !((tk(f, t) == TY_INT) && (tsz(f, t) == 8)) {
+      front_at(f, e, \fmt("\\{} needs a 64-bit integer, got {}", name, ts(f, t)))
+      ^ dead_rv(f)
+    }
+    $ d s64 = fv_new(f, 0)
+    em(f, "intr", kint(f, d), kstr(f, name), klist1(f, kint(f, vr.v)), 0, 0)
+    ^ %RV{ v: d, t: t }
+  }
+  ? seq(name, "rdtsc") {
+    $ d s64 = fv_new(f, 0)
+    em(f, "intr", kint(f, d), kstr(f, name), klist(f, vnew<s64>()), 0, 0)
+    ^ %RV{ v: d, t: tp(f, "u64") }
+  }
+  ? seq(name, "pause") {
+    em(f, "intr", 0, kstr(f, name), klist(f, vnew<s64>()), 0, 0)
+    ^ %RV{ v: -1, t: tp(f, "v") }
+  }
+  ? seq(name, "clone") {
+    ; clone(fn @(s64) v, arg s64, stack_top *u8, tid *s64) s64
+    $ fr RV = rval(f, args.p[0], -1)
+    $ ft s64 = fr.t
+    ? !((tk(f, ft) == TY_FN) && (f.tys.p[ft].params.n == 1) && teq(f, f.tys.p[ft].params.p[0], tp(f, "s64")) && teq(f, f.tys.p[ft].ret, tp(f, "v"))) {
+      front_at(f, e, \fmt("\\clone runs a @(s64) v function, got {}", ts(f, ft)))
+      ^ dead_rv(f)
+    }
+    $ ar RV = rval(f, args.p[1], tp(f, "s64"))
+    $ sr RV = rval(f, args.p[2], -1)
+    $ tr RV = rval(f, args.p[3], -1)
+    ? (!teq(f, ar.t, tp(f, "s64"))) || (tk(f, sr.t) != TY_PTR) || (tk(f, tr.t) != TY_PTR) {
+      front_at(f, e, "\\clone(fn, arg s64, stack_top *u8, tid *s64)")
+      ^ dead_rv(f)
+    }
+    $ d s64 = fv_new(f, 0)
+    $ four %Vec<s64> = vnew<s64>()
+    vpush(&four, kint(f, fr.v))
+    vpush(&four, kint(f, ar.v))
+    vpush(&four, kint(f, sr.v))
+    vpush(&four, kint(f, tr.v))
+    em(f, "intr", kint(f, d), kstr(f, name), klist(f, four), 0, 0)
+    vfree(&four)
+    f.cur_calls = 1
+    ^ %RV{ v: d, t: tp(f, "s64") }
+  }
+  ; cas(p, old, new) b  /  xadd(p, delta) old  /  load(p)  /  store(p, x)
+  $ pr RV = rval(f, args.p[0], -1)
+  $ pt s64 = pr.t
+  ? !((tk(f, pt) == TY_PTR) && (tsz(f, f.tys.p[pt].to) == 8) && ((tk(f, f.tys.p[pt].to) == TY_INT) || (tk(f, f.tys.p[pt].to) == TY_PTR))) {
+    front_at(f, e, \fmt("\\{} needs a pointer to a 64-bit integer or pointer, got {}", name, ts(f, pt)))
+    ^ dead_rv(f)
+  }
+  $~ vals %Vec<s64> = vnew<s64>()
+  vpush(&vals, kint(f, pr.v))
+  $ pto s64 = f.tys.p[pt].to
+  * k 1 args.n {
+    $ vr RV = rval(f, args.p[k], pto)
+    ? !teq(f, vr.t, pto) {
+      front_at(f, e, \fmt("\\{}: expected {}, got {}", name, ts(f, pto), ts(f, vr.t)))
+      ^ dead_rv(f)
+    }
+    vpush(&vals, kint(f, vr.v))
+  }
+  ? seq(name, "store") {
+    em(f, "intr", 0, kstr(f, name), klist(f, vals), 0, 0)
+    vfree(&vals)
+    ^ %RV{ v: -1, t: tp(f, "v") }
+  }
+  $ d2 s64 = fv_new(f, 0)
+  em(f, "intr", kint(f, d2), kstr(f, name), klist(f, vals), 0, 0)
+  vfree(&vals)
+  ? seq(name, "cas") {
+    ^ %RV{ v: d2, t: tp(f, "b") }
+  }
+  ^ %RV{ v: d2, t: pto }
+}
+
+; Front.splat_const: a splat of a literal, or with named a $$ constant of the lane type, as the
+; rodata label of one 16-byte constant. "" when it is not such a splat (the caller lowers it as it
+; did before, and reports any type error).
+@ splat_const (f *%Front, e s64, vec s64, named b) %Str {
+  $ a *%Ast = f.ast
+  ? (f.tys.p[vec].size != 16) || (tk(f, vec) != TY_VEC) {
+    ^ ""
+  }
+  $ elem s64 = f.tys.p[vec].to
+  ? a.nodes.p[e].kind == K_IDENT {
+    $ nm %Str = fstr(a, e, "name")
+    ? (!named) || (!omhas(&f.constants, nm)) {
+      ^ ""
+    }
+    $ cst %Const = omget(&f.constants, nm, %Const{ ty: -1, isf: 0, iv: bg_zero(), fv: 0.0 })
+    ? !teq(f, cst.ty, elem) {
+      ^ ""
+    }
+  } : ? !is_lit(a, e) {
+    ^ ""
+  }
+  $ isflt b = tk(f, elem) == TY_FLOAT
+  $~ got b = 0
+  $~ isf b = 0
+  $~ fval f64 = 0.0
+  $~ ival %Big = bg_zero()
+  ? isflt {
+    $ fc %FV = fe_cfloat(f, e)
+    ? fc.ok {
+      got = 1
+      isf = 1
+      fval = fc.v
+    }
+  }
+  ? !got {
+    $ ce %CV = fe_ceval(f, e)
+    ? ce.ok {
+      got = 1
+      ? ce.isf {
+        isf = 1
+        fval = ce.fv
+      } : {
+        ival = ce.v
+      }
+    }
+  }
+  ? !got {
+    ^ ""
+  }
+  $~ lane %Str = ""
+  ? isflt {
+    ? !isf {
+      ; float(v) of an integer: too big for a float is an overflow, so no constant
+      fval = bg_to_f64(&ival)
+      ? (fval - fval) != 0.0 {
+        ^ ""
+      }
+    }
+    ? (f.tys.p[elem].bits == 32) && (!f32_fits(fval)) {
+      ^ ""
+    }
+    ? f.tys.p[elem].bits == 64 {
+      lane = le_bytes(\bits(fval), 8)
+    } : {
+      lane = le_bytes(u64(f32_bits(fval)), 4)
+    }
+  } : {
+    ? isf {
+      ^ ""
+    }
+    $ bits s64 = 8 * f.tys.p[elem].size
+    $ one %Big = bg_s64(1)
+    $ pw %Big = bg_pow2(bits - 1)
+    $ lo %Big = bg_neg(&pw)
+    $~ hi %Big = bg_sub(&pw, &one)
+    ? !((tk(f, elem) == TY_INT) && f.tys.p[elem].signed) {
+      $ full %Big = bg_pow2(bits)
+      hi = bg_sub(&full, &one)
+    }
+    ? (bg_cmp(&ival, &lo) < 0) || (bg_cmp(&ival, &hi) > 0) {
+      ^ ""
+    }
+    lane = le_bytes(bg_low64(&ival), f.tys.p[elem].size)
+  }
+  $~ all = bnew()
+  * k 0 f.tys.p[vec].n {
+    bps(&all, lane)
+  }
+  ^ add_ro(f, bstr(&all))
+}
+
+; the splat of a constant or of a value, as the register of type want (Front.rval, Front.lower_cast):
+; "vconst" for a constant in rodata, "vsplat" for one lane value
+@ emit_vconst (f *%Front, lbl %Str, want s64) %RV {
+  $ d s64 = newv(f, want)
+  em(f, "intr", kint(f, d), kstr(f, "vconst"), klist(f, vnew<s64>()), kstr(f, lbl), kty(f, want))
+  ^ %RV{ v: d, t: want }
+}
+
+; the register of a vector of type want with v in every lane (vsplat)
+@ emit_vsplat (f *%Front, v s64, want s64) %RV {
+  $ d s64 = newv(f, want)
+  em(f, "intr", kint(f, d), kstr(f, "vsplat"), klist1(f, kint(f, v)), 0, kty(f, want))
+  ^ %RV{ v: d, t: want }
+}

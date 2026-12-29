@@ -1,0 +1,78 @@
+; g05_geometry.vibe: dot, length, distance, normalize, cross, reflect, refract, faceforward, transpose,
+; determinant, sqrt and inversesqrt on the CPU, in a vertex entry. Hand values:
+; dot((1, 2, 3), (4, 5, 6)) = 32, length((2, 3, 6)) = 7, distance((1, 1), (4, 5)) = 5, sqrt(9) = 3;
+; normalize((0, 0, -2)) = (0, 0, -1); cross((1, 0, 0), (0, 1, 0)) = (0, 0, 1) and cross((1, 2, 3),
+; (4, 5, 6)) = (-3, 6, -3); reflect((1, -1), (0, 1)) = (1, 1); refract((0, -1), (0, 1), 0.5) = (0, -1),
+; and refract((1, 0), (0, 1), 2) = (0, 0) since k < 0; faceforward((0, 1), (0, -1), (0, 1)) = (0, 1) and
+; faceforward((0, 1), (0, -1), (0, -1)) = (0, -1); transpose(mat2(1, 2, 3, 4)) has columns (1, 3) and
+; (2, 4); determinant(mat2(1, 2, 3, 4)) = -2, determinant(mat2(0, 1, 1, 0)) = -1 (a pivot is needed),
+; determinant of the mat3 with columns (1, 2, 3), (0, 1, 4), (5, 6, 0) = 1, determinant of diag(2, 3,
+; 4, 5) = 120; sqrt((4, 9)) = (2, 3); inversesqrt((4, 16)) = (0.5, 0.25); length((3, 4)) = 5, length((0, 0, -2)) = 2,
+; distance((1, 0, 0), (0, 0, 0)) = 1; normalize((0, 5)) = (0, 1), dot((1, 2), (3, 4)) = 11;
+; reflect((1, 1), (1, 0)) = (-1, 1); transpose(mat2(5, 6, 7, 8)) has columns (5, 7) and (6, 8).
+; Floats are printed times 16 where they are not whole numbers.
+; run:
+; out: a 32 7 5 3
+; out: b 0 0 -16 0
+; out: c 0 0 16 0
+; out: d -3 6 -3 0
+; out: e 16 16 0 0
+; out: f 0 -16 0 0
+; out: g 0 0 0 1
+; out: h 0 -16 0 0
+; out: i 16 48 32 64
+; out: j -2 -1 1 120
+; out: k 2 3 0 0
+; out: l 8 4 0 0
+; out: m 5 2 1 0
+; out: n 0 1 11 0
+; out: q -1 1 0 0
+; out: p 5 7 6 8
+<<"heap.vibe"
+
+%POut { pos vec4 \position, a vec4 \loc(0), b vec4 \loc(1), c vec4 \loc(2), d vec4 \loc(3), e vec4 \loc(4), f vec4 \loc(5), g vec4 \loc(6), h vec4 \loc(7), i vec4 \loc(8), j vec4 \loc(9), k vec4 \loc(10), l vec4 \loc(11), m vec4 \loc(12), n vec4 \loc(13), q vec4 \loc(14), p vec4 \loc(15) }
+
+@\vertex probe (i u32 \vertex_index) %POut {
+  $~ o %POut
+  o.pos = vec4(0.0, 0.0, 0.0, 1.0)
+  o.a = vec4(\dot(vec3(1.0, 2.0, 3.0), vec3(4.0, 5.0, 6.0)), \length(vec3(2.0, 3.0, 6.0)), \distance(vec2(1.0, 1.0), vec2(4.0, 5.0)), \sqrt(9.0))
+  o.b = vec4(\normalize(vec3(0.0, 0.0, -2.0)), 0.0) * 16.0
+  o.c = vec4(\cross(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0)), 0.0) * 16.0
+  o.d = vec4(\cross(vec3(1.0, 2.0, 3.0), vec3(4.0, 5.0, 6.0)), 0.0)
+  o.e = vec4(\reflect(vec2(1.0, -1.0), vec2(0.0, 1.0)), 0.0, 0.0) * 16.0
+  o.f = vec4(\refract(vec2(0.0, -1.0), vec2(0.0, 1.0), 0.5), 0.0, 0.0) * 16.0
+  o.g = vec4(\refract(vec2(1.0, 0.0), vec2(0.0, 1.0), 2.0), \faceforward(vec2(0.0, 1.0), vec2(0.0, -1.0), vec2(0.0, 1.0)))
+  o.h = vec4(\faceforward(vec2(0.0, 1.0), vec2(0.0, -1.0), vec2(0.0, -1.0)), 0.0, 0.0) * 16.0
+  $ t mat2 = \transpose(mat2(1.0, 2.0, 3.0, 4.0))
+  o.i = vec4(t[0], t[1]) * 16.0
+  o.j = vec4(\determinant(mat2(1.0, 2.0, 3.0, 4.0)), \determinant(mat2(0.0, 1.0, 1.0, 0.0)), \determinant(mat3(vec3(1.0, 2.0, 3.0), vec3(0.0, 1.0, 4.0), vec3(5.0, 6.0, 0.0))), \determinant(mat4(vec4(2.0, 0.0, 0.0, 0.0), vec4(0.0, 3.0, 0.0, 0.0), vec4(0.0, 0.0, 4.0, 0.0), vec4(0.0, 0.0, 0.0, 5.0))))
+  o.k = vec4(\sqrt(vec2(4.0, 9.0)), 0.0, 0.0)
+  o.l = vec4(\inversesqrt(vec2(4.0, 16.0)), 0.0, 0.0) * 16.0
+  o.m = vec4(\length(vec2(3.0, 4.0)), \length(vec3(0.0, 0.0, -2.0)), \distance(vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0)), 0.0)
+  o.n = vec4(\normalize(vec2(0.0, 5.0)), \dot(vec2(1.0, 2.0), vec2(3.0, 4.0)), 0.0)
+  o.q = vec4(\reflect(vec2(1.0, 1.0), vec2(1.0, 0.0)), 0.0, 0.0)
+  $ t2 mat2 = \transpose(mat2(5.0, 6.0, 7.0, 8.0))
+  o.p = vec4(t2[0], t2[1])
+  ^ o
+}
+
+@! () s64 {
+  $ o %POut = probe(0)
+  \print("a {} {} {} {}\n", s32(o.a.x), s32(o.a.y), s32(o.a.z), s32(o.a.w))
+  \print("b {} {} {} {}\n", s32(o.b.x), s32(o.b.y), s32(o.b.z), s32(o.b.w))
+  \print("c {} {} {} {}\n", s32(o.c.x), s32(o.c.y), s32(o.c.z), s32(o.c.w))
+  \print("d {} {} {} {}\n", s32(o.d.x), s32(o.d.y), s32(o.d.z), s32(o.d.w))
+  \print("e {} {} {} {}\n", s32(o.e.x), s32(o.e.y), s32(o.e.z), s32(o.e.w))
+  \print("f {} {} {} {}\n", s32(o.f.x), s32(o.f.y), s32(o.f.z), s32(o.f.w))
+  \print("g {} {} {} {}\n", s32(o.g.x), s32(o.g.y), s32(o.g.z), s32(o.g.w))
+  \print("h {} {} {} {}\n", s32(o.h.x), s32(o.h.y), s32(o.h.z), s32(o.h.w))
+  \print("i {} {} {} {}\n", s32(o.i.x), s32(o.i.y), s32(o.i.z), s32(o.i.w))
+  \print("j {} {} {} {}\n", s32(o.j.x), s32(o.j.y), s32(o.j.z), s32(o.j.w))
+  \print("k {} {} {} {}\n", s32(o.k.x), s32(o.k.y), s32(o.k.z), s32(o.k.w))
+  \print("l {} {} {} {}\n", s32(o.l.x), s32(o.l.y), s32(o.l.z), s32(o.l.w))
+  \print("m {} {} {} {}\n", s32(o.m.x), s32(o.m.y), s32(o.m.z), s32(o.m.w))
+  \print("n {} {} {} {}\n", s32(o.n.x), s32(o.n.y), s32(o.n.z), s32(o.n.w))
+  \print("q {} {} {} {}\n", s32(o.q.x), s32(o.q.y), s32(o.q.z), s32(o.q.w))
+  \print("p {} {} {} {}\n", s32(o.p.x), s32(o.p.y), s32(o.p.z), s32(o.p.w))
+  ^ 0
+}

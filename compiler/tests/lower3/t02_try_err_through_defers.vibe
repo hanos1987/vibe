@@ -1,0 +1,24 @@
+<<"std.vibe"
+
+; the Err from `!` is passed on unchanged, with defers pending in an inner block
+@ bad () %Res<s64, s64> {
+  ^ %Res|Err(44)
+}
+@ outer () %Res<s64, s64> {
+  $~ k s64 = 1
+  ~ k = 2
+  ? k > 0 {
+    ~ k += 5
+    $ v s64 = bad()!
+    ^ %Res|Ok(v + k)
+  }
+  ^ %Res|Ok(k)
+}
+@! () s64 {
+  $ r %Res<s64, s64> = outer()
+  ?? r {
+    |Ok(v) { ^ v }
+    |Err(e) { ^ e }
+  }
+  ^ 0
+}

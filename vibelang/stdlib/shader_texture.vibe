@@ -1,0 +1,272 @@
+; CPU texture bindings use tightly packed texels, layer by layer and mip by mip.
+<<"texture_formats.vibe"
+
+%ShTexture { bytes %Str, width u32, height u32, layers u32, levels u32, format s32 }
+%ShSampler { linear b, repeat b }
+%ShMip { offset s64, w s64, h s64, d s64 }
+
+@ shf_tex_copy (dst *u8, src *u8, n s64) v {
+  * i 0 n {
+    dst[i] = src[i]
+  }
+  ^
+}
+
+@ shf_texel_size (format s32) s64 {
+  ? format == TEX_RGBA32FLOAT {
+    ^ 16
+  }
+  ? (format == TEX_RGBA16FLOAT) || (format == TEX_RG32FLOAT) {
+    ^ 8
+  }
+  ^ 4
+}
+
+@ shf_mip (tex *%ShTexture, level s64, kind s64) %ShMip {
+  $~ m %ShMip = %ShMip{ offset: 0, w: s64(tex.width), h: s64(tex.height), d: s64(tex.layers) }
+  ? (level < 0) || (level >= s64(tex.levels)) || (level >= 32) || (m.w == 0) || (m.h == 0) || (m.d == 0) {
+    ^ %ShMip{ offset: -1, w: 0, h: 0, d: 0 }
+  }
+  $ stride s64 = shf_texel_size(tex.format)
+  * i 0 level {
+    ; Check each product against the bytes before multiplying by layer count.
+    $ space s64 = (tex.bytes.n - m.offset) / stride
+    ? (space < m.w) || ((space / m.w) < m.h) || (((space / m.w) / m.h) < m.d) {
+      ^ %ShMip{ offset: -1, w: 0, h: 0, d: 0 }
+    }
+    m.offset += ((m.w * m.h) * m.d) * stride
+    ? m.w > 1 { m.w /= 2 }
+    ? m.h > 1 { m.h /= 2 }
+    ? (kind == 2) && (m.d > 1) { m.d /= 2 }
+  }
+  ^ m
+}
+
+@ shf_texel (tex *%ShTexture, m %ShMip, x s64, y s64, z s64) *u8 {
+  ? (m.offset < 0) || (x < 0) || (x >= m.w) || (y < 0) || (y >= m.h) || (z < 0) || (z >= m.d) {
+    ^ *u8(0)
+  }
+  ? tex.bytes.p == *u8(0) { ^ *u8(0) }
+  $ stride s64 = shf_texel_size(tex.format)
+  $ space s64 = (tex.bytes.n - m.offset) / stride
+  ? (space < m.w) || ((space / m.w) < m.h) || (((space / m.w) / m.h) <= z) {
+    ^ *u8(0)
+  }
+  $ index s64 = (((z * m.h) + y) * m.w) + x
+  ^ tex.bytes.p + (m.offset + (index * stride))
+}
+
+; Convert an f32 to f16 using round-to-nearest with ties rounded to even.
+@ shf_pack_half (x f32) u16 {
+  $ bits u32 = *u32(&x)'
+  $ sign u32 = (bits >> 16) & 0x8000
+  $ e s64 = s64((bits >> 23) & 255) - 112
+  $ mant u32 = bits & 0x7fffff
+  ? e >= 31 {
+    ? (e == 143) && (mant != 0) { ^ u16(sign | 0x7e00) }
+    ^ u16(sign | 0x7c00)
+  }
+  ? e < -10 { ^ u16(sign) }
+  $~ v0 u32 = mant
+  $~ shift u32 = 13
+  $~ exp u32 = 0
+  ? e <= 0 {
+    v0 |= 0x800000
+    shift = u32(14 - e)
+  } : {
+    exp = u32(e) << 10
+  }
+  $ rounded u32 = ((v0 + ((1 << (shift - 1)) - 1)) + ((v0 >> shift) & 1)) >> shift
+  ^ u16(sign | (exp + rounded))
+}
+
+@ shf_unpack_half (x u16) f32 {
+  $ raw u32 = u32(x)
+  $ sign u32 = (raw & 0x8000) << 16
+  $ e u32 = (raw >> 10) & 31
+  $ mant u32 = raw & 1023
+  ? e == 0 {
+    $ y f32 = f32(mant) * 0.000000059604644775390625
+    ? sign != 0 { ^ -y }
+    ^ y
+  }
+  $~ out u32 = sign | (((e + 112) << 23) | (mant << 13))
+  ? e == 31 { out = sign | (0x7f800000 | (mant << 13)) }
+  ^ *f32(&out)'
+}
+
+@ shf_image_store (tex *%ShTexture, coords *s32, layer s64, kind s64, value *u8) v {
+  ? shf_discarded != 0 { ^ }
+  $~ z s64 = layer
+  ? kind == 2 { z = s64(coords[2]) }
+  $ dest *u8 = shf_texel(tex, shf_mip(tex, 0, kind), s64(coords[0]), s64(coords[1]), z)
+  ? dest == *u8(0) { ^ }
+  ? tex.format == TEX_RGBA8UNORM {
+    * i 0 4 {
+      $ x f32 = (*f32(value))[i]
+      ? x >= 1.0 {
+        dest[i] = 255
+      } : ? x > 0.0 {
+        dest[i] = u8(shf_round(x * 255.0))
+      } : {
+        dest[i] = 0
+      }
+    }
+  } : ? tex.format == TEX_RGBA16FLOAT {
+    * i 0 4 {
+      (*u16(dest))[i] = shf_pack_half((*f32(value))[i])
+    }
+  } : {
+    shf_tex_copy(dest, value, shf_texel_size(tex.format))
+  }
+  ^
+}
+
+@ shf_tex_read (tex *%ShTexture, m %ShMip, x s64, y s64, z s64, dst *u32) v {
+  * i 0 4 { dst[i] = 0 }
+  $ src *u8 = shf_texel(tex, m, x, y, z)
+  ? src == *u8(0) { ^ }
+  ? tex.format == TEX_RGBA8UNORM {
+    * i 0 4 { (*f32(dst))[i] = f32(src[i]) / 255.0 }
+  } : ? tex.format == TEX_RGBA16FLOAT {
+    * i 0 4 { (*f32(dst))[i] = shf_unpack_half((*u16(src))[i]) }
+  } : {
+    dst[3] = 0x3f800000
+    ? (tex.format == TEX_R32UINT) || (tex.format == TEX_R32SINT) { dst[3] = 1 }
+    shf_tex_copy(*u8(dst), src, shf_texel_size(tex.format))
+  }
+  ^
+}
+
+@ shf_texture_load (tex *%ShTexture, coords *s32, layer s64, level s64, kind s64, dst *u32) v {
+  $~ z s64 = layer
+  ? kind == 2 { z = s64(coords[2]) }
+  shf_tex_read(tex, shf_mip(tex, level, kind), s64(coords[0]), s64(coords[1]), z, dst)
+  ^
+}
+
+@ shf_texture_dimensions (tex *%ShTexture, level s64, kind s64, dst *u32) v {
+  $ m %ShMip = shf_mip(tex, level, kind)
+  dst[0] = u32(m.w)
+  dst[1] = u32(m.h)
+  ? kind == 2 { dst[2] = u32(m.d) }
+  ^
+}
+
+@ shf_texture_layers (tex *%ShTexture) u32 {
+  ^ tex.layers
+}
+
+@ shf_tex_coord (x s64, n s64, repeat b) s64 {
+  ? repeat {
+    $ r s64 = x % n
+    ? r < 0 { ^ r + n }
+    ^ r
+  }
+  ? x < 0 { ^ 0 }
+  ? x >= n { ^ n - 1 }
+  ^ x
+}
+
+@ shf_tex_mix (a f32, b0 f32, k f32) f32 {
+  ^ a + ((b0 - a) * k)
+}
+
+@ shf_texture_sample (tex *%ShTexture, sampler0 *%ShSampler, coords *f32, layer s64, lod f32, kind s64, dst *f32) v {
+  * i 0 4 { dst[i] = 0.0 }
+  ? (tex.levels == 0) || (coords[0] != coords[0]) || (coords[1] != coords[1]) { ^ }
+  $~ level s64 = s64(shf_round(lod))
+  ? level < 0 { level = 0 }
+  ? level >= s64(tex.levels) { level = s64(tex.levels) - 1 }
+  $ m %ShMip = shf_mip(tex, level, kind)
+  ? m.offset < 0 { ^ }
+  $~ u f32 = coords[0]
+  $~ v0 f32 = coords[1]
+  $~ w f32 = 0.0
+  $~ face s64 = layer
+  $~ repeat b = sampler0.repeat
+  ? kind == 2 {
+    w = coords[2]
+  } : ? kind == 3 {
+    $ x f32 = coords[0]
+    $ y f32 = coords[1]
+    $ z f32 = coords[2]
+    $ ax f32 = shf_tex_abs(x)
+    $ ay f32 = shf_tex_abs(y)
+    $ az f32 = shf_tex_abs(z)
+    $~ major f32 = az
+    ? (ax >= ay) && (ax >= az) {
+      major = ax
+      face = 0
+      u = -z
+      v0 = -y
+      ? x < 0.0 { face = 1 }
+      ? x < 0.0 { u = z }
+    } : ? ay >= az {
+      major = ay
+      face = 2
+      u = x
+      v0 = z
+      ? y < 0.0 {
+        face = 3
+        v0 = -z
+      }
+    } : {
+      face = 4
+      u = x
+      v0 = -y
+      ? z < 0.0 {
+        face = 5
+        u = -x
+      }
+    }
+    ? major == 0.0 { ^ }
+    u = 0.5 + (0.5 * (u / major))
+    v0 = 0.5 + (0.5 * (v0 / major))
+    repeat = b(0)
+  }
+  ? face < 0 { face = 0 }
+  ? face >= m.d { face = m.d - 1 }
+  $ x0 f32 = f32(m.w) * u
+  $ y0 f32 = f32(m.h) * v0
+  $ z0 f32 = f32(m.d) * w
+  $~ z s64 = face
+  ? kind == 2 { z = shf_tex_coord(s64(shf_floor(z0)), m.d, repeat) }
+  ? !sampler0.linear {
+    shf_tex_read(tex, m, shf_tex_coord(s64(shf_floor(x0)), m.w, repeat), shf_tex_coord(s64(shf_floor(y0)), m.h, repeat), z, *u32(dst))
+    ^
+  }
+  $ px f32 = shf_floor(x0 - 0.5)
+  $ py f32 = shf_floor(y0 - 0.5)
+  $ pz f32 = shf_floor(z0 - 0.5)
+  $ dx f32 = (x0 - 0.5) - px
+  $ dy f32 = (y0 - 0.5) - py
+  $ dz f32 = (z0 - 0.5) - pz
+  $~ a [4]f32
+  $~ b0 [4]f32
+  $~ c [4]f32
+  $~ d [4]f32
+  $ xa s64 = shf_tex_coord(s64(px), m.w, repeat)
+  $ xb s64 = shf_tex_coord(s64(px) + 1, m.w, repeat)
+  $ ya s64 = shf_tex_coord(s64(py), m.h, repeat)
+  $ yb s64 = shf_tex_coord(s64(py) + 1, m.h, repeat)
+  $~ depth s64 = 1
+  ? kind == 2 { depth = 2 }
+  * plane 0 depth {
+    ? kind == 2 { z = shf_tex_coord(s64(pz) + plane, m.d, repeat) }
+    shf_tex_read(tex, m, xa, ya, z, *u32(&a[0]))
+    shf_tex_read(tex, m, xb, ya, z, *u32(&b0[0]))
+    shf_tex_read(tex, m, xa, yb, z, *u32(&c[0]))
+    shf_tex_read(tex, m, xb, yb, z, *u32(&d[0]))
+    * i 0 4 {
+      $ value f32 = shf_tex_mix(shf_tex_mix(a[i], b0[i], dx), shf_tex_mix(c[i], d[i], dx), dy)
+      ? plane == 0 { dst[i] = value } : { dst[i] = shf_tex_mix(dst[i], value, dz) }
+    }
+  }
+  ^
+}
+
+@ shf_tex_abs (x f32) f32 {
+  ? x < 0.0 { ^ -x }
+  ^ x
+}

@@ -1,0 +1,28 @@
+; edge case: three nested counted loops
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  $~ n s64 = 0
+  $~ i s64 = 0
+  * (i < 4) {
+    $~ j s64 = 0
+    * (j < 5) {
+      $~ k s64 = 0
+      * (k < 6) {
+        n = (n + 1)
+        k = (k + 1)
+      }
+      j = (j + 1)
+    }
+    i = (i + 1)
+  }
+  chk(n, 120)
+  ^ 0
+}

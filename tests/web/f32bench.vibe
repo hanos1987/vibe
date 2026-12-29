@@ -1,0 +1,47 @@
+; f32 micro-benchmark: 4x4 f32 matrix multiplies and vec3 normalises in a loop.
+; out: 344193.197899 0.355379
+; About 10M f32 operations. Prints a checksum.
+<<"std.vibe"
+
+@ matmul (a *f32, b *f32, c *f32) s64 {
+  * i 0 4 {
+    * j 0 4 {
+      $~ s f32 = 0.0
+      * k 0 4 {
+        s += (a[(i * 4) + k]) * (b[(k * 4) + j])
+      }
+      c[(i * 4) + j] = s
+    }
+  }
+  ^ 0
+}
+@! () s64 {
+  $~ A [16]f32
+  $~ B [16]f32
+  $~ C [16]f32
+  * i 0 16 {
+    A[i] = f32(i + 1) / f32(16)
+    B[i] = f32(16 - i) / f32(20)
+  }
+  $~ acc f64 = 0.0
+  * t 0 40000 {
+    matmul(&A[0], &B[0], &C[0])
+    $~ x f32 = C[0]
+    $~ y f32 = C[1]
+    $~ z f32 = C[2]
+    $ ln f32 = \sqrt((x * x) + (y * y) + (z * z))
+    * i 0 16 {
+      A[i] = (C[i] / f32(8)) + (B[i] / f32(2))
+    }
+    A[0] = (x / ln)
+    A[1] = (y / ln)
+    A[2] = (z / ln)
+    * i 0 16 {
+      acc += f64(C[i])
+    }
+  }
+  pf(acc, 6)
+  pc(` )
+  pfl(f64(A[5]), 6)
+  ^ 0
+}

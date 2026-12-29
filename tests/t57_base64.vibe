@@ -1,0 +1,100 @@
+; base64: RFC 4648 vectors, binary bytes, the strict decoder's errors, a round trip
+; out: []
+; out: [Zg==]
+; out: [Zm8=]
+; out: [Zm9v]
+; out: [Zm9vYg==]
+; out: [Zm9vYmE=]
+; out: [Zm9vYmFy]
+; out: []
+; out: [f]
+; out: [fo]
+; out: [foobar]
+; out: [foob]
+; out: [fooba]
+; out: [AP9/]
+; out: err base64: character not in the alphabet
+; out: err base64: length is not a multiple of 4
+; out: err base64: = must come in pairs or at the end
+; out: err base64: character not in the alphabet
+; out: err base64: unused bits are not zero
+; out: err base64: = before the end
+; out: err base64: character not in the alphabet
+; out: 400
+; out: rt same
+<<"base64.vibe"
+
+@ enc_show (s %Str) v {
+  $ e %Str = b64_enc(s)
+  ps("[")
+  ps(e)
+  ps("]\n")
+  del(e.p)
+}
+
+@ dec_show (s %Str) v {
+  $ r = b64_dec(s)
+  ?? r {
+    |Ok(v) {
+      ps("[")
+      ps(v)
+      ps("]\n")
+      del(v.p)
+    }
+    |Err(m) {
+      ps("err ")
+      ps(m)
+      nl()
+    }
+  }
+}
+
+@! () s64 {
+  enc_show("")
+  enc_show("f")
+  enc_show("fo")
+  enc_show("foo")
+  enc_show("foob")
+  enc_show("fooba")
+  enc_show("foobar")
+  dec_show("")
+  dec_show("Zg==")
+  dec_show("Zm8=")
+  dec_show("Zm9vYmFy")
+  dec_show("Zm9vYg==")
+  dec_show("Zm9vYmE=")
+  $ bin [3]u8 = [0, 255, 127]
+  enc_show(%Str{ p: bin, n: 3 })
+  dec_show("Zm9-")
+  dec_show("Zm9")
+  dec_show("Zm=v")
+  dec_show("Z===")
+  dec_show("Zh==")
+  dec_show("Zg==Zg==")
+  dec_show("Zm 9")
+  $~ big *u8 = new(300)
+  * i 0 300 {
+    big[i] = u8(i * 7)
+  }
+  $ src %Str = %Str{ p: big, n: 300 }
+  $ e %Str = b64_enc(src)
+  pnl(e.n)
+  $ d = b64_dec(e)
+  ?? d {
+    |Ok(v) {
+      ? seq(v, src) {
+        ps("rt same\n")
+      } : {
+        ps("rt differs\n")
+      }
+      del(v.p)
+    }
+    |Err(m) {
+      ps("rt err ")
+      ps(m)
+      nl()
+    }
+  }
+  del(e.p)
+  ^ 0
+}

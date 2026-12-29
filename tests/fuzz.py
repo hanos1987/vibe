@@ -1,11 +1,18 @@
 """Differential fuzzer: random programs must behave identically with and
-without the optimiser.   python3 tests/fuzz.py 0 1000   (run from a scratch dir)"""
+without the optimiser.   python3 tests/fuzz.py 0 1000   (run from a scratch dir)
+
+  --wasm   also build each program for --target=wasm (run by node) and
+           compare its output and exit code with the native build
+"""
 import random, sys, os, subprocess
 sys.dont_write_bytecode = True
-sys.path.insert(0, os.environ.get("VIBEROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+ROOT = os.environ.get("VIBEROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, ROOT)
 from vibelang.front import build
 from vibelang.codegen import compile_program
+from vibelang.wasm import compile_program_wasm
 from vibelang.cli import stdlib_dir
+WASMRUN = os.path.join(ROOT, "tools", "wasmrun.mjs")
 TYPES = ["s64","u64","s32","u32","s16","u16","s8","u8"]
 BITS = {"s64":64,"u64":64,"s32":32,"u32":32,"s16":16,"u16":16,"s8":8,"u8":8}
 def lit(t, r):
@@ -122,14 +129,21 @@ $~ arr [16]s64
 @ p () s64 { ^ (0 - 1234) }
 %s
 '''%(body,hs)
-def run(path, opt):
+def run(path, opt, wasm=False):
     prog=build(path, include_dirs=[stdlib_dir()])
+    if wasm:
+        out=path+(".w1" if opt else ".w0")+".wasm"
+        open(out,"wb").write(compile_program_wasm(prog, opt))
+        p=subprocess.run(["node",WASMRUN,out],capture_output=True,timeout=20)
+        return p.returncode, p.stdout
     blob=compile_program(prog, opt)
     out=path+(".o1" if opt else ".o0")
     open(out,"wb").write(blob); os.chmod(out,0o755)
     p=subprocess.run([out],capture_output=True,timeout=10)
     return p.returncode, p.stdout
-a,b=int(sys.argv[1]),int(sys.argv[2])
+WASM="--wasm" in sys.argv[1:]
+args=[x for x in sys.argv[1:] if x!="--wasm"]
+a,b=int(args[0]),int(args[1])
 os.makedirs("fz",exist_ok=True)
 bad=0
 for seed in range(a,b):
@@ -137,10 +151,14 @@ for seed in range(a,b):
     open(path,"w").write(src)
     try:
         r1=run(path,True); r0=run(path,False)
+        rs=[r1,r0]
+        if WASM: rs+=[run(path,True,True), run(path,False,True)]
     except Exception as e:
         print("seed",seed,"EXC",type(e).__name__,str(e)[:200]); bad+=1; continue
-    if r1!=r0:
-        print("seed",seed,"MISMATCH",r1,r0); bad+=1
+    if any(x!=r1 for x in rs):
+        print("seed",seed,"MISMATCH",rs); bad+=1
     else:
         os.remove(path); os.remove(path+".o1"); os.remove(path+".o0")
+        if WASM:
+            for m in (".w1.wasm",".w0.wasm"): os.remove(path+m)
 print("done bad=",bad)

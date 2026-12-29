@@ -1,0 +1,2 @@
+; flags: --dump=ast
+\image(2, 0, rgba16float) cache image2d_array

@@ -1,0 +1,42 @@
+struct Local {
+  p: vec4<f32>,
+  n: i32,
+}
+
+fn touch() {
+  return;
+}
+
+@fragment
+fn shade() -> @location(0) vec4<f32> {
+  let list: array<vec4<f32>, 2> = array<vec4<f32>, 2>(vec4<f32>(0.5f), vec4<f32>(1.0f));
+  var count: i32 = 4i;
+  var v: Local = Local(list[0i], 0i);
+  {
+    let vibe_end_61: i32 = count;
+    for (var j: i32 = 0i; j < vibe_end_61; j++) {
+      if (j == 0i) {
+        count -= 1i;
+        continue;
+      } else if (j == 1i) {
+        if false {
+          return vec4<f32>(0.0f);
+        }
+      } else  {
+        break;
+      }
+      v.p[min(u32(j), 3u)] *= 2.0f;
+      v.n += 1i;
+    }
+  }
+  while (v.n > 0i) {
+    v.n -= 1i;
+  }
+  loop {
+    v.p.g = list[1i].g;
+    break;
+  }
+  touch();
+  _ = v.p.w;
+  return v.p;
+}

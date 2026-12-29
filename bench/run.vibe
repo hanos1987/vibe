@@ -1,0 +1,286 @@
+; bench/run.vibe: the benchmark written in VIBE, a port of bench/run.py. It builds the same four programs
+; (fib, sieve, matmul, mandel) as native VIBE, as VIBE through --backend=c, and as the C references
+; with gcc -O0, -O2 and -O3, runs each build 7 times, and prints the least user CPU time of the 7 runs,
+; with a check that every build prints the same answer. The table has the same columns and format
+; as run.py's.
+;
+; Run it from the repo (ROOT is the nearest folder with vibec and bench/, or VIBE_ROOT):
+;   ./vibec bench/run.vibe -o $TMPDIR/bench-run
+;   $TMPDIR/bench-run
+; Like run.py, it first runs bench/_mkc.py, which writes the C references (bench/*.c). The binaries
+; go to $TMPDIR/bench-vibe (default /tmp/bench-vibe), so bench/ keeps only the sources.
+; The statistic is the same as run.py's: the least user CPU time over the 7 runs (the child's
+; ru_utime, here from wait4 through proc.vibe, in nanoseconds).
+
+<<"std.vibe"
+<<"heap.vibe"
+<<"fs.vibe"
+<<"proc.vibe"
+
+$$ REPS s64 = 7
+
+$ BENCHES [4]%Str = ["fib", "sieve", "matmul", "mandel"]
+$ COLS [5]%Str = ["VIBE", "VIBE -c", "gcc -O0", "gcc -O2", "gcc -O3"]
+
+%Row { name %Str, ts [5]f64, agree b, out %Str }
+
+; a folder that is not there is made; a folder that is already there is fine
+@ make_dir (path %Str) v {
+  ?? mkdirp(path) {
+    |Ok(x) {
+    }
+    |Err(e) {
+      ? e != -17 {
+        pe("bench/run.vibe: cannot make ")
+        pe(path)
+        pe("\n")
+        ex(1)
+      }
+    }
+  }
+  ^
+}
+
+; is path a folder
+@ isdir (path %Str) b {
+  ?? stat(path) {
+    |Ok(st) {
+      ^ ((st.mode & 61440) == 16384)
+    }
+    |Err(e) {
+      ^ b(0)
+    }
+  }
+  ^ b(0)
+}
+
+; the nearest folder, from dir up, that holds vibec and bench/; empty when there is none
+@ find_root (dir %Str) %Str {
+  $~ d %Str = dir
+  * 1 {
+    ? exists(pjoin(d, "vibec")) && isdir(pjoin(d, "bench")) {
+      ^ d
+    }
+    ? d.n <= 1 {
+      *<
+    }
+    d = dirname(d)
+  }
+  ^ %Str{ p: *u8(0), n: 0 }
+}
+
+; the current folder
+@ cwd_str () %Str {
+  $ buf *u8 = alloc(4096)
+  $ r s64 = \79(buf, 4096)
+  ? r < 0 {
+    pe("bench/run.vibe: cannot read the current folder\n")
+    ex(1)
+  }
+  ^ %Str{ p: buf, n: ln(buf) }
+}
+
+; one command, as a list of words
+@ cmd1 (a %Str) %Vec<%Str> {
+  $~ v %Vec<%Str> = vnew<%Str>()
+  vpush(&v, a)
+  ^ v
+}
+
+; run a command that must succeed (a build, or the python step); a failure ends the run
+@ must_run (argv %Vec<%Str>) %Run {
+  ?? run(argv.p, argv.n, 0) {
+    |Ok(r) {
+      ? (r.code != 0) || (r.sig != 0) {
+        pe("bench/run.vibe: failed:")
+        * i 0 argv.n {
+          pe(" ")
+          pe(argv.p[i])
+        }
+        pe("\n")
+        pe(strim(r.err))
+        pe("\n")
+        ex(1)
+      }
+      ^ r
+    }
+    |Err(e) {
+      pe("bench/run.vibe: cannot start ")
+      pe(argv.p[0])
+      pe("\n")
+      ex(1)
+    }
+  }
+  ^ %Run{ code: 0, sig: 0, timed_out: 0, out: %Str{ p: *u8(0), n: 0 }, err: %Str{ p: *u8(0), n: 0 }, wall_ns: 0, user_ns: 0 }
+}
+
+; a benchmark program's time and output: the least user CPU time (ns) over REPS runs, and the
+; output of the last run, trimmed as run.py's strip() trims it
+%Timed { ns s64, out %Str }
+
+@ timeit (path %Str) %Timed {
+  $~ best s64 = -1
+  $~ out %Str = %Str{ p: *u8(0), n: 0 }
+  $~ argv %Vec<%Str> = cmd1(path)
+  * rep 0 REPS {
+    $ r %Run = must_run(argv)
+    ? (best < 0) || (r.user_ns < best) {
+      best = r.user_ns
+    }
+    out = strim(r.out)
+  }
+  ^ %Timed{ ns: best, out: out }
+}
+
+; pad s on the left with spaces, to width w (as %10s does)
+@ pad_left (s %Str, w s64) %Str {
+  $~ bf %Buf = bnew()
+  $ sn s64 = s.n
+  * j 0 (w - sn) {
+    bpc(&bf, ` )
+  }
+  bps(&bf, s)
+  ^ bstr(&bf)
+}
+
+; pad s on the right with spaces, to width w (as %-*s does)
+@ pad_right (s %Str, w s64) %Str {
+  $~ bf %Buf = bnew()
+  bps(&bf, s)
+  $ sn s64 = s.n
+  * j sn w {
+    bpc(&bf, ` )
+  }
+  ^ bstr(&bf)
+}
+
+@ bench_main () s64 {
+  $~ root %Str = env("VIBE_ROOT")
+  ? root.n == 0 {
+    root = find_root(cwd_str())
+  }
+  ? root.n == 0 {
+    pe("bench/run.vibe: no folder above this one holds vibec and bench/; run it from the repo or set VIBE_ROOT\n")
+    ^ 1
+  }
+  $ vibec %Str = fs_cat(root, "/vibec")
+  $ bdir %Str = fs_cat(root, "/bench")
+  $~ tmp %Str = env("TMPDIR")
+  ? tmp.n == 0 {
+    tmp = "/tmp"
+  }
+  $ outd %Str = fs_cat(tmp, "/bench-vibe")
+  make_dir(outd)
+
+  $~ mk %Vec<%Str> = cmd1("python3")
+  vpush(&mk, fs_cat(bdir, "/_mkc.py"))
+  must_run(mk)
+
+  $~ rows %Vec<%Row> = vnew<%Row>()
+  * bi 0 4 {
+    $ name %Str = BENCHES[bi]
+    $ v %Str = fs_cat(bdir, fs_cat("/", fs_cat(name, ".vibe")))
+    $ c %Str = fs_cat(bdir, fs_cat("/", fs_cat(name, ".c")))
+    $ b0 %Str = fs_cat(outd, fs_cat("/", fs_cat(name, ".0.bin")))
+    $ b1 %Str = fs_cat(outd, fs_cat("/", fs_cat(name, ".1.bin")))
+    $ b2 %Str = fs_cat(outd, fs_cat("/", fs_cat(name, ".2.bin")))
+    $ b3 %Str = fs_cat(outd, fs_cat("/", fs_cat(name, ".3.bin")))
+    $ b4 %Str = fs_cat(outd, fs_cat("/", fs_cat(name, ".4.bin")))
+
+    $~ a0 %Vec<%Str> = cmd1(vibec)
+    vpush(&a0, v)
+    vpush(&a0, "-o")
+    vpush(&a0, b0)
+    must_run(a0)
+
+    $~ a1 %Vec<%Str> = cmd1(vibec)
+    vpush(&a1, v)
+    vpush(&a1, "--backend=c")
+    vpush(&a1, "-o")
+    vpush(&a1, b1)
+    must_run(a1)
+
+    $~ a2 %Vec<%Str> = cmd1("gcc")
+    vpush(&a2, "-O0")
+    vpush(&a2, "-o")
+    vpush(&a2, b2)
+    vpush(&a2, c)
+    must_run(a2)
+
+    $~ a3 %Vec<%Str> = cmd1("gcc")
+    vpush(&a3, "-O2")
+    vpush(&a3, "-o")
+    vpush(&a3, b3)
+    vpush(&a3, c)
+    must_run(a3)
+
+    $~ a4 %Vec<%Str> = cmd1("gcc")
+    vpush(&a4, "-O3")
+    vpush(&a4, "-o")
+    vpush(&a4, b4)
+    vpush(&a4, c)
+    must_run(a4)
+
+    $~ row %Row
+    row.name = name
+    row.agree = b(1)
+    $~ bins %Vec<%Str> = vnew<%Str>()
+    vpush(&bins, b0)
+    vpush(&bins, b1)
+    vpush(&bins, b2)
+    vpush(&bins, b3)
+    vpush(&bins, b4)
+    * k 0 5 {
+      $ t %Timed = timeit(bins.p[k])
+      row.ts[k] = f64(t.ns) / 1000000000.0
+      ? k == 0 {
+        row.out = t.out
+      } : ? !seq(t.out, row.out) {
+        row.agree = b(0)
+      }
+    }
+    vpush(&rows, row)
+  }
+
+  $~ w s64 = 0
+  * i 0 rows.n {
+    ? rows.p[i].name.n > w {
+      w = rows.p[i].name.n
+    }
+  }
+  w = w + 2
+
+  $~ bf %Buf = bnew()
+  bps(&bf, "\n")
+  bps(&bf, pad_right("bench", w))
+  * k 0 5 {
+    bps(&bf, pad_left(COLS[k], 10))
+  }
+  bps(&bf, "  result\n")
+  * i 0 ((w + 50) + 10) {
+    bpc(&bf, `-)
+  }
+  bpc(&bf, `\n)
+  * i 0 rows.n {
+    bps(&bf, pad_right(rows.p[i].name, w))
+    * k 0 5 {
+      bps(&bf, pad_left(\fmt("{.3}", rows.p[i].ts[k]), 9))
+      bpc(&bf, `s)
+    }
+    bps(&bf, "  ")
+    ? rows.p[i].agree {
+      bps(&bf, rows.p[i].out)
+    } : {
+      bps(&bf, "MISMATCH ")
+      bps(&bf, rows.p[i].out)
+    }
+    bpc(&bf, `\n)
+  }
+  bps(&bf, "\nVIBE = native backend (no toolchain). VIBE -c = --backend=c (gcc -O3\nunder the hood). All outputs verified identical unless marked MISMATCH.\n")
+  ps(bstr(&bf))
+  ^ 0
+}
+
+@! () s64 {
+  ^ bench_main()
+}

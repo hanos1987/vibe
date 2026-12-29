@@ -1,0 +1,920 @@
+; tools/tokens.vibe: the VIBE port of tools/tokens.py. It counts o200k_base tokens the way tiktoken's
+; encode_ordinary does (no special tokens), from the rank file tiktoken caches, so it needs no
+; Python and no tiktoken:
+;
+;   ./vibec tools/tokens.vibe -o /tmp/vibe-tokens
+;   /tmp/vibe-tokens                       tokens.py with no arguments: bench/*.vibe against bench/*.c
+;   /tmp/vibe-tokens a.vibe:a.c ...        as tokens.py, with the same output lines
+;   /tmp/vibe-tokens count FILE...         the token count of each file, and the total ("-" is stdin)
+;   /tmp/vibe-tokens ids FILE              the token ids, one per line ("-" is stdin)
+;
+; The rank file is the first of these that exists: --ranks PATH, $TIKTOKEN_CACHE_DIR/<name>,
+; /tmp/data-gym-cache/<name>, where <name> is fb374d419588a4632f3f557e76b4b70aebbca790. Each line
+; is "base64token rank". The bench folder is found as tools/ir.vibe finds the compiler: VIBE_ROOT
+; when set, else the nearest folder above the current one that holds vibec.
+;
+; The pre-split is the o200k pattern of tiktoken, written out by hand (no regex engine). Its
+; classes come from unicode_o200k.vibe, which tools/unicode_table.py makes from the Unicode 16.0.0
+; tables, because tiktoken's regex uses 16.0.0 and not 15.0.0. The BPE is tiktoken's merge loop:
+; a piece that is one token is taken whole, else the lowest-ranked adjacent pair merges first.
+;
+; Errors print one line on stderr and exit 1. A bad command line exits 2.
+
+<<"std.vibe"
+<<"heap.vibe"
+<<"coll.vibe"
+<<"fs.vibe"
+<<"flags.vibe"
+<<"base64.vibe"
+<<"unicode_o200k.vibe"
+
+$$ TK_NONE s64 = 0x10000000000
+
+$~ TK_CLS *u8
+
+; ---- errors ---------------------------------------------------------------------------------
+
+@ tk_die (msg %Str) v {
+  pe("tokens: ")
+  pe(msg)
+  pe("\n")
+  ex(1)
+}
+
+; ---- classes: one byte per code point, from the range table ---------------------------------
+; mask bits: 1 Lu, 2 Lt, 4 Lm, 8 Lo, 16 Ll, 32 M, 64 N, 128 White_Space
+
+@ tk_cls_init () v {
+  TK_CLS = alloc(1114112)
+  * i 0 1114112 {
+    TK_CLS[i] = u8(0)
+  }
+  * r 0 UNI_NR {
+    $~ cp s64 = UNI_R[(3 * r)]
+    $ hi s64 = UNI_R[((3 * r) + 1)]
+    * cp <= hi {
+      TK_CLS[cp] = u8(UNI_R[((3 * r) + 2)])
+      cp += 1
+    }
+  }
+}
+
+@ tk_kls (cp s64) s64 {
+  ^ s64(TK_CLS[cp])
+}
+
+; [^\r\n\p{L}\p{N}]
+@ tk_pre (cp s64) b {
+  ^ ((cp != 13) && (cp != 10)) && ((tk_kls(cp) & 95) == 0)
+}
+
+; [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]
+@ tk_upper (cp s64) b {
+  ^ (tk_kls(cp) & 47) != 0
+}
+
+; [\p{Ll}\p{Lm}\p{Lo}\p{M}]
+@ tk_lower (cp s64) b {
+  ^ (tk_kls(cp) & 60) != 0
+}
+
+; \p{N}
+@ tk_num (cp s64) b {
+  ^ (tk_kls(cp) & 64) != 0
+}
+
+; [^\s\p{L}\p{N}]
+@ tk_other (cp s64) b {
+  ^ (tk_kls(cp) & 223) == 0
+}
+
+; \s (White_Space)
+@ tk_ws (cp s64) b {
+  ^ (tk_kls(cp) & 128) != 0
+}
+
+; Python's \s and str.isspace(): White_Space, and also the four controls U+001C to U+001F
+@ tk_pyspace (cp s64) b {
+  ^ ((tk_kls(cp) & 128) != 0) || ((cp >= 28) && (cp <= 31))
+}
+
+; ---- the simple case fold, for the letters of the contractions -------------------------------
+
+; the ASCII letter (of s t r e v m l d) that cp folds to, or -1
+@ tk_fold (cp s64) s64 {
+  * i 0 UNI_NF {
+    ? UNI_F[(2 * i)] == cp {
+      ^ UNI_F[((2 * i) + 1)]
+    }
+  }
+  ^ -1
+}
+
+; the end of (?i:'s|'t|'re|'ve|'m|'ll|'d)? at e: e itself when no contraction starts there
+@ tk_contr (c *s64, n s64, e s64) s64 {
+  ? (e + 1) >= n {
+    ^ e
+  }
+  ? c[e] != 39 {
+    ^ e
+  }
+  $ f1 s64 = tk_fold(c[(e + 1)])
+  ? (e + 2) < n {
+    $ f2 s64 = tk_fold(c[(e + 2)])
+    ? ((f1 == 114) && (f2 == 101)) || ((f1 == 118) && (f2 == 101)) || ((f1 == 108) && (f2 == 108)) {
+      ^ e + 3
+    }
+  }
+  ? (f1 == 115) || (f1 == 116) || (f1 == 109) || (f1 == 100) {
+    ^ e + 2
+  }
+  ^ e
+}
+
+; ---- the pre-split: the seven alternatives of the o200k pattern, in order --------------------
+; each returns the end of its match at i, or -1
+
+; [^\r\n\p{L}\p{N}]?[U]*[Lw]+ contraction?   (the optional prefix is tried first, then not)
+@ tk_alt1_from (c *s64, n s64, j s64) s64 {
+  $~ m s64 = j
+  * (m < n) && tk_upper(c[m]) {
+    m += 1
+  }
+  $~ k s64 = m
+  * k >= j {
+    ? (k < n) && tk_lower(c[k]) {
+      $~ e s64 = k
+      * (e < n) && tk_lower(c[e]) {
+        e += 1
+      }
+      ^ tk_contr(c, n, e)
+    }
+    k -= 1
+  }
+  ^ -1
+}
+
+@ tk_alt1 (c *s64, n s64, i s64) s64 {
+  ? (i < n) && tk_pre(c[i]) {
+    $ r s64 = tk_alt1_from(c, n, (i + 1))
+    ? r >= 0 {
+      ^ r
+    }
+  }
+  ^ tk_alt1_from(c, n, i)
+}
+
+; [^\r\n\p{L}\p{N}]?[U]+[Lw]* contraction?
+@ tk_alt2_from (c *s64, n s64, j s64) s64 {
+  $~ m s64 = j
+  * (m < n) && tk_upper(c[m]) {
+    m += 1
+  }
+  ? m == j {
+    ^ -1
+  }
+  $~ e s64 = m
+  * (e < n) && tk_lower(c[e]) {
+    e += 1
+  }
+  ^ tk_contr(c, n, e)
+}
+
+@ tk_alt2 (c *s64, n s64, i s64) s64 {
+  ? (i < n) && tk_pre(c[i]) {
+    $ r s64 = tk_alt2_from(c, n, (i + 1))
+    ? r >= 0 {
+      ^ r
+    }
+  }
+  ^ tk_alt2_from(c, n, i)
+}
+
+; \p{N}{1,3}
+@ tk_alt3 (c *s64, n s64, i s64) s64 {
+  $~ e s64 = i
+  * (e < n) && ((e - i) < 3) && tk_num(c[e]) {
+    e += 1
+  }
+  ? e > i {
+    ^ e
+  }
+  ^ -1
+}
+
+; ?[^\s\p{L}\p{N}]+[\r\n/]*
+@ tk_alt4 (c *s64, n s64, i s64) s64 {
+  $~ j s64 = i
+  ? (i < n) && (c[i] == 32) {
+    j = i + 1
+  }
+  ? (j >= n) || (!tk_other(c[j])) {
+    ^ -1
+  }
+  $~ e s64 = j
+  * (e < n) && tk_other(c[e]) {
+    e += 1
+  }
+  * (e < n) && ((c[e] == 13) || (c[e] == 10) || (c[e] == 47)) {
+    e += 1
+  }
+  ^ e
+}
+
+; \s*[\r\n]+
+@ tk_alt5 (c *s64, n s64, i s64) s64 {
+  $~ w s64 = i
+  * (w < n) && tk_ws(c[w]) {
+    w += 1
+  }
+  $~ q s64 = w - 1
+  * q >= i {
+    ? (c[q] == 13) || (c[q] == 10) {
+      ^ q + 1
+    }
+    q -= 1
+  }
+  ^ -1
+}
+
+; \s+(?!\S)
+@ tk_alt6 (c *s64, n s64, i s64) s64 {
+  $~ w s64 = i
+  * (w < n) && tk_ws(c[w]) {
+    w += 1
+  }
+  ? w == i {
+    ^ -1
+  }
+  ? w == n {
+    ^ n
+  }
+  ? (w - i) >= 2 {
+    ^ w - 1
+  }
+  ^ -1
+}
+
+; \s+
+@ tk_alt7 (c *s64, n s64, i s64) s64 {
+  $~ w s64 = i
+  * (w < n) && tk_ws(c[w]) {
+    w += 1
+  }
+  ? w > i {
+    ^ w
+  }
+  ^ -1
+}
+
+@ tk_presplit (c *s64, n s64, i s64) s64 {
+  $~ e s64 = tk_alt1(c, n, i)
+  ? e > i {
+    ^ e
+  }
+  e = tk_alt2(c, n, i)
+  ? e > i {
+    ^ e
+  }
+  e = tk_alt3(c, n, i)
+  ? e > i {
+    ^ e
+  }
+  e = tk_alt4(c, n, i)
+  ? e > i {
+    ^ e
+  }
+  e = tk_alt5(c, n, i)
+  ? e > i {
+    ^ e
+  }
+  e = tk_alt6(c, n, i)
+  ? e > i {
+    ^ e
+  }
+  e = tk_alt7(c, n, i)
+  ? e > i {
+    ^ e
+  }
+  tk_die("no pre-token matches (this is a bug)")
+  ^ i + 1
+}
+
+; ---- UTF-8 -----------------------------------------------------------------------------------
+
+; decode s into cps (code point per entry) and offs (its byte offset; offs[n] = s.n); returns n
+@ tk_decode (s %Str, cps *s64, offs *s64) s64 {
+  $~ i s64 = 0
+  $~ k s64 = 0
+  * i < s.n {
+    $ b s64 = s64(s.p[i])
+    $~ cp s64 = 0
+    $~ need s64 = 0
+    ? b < 128 {
+      cp = b
+    } : ? (b >= 194) && (b < 224) {
+      cp = b & 31
+      need = 1
+    } : ? (b >= 224) && (b < 240) {
+      cp = b & 15
+      need = 2
+    } : ? (b >= 240) && (b < 245) {
+      cp = b & 7
+      need = 3
+    } : {
+      tk_die("input is not UTF-8")
+    }
+    ? (i + need) >= s.n {
+      tk_die("input is not UTF-8")
+    }
+    $~ j s64 = 1
+    * j <= need {
+      $ cb s64 = s64(s.p[(i + j)])
+      ? (cb & 192) != 128 {
+        tk_die("input is not UTF-8")
+      }
+      cp = (cp << 6) | (cb & 63)
+      j += 1
+    }
+    ? ((need == 2) && ((cp < 2048) || ((cp >= 55296) && (cp <= 57343)))) || ((need == 3) && ((cp < 65536) || (cp > 1114111))) {
+      tk_die("input is not UTF-8")
+    }
+    cps[k] = cp
+    offs[k] = i
+    k += 1
+    i += need + 1
+  }
+  cps[k] = s.n
+  offs[k] = s.n
+  ^ k
+}
+
+@ tk_putcp (b *%Buf, cp s64) v {
+  ? cp < 128 {
+    bpc(b, u8(cp))
+    ^
+  }
+  ? cp < 2048 {
+    bpc(b, u8(192 | (cp >> 6)))
+    bpc(b, u8(128 | (cp & 63)))
+    ^
+  }
+  ? cp < 65536 {
+    bpc(b, u8(224 | (cp >> 12)))
+    bpc(b, u8(128 | ((cp >> 6) & 63)))
+    bpc(b, u8(128 | (cp & 63)))
+    ^
+  }
+  bpc(b, u8(240 | (cp >> 18)))
+  bpc(b, u8(128 | ((cp >> 12) & 63)))
+  bpc(b, u8(128 | ((cp >> 6) & 63)))
+  bpc(b, u8(128 | (cp & 63)))
+}
+
+; ---- byte pair encoding ----------------------------------------------------------------------
+
+; the rank of the bytes of p from a to b, or TK_NONE
+@ tk_span (p %Str, a s64, b s64, rk *%Map<s64>) s64 {
+  ^ mget(rk, %Str{ p: &p.p[a], n: (b - a) }, TK_NONE)
+}
+
+; tiktoken's merge loop. bnd holds the boundaries of the parts (bnd[k] is a byte offset into p),
+; pr[k] the rank of the span from bnd[k] to bnd[k + 2]. The lowest rank merges first; ties go to
+; the leftmost pair, as tiktoken does.
+@ tk_bpe (p %Str, rk *%Map<s64>, bnd *s64, pr *s64, ids *%Vec<s64>) v {
+  $ whole s64 = mget(rk, p, TK_NONE)
+  ? whole != TK_NONE {
+    vpush(ids, whole)
+    ^
+  }
+  $~ nb s64 = p.n + 1
+  * i 0 nb {
+    bnd[i] = i
+    pr[i] = TK_NONE
+  }
+  * i 0 (nb - 2) {
+    pr[i] = tk_span(p, bnd[i], bnd[(i + 2)], rk)
+  }
+  * 1 {
+    $~ best s64 = TK_NONE
+    $~ at s64 = -1
+    * j 0 (nb - 2) {
+      ? pr[j] < best {
+        best = pr[j]
+        at = j
+      }
+    }
+    ? at < 0 {
+      *<
+    }
+    $~ t s64 = at + 1
+    * (t + 1) < nb {
+      bnd[t] = bnd[(t + 1)]
+      pr[t] = pr[(t + 1)]
+      t += 1
+    }
+    nb -= 1
+    ? (at + 2) < nb {
+      pr[at] = tk_span(p, bnd[at], bnd[(at + 2)], rk)
+    } : {
+      pr[at] = TK_NONE
+    }
+    ? at > 0 {
+      pr[(at - 1)] = tk_span(p, bnd[(at - 1)], bnd[(at + 1)], rk)
+    }
+  }
+  * k 0 (nb - 1) {
+    vpush(ids, mget(rk, %Str{ p: &p.p[bnd[k]], n: (bnd[(k + 1)] - bnd[k]) }, TK_NONE))
+  }
+}
+
+; the token ids of s, appended to ids
+@ tk_encode (s %Str, rk *%Map<s64>, ids *%Vec<s64>) v {
+  $ cap s64 = s.n + 2
+  $ cps *s64 = *s64(alloc(cap * 8))
+  $ offs *s64 = *s64(alloc(cap * 8))
+  $ bnd *s64 = *s64(alloc(cap * 8))
+  $ pr *s64 = *s64(alloc(cap * 8))
+  $ n s64 = tk_decode(s, cps, offs)
+  $~ pos s64 = 0
+  * pos < n {
+    $ e s64 = tk_presplit(cps, n, pos)
+    $ piece %Str = %Str{ p: &s.p[offs[pos]], n: (offs[e] - offs[pos]) }
+    tk_bpe(piece, rk, bnd, pr, ids)
+    pos = e
+  }
+}
+
+; ---- tokens.py's stripping -------------------------------------------------------------------
+; lang 0 is vibe (a ; comment, on lines with no double quote), lang 1 is c (// comments, and
+; /* */ blocks first). Universal newlines first, as Python's open().read() gives.
+
+; \r\n and \r become \n, in place; returns the new length
+@ tk_newlines (c *s64, n s64) s64 {
+  $~ w s64 = 0
+  $~ r s64 = 0
+  * r < n {
+    ? c[r] == 13 {
+      c[w] = 10
+      w += 1
+      r += 1
+      ? (r < n) && (c[r] == 10) {
+        r += 1
+      }
+    } : {
+      c[w] = c[r]
+      w += 1
+      r += 1
+    }
+  }
+  ^ w
+}
+
+; removes the /* */ comments, in place (an unclosed /* stays); returns the new length
+@ tk_blocks (c *s64, n s64) s64 {
+  $~ w s64 = 0
+  $~ r s64 = 0
+  * r < n {
+    ? ((r + 1) < n) && (c[r] == 47) && (c[(r + 1)] == 42) {
+      $~ q s64 = r + 2
+      $~ found s64 = -1
+      * (q + 1) < n {
+        ? (c[q] == 42) && (c[(q + 1)] == 47) {
+          found = q
+          *<
+        }
+        q += 1
+      }
+      ? found < 0 {
+        * r < n {
+          c[w] = c[r]
+          w += 1
+          r += 1
+        }
+      } : {
+        r = found + 2
+      }
+    } : {
+      c[w] = c[r]
+      w += 1
+      r += 1
+    }
+  }
+  ^ w
+}
+
+; the end of the code in the line [a, e): the comment cut, and the blanks before it
+@ tk_cut (c *s64, a s64, e s64, lang s64) s64 {
+  $~ q s64 = e
+  ? lang == 0 {
+    $~ k s64 = a
+    * k < e {
+      ? c[k] == 34 {
+        ^ e
+      }
+      k += 1
+    }
+    $~ s s64 = a
+    * s < e {
+      ? c[s] == 59 {
+        q = s
+        *<
+      }
+      s += 1
+    }
+  } : {
+    $~ s s64 = a
+    * (s + 1) < e {
+      ? (c[s] == 47) && (c[(s + 1)] == 47) {
+        q = s
+        *<
+      }
+      s += 1
+    }
+  }
+  * (q > a) && tk_pyspace(c[(q - 1)]) {
+    q -= 1
+  }
+  ^ q
+}
+
+@ tk_strip (src %Str, lang s64) %Str {
+  $ cap s64 = src.n + 2
+  $ cps *s64 = *s64(alloc(cap * 8))
+  $ offs *s64 = *s64(alloc(cap * 8))
+  $~ n s64 = tk_decode(src, cps, offs)
+  n = tk_newlines(cps, n)
+  ? lang == 1 {
+    n = tk_blocks(cps, n)
+  }
+  $~ b %Buf = bnew()
+  $~ first s64 = 1
+  $~ a s64 = 0
+  * a <= n {
+    $~ e s64 = a
+    * (e < n) && (cps[e] != 10) {
+      e += 1
+    }
+    $ q s64 = tk_cut(cps, a, e, lang)
+    $~ nonblank s64 = 0
+    $~ k s64 = a
+    * k < q {
+      ? !tk_pyspace(cps[k]) {
+        nonblank = 1
+        *<
+      }
+      k += 1
+    }
+    ? nonblank == 1 {
+      $~ r s64 = q
+      * (r > a) && tk_pyspace(cps[(r - 1)]) {
+        r -= 1
+      }
+      ? first == 0 {
+        bpc(&b, u8(10))
+      }
+      first = 0
+      * m a r {
+        tk_putcp(&b, cps[m])
+      }
+    }
+    a = e + 1
+  }
+  ^ bstr(&b)
+}
+
+; ---- files and the rank table ----------------------------------------------------------------
+
+; the bytes of a file, or of stdin for "-"; dies with a message on failure
+@ tk_read (name %Str) %Str {
+  ? seq(name, "-") {
+    ?? read_all(0) {
+      |Ok(s) {
+        ^ s
+      }
+      |Err(e) {
+        tk_die("cannot read stdin")
+      }
+    }
+  }
+  ?? read_file(name) {
+    |Ok(s) {
+      ^ s
+    }
+    |Err(e) {
+      pe("tokens: cannot read ")
+      pe(name)
+      pe("\n")
+      ex(1)
+    }
+  }
+  ^ %Str{ p: *u8(0), n: 0 }
+}
+
+@ tk_parse_ranks (s %Str, rk *%Map<s64>) v {
+  $~ i s64 = 0
+  * i < s.n {
+    $~ e s64 = i
+    * (e < s.n) && (s.p[e] != 10) {
+      e += 1
+    }
+    $~ sp s64 = i
+    * (sp < e) && (s.p[sp] != 32) {
+      sp += 1
+    }
+    ? sp < e {
+      $ tok %Str = %Str{ p: &s.p[i], n: (sp - i) }
+      $ rs %Str = %Str{ p: &s.p[(sp + 1)], n: ((e - sp) - 1) }
+      ?? b64_dec(tok) {
+        |Ok(key) {
+          mset(rk, key, sint(rs))
+        }
+        |Err(m) {
+          tk_die(m)
+        }
+      }
+    }
+    i = e + 1
+  }
+}
+
+@ tk_load_ranks (path %Str, rk *%Map<s64>) v {
+  ?? read_file(path) {
+    |Ok(s) {
+      tk_parse_ranks(s, rk)
+    }
+    |Err(e) {
+      pe("tokens: cannot read the rank file ")
+      pe(path)
+      pe("\n")
+      ex(1)
+    }
+  }
+}
+
+@ tk_rank_path (f *%Flags) %Str {
+  ? fl_on(f, "ranks") {
+    ^ fl_str(f, "ranks")
+  }
+  $ name %Str = "fb374d419588a4632f3f557e76b4b70aebbca790"
+  $ d %Str = env("TIKTOKEN_CACHE_DIR")
+  ? d.n > 0 {
+    $ p %Str = pjoin(d, name)
+    ? exists(p) {
+      ^ p
+    }
+  }
+  ^ pjoin("/tmp/data-gym-cache", name)
+}
+
+; ---- counting --------------------------------------------------------------------------------
+
+@ tk_count_bytes (s %Str, rk *%Map<s64>) s64 {
+  $~ ids %Vec<s64> = vnew<s64>()
+  tk_encode(s, rk, &ids)
+  $~ n s64 = ids.n
+  vfree(&ids)
+  ^ n
+}
+
+; the tokens of a file in tokens.py's form (lang 0 is vibe, 1 is c)
+@ tk_file_count (path %Str, lang s64, rk *%Map<s64>) s64 {
+  ^ tk_count_bytes(tk_strip(tk_read(path), lang), rk)
+}
+
+; "%.2f" of a / b, rounded half to even as Python rounds it
+@ tk_two (x s64) %Str {
+  $~ b %Buf = bnew()
+  ? x < 10 {
+    bpc(&b, u8(48))
+  }
+  bps(&b, fs_dec(x))
+  ^ bstr(&b)
+}
+
+@ tk_ratio (a s64, b s64) %Str {
+  ? b == 0 {
+    tk_die("division by zero")
+  }
+  $ x s64 = a * 100
+  $~ q s64 = x / b
+  $ r s64 = x % b
+  ? (2 * r) > b {
+    q += 1
+  }
+  ? ((2 * r) == b) && ((q % 2) == 1) {
+    q += 1
+  }
+  ^ fs_cat(fs_cat(fs_dec(q / 100), "."), tk_two(q % 100))
+}
+
+; the name padded on the right to w, and a number on the left to w
+@ tk_padr (s %Str, w s64) %Str {
+  ? s.n >= w {
+    ^ s
+  }
+  $~ b %Buf = bnew()
+  bps(&b, s)
+  * b.n < w {
+    bpc(&b, u8(32))
+  }
+  ^ bstr(&b)
+}
+
+@ tk_padl (s %Str, w s64) %Str {
+  $~ b %Buf = bnew()
+  * (b.n + s.n) < w {
+    bpc(&b, u8(32))
+  }
+  bps(&b, s)
+  ^ bstr(&b)
+}
+
+; ---- modes -----------------------------------------------------------------------------------
+
+; tokens.py's lines for each pair, and its total
+@ tk_pairs (vs *%Vec<%Str>, cs *%Vec<%Str>, rk *%Map<s64>) v {
+  $~ tv s64 = 0
+  $~ tc s64 = 0
+  * i 0 vs.n {
+    $ a s64 = tk_file_count(vs.p[i], 0, rk)
+    $ b s64 = tk_file_count(cs.p[i], 1, rk)
+    tv += a
+    tc += b
+    ps(tk_padr(base(vs.p[i]), 24))
+    ps(" VIBE ")
+    ps(tk_padl(fs_dec(a), 5))
+    ps("   C ")
+    ps(tk_padl(fs_dec(b), 5))
+    ps("   ")
+    ps(tk_ratio(a, b))
+    ps("x\n")
+  }
+  ? tc != 0 {
+    ps(tk_padr("total", 24))
+    ps(" VIBE ")
+    ps(tk_padl(fs_dec(tv), 5))
+    ps("   C ")
+    ps(tk_padl(fs_dec(tc), 5))
+    ps("   ")
+    ps(tk_ratio(tv, tc))
+    ps("x\n")
+  }
+}
+
+@ tk_count (pos *%Vec<%Str>, rk *%Map<s64>) v {
+  $~ total s64 = 0
+  * i 1 pos.n {
+    $ n s64 = tk_count_bytes(tk_read(pos.p[i]), rk)
+    total += n
+    ps(tk_padr(pos.p[i], 24))
+    ps(tk_padl(fs_dec(n), 8))
+    ps("\n")
+  }
+  ? (pos.n - 1) > 1 {
+    ps(tk_padr("total", 24))
+    ps(tk_padl(fs_dec(total), 8))
+    ps("\n")
+  }
+}
+
+@ tk_ids (f %Str, rk *%Map<s64>) v {
+  $~ ids %Vec<s64> = vnew<s64>()
+  tk_encode(tk_read(f), rk, &ids)
+  $~ ob %Buf = bnew()
+  * i 0 ids.n {
+    bpn(&ob, ids.p[i])
+    bpc(&ob, u8(10))
+  }
+  ps(bstr(&ob))
+}
+
+; the current folder
+@ tk_cwd () %Str {
+  $ buf *u8 = alloc(4096)
+  $ r s64 = \79(buf, 4096)
+  ? r < 0 {
+    tk_die("cannot read the current folder")
+  }
+  ^ %Str{ p: buf, n: ln(buf) }
+}
+
+; the nearest folder, from dir up, that holds vibec, or "" when none does
+@ tk_find_root (dir %Str) %Str {
+  $~ d %Str = dir
+  * 1 {
+    ? exists(pjoin(d, "vibec")) {
+      ^ d
+    }
+    ? d.n <= 1 {
+      *<
+    }
+    d = dirname(d)
+  }
+  ^ %Str{ p: *u8(0), n: 0 }
+}
+
+; tokens.py with no arguments: the bench pairs, in name order
+@ tk_bench (rk *%Map<s64>) v {
+  $~ root %Str = env("VIBE_ROOT")
+  ? root.n == 0 {
+    root = tk_find_root(tk_cwd())
+  }
+  ? root.n == 0 {
+    tk_die("no folder above this one holds vibec; run it from the repo or set VIBE_ROOT")
+  }
+  $ bench %Str = pjoin(root, "bench")
+  ?? ls(bench) {
+    |Ok(ents) {
+      $~ vs %Vec<%Str> = vnew<%Str>()
+      $~ cs %Vec<%Str> = vnew<%Str>()
+      * i 0 ents.n {
+        $ en %Ent = ents.p[i]
+        ? (en.kind == `f) && (en.name.n > 5) && (en.name.p[0] != 46) && sends(en.name, ".vibe") {
+          $ stem %Str = %Str{ p: en.name.p, n: (en.name.n - 5) }
+          $ cname %Str = pjoin(bench, fs_cat(stem, ".c"))
+          ? exists(cname) {
+            vpush(&vs, en.path)
+            vpush(&cs, cname)
+          }
+        }
+      }
+      tk_pairs(&vs, &cs, rk)
+    }
+    |Err(e) {
+      tk_die("cannot read the bench folder")
+    }
+  }
+}
+
+@ tk_usage () v {
+  pe("usage: tokens [--ranks PATH] [count FILE... | ids FILE | a.vibe:a.c ...]\n")
+}
+
+@! () s64 {
+  $~ f %Flags = fl_new()
+  fl_val(&f, "ranks", 0, "", "the rank file (base64token rank per line)")
+  ?? fl_argv(&f) {
+    |Ok(n) {
+    }
+    |Err(m) {
+      pe("tokens: ")
+      pe(m)
+      pe("\n")
+      tk_usage()
+      ^ 2
+    }
+  }
+  $ np s64 = f.pos.n
+  $~ bad s64 = 0
+  ? np >= 1 {
+    ? seq(f.pos.p[0], "count") {
+      ? np < 2 {
+        bad = 1
+      }
+    } : ? seq(f.pos.p[0], "ids") {
+      ? np != 2 {
+        bad = 1
+      }
+    }
+  }
+  ? bad == 1 {
+    tk_usage()
+    ^ 2
+  }
+  tk_cls_init()
+  $~ rk %Map<s64> = mnew<s64>()
+  tk_load_ranks(tk_rank_path(&f), &rk)
+  ? np == 0 {
+    tk_bench(&rk)
+    ^ 0
+  }
+  ? seq(f.pos.p[0], "count") {
+    tk_count(&f.pos, &rk)
+    ^ 0
+  }
+  ? seq(f.pos.p[0], "ids") {
+    tk_ids(f.pos.p[1], &rk)
+    ^ 0
+  }
+  $~ vs %Vec<%Str> = vnew<%Str>()
+  $~ cs %Vec<%Str> = vnew<%Str>()
+  * i 0 np {
+    $ arg %Str = f.pos.p[i]
+    $~ cut s64 = -1
+    * k 0 arg.n {
+      ? arg.p[k] == 58 {
+        cut = k
+        *<
+      }
+    }
+    ? cut < 0 {
+      tk_usage()
+      ^ 2
+    }
+    vpush(&vs, %Str{ p: arg.p, n: cut })
+    vpush(&cs, %Str{ p: &arg.p[(cut + 1)], n: (arg.n - cut) - 1 })
+  }
+  tk_pairs(&vs, &cs, &rk)
+  ^ 0
+}

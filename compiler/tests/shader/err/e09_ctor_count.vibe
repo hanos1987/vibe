@@ -1,0 +1,8 @@
+; err: e09_ctor_count.vibe:4:5: vec4(...) needs 4 components, got 3
+; exit: 1
+@ f () vec4 {
+  ^ vec4(1.0, 2.0, 3.0)
+}
+@! () s64 {
+  ^ 0
+}

@@ -1,0 +1,19 @@
+@! () s64 {
+  $ x s64 = 1
+  $~ acc s64 = 0
+  ? x == 1 {
+    $ x2 s64 = 5
+    acc = acc + x2
+    $ y s64 = 3
+    acc = acc + y
+  }
+  ? x == 1 {
+    $ y s64 = 8
+    acc = acc + y
+  }
+  * i 0 2 {
+    $ z s64 = i
+    acc = acc + z
+  }
+  ^ acc
+}

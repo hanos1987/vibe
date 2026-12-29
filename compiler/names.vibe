@@ -1,0 +1,217 @@
+; names.vibe: namespaced includes, in VIBE. The port of vibelang/names.py: <<"geom.vibe" g makes
+; every top-level name of that file (and of the files it includes) available as g.name, and
+; only as that. It is a rewrite of the syntax tree before checking. Include it yourself:
+; <<"names.vibe".
+;
+;   nm_declared(a, nodes, out)    the names of the fn, struct, sum and global decls in nodes
+;                                 (not @!), as keys of out (an %SMap)
+;   nm_prefix(a, nodes, ns, names) rename each name in names (a %SMap) to ns.name, at its
+;                                 declaration and at each use in nodes
+;
+; The walk goes over every field, in the order the node kinds declare them, as names.py does.
+; A binding (let, for, match) hides a file-level name only after it, and only in its block.
+
+<<"ast.vibe"
+
+%NmCx { a *%Ast, ns %Str, names *%SMap<s64>, local %Vec<%Str> }
+
+; the names of the decls in nodes that are fn, struct, sum or global, except @!
+@ nm_declared (a *%Ast, nodes *%Vec<s64>, out *%SMap<s64>) v {
+  * i 0 nodes.n {
+    $ n s64 = nodes.p[i]
+    $ k s64 = a.nodes.p[n].kind
+    ? (k == K_FN) || (k == K_STRUCT) || (k == K_SUM) || (k == K_GLOBAL) {
+      $ nm %Str = a.vals.p[nd_val(a, n, "name")].t
+      ? !seq(nm, "@!") {
+        smset(out, nm, 1)
+      }
+    }
+  }
+  ^
+}
+
+; ns.name
+@ nm_q (cx *%NmCx, n %Str) %Str {
+  ^ \fmt("{}.{}", cx.ns, n)
+}
+
+; is n bound by a let, for or match in the block being walked
+@ nm_local (cx *%NmCx, n %Str) b {
+  * i 0 cx.local.n {
+    ? seq(cx.local.p[i], n) {
+      ^ 1
+    }
+  }
+  ^ 0
+}
+
+; the rename of one node, when its name is a namespaced one
+@ nm_rename (cx *%NmCx, n s64) v {
+  $ a *%Ast = cx.a
+  $ k s64 = a.nodes.p[n].kind
+  ? k == K_TNAMED {
+    $ nm %Str = a.vals.p[nd_val(a, n, "name")].t
+    ? smhas(cx.names, nm) {
+      nd_put(a, n, "name", v_str(a, nm_q(cx, nm)))
+    }
+  } : ? (k == K_STRUCTLIT) || (k == K_SUMLIT) {
+    $ nm %Str = a.vals.p[nd_val(a, n, "tyname")].t
+    ? smhas(cx.names, nm) {
+      nd_put(a, n, "tyname", v_str(a, nm_q(cx, nm)))
+    }
+  } : ? (k == K_CALL) || (k == K_FNREF) || (k == K_IDENT) {
+    $ nm %Str = a.vals.p[nd_val(a, n, "name")].t
+    ? smhas(cx.names, nm) && !nm_local(cx, nm) {
+      nd_put(a, n, "name", v_str(a, nm_q(cx, nm)))
+    }
+  }
+  ^
+}
+
+@ nm_walk (cx *%NmCx, v s64) v {
+  $ a *%Ast = cx.a
+  $ vk s64 = a.vals.p[v].k
+  ? vk == V_NODE {
+    nm_node(cx, a.vals.p[v].n)
+  } : ? (vk == V_LIST) || (vk == V_TUP) {
+    $ items *%Vec<s64> = v_items(a, v)
+    * i 0 items.n {
+      nm_walk(cx, items.p[i])
+    }
+  }
+  ^
+}
+
+; a node and everything under it
+@ nm_node (cx *%NmCx, n s64) v {
+  $ a *%Ast = cx.a
+  nm_rename(cx, n)
+  $ k s64 = a.nodes.p[n].kind
+  * i 0 kcount(k) {
+    nm_walk(cx, a.nodes.p[n].fv.p[i])
+  }
+  ^
+}
+
+; the statements of a block, in order, with the bindings they add
+@ nm_block (cx *%NmCx, stmts *%Vec<s64>) v {
+  $ a *%Ast = cx.a
+  $ mark s64 = cx.local.n
+  * i 0 stmts.n {
+    $ st s64 = stmts.p[i]
+    $ k s64 = a.nodes.p[st].kind
+    ? k == K_LET {
+      nm_walk(cx, nd_val(a, st, "ty"))
+      nm_walk(cx, nd_val(a, st, "init"))
+      vpush(&cx.local, a.vals.p[nd_val(a, st, "name")].t)
+    } : ? k == K_FOR {
+      nm_walk(cx, nd_val(a, st, "lo"))
+      nm_walk(cx, nd_val(a, st, "hi"))
+      $ fmark s64 = cx.local.n
+      vpush(&cx.local, a.vals.p[nd_val(a, st, "name")].t)
+      nm_block_v(cx, nd_val(a, st, "body"))
+      cx.local.n = fmark
+    } : ? k == K_IF {
+      nm_walk(cx, nd_val(a, st, "cond"))
+      nm_block_v(cx, nd_val(a, st, "then"))
+      $ els s64 = nd_val(a, st, "els")
+      ? a.vals.p[els].k != V_NONE {
+        nm_block_v(cx, els)
+      }
+    } : ? k == K_WHILE {
+      nm_walk(cx, nd_val(a, st, "cond"))
+      nm_block_v(cx, nd_val(a, st, "body"))
+    } : ? k == K_MATCH {
+      nm_walk(cx, nd_val(a, st, "subject"))
+      $ arms *%Vec<s64> = v_items(a, nd_val(a, st, "arms"))
+      * j 0 arms.n {
+        $ arm s64 = arms.p[j]
+        $ items *%Vec<s64> = v_items(a, arm)
+        $ pat s64 = a.vals.p[items.p[0]].n
+        $ amark s64 = cx.local.n
+        ? a.nodes.p[pat].kind == K_PVAR {
+          $ bs *%Vec<s64> = v_items(a, nd_val(a, pat, "binds"))
+          * q 0 bs.n {
+            vpush(&cx.local, a.vals.p[bs.p[q]].t)
+          }
+        }
+        nm_block_v(cx, items.p[1])
+        cx.local.n = amark
+      }
+    } : ? k == K_DEFER {
+      ; the stmt field is a val: the walk takes the node it holds, as names.py's block([st.stmt]) does
+      $~ one %Vec<s64> = vnew<s64>()
+      vpush(&one, a.vals.p[nd_val(a, st, "stmt")].n)
+      nm_block(cx, &one)
+    } : {
+      nm_node(cx, st)
+    }
+  }
+  cx.local.n = mark
+  ^
+}
+
+; the nodes of a val: the items of a list, or the one node of a node val
+@ val_nodes (a *%Ast, v s64) %Vec<s64> {
+  $~ out %Vec<s64> = vnew<s64>()
+  ? a.vals.p[v].k == V_NODE {
+    vpush(&out, a.vals.p[v].n)
+  } : ? a.vals.p[v].k == V_LIST {
+    $ items *%Vec<s64> = v_items(a, v)
+    * i 0 items.n {
+      vpush(&out, a.vals.p[items.p[i]].n)
+    }
+  }
+  ^ out
+}
+
+; a block given as a val (a statement list, or one statement)
+@ nm_block_v (cx *%NmCx, v s64) v {
+  $ bl %Vec<s64> = val_nodes(cx.a, v)
+  nm_block(cx, &bl)
+  ^
+}
+
+; one of the decls (a fn, its params and its body): the names it binds are on the stack
+@ nm_decl (cx *%NmCx, d s64) v {
+  $ a *%Ast = cx.a
+  ? a.nodes.p[d].kind == K_FN {
+    $ mark s64 = cx.local.n
+    $ ps *%Vec<s64> = v_items(a, nd_val(a, d, "params"))
+    * i 0 ps.n {
+      $ pr *%Vec<s64> = v_items(a, ps.p[i])
+      vpush(&cx.local, a.vals.p[pr.p[0]].t)
+    }
+    $ tp s64 = nd_val(a, d, "tparams")
+    ? a.vals.p[tp].k != V_NONE {
+      $ tl *%Vec<s64> = v_items(a, tp)
+      * i 0 tl.n {
+        vpush(&cx.local, a.vals.p[tl.p[i]].t)
+      }
+    }
+    * i 0 ps.n {
+      $ pr *%Vec<s64> = v_items(a, ps.p[i])
+      nm_walk(cx, pr.p[1])
+    }
+    nm_walk(cx, nd_val(a, d, "ret"))
+    nm_block_v(cx, nd_val(a, d, "body"))
+    cx.local.n = mark
+  } : {
+    nm_node(cx, d)
+  }
+  ^
+}
+
+; the rename of nodes (the decls of one included tree) to ns.name, for each name in names
+@ nm_prefix (a *%Ast, nodes *%Vec<s64>, ns %Str, names *%SMap<s64>) v {
+  $~ cx %NmCx = %NmCx{ a: a, ns: ns, names: names, local: vnew<%Str>() }
+  * i 0 nodes.n {
+    $ d s64 = nodes.p[i]
+    nm_decl(&cx, d)
+    $ nm %Str = a.vals.p[nd_val(a, d, "name")].t
+    ? smhas(names, nm) {
+      nd_put(a, d, "name", v_str(a, nm_q(&cx, nm)))
+    }
+  }
+  ^
+}

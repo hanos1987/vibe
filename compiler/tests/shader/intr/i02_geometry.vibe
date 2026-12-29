@@ -1,0 +1,13 @@
+@ geo (v vec3, n vec3, eta f32) vec3 {
+  $ d f32 = \dot(v, n)
+  $ c vec3 = \cross(v, n)
+  $ l f32 = \length(c) + \distance(v, n)
+  $ u vec3 = \normalize(c)
+  $ r vec3 = \reflect(v, n)
+  $ f vec3 = \refract(v, n, eta)
+  $ g vec3 = \faceforward(n, v, c)
+  ^ u + r + f + g + vec3(d * l)
+}
+@! () s64 {
+  ^ 0
+}

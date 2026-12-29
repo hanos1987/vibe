@@ -1,0 +1,8 @@
+; flags: -O0
+; err: vibec: a shader program needs @! to run on the CPU
+; exit: 1
+%VOut { pos vec4 \position }
+@\vertex vs (i u32 \vertex_index) %VOut {
+  $~ o %VOut
+  ^ o
+}

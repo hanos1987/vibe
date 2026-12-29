@@ -1,0 +1,8 @@
+; err: e29_shader_fn_in_float_mix.vibe:4:5: \mix: expected vec2, got vec3
+; exit: 1
+@ f (v vec2, t vec3) vec2 {
+  ^ \mix(v, v, t)
+}
+@! () s64 {
+  ^ 0
+}

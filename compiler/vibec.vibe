@@ -1,0 +1,376 @@
+; vibec.vibe: the VIBE compiler's command line, written in VIBE.
+; Built: --dump=tokens, ast, ir0, ir, ra (and decls, a Vibe-only internal dump
+; that tools/front_ref.py reads) at -O and -O0; the -O and -O0 builds (-s strips); the C backend
+; (--backend=c, and by itself for a program with 256-bit vectors or C functions: cback.vibe);
+; --emit-c; --target=wasm and --target=web (cli_web.vibe); --run (cli_run.vibe); --single-file;
+; --ir, which is --dump=ir (as in cli.py).
+; The flags, messages and exit codes follow vibelang/cli.py, branch by branch: the parity check is
+; compiler/tests/cli/run_parity.py.
+
+<<"std.vibe"
+<<"fs.vibe"
+<<"lexer.vibe"
+<<"heap.vibe"
+<<"ast.vibe"
+<<"scan.vibe"
+<<"parser.vibe"
+<<"dump_ast.vibe"
+<<"dump_decls.vibe"
+<<"dump_ir.vibe"
+<<"dump_ra.vibe"
+<<"codegen.vibe"
+<<"cback_ins.vibe"
+<<"cback_cc.vibe"
+<<"cback.vibe"
+<<"wasm_enc.vibe"
+<<"wasm_fg.vibe"
+<<"wasm_struct.vibe"
+<<"wasm_ins.vibe"
+<<"wasm_vec.vibe"
+<<"wasm_mod.vibe"
+<<"cli_text.vibe"
+<<"cli_io.vibe"
+<<"cli_web.vibe"
+<<"cli_run.vibe"
+
+; the command line as cli.py reads it. mode: 0 build, 2 --run, 3 --emit-c, 4 --emit-wgsl (the last of these
+; flags wins, as in cli.py). be: 0 by default, 1 for --backend=c, 2 for --backend=native.
+%Cli { json s64, check b, strip b, o0 b, be s64, mode s64, has_out b, out %Str, target %Str, single b, src %Str, has_src b, incs %Vec<%Str> }
+
+; the file name of a program without its .vibe ending (cli.py's base)
+@ cli_stem (src %Str) %Str {
+  $ bn %Str = base_name(src)
+  ? (bn.n > 5) && seq(ssub(bn, bn.n - 5, bn.n), ".vibe") {
+    ^ ssub(bn, 0, bn.n - 5)
+  }
+  ^ bn
+}
+
+; does the program call the WebGPU bridge or the web frame loop (cli.py's uses_gpu)
+@ cw_uses_gpu (f *%Front) b {
+  $~ pos s64 = 0
+  $~ e s64 = onext(&f.externs, &pos)
+  * e >= 0 {
+    ? seq(f.externs.vs[e].lib, "gpu") || seq(f.externs.vs[e].lib, "web") {
+      ^ 1
+    }
+    e = onext(&f.externs, &pos)
+  }
+  ^ 0
+}
+
+; the build of the program and its output, in the order of cli.py: the front end, the wasm
+; and web targets, the checks on the backend and the wide vectors, the native build, and
+; --run or the output file. Returns the exit status.
+@ cli_compile (c *%Cli) s64 {
+  $~ ast %Ast = ast_new()
+  $ root %Str = sc_abs(c.src)
+  $~ f %Front = fe_new(&ast, sc_search_for(c.incs, c.target), root, c.json)
+  f.check = c.check
+  ; a native build runs shader code on the CPU, through the C backend too;
+  ; wasm does not (its shader target is WGSL)
+  f.shcpu = seq(c.target, "native") && (!c.check)
+  $~ grp %Vec<%Decl> = vnew<%Decl>()
+  fe_load(&f, root, "", 0, &grp, 0)
+  fe_shader_lib(&f, &grp)
+  fe_collect(&f)
+  lower_all(&f)
+  ? f.shader && (!f.shcpu) {
+    ; a shader program checked with --check: the front end alone (lower_all stopped it otherwise)
+    ^ 0
+  }
+  ? f.shader && (!omhas(&f.fns, "@!")) {
+    \eprint("vibec: a shader program needs @! to run on the CPU\n")
+    ex(1)
+  }
+  ast_free(&ast)
+  ? !seq(c.target, "native") {
+    ? c.be == 1 {
+      \eprint("vibec: the C backend does not target wasm (yet)\n")
+      ex(2)
+    }
+    ? c.mode == 2 {
+      \eprint("vibec: --run runs native programs; run a .wasm with node tools/wasmrun.mjs\n")
+      ex(2)
+    }
+    $ bo %Buf = wa_compile(&f, !c.o0)
+    $ blob %Str = bstr(&bo)
+    $ stem %Str = cli_stem(c.src)
+    ? seq(c.target, "wasm") {
+      $~ wout %Str = fs_cat(stem, ".wasm")
+      ? c.has_out {
+        wout = c.out
+      }
+      cli_put(wout, blob)
+    } : {
+      $~ web %Str = fs_cat(stem, "-web")
+      ? c.has_out {
+        web = c.out
+      }
+      cw_write(blob, stem, web, c.single, cw_uses_gpu(&f))
+    }
+    ^ 0
+  }
+  ? (c.be == 2) && f.wide {
+    \eprint("vibec: 256-bit vectors (f32x8 f64x4 s32x8) need --backend=c\n")
+    ex(1)
+  }
+  ? (c.be == 2) && (omlen(&f.externs) > 0) {
+    \eprint("vibec: this program declares C functions (@<); build it with --backend=c\n")
+    ex(1)
+  }
+  $~ bs %Str = ""
+  ? (c.be == 1) || f.wide || (omlen(&f.externs) > 0) {
+    bs = cb_compile(&f)
+  } : {
+    $ bn %Buf = cg_compile(&f, c.strip, !c.o0)
+    bs = bstr(&bn)
+  }
+  ? c.mode == 2 {
+    ^ cli_run(bs)
+  }
+  $~ out %Str = c.out
+  ? !c.has_out {
+    $ bn %Str = base_name(c.src)
+    ? (bn.n > 5) && seq(ssub(bn, bn.n - 5, bn.n), ".vibe") {
+      out = cli_stem(c.src)
+    } : {
+      out = fs_cat(bn, ".out")
+    }
+  }
+  $ wr %Res<s64, s64> = write_file(out, bs)
+  ?? wr {
+    |Ok(n) {
+    }
+    |Err(e) {
+      cli_fail(e, out)
+    }
+  }
+  \90(fs_cstr(out), 493)
+  ^ 0
+}
+
+; the dumps of cli.py's --dump=X (the passes of the Vibe compiler, each in its own file)
+@ cli_dump (dump %Str, src %Str, search %Vec<%Str>, json s64, check b, o0 b) s64 {
+  ? dump == "decls" {
+    $~ dout = bnew()
+    dd_run(sc_abs(src), search, json, &dout)
+    out_buf(1, &dout)
+    ^ 0
+  }
+  ; --dump=ir0: the lowered program before any pass (dump_ir.vibe)
+  ? dump == "ir0" {
+    $~ o0d = bnew()
+    ir0_run(sc_abs(src), search, json, check, &o0d)
+    out_buf(1, &o0d)
+    ^ 0
+  }
+  ; --dump=opcheck: the op codes against their op texts (dump_ra.vibe), an internal mode
+  ? dump == "opcheck" {
+    $~ oc = bnew()
+    opc_run(sc_abs(src), search, json, check, !o0, &oc)
+    out_buf(1, &oc)
+    ^ 0
+  }
+  ; --dump=ir and --dump=ra with the optimiser (dump_ra.vibe), or without it at -O0
+  ? (dump == "ir") || (dump == "ra") {
+    $~ ora = bnew()
+    ir_run(sc_abs(src), search, json, check, dump, !o0, &ora)
+    out_buf(1, &ora)
+    ^ 0
+  }
+  $ r %Res<%Str, s64> = read_file(src)
+  ?? r {
+    |Ok(raw) {
+      $ text %Str = src_norm(raw)
+      ? !utf8_ok(text.p, text.n) {
+        \eprint("vibec: not valid UTF-8: {}\n", src)
+        ex(1)
+      }
+      ? dump == "ast" {
+        ; the parse needs the generic names of the file and its includes, as Front does
+        $~ seen %SMap<s64> = smnew<s64>()
+        $~ gen %SMap<s64> = smnew<s64>()
+        $~ srcs %SMap<%Str> = smnew<%Str>()
+        sc_generics(src, search, &seen, &gen, &srcs)
+        $ toks %Vec<%Tok> = lex_all(text, base_name(src), json)
+        $~ a %Ast = ast_new()
+        $ decls s64 = pa_parse(&a, toks, base_name(src), dirname(sc_abs(src)), gen, json)
+        $~ ao = bnew()
+        dump_ast(&a, decls, &ao)
+        out_buf(1, &ao)
+        ^ 0
+      }
+      $ toks %Vec<%Tok> = lex_all(text, base_name(src), json)
+      $~ o = bnew()
+      tok_dump(&o, &toks)
+      out_buf(1, &o)
+    }
+    |Err(e) {
+      \eprint("vibec: cannot read: {}\n", src)
+      ex(1)
+    }
+  }
+  ^ 0
+}
+
+@! () s64 {
+  $~ c %Cli = %Cli{ json: 0, check: 0, strip: 0, o0: 0, be: 0, mode: 0, has_out: 0, out: "", target: "native", single: 0, src: "", has_src: 0, incs: vnew<%Str>() }
+  $~ has_dump b = 0
+  $~ dump %Str = ""
+  $~ i s64 = 1
+  * i < argc() {
+    $ a %Str = arg(i)
+    ? (a == "--version") || (a == "-V") {
+      ps("vibec 0.4.0\n")
+      ^ 0
+    } : ? (a == "-h") || (a == "--help") {
+      ps(cli_usage())
+      ^ 0
+    } : ? a == "-o" {
+      i += 1
+      ? (i >= argc()) || (arg(i).n == 0) {
+        \eprint("vibec: -o needs a file name\n")
+        ex(2)
+      }
+      c.out = arg(i)
+      c.has_out = 1
+    } : ? a == "-I" {
+      i += 1
+      ? i >= argc() {
+        \eprint("vibec: -I needs a folder\n")
+        ex(2)
+      }
+      vpush(&c.incs, arg(i))
+    } : ? a == "--ir" {
+      has_dump = 1
+      dump = "ir"
+    } : ? (a == "--dump") || sstarts(a, "--dump=") {
+      $~ dv %Str = ""
+      ? a == "--dump" {
+        i += 1
+        dv = arg(i)
+      } : {
+        dv = ssub(a, 7, a.n)
+      }
+      ? (dv != "tokens") && (dv != "ast") && (dv != "ir0") && (dv != "ir") && (dv != "ra") && (dv != "decls") && (dv != "opcheck") {
+        \eprint("vibec: --dump is tokens, ast, ir0, ir or ra\n")
+        ex(2)
+      }
+      has_dump = 1
+      dump = dv
+    } : ? a == "--run" {
+      c.mode = 2
+    } : ? (a == "--backend") || sstarts(a, "--backend=") {
+      $~ bv %Str = ""
+      ? a == "--backend" {
+        i += 1
+        bv = arg(i)
+      } : {
+        bv = ssub(a, 10, a.n)
+      }
+      ? bv == "c" {
+        c.be = 1
+      } : ? bv == "native" {
+        c.be = 2
+      } : {
+        \eprint("vibec: --backend is native or c\n")
+        ex(2)
+      }
+    } : ? (a == "--target") || sstarts(a, "--target=") {
+      $~ tv %Str = ""
+      ? a == "--target" {
+        i += 1
+        tv = arg(i)
+      } : {
+        tv = ssub(a, 9, a.n)
+      }
+      ? (tv == "native") || (tv == "wasm") || (tv == "web") {
+        c.target = tv
+      } : {
+        \eprint("vibec: --target is native, wasm or web\n")
+        ex(2)
+      }
+    } : ? a == "--single-file" {
+      c.single = 1
+    } : ? (a == "-s") || (a == "--strip") {
+      c.strip = 1
+    } : ? a == "--check" {
+      c.check = 1
+    } : ? a == "--json" {
+      c.json = 1
+    } : ? a == "--emit-c" {
+      c.mode = 3
+    } : ? a == "--emit-wgsl" {
+      c.mode = 4
+    } : ? a == "-O0" {
+      c.o0 = 1
+    } : ? (a.n > 0) && (a.p[0] == 0x2d) {
+      \eprint("vibec: unknown option {}\n", a)
+      ex(2)
+    } : {
+      c.src = a
+      c.has_src = 1
+    }
+    i += 1
+  }
+
+  ? c.has_src == 0 {
+    pe(cli_usage())
+    ex(2)
+  }
+  ? !exists(c.src) {
+    \eprint("vibec: no such file: {}\n", c.src)
+    ex(2)
+  }
+  ? sc_isdir(c.src) {
+    cli_fail(-21, c.src)
+  }
+  ?? read_file(c.src) {
+    |Ok(raw) {
+      ? !utf8_ok(raw.p, raw.n) {
+        \eprint("vibec: not valid UTF-8: {}\n", sc_abs(c.src))
+        ex(1)
+      }
+    }
+    |Err(e) {
+      \eprint("vibec: cannot read: {}\n", c.src)
+      ex(1)
+    }
+  }
+  ? c.single && (!seq(c.target, "web")) {
+    \eprint("vibec: --single-file needs --target=web\n")
+    ex(2)
+  }
+  ? has_dump {
+    ^ cli_dump(dump, c.src, sc_search_for(c.incs, c.target), c.json, c.check, c.o0)
+  }
+  ? c.mode == 3 {
+    $~ eo = bnew()
+    cb_emit_run(c.src, sc_search(c.incs), c.json, c.check, &eo)
+    out_buf(1, &eo)
+    ^ 0
+  }
+  ? c.mode == 4 {
+    $ source %Str = wgsl_compile(sc_abs(c.src), sc_search(c.incs), c.json)
+    ? c.has_out {
+      cli_put(c.out, source)
+    } : {
+      ps(source)
+    }
+    ^ 0
+  }
+  ^ cli_compile(&c)
+}
+
+; the file name in messages: the text after the last /, as Python's os.path.basename
+@ base_name (p %Str) %Str {
+  $~ k s64 = p.n
+  * k > 0 {
+    ? p.p[k - 1] == 0x2f {
+      *<
+    }
+    k -= 1
+  }
+  ^ %Str{ p: (p.p + k), n: (p.n - k) }
+}

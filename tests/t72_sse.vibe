@@ -1,0 +1,74 @@
+; sse.vibe parser: CR, LF and CRLF line ends, comments, a retry field, multi-line data,
+; an id that carries over, an event with no data, and an unfinished last event. The same
+; bytes fed whole, at every split point, and one byte at a time all give the same events.
+; out: E a//x|y
+; out: E message//z
+; out: E message/9/w
+; out: E message/9/
+; out: split mismatches 0
+; out: bytewise mismatches 0
+; out: events 4 bytes 106
+; exit: 0
+<<"sse.vibe"
+
+; one event as one line: E event/id/data, with each LF of the data shown as |
+@ collect (ctx *u8, e *%SseEv) v {
+  $ g *%Gb = *%Gb(ctx)
+  gb_str(g, "E ")
+  gb_str(g, e.event)
+  gb_str(g, "/")
+  gb_str(g, e.id)
+  gb_str(g, "/")
+  * i 0 e.data.n {
+    ? e.data.p[i] == `\n {
+      gb_str(g, "|")
+    } : {
+      gb_add(g, &e.data.p[i], 1)
+    }
+  }
+  gb_str(g, "\n")
+  ^
+}
+
+@! () s64 {
+  $ text %Str = "retry: 5\r\n: comment\r\nevent: a\r\ndata: x\r\ndata: y\r\n\r\ndata: z\n\nid: 9\rdata:w\r\r\ndata:\n\nevent: last\ndata: no end"
+
+  $~ ref %Gb = %Gb{ p: *u8(0), n: 0, cap: 0 }
+  $~ st %Sse
+  sse_feed(&st, text.p, text.n, @collect, *u8(&ref))
+  $ want %Str = %Str{ p: ref.p, n: ref.n }
+  ps(want)
+
+  ; two pieces, cut at every position
+  $~ bad s64 = 0
+  * cut 0 (text.n + 1) {
+    $~ g %Gb = %Gb{ p: *u8(0), n: 0, cap: 0 }
+    $~ s2 %Sse
+    sse_feed(&s2, text.p, cut, @collect, *u8(&g))
+    sse_feed(&s2, &text.p[cut], (text.n - cut), @collect, *u8(&g))
+    $ got %Str = %Str{ p: g.p, n: g.n }
+    ? got != want {
+      bad += 1
+    }
+  }
+  ps("split mismatches ")
+  pnl(bad)
+
+  ; one byte at a time
+  $~ bad2 s64 = 0
+  $~ g2 %Gb = %Gb{ p: *u8(0), n: 0, cap: 0 }
+  $~ s3 %Sse
+  * i 0 text.n {
+    sse_feed(&s3, &text.p[i], 1, @collect, *u8(&g2))
+  }
+  $ got2 %Str = %Str{ p: g2.p, n: g2.n }
+  ? got2 != want {
+    bad2 += 1
+  }
+  ps("bytewise mismatches ")
+  pnl(bad2)
+
+  ps("events 4 bytes ")
+  pnl(text.n)
+  ^ 0
+}

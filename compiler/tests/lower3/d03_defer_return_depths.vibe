@@ -1,0 +1,23 @@
+<<"std.vibe"
+
+; a return from inside nested blocks runs every open scope's defers, innermost first
+@ g (n s64) s64 {
+  $~ acc s64 = 0
+  ~ acc += 1
+  ? n > 0 {
+    ~ acc += 10
+    ? n > 1 {
+      ~ acc += 100
+      ? n > 2 {
+        ~ acc += 1000
+        ^ acc
+      }
+      acc += 5
+    }
+    acc += 7
+  }
+  ^ acc
+}
+@! () s64 {
+  ^ g(3) + g(2) + g(1) + g(0)
+}

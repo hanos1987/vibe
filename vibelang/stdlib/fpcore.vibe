@@ -1,0 +1,410 @@
+; The exact half of the correctly rounded float reader. std.vibe includes it for
+; sfloat; fparse.vibe adds the faster Eisel-Lemire path and its power-of-ten
+; table. Nothing here is a global array, so a program that reads no floats
+; carries none of it.
+
+<<"std.vibe"
+
+$$ FP_NO u64 = 0xFFFFFFFFFFFFFFFF      ; "cannot decide": the caller goes exact
+
+; ---- exact big integers (32-bit limbs, little end first) -------------------
+
+%FpBig { w [200]u32, n s64 }
+
+; a = a * m + add
+@ fp_mulsm (a *%FpBig, m u32, add u32) v {
+  $~ carry u64 = u64(add)
+  $~ i s64 = 0
+  * i < a.n {
+    $ t u64 = (u64(a.w[i]) * u64(m)) + carry
+    a.w[i] = u32(t)
+    carry = t >> 32
+    i += 1
+  }
+  ? carry != 0 {
+    a.w[a.n] = u32(carry)
+    a.n += 1
+  }
+  ^
+}
+
+@ fp_trim (a *%FpBig) v {
+  * (a.n > 0) && (a.w[a.n - 1] == 0) {
+    a.n -= 1
+  }
+  ^
+}
+
+@ fp_setu (a *%FpBig, v u32) v {
+  a.n = 0
+  ? v != 0 {
+    a.w[0] = v
+    a.n = 1
+  }
+  ^
+}
+
+@ fp_copy (a *%FpBig, b *%FpBig) v {
+  a.n = b.n
+  $~ i s64 = 0
+  * i < b.n {
+    a.w[i] = b.w[i]
+    i += 1
+  }
+  ^
+}
+
+; a = a * 10**k
+@ fp_mulpow10 (a *%FpBig, k s64) v {
+  $~ r s64 = k
+  * r >= 9 {
+    fp_mulsm(a, 1000000000, 0)
+    r -= 9
+  }
+  $~ p u32 = 1
+  * r > 0 {
+    p = p * 10
+    r -= 1
+  }
+  ? p != 1 {
+    fp_mulsm(a, p, 0)
+  }
+  ^
+}
+
+; a = the n digits d[0..n) as an integer
+@ fp_setdig (a *%FpBig, d *u8, n s64) v {
+  fp_setu(a, 0)
+  $~ i s64 = 0
+  * i < n {
+    $~ chunk u32 = 0
+    $~ mul u32 = 1
+    $~ j s64 = 0
+    * (j < 9) && ((i + j) < n) {
+      chunk = (chunk * 10) + u32(d[i + j])
+      mul = mul * 10
+      j += 1
+    }
+    fp_mulsm(a, mul, chunk)
+    i += j
+  }
+  ^
+}
+
+@ fp_bitlen (a *%FpBig) s64 {
+  ? a.n == 0 {
+    ^ 0
+  }
+  $~ t u32 = a.w[a.n - 1]
+  $~ c s64 = 32 * (a.n - 1)
+  * t != 0 {
+    t >>= 1
+    c += 1
+  }
+  ^ c
+}
+
+; -1, 0 or 1
+@ fp_cmp (a *%FpBig, b *%FpBig) s64 {
+  ? a.n != b.n {
+    ? a.n < b.n {
+      ^ -1
+    }
+    ^ 1
+  }
+  $~ i s64 = a.n - 1
+  * i >= 0 {
+    ? a.w[i] != b.w[i] {
+      ? a.w[i] < b.w[i] {
+        ^ -1
+      }
+      ^ 1
+    }
+    i -= 1
+  }
+  ^ 0
+}
+
+; a = a - b, with a >= b
+@ fp_sub (a *%FpBig, b *%FpBig) v {
+  $~ borrow s64 = 0
+  $~ i s64 = 0
+  * i < a.n {
+    $~ bi s64 = 0
+    ? i < b.n {
+      bi = s64(b.w[i])
+    }
+    $ t s64 = (s64(a.w[i]) - bi) - borrow
+    ? t < 0 {
+      a.w[i] = u32(t + 4294967296)
+      borrow = 1
+    } : {
+      a.w[i] = u32(t)
+      borrow = 0
+    }
+    i += 1
+  }
+  fp_trim(a)
+  ^
+}
+
+; a = a << s, for s >= 0
+@ fp_shl (a *%FpBig, s s64) v {
+  ? a.n == 0 {
+    ^
+  }
+  $ wd s64 = s / 32
+  $ bt s64 = s % 32
+  $ top s64 = a.n + wd
+  $~ k s64 = top
+  * k >= wd {
+    $~ hi u32 = 0
+    $~ lo u32 = 0
+    ? (k - wd) < a.n {
+      hi = a.w[k - wd]
+    }
+    ? (k - wd) >= 1 {
+      ? ((k - wd) - 1) < a.n {
+        lo = a.w[(k - wd) - 1]
+      }
+    }
+    $~ v u32 = hi
+    ? bt != 0 {
+      v = (hi << u32(bt)) | (lo >> u32(32 - bt))
+    }
+    a.w[k] = v
+    k -= 1
+  }
+  $~ i s64 = 0
+  * i < wd {
+    a.w[i] = 0
+    i += 1
+  }
+  a.n = top + 1
+  fp_trim(a)
+  ^
+}
+
+; floor(a / b) for a quotient below 2^56. On return a holds the remainder.
+; t is scratch space.
+@ fp_divq (a *%FpBig, b *%FpBig, t *%FpBig) u64 {
+  $~ q u64 = 0
+  $~ i s64 = 55
+  * i >= 0 {
+    fp_copy(t, b)
+    fp_shl(t, i)
+    ? fp_cmp(a, t) >= 0 {
+      fp_sub(a, t)
+      q = q | (u64(1) << u64(i))
+    }
+    i -= 1
+  }
+  ^ q
+}
+
+; ---- decimal text -----------------------------------------------------------
+
+; the digits, value = 0.d[0] d[1] ... * 10**dp. Trailing zeros are dropped.
+; trunc is set when a non-zero digit past the 800th was dropped.
+%FpDec { d [800]u8, nd s64, dp s64, lz s64, trunc b, neg b }
+
+@ fp_dig (c u8) b {
+  ^ (c >= `0) && (c <= `9)
+}
+
+@ fp_digit (dd *%FpDec, c u8) v {
+  ? (dd.nd == 0) && (c == `0) {
+    dd.lz += 1
+    ^
+  }
+  ? dd.nd < 800 {
+    dd.d[dd.nd] = c - `0
+    dd.nd += 1
+  } : {
+    ? c != `0 {
+      dd.trunc = 1
+    }
+  }
+  ^
+}
+
+@ fp_scan (s %Str, dd *%FpDec) v {
+  $~ i s64 = 0
+  ? (s.n > 0) && ((s.p[0] == `-) || (s.p[0] == `+)) {
+    dd.neg = (s.p[0] == `-)
+    i = 1
+  }
+  $~ nint s64 = 0
+  * (i < s.n) && fp_dig(s.p[i]) {
+    fp_digit(dd, s.p[i])
+    nint += 1
+    i += 1
+  }
+  ? (i < s.n) && (s.p[i] == `.) {
+    i += 1
+    * (i < s.n) && fp_dig(s.p[i]) {
+      fp_digit(dd, s.p[i])
+      i += 1
+    }
+  }
+  $~ ex s64 = 0
+  ? (i < s.n) && ((s.p[i] == `e) || (s.p[i] == `E)) {
+    i += 1
+    $~ eneg b = 0
+    ? (i < s.n) && ((s.p[i] == `-) || (s.p[i] == `+)) {
+      eneg = (s.p[i] == `-)
+      i += 1
+    }
+    * (i < s.n) && fp_dig(s.p[i]) {
+      ? ex < 100000000 {
+        ex = (ex * 10) + s64(s.p[i] - `0)
+      }
+      i += 1
+    }
+    ? eneg {
+      ex = -ex
+    }
+  }
+  * (dd.nd > 0) && (dd.d[dd.nd - 1] == 0) {
+    dd.nd -= 1
+  }
+  dd.dp = (nint - dd.lz) + ex
+  ^
+}
+
+; ---- exact path --------------------------------------------------------------
+
+@ fp_sign (x u64, neg b) u64 {
+  ? neg {
+    ^ x | 0x8000000000000000
+  }
+  ^ x
+}
+
+; the exact rounding of the decimal in dd (dd.nd > 0), as f64 bits
+@ fp_slow (dd *%FpDec) u64 {
+  ? dd.dp > 310 {
+    ^ fp_sign(0x7FF0000000000000, dd.neg)
+  }
+  ? dd.dp < -330 {
+    ^ fp_sign(0, dd.neg)
+  }
+  $ q s64 = dd.dp - dd.nd
+  $~ n %FpBig
+  $~ m %FpBig
+  $~ a %FpBig
+  $~ b %FpBig
+  $~ t %FpBig
+  fp_setdig(&n, dd.d, dd.nd)
+  fp_setu(&m, 1)
+  ? q >= 0 {
+    fp_mulpow10(&n, q)
+  } : {
+    fp_mulpow10(&m, -q)
+  }
+  ; value = n / m. Find e2 so that mq = floor(value / 2**e2) is in [2**52, 2**53),
+  ; or e2 = -1074 for subnormals.
+  $~ e2 s64 = (fp_bitlen(&n) - fp_bitlen(&m)) - 53
+  $~ mq u64 = 0
+  * 1 {
+    ? e2 < -1074 {
+      e2 = -1074
+    }
+    fp_copy(&a, &n)
+    fp_copy(&b, &m)
+    ? e2 >= 0 {
+      fp_shl(&b, e2)
+    } : {
+      fp_shl(&a, -e2)
+    }
+    mq = fp_divq(&a, &b, &t)
+    ? (mq >= 9007199254740992) && (e2 < 1100) {
+      e2 += 1
+    } : ? (mq < 4503599627370496) && (e2 > -1074) {
+      e2 -= 1
+    } : {
+      *<
+    }
+  }
+  ? mq >= 9007199254740992 {
+    ^ fp_sign(0x7FF0000000000000, dd.neg)
+  }
+  ; round to nearest, ties to even; a tie that the dropped digits pushed up goes up
+  fp_copy(&t, &a)
+  fp_shl(&t, 1)
+  $ c s64 = fp_cmp(&t, &b)
+  $~ mant u64 = mq
+  ? (c > 0) || ((c == 0) && (dd.trunc || ((mq & 1) == 1))) {
+    mant += 1
+  }
+  ? mant == 9007199254740992 {
+    mant = 4503599627370496
+    e2 += 1
+  }
+  ? mant < 4503599627370496 {
+    ^ fp_sign(mant, dd.neg)
+  }
+  $ biased s64 = e2 + 1075
+  ? biased >= 2047 {
+    ^ fp_sign(0x7FF0000000000000, dd.neg)
+  }
+  ^ fp_sign((u64(biased) << 52) | (mant - 4503599627370496), dd.neg)
+}
+
+; ---- the exact cases that need one float operation ---------------------------
+
+; the first 19 digits as an integer: value = man * 10**e10, more if not exact
+%FpMan { man u64, e10 s64, exact b }
+
+@ fp_man (dd *%FpDec) %FpMan {
+  $~ k s64 = dd.nd
+  ? k > 19 {
+    k = 19
+  }
+  $~ man u64 = 0
+  $~ i s64 = 0
+  * i < k {
+    man = (man * 10) + u64(dd.d[i])
+    i += 1
+  }
+  ; the digits past the 19th make man an underestimate: exact only when none is left
+  ^ %FpMan{ man: man, e10: dd.dp - k, exact: (!dd.trunc) && (dd.nd <= 19) }
+}
+
+; Clinger: man and 10**|e10| are both exact f64, so one operation rounds right.
+; Returns FP_NO outside those ranges.
+@ fp_clinger (m %FpMan, neg b) u64 {
+  ? (!m.exact) || (m.man > 9007199254740992) || (m.e10 < -22) || (m.e10 > 22) {
+    ^ FP_NO
+  }
+  $~ n s64 = m.e10
+  ? n < 0 {
+    n = -n
+  }
+  $~ p f64 = 1.0                        ; exact up to 10**22
+  * n > 0 {
+    p = p * 10.0
+    n -= 1
+  }
+  $~ f f64 = f64(s64(m.man))
+  ? m.e10 < 0 {
+    f = f / p
+  } : {
+    f = f * p
+  }
+  ^ fp_sign(\bits(f), neg)
+}
+
+; the bits of the text s (dd.nd == 0 reads as zero), without the large table
+@ fp_exact (s %Str) u64 {
+  $~ dd %FpDec
+  fp_scan(s, &dd)
+  ? dd.nd == 0 {
+    ^ fp_sign(0, dd.neg)
+  }
+  $ cl u64 = fp_clinger(fp_man(&dd), dd.neg)
+  ? cl != FP_NO {
+    ^ cl
+  }
+  ^ fp_slow(&dd)
+}

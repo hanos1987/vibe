@@ -1,0 +1,12 @@
+<<"std.vibe"
+<<"fs.vibe"
+
+; this program's ls clashes with fs.vibe's ls. The clash renames the library's decls too, and the
+; walk over them reads the defer statements in fs.vibe (~ fc(fd)). Python exits 42 on this.
+@ ls (x s64) s64 {
+  ^ x + 1
+}
+
+@! () s64 {
+  ^ ls(41)
+}

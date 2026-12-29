@@ -1,0 +1,5 @@
+$ T Str = \embed("fe_no_such.bin")
+
+@! () s64 {
+  ^ 0
+}

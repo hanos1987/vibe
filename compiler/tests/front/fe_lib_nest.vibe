@@ -1,0 +1,6 @@
+<<"fe_lib_ns.vibe" inner
+%Holder { p %inner.Pt }
+@ get () s64 {
+  ^ inner.fz()
+}
+

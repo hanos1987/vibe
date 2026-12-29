@@ -1,0 +1,28 @@
+; edge case: walk a struct array with a moving pointer
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+%Pt { x s64, y s64 }
+
+@! () s64 {
+  $~ pts [3]%Pt
+  pts[0].x = 1
+  pts[1].x = 20
+  pts[2].x = 300
+  $~ q *%Pt = &pts[0]
+  $~ i s64 = 0
+  $~ sum s64 = 0
+  * (i < 3) {
+    sum = (sum + q.x)
+    q = (q + 1)
+    i = (i + 1)
+  }
+  chk(sum, 321)
+  ^ 0
+}

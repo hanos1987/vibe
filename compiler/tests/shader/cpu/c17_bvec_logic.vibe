@@ -1,0 +1,36 @@
+; c17_bvec_logic.vibe: row 11 of the operator table: bvec2 && || and ! in a vertex entry. x = (1, -1).
+; p = x > 0 is (true, false) and q = x >= (1, -1) is (true, true). p && q is (true, false), p || q is
+; (true, true), and !p is (false, true). Each bvec is printed as 1 or 0 with \select.
+; run:
+; out: and 1 0
+; out: or 1 1
+; out: not 0 1
+<<"heap.vibe"
+
+%PIn { x vec2 \loc(0) }
+%POut { pos vec4 \position, a ivec2 \loc(0, flat), o ivec2 \loc(1, flat), n ivec2 \loc(2, flat) }
+
+@\vertex probe (i %PIn) %POut {
+  $~ out %POut
+  out.pos = vec4(0.0, 0.0, 0.0, 1.0)
+  $ zero vec2 = vec2(0.0, 0.0)
+  $ p bvec2 = \gt(i.x, zero)
+  $ ref vec2 = vec2(1.0, -1.0)
+  $ q bvec2 = \ge(i.x, ref)
+  $ ones ivec2 = ivec2(1, 1)
+  $ nots ivec2 = ivec2(0, 0)
+  out.a = \select(nots, ones, p && q)
+  out.o = \select(nots, ones, p || q)
+  out.n = \select(nots, ones, !p)
+  ^ out
+}
+
+@! () s64 {
+  $~ i %PIn
+  i.x = vec2(1.0, -1.0)
+  $ o %POut = probe(i)
+  \print("and {} {}\n", o.a.x, o.a.y)
+  \print("or {} {}\n", o.o.x, o.o.y)
+  \print("not {} {}\n", o.n.x, o.n.y)
+  ^ 0
+}

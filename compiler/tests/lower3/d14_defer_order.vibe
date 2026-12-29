@@ -1,0 +1,16 @@
+<<"std.vibe"
+
+; defers of one scope run newest first, and the outer scope's after them
+@ f () s64 {
+  $~ acc s64 = 0
+  ~ acc = (acc * 10) + 1
+  ~ acc = (acc * 10) + 2
+  ? acc > 0 {
+    ~ acc = (acc * 10) + 3
+    ~ acc = (acc * 10) + 4
+  }
+  ^ acc
+}
+@! () s64 {
+  ^ f()
+}

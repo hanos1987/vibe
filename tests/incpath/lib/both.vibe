@@ -1,0 +1,4 @@
+; lib/both.vibe: the copy that wins when -I lib comes first
+@ both_value () s64 {
+  ^ 2
+}

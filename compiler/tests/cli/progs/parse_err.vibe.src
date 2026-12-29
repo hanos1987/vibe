@@ -1,0 +1,6 @@
+<<"std.vibe"
+
+@! () s64 {
+  ps("missing paren\n"
+  ^ 0
+}

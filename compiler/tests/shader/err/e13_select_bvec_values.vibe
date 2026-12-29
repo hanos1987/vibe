@@ -1,0 +1,8 @@
+; err: e13_select_bvec_values.vibe:4:5: \select with a bvec needs vecN, ivecN or uvecN values of its length, got bvec3
+; exit: 1
+@ f (a bvec3, c bvec3) bvec3 {
+  ^ \select(a, a, c)
+}
+@! () s64 {
+  ^ 0
+}

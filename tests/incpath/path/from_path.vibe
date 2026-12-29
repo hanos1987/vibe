@@ -1,0 +1,4 @@
+; path/from_path.vibe: found only through the path folder
+@ from_path_value () s64 {
+  ^ 5
+}

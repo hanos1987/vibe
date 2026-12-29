@@ -1,0 +1,15 @@
+; triangle.vibe: the Vibe version of tests/web/ref/triangle.wgsl. Same entry names, struct
+; layouts and locations, so the host can use it in place of the WGSL.
+%VIn { pos vec3 \loc(0), col vec3 \loc(1) }
+%VOut { pos vec4 \position, col vec3 \loc(0) }
+
+@\vertex vs (i %VIn) %VOut {
+  $~ o %VOut
+  o.pos = vec4(i.pos, 1.0)
+  o.col = i.col
+  ^ o
+}
+
+@\fragment fs (o %VOut) vec4 {
+  ^ vec4(o.col, 1.0)
+}

@@ -1,0 +1,9 @@
+@ bits (u uvec2, s ivec3) uvec2 {
+  $ c uvec2 = \countOneBits(u) + \reverseBits(u)
+  $ fl uvec2 = \firstLeadingBit(u) + \firstTrailingBit(u)
+  $ ss ivec3 = \countOneBits(s) + \firstLeadingBit(s)
+  ^ c + fl + uvec2(1)
+}
+@! () s64 {
+  ^ 0
+}

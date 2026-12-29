@@ -1,0 +1,26 @@
+; edge case: else-if chain on one value
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@ pick (x s64) s64 {
+  ? (x == 1) {
+    ^ 10
+  } : ? (x == 2) {
+    ^ 20
+  } : {
+    ^ 0
+  }
+}
+
+@! () s64 {
+  chk(pick(1), 10)
+  chk(pick(2), 20)
+  chk(pick(9), 0)
+  ^ 0
+}

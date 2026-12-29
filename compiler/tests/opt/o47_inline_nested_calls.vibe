@@ -1,0 +1,24 @@
+; edge case: small functions that call small functions
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@ g1 (x s64) s64 {
+  ^ (x * 2)
+}
+@ g2 (x s64) s64 {
+  ^ (g1(x) + 1)
+}
+@ f3 (x s64) s64 {
+  ^ g2(x)
+}
+
+@! () s64 {
+  chk(f3(4), 9)
+  ^ 0
+}

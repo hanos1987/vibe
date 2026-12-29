@@ -1,0 +1,21 @@
+struct Out {
+  @location(1) color: vec4<f32>,
+  @builtin(frag_depth) depth: f32,
+}
+
+@vertex
+fn vert(@builtin(vertex_index) id: u32, @builtin(instance_index) instance: u32) -> @builtin(position) vec4<f32> {
+  return vec4<f32>(f32(id), f32(instance), 0.0f, 1.0f);
+}
+
+@fragment
+fn frag(@builtin(position) pos: vec4<f32>, @builtin(front_facing) front: bool, @builtin(sample_index) ix: u32) -> Out {
+  let uv: vec2<f32> = pos.xy;
+  let a: vec2<f32> = ((dpdx(uv) + dpdxFine(uv)) + dpdxCoarse(uv));
+  let b0: vec2<f32> = ((dpdy(uv) + dpdyFine(uv)) + dpdyCoarse(uv));
+  let c: vec2<f32> = ((fwidth(uv) + fwidthFine(uv)) + fwidthCoarse(uv));
+  if (!front) {
+    discard;
+  }
+  return Out(vec4<f32>(((a + b0) + c), f32(ix), 1.0f), 0.5f);
+}

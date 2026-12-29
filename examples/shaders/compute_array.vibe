@@ -1,0 +1,26 @@
+; One storage image shared by the CPU and WebGPU checks.
+\image(0, 0, rgba8unorm) pixels image2d_array
+
+@\compute(4, 2, 1) bake (gid uvec3 \global_id) v {
+  $ dims uvec2 = \textureDimensions(pixels)
+  ? (gid.x >= dims.x) || (gid.y >= dims.y) || (gid.z >= \textureNumLayers(pixels)) {
+    ^
+  }
+  $ color vec4 = vec4(f32((gid.x * 47) + gid.z), f32((gid.y * 89) + gid.z), f32(gid.z * 255), 255.0) / 255.0
+  \textureStore(pixels, gid.xy, gid.z, color)
+}
+
+\texture(1, 0) sampled_pixels tex2d_array
+\sampler(1, 1) nearest sampler
+\storage(1, 2, rw) packed [30]u32
+
+@\compute(4, 2, 1) inspect (gid uvec3 \global_id) v {
+  $ dims uvec2 = \textureDimensions(sampled_pixels, 0)
+  ? (gid.x >= dims.x) || (gid.y >= dims.y) || (gid.z >= \textureNumLayers(sampled_pixels)) {
+    ^
+  }
+  $ uv vec2 = (vec2(gid.xy) + vec2(0.5)) / vec2(dims)
+  $ color uvec4 = uvec4(\round(\textureSampleLevel(sampled_pixels, nearest, uv, gid.z, 0.0) * 255.0))
+  $ index u32 = (((gid.z * dims.y) + gid.y) * dims.x) + gid.x
+  packed[index] = color.r | (color.g << 8) | (color.b << 16) | (color.a << 24)
+}

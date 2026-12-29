@@ -1,0 +1,4 @@
+<<"geo.vibe" g
+@ f (p %g.Pt) s64 {
+  ^ g.area(p)
+}

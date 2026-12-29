@@ -1,0 +1,12 @@
+; flags: --target=wasm
+; err: vibec: not built yet: shader types on this target
+; exit: 1
+; the WebAssembly build of a shader program stops (its shader target is WGSL, G3)
+%VOut { pos vec4 \position }
+@\vertex vs (i u32 \vertex_index) %VOut {
+  $~ o %VOut
+  ^ o
+}
+@! () s64 {
+  ^ 0
+}

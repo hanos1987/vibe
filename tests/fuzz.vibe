@@ -1,0 +1,327 @@
+; tests/fuzz.vibe: differential fuzzer, written in VIBE. It is a port of tests/fuzz.py. Each seed makes
+; one random program of integer statements, expressions and helper functions. The program is built
+; with the compiler as a process: optimised (-O) and unoptimised (-O0), and with --wasm also as
+; WebAssembly, optimised and not (run in headless Chrome, or by node with --node). The builds are run, and their output and exit
+; status must be the same. A program that fails is kept, with its builds, for replay; a program
+; that passes is deleted (unless --keep).
+;
+;   fuzz A B [outdir] [--wasm] [--node] [--keep] [--vibec <cmd>] [--jobs N]
+;     A B      the seeds A up to, not including, B
+;     outdir   where the programs and their builds go (default fz, in the current folder)
+;     --wasm   also the WebAssembly builds, run in one headless Chrome
+;     --node   run the WebAssembly builds by node, one at a time
+;     --keep   keep the programs that pass too, for reading
+;     --vibec  the compiler command (default ROOT/vibec, the repo's vibec)
+;     --jobs   how many compiles or programs run at once (default 4)
+;
+; Build it with the native compiler, then run it from the repo (ROOT is the nearest folder with
+; vibec and tests/, or VIBE_ROOT):
+;   ./vibec tests/fuzz.vibe -o $TMPDIR/fuzz
+;   $TMPDIR/fuzz 0 1000 $TMPDIR/fz --wasm
+; The driver (batches, builds, runs, comparison) is in fuzz_common.vibe, shared with fuzz4.vibe.
+; Differences from fuzz.py: the random numbers come from a xorshift generator, so the programs
+; are not the ones Python makes for a seed; the compiler is always a process; and a build or
+; program that takes more than 120 s (builds) or 20 s (runs) is a failure.
+
+<<"fuzz_common.vibe"
+
+%Var { name %Str, ty %Str, mutable b }
+%G { r *%Rng, vars %Vec<%Var>, sigs %Vec<%Str>, body %Buf, n s64, ind s64, depth s64 }
+
+$ TYPES [8]%Str = ["s64", "u64", "s32", "u32", "s16", "u16", "s8", "u8"]
+$ CMPS [6]%Str = ["==", "!=", "<", "<=", ">", ">="]
+$ BOPS [13]%Str = ["+", "-", "*", "&", "|", "^", "<<", ">>", "/", "%", "+", "-", "*"]
+$ SHUF [2]%Str = ["*<", "*>"]
+
+; a new generator state with no variables, indented one level as fuzz.py starts
+@ g_new (r *%Rng) %G {
+  $~ g %G
+  g.r = r
+  g.vars = vnew<%Var>()
+  g.sigs = vnew<%Str>()
+  g.body = bnew()
+  g.ind = 1
+  ^ g
+}
+
+; one line of the body, indented by the current depth
+@ emit (g *%G, line %Str) v {
+  $ ni s64 = g.ind
+  * ii 0 ni {
+    bps(&g.body, "  ")
+  }
+  bps(&g.body, line)
+  bpc(&g.body, `\n)
+  ^
+}
+
+; an integer expression of type t, nested at depth d
+@ expr (g *%G, t %Str, d s64) %Str {
+  $~ cands %Vec<%Str> = vnew<%Str>()
+  * i 0 g.vars.n {
+    ? seq(g.vars.p[i].ty, t) {
+      vpush(&cands, g.vars.p[i].name)
+    }
+  }
+  $ k f64 = rfloat(g.r)
+  ? (d > 3) || (k < 0.25) {
+    ? (cands.n > 0) && (rfloat(g.r) < 0.7) {
+      ^ cands.p[rnd(g.r, cands.n)]
+    }
+    ^ ilit(g.r, t)
+  }
+  ? k < 0.35 {
+    $ t2 %Str = TYPES[rnd(g.r, 8)]
+    ? !seq(t2, t) {
+      $ e2 %Str = expr(g, t2, d + 1)
+      ^ \fmt("{}({})", t, e2)
+    }
+  }
+  ? k < 0.42 {
+    $ e3 %Str = expr(g, t, d + 1)
+    ^ \fmt("-({})", e3)
+  }
+  ? k < 0.48 {
+    $ e4 %Str = expr(g, t, d + 1)
+    ^ \fmt("~({})", e4)
+  }
+  ? k < 0.55 {
+    $ c1 %Str = cond(g, d + 1)
+    ? seq(t, "s64") {
+      ^ \fmt("s64({})", c1)
+    }
+    ^ \fmt("{}(s64({}))", t, c1)
+  }
+  ? (k < 0.62) && seq(t, "s64") {
+    $ e5 %Str = expr(g, "s64", d + 1)
+    ^ \fmt("arr[({} & 15)]", e5)
+  }
+  ? (g.sigs.n > 0) && (rfloat(g.r) < 0.25) {
+    $~ ks %Vec<s64> = vnew<s64>()
+    * i 0 g.sigs.n {
+      ? seq(g.sigs.p[i], t) {
+        vpush(&ks, s64(i))
+      }
+    }
+    ? ks.n > 0 {
+      $ fi s64 = ks.p[rnd(g.r, ks.n)]
+      $ ca %Str = expr(g, t, d + 1)
+      $ cb %Str = expr(g, t, d + 1)
+      ^ \fmt("g{}({}, {})", fi, ca, cb)
+    }
+  }
+  $ op %Str = BOPS[rnd(g.r, 13)]
+  $ ea %Str = expr(g, t, d + 1)
+  $~ eb %Str = expr(g, t, d + 1)
+  ? seq(op, "/") || seq(op, "%") {
+    eb = \fmt("(({} & 7) + 1)", eb)
+  }
+  ? seq(op, "<<") || seq(op, ">>") {
+    $~ sh s64 = bits_of(t) - 1
+    ? sh > 31 {
+      sh = 31
+    }
+    eb = \fmt("({} & {})", eb, sh)
+  }
+  ^ \fmt("({} {} {})", ea, op, eb)
+}
+
+; a condition: a comparison, possibly joined or negated
+@ cond (g *%G, d s64) %Str {
+  $ t %Str = TYPES[rnd(g.r, 8)]
+  $ ca %Str = expr(g, t, d + 1)
+  $ op %Str = CMPS[rnd(g.r, 6)]
+  $ cb %Str = expr(g, t, d + 1)
+  $ c %Str = \fmt("({} {} {})", ca, op, cb)
+  $ k f64 = rfloat(g.r)
+  ? (d < 2) && (k < 0.2) {
+    $ rest %Str = cond(g, d + 1)
+    ^ \fmt("({} && {})", c, rest)
+  }
+  ? (d < 2) && (k < 0.4) {
+    $ rest2 %Str = cond(g, d + 1)
+    ^ \fmt("({} || {})", c, rest2)
+  }
+  ? k < 0.5 {
+    ^ \fmt("!{}", c)
+  }
+  ^ c
+}
+
+; a new mutable variable, at the current depth
+@ newvar (g *%G) v {
+  $ nm %Str = \fmt("v{}", g.n)
+  g.n += 1
+  $ nt %Str = TYPES[rnd(g.r, 8)]
+  $ ne %Str = expr(g, nt, 0)
+  emit(g, \fmt("$~ {} {} = {}", nm, nt, ne))
+  vpush(&g.vars, %Var{ name: nm, ty: nt, mutable: b(1) })
+  ^
+}
+
+; a random variable index (only mutable ones when mutable is set), or -1 when there is none
+@ pick_var (g *%G, mutable b) s64 {
+  $~ n s64 = 0
+  * i 0 g.vars.n {
+    ? (!mutable) || g.vars.p[i].mutable {
+      n += 1
+    }
+  }
+  ? n == 0 {
+    ^ -1
+  }
+  $~ pk s64 = rnd(g.r, n)
+  * i 0 g.vars.n {
+    ? (!mutable) || g.vars.p[i].mutable {
+      ? pk == 0 {
+        ^ i
+      }
+      pk -= 1
+    }
+  }
+  ^ -1
+}
+
+; one statement, at the current depth
+@ stmt (g *%G) v {
+  $ k f64 = rfloat(g.r)
+  $ mi s64 = pick_var(g, b(1))
+  ? (k < 0.25) || (mi < 0) {
+    newvar(g)
+    ^
+  }
+  ? k < 0.55 {
+    $ ta %Str = g.vars.p[mi].ty
+    emit(g, \fmt("{} = {}", g.vars.p[mi].name, expr(g, ta, 0)))
+    ^
+  }
+  ? k < 0.65 {
+    $ x1 %Str = expr(g, "s64", 0)
+    $ x2 %Str = expr(g, "s64", 0)
+    emit(g, \fmt("arr[({} & 15)] = {}", x1, x2))
+    ^
+  }
+  ? k < 0.72 {
+    $ hi2 s64 = pick_var(g, b(0))
+    $ hv %Str = g.vars.p[hi2].name
+    ? seq(g.vars.p[hi2].ty, "s64") {
+      emit(g, \fmt("h = ((h * 31) + {})", hv))
+    } : {
+      emit(g, \fmt("h = ((h * 31) + s64({}))", hv))
+    }
+    ^
+  }
+  ? g.depth >= 3 {
+    newvar(g)
+    ^
+  }
+  $ saved_v s64 = g.vars.n
+  ? k < 0.87 {
+    $ ic %Str = cond(g, 0)
+    emit(g, \fmt("? {} {{", ic))
+    g.ind += 1
+    g.depth += 1
+    $ nb s64 = rrange(g.r, 1, 4)
+    * bi 0 nb {
+      stmt(g)
+    }
+    g.ind -= 1
+    g.vars.n = saved_v
+    ? rfloat(g.r) < 0.5 {
+      emit(g, "} : {")
+      g.ind += 1
+      $ nb2 s64 = rrange(g.r, 1, 3)
+      * bj 0 nb2 {
+        stmt(g)
+      }
+      g.ind -= 1
+      g.vars.n = saved_v
+    }
+    emit(g, "}")
+    g.depth -= 1
+    ^
+  }
+  $ cn s64 = g.n
+  g.n += 1
+  $ cname %Str = \fmt("c{}", cn)
+  emit(g, \fmt("$~ {} s64 = 0", cname))
+  emit(g, \fmt("* ({} < {}) {{", cname, rrange(g.r, 1, 6)))
+  g.ind += 1
+  g.depth += 1
+  emit(g, \fmt("{} = ({} + 1)", cname, cname))
+  vpush(&g.vars, %Var{ name: cname, ty: "s64", mutable: b(0) })
+  $ nb3 s64 = rrange(g.r, 1, 5)
+  * bk 0 nb3 {
+    stmt(g)
+    ? rfloat(g.r) < 0.1 {
+      $ jc %Str = cond(g, 0)
+      emit(g, \fmt("? {} {{", jc))
+      emit(g, \fmt("  {}", SHUF[rnd(g.r, 2)]))
+      emit(g, "}")
+    }
+  }
+  g.ind -= 1
+  g.vars.n = saved_v
+  vpush(&g.vars, %Var{ name: cname, ty: "s64", mutable: b(0) })
+  emit(g, "}")
+  g.depth -= 1
+  ^
+}
+
+; the helper functions g0 to g3 (two parameters each); their return types are appended to sigs
+@ helpers (r *%Rng, sigs *%Vec<%Str>) %Str {
+  $~ out %Buf = bnew()
+  * k 0 4 {
+    $ t %Str = TYPES[rnd(r, 8)]
+    $~ g %G = g_new(r)
+    vpush(&g.vars, %Var{ name: "a", ty: t, mutable: b(1) })
+    vpush(&g.vars, %Var{ name: "b", ty: t, mutable: b(1) })
+    $ nst s64 = rrange(r, 0, 3)
+    * j 0 nst {
+      stmt(&g)
+    }
+    $ body %Str = bstr(&g.body)
+    $ rx %Str = expr(&g, t, 0)
+    bps(&out, \fmt("@ g{} (a {}, b {}) {} {{\n  $~ h s64 = 1\n{}\n  ^ {}\n}}\n", k, t, t, t, body, rx))
+    vpush(sigs, t)
+  }
+  ^ bstr(&out)
+}
+
+; the whole program for seed
+@ gen_prog (seed s64) %Str {
+  $~ r %Rng = rng_new(seed)
+  $~ sigs %Vec<%Str> = vnew<%Str>()
+  $ hs %Str = helpers(&r, &sigs)
+  $~ g %G = g_new(&r)
+  g.sigs = sigs
+  vpush(&g.vars, %Var{ name: "p0", ty: "s64", mutable: b(1) })
+  vpush(&g.vars, %Var{ name: "p1", ty: "u32", mutable: b(1) })
+  vpush(&g.vars, %Var{ name: "p2", ty: "s16", mutable: b(1) })
+  vpush(&g.vars, %Var{ name: "p3", ty: "u8", mutable: b(1) })
+  $ nst s64 = rrange(&r, 5, 25)
+  * j 0 nst {
+    stmt(&g)
+  }
+  * i 0 g.vars.n {
+    $ hv %Str = g.vars.p[i].name
+    ? seq(g.vars.p[i].ty, "s64") {
+      emit(&g, \fmt("h = ((h * 31) + {})", hv))
+    } : {
+      emit(&g, \fmt("h = ((h * 31) + s64({}))", hv))
+    }
+  }
+  $ body %Str = bstr(&g.body)
+  $~ bf %Buf = bnew()
+  bps(&bf, "<<\"std.vibe\"\n$~ arr [16]s64\n@ f (p0 s64, p1 u32, p2 s16, p3 u8) s64 {\n  $~ h s64 = 7\n")
+  bps(&bf, body)
+  bps(&bf, "\n  $~ k s64 = 0\n  * (k < 16) {\n    h = ((h * 31) + arr[k])\n    k = (k + 1)\n  }\n  ^ h\n}\n")
+  bps(&bf, "@! () s64 {\n  px(u64(f(3, 4000000000, s16(p()), 200)))\n  nl()\n  px(u64(f((0 - 77), 5, 9, 0)))\n  nl()\n  ^ 0\n}\n")
+  bps(&bf, "@ p () s64 { ^ (0 - 1234) }\n")
+  bps(&bf, hs)
+  ^ bstr(&bf)
+}
+
+@! () s64 {
+  ^ fuzz_cli("fuzz", "fz", @gen_prog, b(0))
+}

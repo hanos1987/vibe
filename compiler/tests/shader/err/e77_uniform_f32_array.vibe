@@ -1,0 +1,10 @@
+; err: e77_uniform_f32_array.vibe:4:1: uniform 'cam' has [4]f32 in field 'w': its elements are 4 bytes apart, use 16-byte elements such as vec4
+; exit: 1
+%C { w [4]f32 }
+\uniform(0, 0) cam %C
+@\fragment fs (o vec2 \loc(0)) vec4 {
+  ^ vec4(cam.w[0])
+}
+@! () s64 {
+  ^ 0
+}

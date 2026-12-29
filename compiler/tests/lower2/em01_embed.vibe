@@ -1,0 +1,6 @@
+<<"heap.vibe"
+@! () s64 {
+  $ d %Str = \embed("embed_data.txt")
+  \print("{}", d)
+  ^ d.n
+}

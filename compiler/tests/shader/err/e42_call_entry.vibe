@@ -1,0 +1,11 @@
+; err: e42_call_entry.vibe:7:7: entry 'vs' can't be called from Vibe code: it runs on the GPU
+; exit: 1
+@\vertex vs (vid u32 \vertex_index) vec4 \position {
+  ^ vec4(1.0)
+}
+@\fragment fs (o f32 \loc(0)) vec4 {
+  ^ vs(0)
+}
+@! () s64 {
+  ^ 0
+}

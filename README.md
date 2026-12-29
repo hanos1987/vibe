@@ -1,178 +1,150 @@
 # VIBE
 
-A systems language with no natural-language keywords, compiled straight to
-x86-64 machine code. `vibec` writes the ELF bytes itself — there is no
-assembler, no linker, no C library and no runtime anywhere in the pipeline.
-For release builds, `vibec --backend=c` sends the same program through gcc
-or clang at `-O3` and runs as fast as C.
+VIBE is a small programming language that uses symbols where other languages use words like `if`, `for` and `return`. It turns your code into tiny, fast Linux programs, and it doesn't need another compiler (the tool that turns code into a program) to do it. The VIBE compiler, `vibec`, is written in VIBE.
 
-```
+VIBE was designed for AI models to write, which is why it uses short symbols and strict rules. People can read and write it too.
+
+You might like it if you enjoy working close to the machine, or want a single small file you can copy to another Linux PC and run.
+
+It's a poor choice if you need Windows or Mac programs, or want the language to manage memory for you. See [what doesn't work yet](#what-doesnt-work-yet).
+
+## Hello, world
+
+Save this as `hello.vibe`:
+
+```text
+<<"std.vibe"
+<<"heap.vibe"
+
 @! () s64 {
-  $ s %Str = "hello from VIBE\n"
-  \1(1, s.p, s.n)
+  \print("hello, world\n")
   ^ 0
 }
 ```
 
-```
-$ vibec hello.vibe -o hello && ./hello
-hello from VIBE
+Line by line:
+
+- `<<"std.vibe"` and `<<"heap.vibe"` bring in two parts of the standard library, the ready-made code that comes with VIBE. `\print` needs both.
+- `@! () s64 {` is where the program starts. `s64` says it hands back a whole number when it finishes.
+- `\print(...)` prints the text. `\n` ends the line.
+- `^ 0` returns 0, which tells Linux that all went well.
+
+Once you've [installed VIBE](#install), build and run it from the `vibe` folder:
+
+```sh
+./vibec hello.vibe -o hello
+./hello
+# hello, world
 ```
 
-Read [SPEC.md](SPEC.md) — it is the complete language, written to be read
-once before writing any VIBE.
+## Adding up numbers
+
+This one adds the numbers you type after its name. Save it as `total.vibe`:
+
+```text
+<<"std.vibe"
+<<"heap.vibe"
+
+@! () s64 {
+  $~ sum = 0.0
+  * i 1 argc() {
+    ?? sfloat_chk(arg(i)) {
+      |Ok(x) {
+        sum += x
+      }
+      |Err(code) {
+        \eprint("not a number: {}\n", arg(i))
+        ^ 1
+      }
+    }
+  }
+  \print("{} numbers, total {.3}\n", argc() - 1, sum)
+  ^ 0
+}
+```
+
+```sh
+./vibec total.vibe -o total
+./total 19.99 5 1e-3
+# 3 numbers, total 24.991
+
+./total 19.99 oops
+# not a number: oops
+```
+
+The new parts:
+
+- `$~ sum = 0.0` makes a value called `sum` that can change. A plain `$` makes one that can't.
+- `* i 1 argc()` is a loop. `i` starts at 1 and stops before `argc()`, the count of words on the command line. The program's own name is word 0.
+- `?? sfloat_chk(arg(i))` reads word `i` as a number and then asks how it went. You have to handle both answers, or it won't build.
+- `|Ok(x)` runs when it worked. `x` is the number.
+- `|Err(code)` runs when it didn't. `\eprint` prints to the error output, and `^ 1` stops the program and reports a failure.
+- `{}` in the text is a slot for a value. `{.3}` shows three digits after the point.
+
+VIBE is strict on purpose. `1 + 2 * 3` won't build until you write `1 + (2 * 3)`, and it won't mix different kinds of numbers unless you convert one yourself.
 
 ## Install
 
-`vibec` is Python 3 with no dependencies, so it installs anywhere. The
-executables it *emits* are static Linux x86-64: on Windows run them under
-WSL, on macOS run them in a container or VM.
-
-| Platform | Command |
-|---|---|
-| Any Linux, macOS | `curl -fsSL https://raw.githubusercontent.com/hanos1987/vibe/master/install.sh \| sh` |
-| Debian / Ubuntu | `sudo apt install vibe` after adding the repository below, or download `vibe_0.4.0_all.deb` from the [release](https://github.com/hanos1987/vibe/releases/latest) and `sudo apt install ./vibe_0.4.0_all.deb` |
-| Any, with pip | `pipx install https://github.com/hanos1987/vibe/releases/download/v0.4.0/vibe_lang-0.4.0-py3-none-any.whl` |
-| Windows | `irm https://raw.githubusercontent.com/hanos1987/vibe/master/install.ps1 \| iex` |
-| From source | `git clone https://github.com/hanos1987/vibe && cd vibe && ./install.sh` |
-
-`--backend=c` additionally needs gcc or clang on the PATH.
-
-APT repository (signed):
+You need Linux on a 64-bit Intel or AMD processor (x86-64), and `git`.
 
 ```sh
-curl -fsSL https://benjiapps.com/vibe/apt/vibe.gpg \
-  | sudo tee /usr/share/keyrings/vibe.gpg >/dev/null
-echo "deb [signed-by=/usr/share/keyrings/vibe.gpg] https://benjiapps.com/vibe/apt stable main" \
-  | sudo tee /etc/apt/sources.list.d/vibe.list
-sudo apt update && sudo apt install vibe
+git clone https://github.com/hanos1987/vibe
+cd vibe
+./vibec --version
 ```
 
-Build every release artifact yourself with `packaging/release.sh`, and the
-APT repository with `packaging/mkrepo.sh --sign <key>`.
+The first run builds the compiler, which then builds itself again to check that the result matches. It starts from a ready-built copy that's included in the download.
 
-## Why it looks like this
+To use it from anywhere, run `./install.sh`. It copies VIBE into `~/.local`.
 
-Three rules, each removing an ambiguity that generated code gets wrong:
+## What else it can do
 
-1. **No operator precedence.** `1 + 2 * 3` is rejected; write
-   `1 + (2 * 3)`. An expression means what its shape says.
-2. **No implicit conversions.** `s64 + s32` is rejected. Nothing changes
-   representation silently.
-3. **One statement per line.** No semicolons, no line joining.
+VIBE can build for web browsers and write shaders (small programs that run on a graphics card). Its library covers files, networking, JSON, threads and more. The [examples](examples) folder has a word counter, a tiny web server and a snake game. [SPEC.md](SPEC.md) describes the whole language and the build options.
 
-Plus: matches must be exhaustive, mutation requires `$~`, every path must
-return, literals must fit their type, and every construct is a single sigil,
-so nothing depends on knowing English.
+## Speed and size
 
-## What is in the language
+Here's how long four test programs take in VIBE and in C. Lower is better. Each time is the best of seven runs on one Linux PC. `gcc` is a common C compiler (version 13.3.0 here), and `--backend=c` makes VIBE turn your program into C first and then use it.
 
-| | |
-|---|---|
-| Types | sized ints, floats, bool, pointers, arrays, structs, tagged sums, function pointers |
-| Generics | `%Vec<T>`, `@ push<T> (...)`, monomorphised, with inference |
-| Methods, errors | `v.push(3)` calls `push(&v, 3)`; `%Res<T,E>` / `%Opt<T>` with `!` propagation |
-| Formatting | `\print("x={} y={.2}\n", x, y)`, `\fmt` |
-| Control | `?` `:` if/else, `*` loops, `* i 0 n` counted loops, `??` exhaustive match, `~` defer |
-| Modules | `<<"file"` flat include, `<<"file" ns` namespaced include |
-| SIMD | `f32x4 f64x2 s32x4` (native SSE), `f32x8 f64x4 s32x8` (AVX2 via C backend), lane-wise operators, `\vsum \vget \vsqrt \vmin \vmax` |
-| Machine | `\N` syscalls, `\sqrt \popcnt \cas \xadd ...` intrinsics, `\\[..]` raw bytes |
-| Threads | `spawn` / `join` kernel threads, atomics, spin locks, thread-safe heap |
-| C interop | `@< "lib" name (T, ...) R` calls any C library |
-| Library | strings, files, processes, sockets, time, maths, heap, `%Buf`, `%Vec<T>`, `%Map<V>`, `%IMap<V>` |
-| Tooling | `--check` bounds traps, `--json` diagnostics, ELF symbols for gdb/perf, all errors in one run, two differential fuzzers, `tools/restyle.py` |
+| Test | VIBE | VIBE `--backend=c` | C (`gcc -O2`) |
+|---|---:|---:|---:|
+| `fib(35)` | 0.031 s | 0.012 s | 0.016 s |
+| `sieve 10M` | 0.020 s | 0.016 s | 0.016 s |
+| `matmul 400` | 0.036 s | 0.037 s | 0.035 s |
+| `mandel 900²` | 0.042 s | 0.039 s | 0.040 s |
 
-## What you can build with it
+C is faster than plain VIBE in all four. On `fib` it takes about half the time. The other three are closer.
 
-Every category below is covered by a program in this repository that runs.
+The next table shows how big a program is when all it does is print one line. This VIBE version skips the library and asks Linux to print the text. The C version has its library packed inside, so both run on their own.
 
-| Category | Proof | What it needs |
-|---|---|---|
-| Games, terminal UI | `examples/snake.vibe` | raw mode, non-blocking input, frame timing |
-| Command line tools | `examples/wc.vibe` | argv, file i/o, heap |
-| Network services | `examples/httpd.vibe` | sockets, bind/listen/accept |
-| Parallel compute | `examples/par.vibe`, `tests/t22_threads.vibe` | fork and pipes; threads and atomics |
-| Data structures | `tests/t23_generics.vibe`, `vibelang/stdlib/heap.vibe` | generics, allocator, hash map |
-| Using C libraries | `tests/t20_ffi.vibe` | `@<` declarations, libc and libm |
-| Numerics | `vibelang/stdlib/math.vibe` | f64, sqrt/exp/log/trig |
-| Systems, embedded | the compiler's own output | syscalls, inline machine code |
+| Build | Size in bytes |
+|---|---:|
+| VIBE | 912 |
+| VIBE, debugging names removed (`-s`) | 321 |
+| C (`gcc -O2 -static`) | 785,336 |
 
-`examples/wc.vibe` produces byte-identical output to GNU `wc`.
-`examples/httpd.vibe` serves real HTTP to `curl`.
+## What doesn't work yet
 
-Anything with a C API — GUI toolkits, databases, GPU runtimes, compression,
-TLS — is reachable through `@<`.
+These are weak spots. They're being worked on and are planned to get better.
 
-## Layout
+- Native programs only run on Linux on x86-64. There's nothing for ARM, macOS or Windows yet.
+- Plain VIBE is slower than C in the tests above.
+- There's no package manager or editor plugin, and debuggers can't show you the source line.
+- Browser builds can't use threads, files, other programs or network sockets.
+- There's an older Python version of the compiler (without shaders) for Windows, but its installer hasn't been tested. You can also use a Linux virtual machine, or WSL on Windows.
 
-```
-vibec                the compiler entry point
-vibelang/
-  lexer.py           sigil tokeniser
-  parser.py          recursive descent, enforces the no-precedence rule
-  front.py           type checking and lowering, in one walk
-  ir.py              linear IR with virtual registers
-  opt.py             folding, DCE, LICM, branch fusion, addressing modes
-  regalloc.py        liveness dataflow and linear-scan allocation
-  x64.py             instruction encoder
-  codegen.py         IR to machine code
-  cback.py           IR to freestanding C, for --backend=c
-  names.py           namespaced includes
-  elf.py             static ELF64 writer
-  stdlib/            std, sys, math, heap, thread — all written in VIBE
-examples/            snake, wc, httpd, par
-tests/               behavioural and diagnostic tests
-bench/               benchmarks against gcc
-packaging/           .deb, APT repo, release artifacts
-tools/               IR and disassembly dumps
+Some things work differently from many languages:
+
+- You manage memory yourself, as in C. There's no automatic cleanup, and mistakes such as reading past the end of a list are only caught if you build with `--check`.
+- There are no closures (functions that remember nearby values), traits or interfaces, or exceptions.
+
+## Tests
+
+With Python 3 installed, this runs the main tests:
+
+```sh
+python3 tests/run.py
 ```
 
-## Running the tests
+## License
 
-```
-python3 tests/run.py              # native, optimised
-python3 tests/run.py -O0          # every value in memory, no allocation
-python3 tests/run.py --backend=c  # through the C compiler
-python3 tests/fuzz.py 0 1000      # random programs, -O against -O0
-python3 tests/fuzz4.py 0 500      # richer programs, all three paths
-```
-
-All three paths must agree; `-O0` exists as an independent oracle for the
-optimiser, and the fuzzer compares the two on random programs.
-
-## Benchmarks
-
-Identical programs, least user CPU time of seven runs, outputs verified
-equal (`python3 bench/run.py`).
-
-| bench | VIBE native | VIBE `--backend=c` | gcc -O0 | gcc -O2 | gcc -O3 |
-|---|---|---|---|---|---|
-| fib(35) | 0.033s | 0.018s | 0.062s | 0.029s | 0.017s |
-| sieve 10M | 0.022s | 0.025s | 0.071s | 0.025s | 0.026s |
-| matmul 400 | 0.074s | 0.051s | 0.160s | 0.037s | 0.035s |
-| mandel 900² | 0.052s | 0.047s | 0.146s | 0.042s | 0.040s |
-
-Through the C backend VIBE runs level with gcc `-O3` on the same algorithm,
-because it *is* gcc's optimiser working on VIBE's program. The native
-backend — a dozen optimisation passes in Python, no toolchain at all — runs
-2-3x faster than `gcc -O0` and between parity and about 1.7x of `gcc -O2`
-(sieve and byte-scanning loops at parity; recursion and float loops behind;
-nothing is vectorised).
-
-Token cost matters when a model writes the code. On the same four programs,
-idiomatic VIBE costs 0.99x the tokens of the C (o200k tokenizer;
-`python3 tools/tokens.py`), with no operator precedence to get wrong.
-
-A native VIBE hello world is 912 bytes (319 stripped) where the equivalent
-static C binary is 785 KB, because there is no libc to carry.
-
-```
-python3 bench/run.py
-```
-
-## Status
-
-v0.3. Everything in the table above works on all three build paths and is
-covered by the test suite. Deliberately absent: closures, methods,
-exceptions, garbage collection. The native backend targets x86-64 Linux
-only. See the end of SPEC.md.
+MIT. See [LICENSE](LICENSE).

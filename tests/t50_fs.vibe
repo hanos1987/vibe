@@ -1,0 +1,289 @@
+; fs.vibe: paths, folders, walk order, stat, files, errors, temporary folders
+; out: [a//b/./c/../d] -> a/b/d
+; out: [/] -> /
+; out: [.] -> .
+; out: [] -> .
+; out: [a/..] -> .
+; out: [a/b/] -> a/b
+; out: [/a/../..] -> /
+; out: [../a/./b] -> ../a/b
+; out: [/x//y///z/] -> /x/y/z
+; out: [a/../../b] -> ../b
+; out: [./] -> .
+; out: [//] -> /
+; out: [a/b/../../..] -> ..
+; out: join a b/../c = a/c
+; out: join /r/ x = /r/x
+; out: join x /abs = /abs
+; out: base a/b/ = b
+; out: base / = /
+; out: base empty = .
+; out: dirname a/b/c = a/b
+; out: dirname a = .
+; out: dirname /a = /
+; out: mkdirp twice 0 0
+; out: ls Alpha:f beta:f link:l mid:f sub:d zeta:f
+; out: walk a.txt f
+; out: walk b d
+; out: walk b/x.txt f
+; out: walk b.txt f
+; out: walk c d
+; out: stat size 6
+; out: stat file yes
+; out: stat mtime yes
+; out: stat nsec yes
+; out: stat missing -2
+; out: rename 0 exists 0 1
+; out: unlink 0
+; out: unlink again -2
+; out: rmdir full -39
+; out: unlink dir -21
+; out: mkdirp over file -17
+; out: rename missing -2
+; out: write 3
+; out: read bee
+; out: read missing -2
+; out: tmpdir yes
+; out: tmpdir gone 1
+; out: rmtree 0
+; out: top gone 1
+; exit: 0
+<<"fs.vibe"
+
+; the error code of a %Res, 0 for Ok
+@ errno<T> (r %Res<T, s64>) s64 {
+  ?? r {
+    |Ok(v) {
+      ^ 0
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+  ^ 0
+}
+
+; prints 1 or 0
+@ flag (x b) v {
+  ? x {
+    ps("1")
+  } : {
+    ps("0")
+  }
+  ^
+}
+
+@ norm_case (s %Str) v {
+  ps("[")
+  ps(s)
+  ps("] -> ")
+  ps(norm(s))
+  nl()
+  ^
+}
+
+; prints "walk <path relative to the root> <kind>"; ctx is the root %Str
+@ show_entry (ctx *u8, e *%Ent) s64 {
+  $ root *%Str = *%Str(ctx)
+  $ rel %Str = %Str{ p: &e.path.p[(root.n + 1)], n: ((e.path.n - root.n) - 1) }
+  ps("walk ")
+  ps(rel)
+  ps(" ")
+  pc(e.kind)
+  nl()
+  ^ 0
+}
+
+; the tree under <top>/s: names in creation order, a link, and a folder
+@ show_listing (dir %Str) %Res<s64, s64> {
+  $ ents %Ents = ls(dir)!
+  ps("ls")
+  * i 0 ents.n {
+    pc(` )
+    ps(ents.p[i].name)
+    pc(`:)
+    pc(ents.p[i].kind)
+  }
+  nl()
+  ^ %Res|Ok(0)
+}
+
+@ fs_part () %Res<s64, s64> {
+  $ top %Str = tmpdir("vibe-t50")!
+  ~ rmtree(top)
+
+  ; folders, nested, and an existing one
+  $ deep %Str = fs_cat(top, "/a/b/c")
+  $ made s64 = mkdirp(deep)!
+  $ again s64 = mkdirp(deep)!
+  ps("mkdirp twice ")
+  pn(made)
+  pc(` )
+  pnl(again)
+
+  ; listing: created out of order, one link, one folder
+  $ s %Str = fs_cat(top, "/s")
+  $ mk1 s64 = mkdirp(s)!
+  $ w1 s64 = write_file(fs_cat(s, "/zeta"), "z")!
+  $ w2 s64 = write_file(fs_cat(s, "/beta"), "b")!
+  $ w3 s64 = write_file(fs_cat(s, "/Alpha"), "a")!
+  $ w4 s64 = write_file(fs_cat(s, "/mid"), "m")!
+  $ sub s64 = mkdirp(fs_cat(s, "/sub"))!
+  $ lk s64 = \88(fs_cstr("zeta"), fs_cstr(fs_cat(s, "/link")))
+  $ l1 s64 = show_listing(s)!
+
+  ; a tree to walk: sorted at each level, a folder before its own files
+  $ wroot %Str = fs_cat(top, "/w")
+  $ mk2 s64 = mkdirp(fs_cat(wroot, "/b"))!
+  $ mk3 s64 = mkdirp(fs_cat(wroot, "/c"))!
+  $ w5 s64 = write_file(fs_cat(wroot, "/b/x.txt"), "x")!
+  $ w6 s64 = write_file(fs_cat(wroot, "/a.txt"), "hello\n")!
+  $ w7 s64 = write_file(fs_cat(wroot, "/b.txt"), "bee")!
+  $ wk s64 = walk(wroot, *u8(&wroot), @show_entry)!
+
+  ; stat
+  $ st %Stat = stat(fs_cat(wroot, "/a.txt"))!
+  ps("stat size ")
+  pnl(st.size)
+  ps("stat file ")
+  ? (st.mode & S_IFMT) == S_IFREG {
+    ps("yes")
+  } : {
+    ps("no")
+  }
+  nl()
+  ps("stat mtime ")
+  ? st.mtime > 0 {
+    ps("yes")
+  } : {
+    ps("no")
+  }
+  nl()
+  ps("stat nsec ")
+  ? (st.mtime_ns >= 0) && (st.mtime_ns < 1000000000) {
+    ps("yes")
+  } : {
+    ps("no")
+  }
+  nl()
+  ps("stat missing ")
+  pnl(errno(stat(fs_cat(top, "/nope"))))
+
+  ; rename and unlink
+  $ from %Str = fs_cat(wroot, "/a.txt")
+  $ to %Str = fs_cat(wroot, "/renamed.txt")
+  $ rn s64 = rename(from, to)!
+  ps("rename ")
+  pn(rn)
+  ps(" exists ")
+  flag(exists(from))
+  ps(" ")
+  flag(exists(to))
+  nl()
+  $ ul s64 = unlink(to)!
+  ps("unlink ")
+  pnl(ul)
+  ps("unlink again ")
+  pnl(errno(unlink(to)))
+
+  ; errors that come back as negative errno
+  ps("rmdir full ")
+  pnl(errno(rmdir(wroot)))
+  ps("unlink dir ")
+  pnl(errno(unlink(deep)))
+  ps("mkdirp over file ")
+  pnl(errno(mkdirp(fs_cat(wroot, "/b.txt"))))
+  ps("rename missing ")
+  pnl(errno(rename(fs_cat(top, "/nope"), fs_cat(top, "/x"))))
+
+  ; files
+  $ wr1 s64 = write_file(fs_cat(wroot, "/c/y.txt"), "bee")!
+  ps("write ")
+  pnl(wr1)
+  $ got %Str = read_file(fs_cat(wroot, "/c/y.txt"))!
+  ps("read ")
+  ps(got)
+  nl()
+  ps("read missing ")
+  pnl(errno(read_file(fs_cat(top, "/nope"))))
+
+  ; temporary folders
+  $ tmp %Str = tmpdir("vibe-t50x")!
+  $ tst %Stat = stat(tmp)!
+  ps("tmpdir ")
+  ? (tst.mode & S_IFMT) == S_IFDIR {
+    ps("yes")
+  } : {
+    ps("no")
+  }
+  nl()
+  $ tg s64 = rmtree(tmp)!
+  ps("tmpdir gone ")
+  flag(!exists(tmp))
+  nl()
+
+  ; the whole tree
+  $ rt s64 = rmtree(top)!
+  ps("rmtree ")
+  pnl(rt)
+  ps("top gone ")
+  flag(!exists(top))
+  nl()
+  ^ %Res|Ok(0)
+}
+
+@! () s64 {
+  norm_case("a//b/./c/../d")
+  norm_case("/")
+  norm_case(".")
+  norm_case("")
+  norm_case("a/..")
+  norm_case("a/b/")
+  norm_case("/a/../..")
+  norm_case("../a/./b")
+  norm_case("/x//y///z/")
+  norm_case("a/../../b")
+  norm_case("./")
+  norm_case("//")
+  norm_case("a/b/../../..")
+
+  ps("join a b/../c = ")
+  ps(pjoin("a", "b/../c"))
+  nl()
+  ps("join /r/ x = ")
+  ps(pjoin("/r/", "x"))
+  nl()
+  ps("join x /abs = ")
+  ps(pjoin("x", "/abs"))
+  nl()
+  ps("base a/b/ = ")
+  ps(base("a/b/"))
+  nl()
+  ps("base / = ")
+  ps(base("/"))
+  nl()
+  ps("base empty = ")
+  ps(base(""))
+  nl()
+  ps("dirname a/b/c = ")
+  ps(dirname("a/b/c"))
+  nl()
+  ps("dirname a = ")
+  ps(dirname("a"))
+  nl()
+  ps("dirname /a = ")
+  ps(dirname("/a"))
+  nl()
+
+  ?? fs_part() {
+    |Ok(v) {
+      ^ 0
+    }
+    |Err(e) {
+      ps("fs error ")
+      pnl(e)
+      ^ 1
+    }
+  }
+  ^ 0
+}

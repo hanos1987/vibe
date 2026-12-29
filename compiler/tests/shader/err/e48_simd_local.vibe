@@ -1,0 +1,9 @@
+; err: e48_simd_local.vibe:4:3: shader 'fs': shader code can't use the SIMD type 'f32x4' (use vec4)
+; exit: 1
+@\fragment fs (o f32 \loc(0)) vec4 {
+  $ v f32x4 = f32x4(o)
+  ^ vec4(o)
+}
+@! () s64 {
+  ^ 0
+}

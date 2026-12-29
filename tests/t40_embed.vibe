@@ -1,0 +1,36 @@
+; embed: \embed("file") is the file's bytes as a %Str, read at compile time.
+; The name is relative to this source file, and the bytes are read-only data.
+; out: alpha
+; out: beta gamma
+; out: bytes 3 0 255
+; out: none 0
+; out: 2
+; out: 17
+; exit: 0
+<<"std.vibe"
+<<"heap.vibe"
+
+$ text %Str = \embed("embed/words.txt")
+$ bin %Str = \embed("embed/bytes.bin")
+$ none %Str = \embed("embed/none.txt")
+
+@ show (s %Str) v {
+  ps(s)
+  ^
+}
+
+@! () s64 {
+  show(text)
+  \print("bytes {} {} {}\n", bin.n, s64(bin.p[0]), s64(bin.p[2]))
+  \print("none {}\n", none.n)
+  $~ newlines s64 = 0
+  * i 0 text.n {
+    ? text.p[i] == `\n {
+      newlines += 1
+    }
+  }
+  pnl(newlines)
+  $ local %Str = \embed("embed/words.txt")
+  pnl(local.n)
+  ^ 0
+}

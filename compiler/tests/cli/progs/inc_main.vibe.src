@@ -1,0 +1,10 @@
+; includes incmod.vibe, found through -I, VIBE_PATH or the folder of this file
+<<"std.vibe"
+<<"incmod.vibe"
+
+@! () s64 {
+  ps("inc: ")
+  ps(incmod_text())
+  ps("\n")
+  ^ 0
+}

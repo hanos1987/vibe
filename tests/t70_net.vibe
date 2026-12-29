@@ -1,0 +1,200 @@
+; net.vibe: IPv4 parsing, TCP echo through a forked server on 127.0.0.1, read and accept
+; timeouts, end of stream and a refused connection
+; out: ip 127.0.0.1 16777343
+; out: ip localhost 16777343
+; out: ip 256.0.0.1 -22
+; out: ip 1.2.3 -22
+; out: ip 1.2.3.4.5 -22
+; out: ip x.1.1.1 -22
+; out: accept timeout -110
+; out: echo hello 0
+; out: read timeout -110
+; out: eof 0
+; out: refused -111
+; out: exit ok
+; exit: 0
+<<"net.vibe"
+
+@ show_ip (s %Str) v {
+  ps("ip ")
+  ps(s)
+  ps(" ")
+  ?? ip_parse(s) {
+    |Ok(a) {
+      pn(s64(a))
+    }
+    |Err(e) {
+      pn(e)
+    }
+  }
+  nl()
+  ^
+}
+
+; the status of a result, for a child process: 0 when it worked, 1 when not
+@ code_of (r %Res<s64, s64>) s64 {
+  ?? r {
+    |Ok(v) {
+      ^ 0
+    }
+    |Err(e) {
+      ^ 1
+    }
+  }
+  ^ 1
+}
+
+; accept one connection, read five bytes and send them back
+@ echo_child (lfd s64) %Res<s64, s64> {
+  $~ c %Conn = conn_accept(lfd, 5000)!
+  ~ conn_close(&c)
+  $~ buf [64]u8
+  $~ got s64 = 0
+  * got < 5 {
+    $ k s64 = conn_read(&c, &buf[got], (64 - got))!
+    ? k == 0 {
+      *<
+    }
+    got += k
+  }
+  $ w s64 = conn_send(&c, &buf[0], got)!
+  ^ %Res|Ok(w)
+}
+
+; accept one connection, then say nothing for 3 s (the parent kills it after its read)
+@ quiet_child (lfd s64) %Res<s64, s64> {
+  $~ c %Conn = conn_accept(lfd, 5000)!
+  ~ conn_close(&c)
+  nap(3000)
+  ^ %Res|Ok(0)
+}
+
+; accept one connection and close it at once
+@ closer_child (lfd s64) %Res<s64, s64> {
+  $~ c %Conn = conn_accept(lfd, 5000)!
+  conn_close(&c)
+  ^ %Res|Ok(0)
+}
+
+@ t70_main () %Res<s64, s64> {
+  show_ip("127.0.0.1")
+  show_ip("localhost")
+  show_ip("256.0.0.1")
+  show_ip("1.2.3")
+  show_ip("1.2.3.4.5")
+  show_ip("x.1.1.1")
+
+  ; nobody connects: the accept gives up after 50 ms
+  $ idle s64 = tcp_listen("127.0.0.1", 0)!
+  ?? tcp_accept(idle, 50) {
+    |Ok(c) {
+      ps("accept connected")
+      nl()
+    }
+    |Err(e) {
+      ps("accept timeout ")
+      pnl(e)
+    }
+  }
+  fc(idle)
+
+  ; echo: the child reads five bytes and sends them back
+  $ l s64 = tcp_listen("127.0.0.1", 0)!
+  $ port s64 = tcp_port(l)!
+  $ pid s64 = fork()
+  ? pid == 0 {
+    ex(code_of(echo_child(l)))
+  }
+  $~ cc %Conn = conn_dial("127.0.0.1", port, 2000)!
+  $ sent s64 = conn_send(&cc, "hello".p, 5)!
+  $~ back [16]u8
+  $~ got s64 = 0
+  * got < 5 {
+    $ k s64 = conn_read(&cc, &back[got], (16 - got))!
+    ? k == 0 {
+      *<
+    }
+    got += k
+  }
+  ps("echo ")
+  ps(%Str{ p: &back[0], n: got })
+  ps(" ")
+  pn(waitpid(pid))
+  nl()
+  conn_close(&cc)
+  fc(l)
+
+  ; a peer that stays silent: the read gives up after 100 ms, while the peer waits 3 s,
+  ; so a slow scheduler cannot turn the timeout into end of stream
+  $ l2 s64 = tcp_listen("127.0.0.1", 0)!
+  $ port2 s64 = tcp_port(l2)!
+  $ pid2 s64 = fork()
+  ? pid2 == 0 {
+    ex(code_of(quiet_child(l2)))
+  }
+  $~ c2 %Conn = conn_dial("127.0.0.1", port2, 2000)!
+  c2.ms = 100
+  $~ quiet [8]u8
+  ?? conn_read(&c2, &quiet[0], 8) {
+    |Ok(k) {
+      ps("read got ")
+      pnl(k)
+    }
+    |Err(e) {
+      ps("read timeout ")
+      pnl(e)
+    }
+  }
+  conn_close(&c2)
+  \62(pid2, 9)  ; SIGKILL: the peer is still in its 3 s nap
+  waitpid(pid2)
+  fc(l2)
+
+  ; the peer closes at once: the read says 0, end of stream
+  $ l3 s64 = tcp_listen("127.0.0.1", 0)!
+  $ port3 s64 = tcp_port(l3)!
+  $ pid3 s64 = fork()
+  ? pid3 == 0 {
+    ex(code_of(closer_child(l3)))
+  }
+  $~ c3 %Conn = conn_dial("127.0.0.1", port3, 2000)!
+  $~ eof [8]u8
+  $ e3 s64 = conn_read(&c3, &eof[0], 8)!
+  ps("eof ")
+  pnl(e3)
+  conn_close(&c3)
+  waitpid(pid3)
+  fc(l3)
+
+  ; a port with nobody listening refuses the connection
+  $ l4 s64 = tcp_listen("127.0.0.1", 0)!
+  $ port4 s64 = tcp_port(l4)!
+  fc(l4)
+  ?? tcp_dial("127.0.0.1", port4, 1000) {
+    |Ok(fd) {
+      ps("connected")
+      nl()
+    }
+    |Err(e) {
+      ps("refused ")
+      pnl(e)
+    }
+  }
+  ps("exit ok")
+  nl()
+  ^ %Res|Ok(0)
+}
+
+@! () s64 {
+  ?? t70_main() {
+    |Ok(v) {
+      ^ 0
+    }
+    |Err(e) {
+      ps("error ")
+      pnl(e)
+      ^ 1
+    }
+  }
+  ^ 0
+}

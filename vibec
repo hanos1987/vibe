@@ -1,13 +1,50 @@
-#!/usr/bin/env python3
-"""vibec, run straight from a checkout. Installed copies use the console
-script entry point in pyproject.toml instead."""
+#!/bin/sh
+# The Python tail keeps existing "python3 vibec" callers working during the handover.
+''':'
+set -eu
 
+case "$0" in
+    */*) here=${0%/*} ;;
+    *)   here=. ;;
+esac
+root=$(CDPATH= cd -- "$here" && pwd -P)
+native="$root/bin/vibec"
+
+if [ ! -f "$native" ] || [ ! -x "$native" ]; then
+    if [ -e "$native" ] || [ -L "$native" ]; then
+        printf '%s\n' "vibec: $native exists and is not executable" >&2
+        exit 2
+    fi
+    mkdir -p -- "$root/bin"
+    work=$(mktemp -d "$root/bin/.bootstrap.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if ! (
+        export VIBE_LIB="$root/vibelang/stdlib"
+        "$root/bootstrap/vibec-seed" "$root/bootstrap/bootstrap.vibe" -o "$work/bootstrap" &&
+        "$work/bootstrap" --root "$root" --work "$work"
+    ) > "$work/build.log" 2>&1; then
+        cat "$work/build.log" >&2
+        exit 2
+    fi
+    # First completed build wins. A parallel launcher can use the same finished compiler.
+    if ! ln -T -- "$work/stage3" "$native" 2>/dev/null; then
+        if [ ! -f "$native" ] || [ ! -x "$native" ]; then
+            printf '%s\n' "vibec: could not install $native" >&2
+            exit 2
+        fi
+    fi
+    rm -rf -- "$work"
+    trap - EXIT INT TERM
+fi
+
+exec "$native" "$@"
+: <<'#'
+':'''
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-from vibelang.cli import main   # noqa: E402
-
-if __name__ == "__main__":
-    sys.exit(main())
+launcher = os.path.abspath(__file__)
+os.execv(launcher, [launcher, *sys.argv[1:]])
+#

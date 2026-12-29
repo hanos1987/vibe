@@ -1,0 +1,9 @@
+@\vertex full (vid u32 \vertex_index) vec4 \position {
+  ^ vec4(0.0, 0.0, 0.0, 1.0)
+}
+@\compute(4, 4, 1) gbuild (gid uvec3 \global_id, lid uvec3 \local_id) v {
+  ^
+}
+@! () s64 {
+  ^ 0
+}

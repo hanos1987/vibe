@@ -1,0 +1,24 @@
+; edge case: CSE merges two NaN constants with the same bits, and keeps 0.0 and -0.0 apart;
+; -0.0 is checked as a $$ constant and as a literal in the code
+; compiled in every mode; exit 0 when every check passes, else the number of the check that failed
+; inf - inf is a NaN; both constants have the same bits, so cse sees one key for them
+$$ NAN1 f64 = 1.0e400 - 1.0e400
+$$ NAN2 f64 = 1.0e400 - 1.0e400
+$$ NZ f64 = -0.0
+
+@! () s64 {
+  $ a f64 = NAN1
+  $ b f64 = NAN2
+  ? (a == b) { ^ 1 }
+  ? (a < 1.0) { ^ 2 }
+  ? (b > 1.0) { ^ 3 }
+  $ z f64 = 0.0
+  $ nz f64 = NZ
+  ? (z != nz) { ^ 4 }
+  ? ((1.0 / nz) > 0.0) { ^ 5 }
+  ? ((1.0 / z) < 0.0) { ^ 6 }
+  $ lz f64 = -0.0
+  ? ((1.0 / lz) > 0.0) { ^ 7 }
+  ? (lz != z) { ^ 8 }
+  ^ 0
+}

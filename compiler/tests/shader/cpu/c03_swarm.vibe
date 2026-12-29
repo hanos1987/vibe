@@ -1,0 +1,21 @@
+; c03_swarm.vibe: the swarm's vs (examples/shaders/swarm.vibe): model columns m0..m3 from the vertex
+; (here (1,0,0,0), (0,2,0,0), (0,0,1,0), (2,0,3,1)), vp with its x column halved. pos (1, 0, 0) is the
+; vector (1, 0, 0, 1); model times it is (3, 0, 3, 1); vp times that is (1.5, 0, 3, 1). Printed times 16.
+; run:
+; out: pos 24 0 48 16
+<<"../../../../examples/shaders/swarm.vibe"
+<<"heap.vibe"
+
+@! () s64 {
+  $~ i %VIn
+  i.pos = vec3(1.0, 0.0, 0.0)
+  i.col = vec3(0.5, 0.25, 1.0)
+  i.m0 = vec4(1.0, 0.0, 0.0, 0.0)
+  i.m1 = vec4(0.0, 2.0, 0.0, 0.0)
+  i.m2 = vec4(0.0, 0.0, 1.0, 0.0)
+  i.m3 = vec4(2.0, 0.0, 3.0, 1.0)
+  cam.vp = mat4(vec4(0.5, 0.0, 0.0, 0.0), vec4(0.0, 1.0, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0), vec4(0.0, 0.0, 0.0, 1.0))
+  $ o %VOut = vs(i)
+  \print("pos {} {} {} {}\n", s32(o.pos.x * 16.0), s32(o.pos.y * 16.0), s32(o.pos.z * 16.0), s32(o.pos.w * 16.0))
+  ^ 0
+}

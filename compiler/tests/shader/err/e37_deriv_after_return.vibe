@@ -1,0 +1,11 @@
+; err: e37_deriv_after_return.vibe:7:10: \fwidth needs uniform control flow: the '^' at line 5 is under non-uniform control: the '?' at line 4 depends on 'o.x' (fragment input)
+; exit: 1
+@\fragment fs (o vec2 \loc(0)) vec4 {
+  ? o.x < 0.5 {
+    ^ vec4(0.0)
+  }
+  ^ vec4(\fwidth(o).x)
+}
+@! () s64 {
+  ^ 0
+}

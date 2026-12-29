@@ -1,0 +1,10 @@
+<<"heap.vibe"
+@! () s64 {
+  $~ bufa [4]u8
+  $ c *u8 = &bufa[0]
+  $~ x s64 = 3
+  $ p *s64 = &x
+  $ q u64 = 9
+  $ t %Str = \fmt("{} {} {} {}", c, p, q, x)
+  ^ t.n
+}

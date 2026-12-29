@@ -1,0 +1,23 @@
+<<"std.vibe"
+
+; binds that shadow outer names; the outer name is back after the arm
+%| P {
+  |Pair(s64, s64)
+  |One(s64)
+}
+@ f (p %P) s64 {
+  $ x s64 = 1000
+  ?? p {
+    |Pair(x, y) {
+      ^ x + y
+    }
+    |One(y) {
+      $ x s64 = y + 5
+      ^ x
+    }
+  }
+  ^ x
+}
+@! () s64 {
+  ^ f(%P|Pair(2, 3)) + f(%P|One(10))
+}

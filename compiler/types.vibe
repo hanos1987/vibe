@@ -1,0 +1,324 @@
+; types.vibe: the VIBE type system, in VIBE: the port of vibelang/types.py (step S4a). A type is
+; an index into a pool, a %Vec<%Ty> that the front end keeps. An index never changes, so it can
+; be stored anywhere; a *%Ty is not kept across a push, since the pool may move.
+;
+;   str(t) is the type's text, the one Python's str() gives (s64, *u8, %Name, [4]u8, @(s64)s64,
+;   f32x4). Two types are equal when their texts are equal, as Type.__eq__ says.
+;   An array's size and alignment follow its element, as ArrT does.
+;
+;   ty_void() ty_bool() ty_int(bits, signed) ty_float(bits) ty_ptr(to) ty_arr(elem, n)
+;   ty_struct(name) ty_sum(name) ty_fn(params, ret) ty_vec(elem, n)   each a new index
+;   ty_shvec(name, elem, n) ty_mat(name, col, n) ty_res(name)   the shader types (G1a)
+;   ty_stride(t) s64                the distance between two array elements
+;   ty_is_gpu(t) b                  holds a shader vector or matrix, through arrays and structs
+;   ty_str(t) %Str  ty_eq(a, b) b  ty_size(t) s64  ty_align(t) s64  ty_is_agg(t) b
+;   ty_layout_struct(t, fields)     fields: %Vec<%Fld>, in order; sets the offsets and size
+;   ty_layout_sum(t, variants)      variants: %Vec<%Var>; sets the offsets, size and align
+;   ty_pool() %Vec<%Ty>             an empty pool
+
+<<"heap.vibe"
+
+$$ TY_VOID s64 = 0
+$$ TY_BOOL s64 = 1
+$$ TY_INT s64 = 2
+$$ TY_FLOAT s64 = 3
+$$ TY_PTR s64 = 4
+$$ TY_ARR s64 = 5
+$$ TY_STRUCT s64 = 6
+$$ TY_SUM s64 = 7
+$$ TY_FN s64 = 8
+$$ TY_VEC s64 = 9
+; the shader types: vec/ivec/uvec/bvec (TY_SHVEC), mat2..mat4 (TY_MAT) and
+; the resource types (TY_RES, bindings and parameters only)
+$$ TY_SHVEC s64 = 10
+$$ TY_MAT s64 = 11
+$$ TY_RES s64 = 12
+
+; one type. to: the pointee, the element of an array or vector. n: the length of an array or
+; vector. params and ret: a fn type. fields and vars: a struct's and a sum's layout. s: the text.
+%Ty { k s64, s %Str, bits s64, signed b, size s64, align s64, complete b, to s64, n s64, params %Vec<s64>, ret s64, fields %Vec<%Fld>, vars %Vec<%Var>, tmpl %Str, has_tmpl b, targs %Vec<s64> }
+%Fld { name %Str, ty s64, off s64 }
+%Var { name %Str, tys %Vec<s64>, offs %Vec<s64> }
+
+@ ty_pool () %Vec<%Ty> {
+  ^ vnew<%Ty>()
+}
+
+@ ty_add (tys *%Vec<%Ty>, t %Ty) s64 {
+  vpush(tys, t)
+  ^ (tys.n - 1)
+}
+
+@ ty_blank (k s64, s %Str) %Ty {
+  ^ %Ty{ k: k, s: s, bits: 0, signed: 0, size: 0, align: 1, complete: 1, to: -1, n: 0, params: vnew<s64>(), ret: -1, fields: vnew<%Fld>(), vars: vnew<%Var>(), tmpl: "", has_tmpl: 0, targs: vnew<s64>() }
+}
+
+@ ty_void (tys *%Vec<%Ty>) s64 {
+  $~ t %Ty = ty_blank(TY_VOID, "v")
+  t.size = 0
+  ^ ty_add(tys, t)
+}
+
+@ ty_bool (tys *%Vec<%Ty>) s64 {
+  $~ t %Ty = ty_blank(TY_BOOL, "b")
+  t.size = 1
+  ^ ty_add(tys, t)
+}
+
+; s<bits> or u<bits>
+@ ty_int (tys *%Vec<%Ty>, bits s64, signed b) s64 {
+  $~ t %Ty = ty_blank(TY_INT, ty_name_int(bits, signed))
+  t.bits = bits
+  t.signed = signed
+  t.size = bits / 8
+  t.align = t.size
+  ^ ty_add(tys, t)
+}
+
+@ ty_name_int (bits s64, signed b) %Str {
+  $~ b2 = bnew()
+  ? signed {
+    bpc(&b2, `s)
+  } : {
+    bpc(&b2, `u)
+  }
+  bpn(&b2, bits)
+  ^ bstr(&b2)
+}
+
+@ ty_float (tys *%Vec<%Ty>, bits s64) s64 {
+  $~ t %Ty = ty_blank(TY_FLOAT, \fmt("f{}", bits))
+  t.bits = bits
+  t.size = bits / 8
+  t.align = t.size
+  ^ ty_add(tys, t)
+}
+
+@ ty_ptr (tys *%Vec<%Ty>, to s64) s64 {
+  $~ t %Ty = ty_blank(TY_PTR, \fmt("*{}", ty_str(tys, to)))
+  t.to = to
+  t.size = 8
+  t.align = 8
+  ^ ty_add(tys, t)
+}
+
+@ ty_arr (tys *%Vec<%Ty>, elem s64, n s64) s64 {
+  $~ t %Ty = ty_blank(TY_ARR, \fmt("[{}]{}", n, ty_str(tys, elem)))
+  t.to = elem
+  t.n = n
+  ^ ty_add(tys, t)
+}
+
+@ ty_struct (tys *%Vec<%Ty>, name %Str) s64 {
+  $~ t %Ty = ty_blank(TY_STRUCT, \fmt("%{}", name))
+  t.complete = 0
+  t.size = 0
+  t.align = 1
+  ^ ty_add(tys, t)
+}
+
+@ ty_sum (tys *%Vec<%Ty>, name %Str) s64 {
+  $~ t %Ty = ty_blank(TY_SUM, \fmt("%{}", name))
+  t.complete = 0
+  t.size = 8
+  t.align = 8
+  ^ ty_add(tys, t)
+}
+
+; @(p1,p2)ret
+@ ty_fn (tys *%Vec<%Ty>, params %Vec<s64>, ret s64) s64 {
+  $~ b = bnew()
+  bps(&b, "@(")
+  * i 0 params.n {
+    ? i > 0 {
+      bpc(&b, `,)
+    }
+    bps(&b, ty_str(tys, params.p[i]))
+  }
+  bps(&b, ")")
+  bps(&b, ty_str(tys, ret))
+  $~ t %Ty = ty_blank(TY_FN, bstr(&b))
+  t.size = 8
+  t.align = 8
+  t.ret = ret
+  * i 0 params.n {
+    vpush(&t.params, params.p[i])
+  }
+  ^ ty_add(tys, t)
+}
+
+; elem x n, as f32x4
+; a shader vector with the name it has in the source (vec3, ivec2 ...), of elem and n components.
+; The layout is WGSL's host-shareable one: vec3 is 12 bytes, aligned to 16
+@ ty_shvec (tys *%Vec<%Ty>, name %Str, elem s64, n s64) s64 {
+  $~ t %Ty = ty_blank(TY_SHVEC, name)
+  t.to = elem
+  t.n = n
+  $ esz s64 = ty_size(tys, elem)
+  t.size = esz * n
+  t.align = esz * n
+  ? n == 3 {
+    t.align = esz * 4
+  }
+  ^ ty_add(tys, t)
+}
+
+; a shader matrix mat2..mat4 of n columns of the vector type col; the columns are padded to their
+; stride (mat3 is 48 bytes, aligned to 16)
+@ ty_mat (tys *%Vec<%Ty>, name %Str, col s64, n s64) s64 {
+  $~ t %Ty = ty_blank(TY_MAT, name)
+  t.to = col
+  t.n = n
+  t.size = ty_stride(tys, col) * n
+  t.align = ty_align(tys, col)
+  ^ ty_add(tys, t)
+}
+
+; a resource handle (a descriptor address on the CPU), used by bindings and parameters
+@ ty_res (tys *%Vec<%Ty>, name %Str) s64 {
+  $~ t %Ty = ty_blank(TY_RES, name)
+  t.size = 8
+  t.align = 8
+  ^ ty_add(tys, t)
+}
+
+@ ty_vec (tys *%Vec<%Ty>, elem s64, n s64) s64 {
+  $~ t %Ty = ty_blank(TY_VEC, \fmt("{}x{}", ty_str(tys, elem), n))
+  t.to = elem
+  t.n = n
+  t.size = ty_size(tys, elem) * n
+  t.align = ty_align(tys, elem)
+  ^ ty_add(tys, t)
+}
+
+@ ty_str (tys *%Vec<%Ty>, t s64) %Str {
+  ^ tys.p[t].s
+}
+
+; Type.__eq__: the same text
+@ ty_eq (tys *%Vec<%Ty>, a s64, b s64) b {
+  ^ seq(tys.p[a].s, tys.p[b].s)
+}
+
+@ ty_size (tys *%Vec<%Ty>, t s64) s64 {
+  $ k s64 = tys.p[t].k
+  ? k == TY_ARR {
+    ^ ty_stride(tys, tys.p[t].to) * tys.p[t].n
+  }
+  ^ tys.p[t].size
+}
+
+; the distance from one element of type t to the next in an array: the size rounded up to the
+; alignment (the same as the size for every type that was not a shader vector or matrix)
+@ ty_stride (tys *%Vec<%Ty>, t s64) s64 {
+  $~ sz s64 = ty_size(tys, t)
+  $ al s64 = ty_align(tys, t)
+  ? (al > 0) && ((sz % al) != 0) {
+    sz += al - (sz % al)
+  }
+  ^ sz
+}
+
+@ ty_align (tys *%Vec<%Ty>, t s64) s64 {
+  ? tys.p[t].k == TY_ARR {
+    ^ ty_align(tys, tys.p[t].to)
+  }
+  ^ tys.p[t].align
+}
+
+; arr, struct or sum: the types that are not scalars
+@ ty_is_agg (tys *%Vec<%Ty>, t s64) b {
+  $ k s64 = tys.p[t].k
+  ^ (k == TY_ARR) || (k == TY_STRUCT) || (k == TY_SUM) || (k == TY_SHVEC) || (k == TY_MAT)
+}
+
+; a GPU type holds a shader vector or matrix, directly or through arrays and structs
+; such a struct uses the host-shareable layout, which is the one the layout code gives
+@ ty_is_gpu (tys *%Vec<%Ty>, t s64) b {
+  $ k s64 = tys.p[t].k
+  ? (k == TY_SHVEC) || (k == TY_MAT) {
+    ^ 1
+  }
+  ? k == TY_ARR {
+    ^ ty_is_gpu(tys, tys.p[t].to)
+  }
+  ? k == TY_STRUCT {
+    * i 0 tys.p[t].fields.n {
+      ? ty_is_gpu(tys, tys.p[t].fields.p[i].ty) {
+        ^ 1
+      }
+    }
+  }
+  ^ 0
+}
+
+; the layout of a struct: each field at the next offset that fits its alignment
+@ ty_layout_struct (tys *%Vec<%Ty>, t s64, fields *%Vec<%Fld>) v {
+  $~ off s64 = 0
+  $~ align s64 = 1
+  $~ out %Vec<%Fld> = vnew<%Fld>()
+  * i 0 fields.n {
+    $ ft s64 = fields.p[i].ty
+    $~ a s64 = ty_align(tys, ft)
+    ? a == 0 {
+      a = 1
+    }
+    ? (off % a) != 0 {
+      off += a - (off % a)
+    }
+    vpush(&out, %Fld{ name: fields.p[i].name, ty: ft, off: off })
+    off += ty_size(tys, ft)
+    ? a > align {
+      align = a
+    }
+  }
+  ? (off % align) != 0 {
+    off += align - (off % align)
+  }
+  tys.p[t].fields = out
+  tys.p[t].size = off
+  tys.p[t].align = align
+  tys.p[t].complete = 1
+  ^
+}
+
+; the layout of a sum: a s64 tag, then each variant's payload after it
+@ ty_layout_sum (tys *%Vec<%Ty>, t s64, variants *%Vec<%Var>) v {
+  $~ biggest s64 = 0
+  $~ align s64 = 8
+  $~ out %Vec<%Var> = vnew<%Var>()
+  * i 0 variants.n {
+    $~ off s64 = 8
+    $~ offs %Vec<s64> = vnew<s64>()
+    * j 0 variants.p[i].tys.n {
+      $ ft s64 = variants.p[i].tys.p[j]
+      $~ a s64 = ty_align(tys, ft)
+      ? a == 0 {
+        a = 1
+      }
+      ? (off % a) != 0 {
+        off += a - (off % a)
+      }
+      vpush(&offs, off)
+      off += ty_size(tys, ft)
+      ? a > align {
+        align = a
+      }
+    }
+    vpush(&out, %Var{ name: variants.p[i].name, tys: variants.p[i].tys, offs: offs })
+    ? off > biggest {
+      biggest = off
+    }
+  }
+  ? biggest < 8 {
+    biggest = 8
+  }
+  ? (biggest % align) != 0 {
+    biggest += align - (biggest % align)
+  }
+  tys.p[t].vars = out
+  tys.p[t].size = biggest
+  tys.p[t].align = align
+  tys.p[t].complete = 1
+  ^
+}

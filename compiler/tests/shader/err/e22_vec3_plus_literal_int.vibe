@@ -1,0 +1,8 @@
+; err: e22_vec3_plus_literal_int.vibe:4:7: type mismatch: vec3 + f32: write v + vec3(s) to use a scalar with every component
+; exit: 1
+@ f (v vec3) vec3 {
+  ^ v + 1
+}
+@! () s64 {
+  ^ 0
+}

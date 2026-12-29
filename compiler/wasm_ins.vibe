@@ -1,0 +1,1008 @@
+; wasm_ins.vibe: the wasm instructions of one IR instruction, in VIBE (step S9b; the port of the
+; instruction part of vibelang/wasm.py, FuncGen: get, put, ins, the calls, the conversions, the
+; intrinsics and the vectors). The analyses are in wasm_fg.vibe and wasm_struct.vibe.
+;
+; A vreg is a number, and -1 stands for None (wasm.py's None destination: put(None) drops the value).
+; wa_d(f, idx) turns an operand pool index into that: -1 for 0 (None), else the value.
+
+$$ WA_NONE s64 = -1
+
+; the operand of pool index idx as a vreg number or a value, -1 for None
+@ wa_d (f *%Front, idx s64) s64 {
+  ? idx == 0 {
+    ^ WA_NONE
+  }
+  ^ cb_iv(f, idx)
+}
+
+; ---- the emitters (wasm.py small emitters) ------------------------------------------------
+
+@ wa_i64c (fg *%WF, n s64) v {
+  bpc(&fg.out, u8(W_I64_CONST))
+  wa_sleb(&fg.out, n)
+  ^
+}
+
+@ wa_op (fg *%WF, op s64) v {
+  bpc(&fg.out, u8(op))
+  ^
+}
+
+@ wa_local_get (fg *%WF, idx s64) v {
+  bpc(&fg.out, u8(W_LOCAL_GET))
+  wa_uleb(&fg.out, idx)
+  ^
+}
+
+@ wa_local_set (fg *%WF, idx s64) v {
+  bpc(&fg.out, u8(W_LOCAL_SET))
+  wa_uleb(&fg.out, idx)
+  ^
+}
+
+; push vreg v as an i64 (a remat constant is written at each read; an i32 local is extended)
+@ wa_get (fg *%WF, v s64) v {
+  ? fg.rmk.p[v] == 1 {
+    wa_i64c(fg, fg.rmv.p[v])
+    ^
+  }
+  wa_local_get(fg, fg.lid.p[v])
+  ? (fg.a32.p[v] == 1) {
+    wa_op(fg, W_I64_EXTEND_I32_U)
+  } : ? fg.w32.p[v] == WA_FORM_S {
+    wa_op(fg, W_I64_EXTEND_I32_S)
+  } : ? fg.w32.p[v] == WA_FORM_Z {
+    wa_op(fg, W_I64_EXTEND_I32_U)
+  }
+  ? fg.hid.p[v] >= 0 {
+    wa_local_get(fg, fg.hid.p[v])
+  }
+  ^
+}
+
+; pop the i64 on the stack into vreg v (-1 drops it)
+@ wa_put (fg *%WF, v s64) v {
+  ? v == WA_NONE {
+    wa_op(fg, W_DROP)
+    ^
+  }
+  ? fg.hid.p[v] >= 0 {
+    wa_local_set(fg, fg.hid.p[v])
+  }
+  ? (fg.a32.p[v] == 1) || (fg.w32.p[v] != 0) {
+    wa_op(fg, W_I32_WRAP_I64)
+  }
+  wa_local_set(fg, fg.lid.p[v])
+  ^
+}
+
+; push the low 32 bits of vreg v (an address part, or an operand of i32 maths)
+@ wa_get32 (fg *%WF, v s64) v {
+  ? fg.rmk.p[v] == 1 {
+    bpc(&fg.out, u8(W_I32_CONST))
+    wa_sleb(&fg.out, wa_s32(fg.rmv.p[v]))
+  } : ? (fg.a32.p[v] == 1) || (fg.w32.p[v] != 0) {
+    wa_local_get(fg, fg.lid.p[v])
+  } : {
+    wa_get(fg, v)
+    wa_op(fg, W_I32_WRAP_I64)
+  }
+  ^
+}
+
+; pop an i32 into the i32 local of vreg v
+@ wa_put32 (fg *%WF, v s64) v {
+  wa_local_set(fg, fg.lid.p[v])
+  ^
+}
+
+; the low or high half (h = 0 or 1) of a wide vector vreg
+@ wa_get_half (fg *%WF, v s64, h s64) v {
+  ? h == 0 {
+    wa_local_get(fg, fg.lid.p[v])
+  } : {
+    wa_local_get(fg, fg.hid.p[v])
+  }
+  ^
+}
+
+@ wa_put_half (fg *%WF, v s64, h s64) v {
+  ? h == 0 {
+    wa_local_set(fg, fg.lid.p[v])
+  } : {
+    wa_local_set(fg, fg.hid.p[v])
+  }
+  ^
+}
+
+; re-narrow the i64 on the stack to the width of type t (wasm.py narrow); t < 0 is nothing
+@ wa_narrow (fg *%WF, t s64) v {
+  $ f *%Front = fg.f
+  ? t < 0 {
+    ^
+  }
+  ? wa_kind(f, t) == TY_BOOL {
+    wa_i64c(fg, 0xFF)
+    wa_op(fg, W_I64_AND)
+  } : ? (wa_kind(f, t) == TY_INT) && (f.tys.p[t].size < 8) {
+    $ sz s64 = f.tys.p[t].size
+    ? f.tys.p[t].signed {
+      ? sz == 1 {
+        wa_op(fg, W_I64_EXT8_S)
+      } : ? sz == 2 {
+        wa_op(fg, W_I64_EXT16_S)
+      } : {
+        wa_op(fg, W_I64_EXT32_S)
+      }
+    } : {
+      wa_i64c(fg, (1 << (sz * 8)) - 1)
+      wa_op(fg, W_I64_AND)
+    }
+  }
+  ^
+}
+
+; the stack pointer back to the caller's frame before a return (wasm.py sp_restore)
+@ wa_sp_restore (fg *%WF) v {
+  ? fg.nslot > 0 {
+    wa_local_get(fg, fg.sp)
+    bpc(&fg.out, u8(W_I32_CONST))
+    wa_sleb(&fg.out, fg.frame)
+    wa_op(fg, W_I32_ADD)
+    bpc(&fg.out, u8(W_GLOBAL_SET))
+    bpc(&fg.out, 0)
+  }
+  ^
+}
+
+; the float conversions (wasm.py fconv): a value of have bits becomes want bits
+@ wa_fconv (fg *%WF, have s64, want s64) v {
+  ? (have == 32) && (want == 64) {
+    wa_op(fg, W_F64_PROMOTE_F32)
+  } : ? (have == 64) && (want == 32) {
+    wa_op(fg, W_F32_DEMOTE_F64)
+  }
+  ^
+}
+
+; push float vreg v as an f{bits} value
+@ wa_fpush (fg *%WF, v s64, bits s64) v {
+  wa_get(fg, v)
+  ? fg.fl32.p[v] == 1 {
+    wa_fconv(fg, 32, bits)
+  } : {
+    wa_fconv(fg, 64, bits)
+  }
+  ^
+}
+
+; pop an f{bits} value into float vreg v (-1 drops it)
+@ wa_fpop (fg *%WF, v s64, bits s64) v {
+  ? v == WA_NONE {
+    wa_op(fg, W_DROP)
+    ^
+  }
+  ? fg.fl32.p[v] == 1 {
+    wa_fconv(fg, bits, 32)
+  } : {
+    wa_fconv(fg, bits, 64)
+  }
+  wa_put(fg, v)
+  ^
+}
+
+; the memory offset of an access whose address is push() + disp. mode 0 pushes the i32 address
+; of vreg base, mode 1 of base + ix * scale. Returns the memarg offset (wasm.py mem_addr).
+@ wa_mem_addr (fg *%WF, mode s64, base s64, ix s64, scale s64, disp s64) s64 {
+  wa_push_addr(fg, mode, base, ix, scale)
+  ? (disp >= 0) && (disp < 2147483648) {
+    ^ disp
+  }
+  bpc(&fg.out, u8(W_I32_CONST))
+  wa_sleb(&fg.out, wa_s32(disp))
+  wa_op(fg, W_I32_ADD)
+  ^ 0
+}
+
+@ wa_push_addr (fg *%WF, mode s64, base s64, ix s64, scale s64) v {
+  wa_get32(fg, base)
+  ? mode == 1 {
+    wa_get32(fg, ix)
+    ? scale != 1 {
+      bpc(&fg.out, u8(W_I32_CONST))
+      wa_sleb(&fg.out, wa_s32(scale))
+      wa_op(fg, W_I32_MUL)
+    }
+    wa_op(fg, W_I32_ADD)
+  }
+  ^
+}
+
+; the integer load of size bytes into d (wasm.py load); isf loads a float
+@ wa_load (fg *%WF, d s64, mode s64, base s64, ix s64, scale s64, disp s64, size s64, signed b, isf b) v {
+  $~ off s64 = wa_mem_addr(fg, mode, base, ix, scale, disp)
+  ? isf && (size == 4) {
+    bpc(&fg.out, u8(W_F32_LOAD))
+    wa_uleb(&fg.out, 2)
+    wa_uleb(&fg.out, off)
+    wa_fpop(fg, d, 32)
+  } : ? isf {
+    bpc(&fg.out, u8(W_F64_LOAD))
+    wa_uleb(&fg.out, 3)
+    wa_uleb(&fg.out, off)
+    wa_fpop(fg, d, 64)
+  } : ? (d >= 0) && (fg.w32.p[d] != 0) && (size == 4) {
+    bpc(&fg.out, u8(W_I32_LOAD))
+    wa_uleb(&fg.out, 2)
+    wa_uleb(&fg.out, off)
+    wa_put32(fg, d)
+  } : {
+    bpc(&fg.out, u8(wa_load_i64_op(size, signed)))
+    wa_uleb(&fg.out, wa_log2(size))
+    wa_uleb(&fg.out, off)
+    wa_put(fg, d)
+  }
+  ^
+}
+
+; the opcode of an integer load of size bytes that widens to i64 (wasm.py LOAD_I64)
+@ wa_load_i64_op (size s64, signed b) s64 {
+  ? size == 1 {
+    ? signed {
+      ^ 0x30
+    }
+    ^ 0x31
+  } : ? size == 2 {
+    ? signed {
+      ^ 0x32
+    }
+    ^ 0x33
+  } : ? size == 4 {
+    ? signed {
+      ^ 0x34
+    }
+    ^ 0x35
+  }
+  ^ 0x29
+}
+
+; the log2 of a size in bytes (the memarg alignment), as wasm.py's table gives it
+@ wa_log2 (size s64) s64 {
+  ? size == 1 {
+    ^ 0
+  } : ? size == 2 {
+    ^ 1
+  } : ? size == 4 {
+    ^ 2
+  }
+  ^ 3
+}
+
+; the store of val (wasm.py store)
+@ wa_store (fg *%WF, mode s64, base s64, ix s64, scale s64, disp s64, val s64, size s64, isf b) v {
+  $~ off s64 = wa_mem_addr(fg, mode, base, ix, scale, disp)
+  ? isf && (size == 4) {
+    wa_fpush(fg, val, 32)
+    bpc(&fg.out, u8(W_F32_STORE))
+    wa_uleb(&fg.out, 2)
+    wa_uleb(&fg.out, off)
+  } : ? isf {
+    wa_fpush(fg, val, 64)
+    bpc(&fg.out, u8(W_F64_STORE))
+    wa_uleb(&fg.out, 3)
+    wa_uleb(&fg.out, off)
+  } : ? size == 4 {
+    wa_get32(fg, val)
+    bpc(&fg.out, u8(W_I32_STORE))
+    wa_uleb(&fg.out, 2)
+    wa_uleb(&fg.out, off)
+  } : {
+    wa_get(fg, val)
+    bpc(&fg.out, u8(wa_store_i64_op(size)))
+    wa_uleb(&fg.out, wa_log2(size))
+    wa_uleb(&fg.out, off)
+  }
+  ^
+}
+
+; the opcode of an i64 store of size bytes (wasm.py STORE_I64)
+@ wa_store_i64_op (size s64) s64 {
+  ? size == 1 {
+    ^ 0x3C
+  } : ? size == 2 {
+    ^ 0x3D
+  } : ? size == 4 {
+    ^ 0x3E
+  }
+  ^ 0x37
+}
+
+; a size in bytes for a copy or a clear: under 2^31 (wasm.py size32)
+@ wa_size32 (n s64) s64 {
+  ? n >= 2147483648 {
+    \eprint("vibec: a copy or clear of {} bytes is too big for wasm32\n", n)
+    ex(1)
+  }
+  ^ n
+}
+
+; ---- one IR instruction (wasm.py ins) ----------------------------------------------------
+
+@ wa_ins (fg *%WF, k s64) v {
+  $ f *%Front = fg.f
+  $ i %Ins = f.ins.p[k]
+  $ op %Str = i.op
+  $ a s64 = wa_d(f, i.o1)
+  ? seq(op, "const") {
+    ? (fg.a32.p[a] == 1) || (fg.w32.p[a] != 0) {
+      bpc(&fg.out, u8(W_I32_CONST))
+      wa_sleb(&fg.out, wa_s32(cb_iv(f, i.o2)))
+      wa_put32(fg, a)
+    } : ? fg.rmk.p[a] == 0 {
+      wa_i64c(fg, cb_iv(f, i.o2))
+      wa_put(fg, a)
+    }
+  } : ? seq(op, "fconst") {
+    $~ x f64 = ivfv(f, i.o2)
+    ? cb_iv(f, i.o3) == 32 {
+      x = f32_round(x)
+    }
+    ? fg.fl32.p[a] == 1 {
+      bpc(&fg.out, u8(W_F32_CONST))
+      wa_f32(&fg.out, x)
+    } : {
+      bpc(&fg.out, u8(W_F64_CONST))
+      wa_f64(&fg.out, x)
+    }
+    wa_put(fg, a)
+  } : ? seq(op, "mov") {
+    ? (fg.a32.p[a] == 1) || (fg.w32.p[a] != 0) {
+      wa_get32(fg, cb_iv(f, i.o2))
+      wa_put32(fg, a)
+    } : {
+      wa_get(fg, cb_iv(f, i.o2))
+      wa_put(fg, a)
+    }
+  } : ? seq(op, "lea") {
+    wa_local_get(fg, fg.sp)
+    bpc(&fg.out, u8(W_I32_CONST))
+    wa_sleb(&fg.out, fg.soff.p[cb_iv(f, i.o2)])
+    wa_op(fg, W_I32_ADD)
+    ? fg.a32.p[a] == 1 {
+      wa_put32(fg, a)
+    } : {
+      wa_op(fg, W_I64_EXTEND_I32_U)
+      wa_put(fg, a)
+    }
+  } : ? seq(op, "leaf") {
+    wa_i64c(fg, wa_table_idx(fg.wg, ivt(f, i.o2)))
+    wa_put(fg, a)
+  } : ? seq(op, "leag") || seq(op, "leas") {
+    wa_i64c(fg, wa_addr_of(fg.wg, ivt(f, i.o2)))
+    wa_put(fg, a)
+  } : ? wa_addr_arith(fg, i, &fg.a32) {
+    wa_get32(fg, cb_iv(f, i.o3))
+    ? seq(op, "bin") {
+      wa_get32(fg, cb_iv(f, i.o4))
+    } : {
+      bpc(&fg.out, u8(W_I32_CONST))
+      wa_sleb(&fg.out, wa_s32(cb_iv(f, i.o4)))
+    }
+    ? seq(ivt(f, i.o2), "+") {
+      wa_op(fg, W_I32_ADD)
+    } : ? seq(ivt(f, i.o2), "-") {
+      wa_op(fg, W_I32_SUB)
+    } : {
+      wa_op(fg, W_I32_MUL)
+    }
+    wa_put32(fg, a)
+  } : ? (seq(op, "bin") || seq(op, "bini")) && (fg.w32.p[a] != 0) {
+    wa_get32(fg, cb_iv(f, i.o3))
+    ? seq(op, "bin") {
+      wa_get32(fg, cb_iv(f, i.o4))
+    } : {
+      bpc(&fg.out, u8(W_I32_CONST))
+      wa_sleb(&fg.out, wa_s32(cb_iv(f, i.o4)))
+    }
+    wa_op(fg, wa_w32_op_code(ivt(f, i.o2)))
+    wa_put32(fg, a)
+  } : ? seq(op, "un") && (fg.w32.p[a] != 0) {
+    ? seq(ivt(f, i.o2), "-") {
+      bpc(&fg.out, u8(W_I32_CONST))
+      bpc(&fg.out, 0)
+      wa_get32(fg, cb_iv(f, i.o3))
+      wa_op(fg, W_I32_SUB)
+    } : {
+      wa_get32(fg, cb_iv(f, i.o3))
+      bpc(&fg.out, u8(W_I32_CONST))
+      wa_sleb(&fg.out, -1)
+      wa_op(fg, W_I32_XOR)
+    }
+    wa_put32(fg, a)
+  } : ? seq(op, "bin") {
+    wa_get(fg, cb_iv(f, i.o3))
+    wa_get(fg, cb_iv(f, i.o4))
+    wa_binop(fg, ivt(f, i.o2), cb_ty(f, i.o5))
+    wa_put(fg, a)
+  } : ? seq(op, "bini") {
+    wa_get(fg, cb_iv(f, i.o3))
+    wa_i64c(fg, cb_iv(f, i.o4))
+    wa_binop(fg, ivt(f, i.o2), cb_ty(f, i.o5))
+    wa_put(fg, a)
+  } : ? seq(op, "un") {
+    ? seq(ivt(f, i.o2), "-") {
+      wa_i64c(fg, 0)
+      wa_get(fg, cb_iv(f, i.o3))
+      wa_op(fg, W_I64_SUB)
+    } : {
+      wa_get(fg, cb_iv(f, i.o3))
+      wa_i64c(fg, -1)
+      wa_op(fg, W_I64_XOR)
+    }
+    wa_narrow(fg, cb_ty(f, i.o4))
+    wa_put(fg, a)
+  } : ? seq(op, "cmp") || seq(op, "cmpi") {
+    wa_int_cmp(fg, i, a)
+  } : ? seq(op, "fcmp") {
+    $~ bits s64 = 64
+    ? fg.fl32.p[cb_iv(f, i.o3)] == 1 {
+      bits = 32
+    }
+    wa_fpush(fg, cb_iv(f, i.o3), bits)
+    wa_fpush(fg, cb_iv(f, i.o4), bits)
+    bpc(&fg.out, u8(wa_fcmp_op(ivt(f, i.o2), bits)))
+    wa_put_bool(fg, a)
+  } : ? seq(op, "fbin") {
+    wa_fbin(fg, i, a)
+  } : ? seq(op, "fun") {
+    $~ fbits s64 = 64
+    ? fg.fl32.p[cb_iv(f, i.o3)] == 1 {
+      fbits = 32
+    }
+    wa_fpush(fg, cb_iv(f, i.o3), fbits)
+    ? fbits == 32 {
+      wa_op(fg, W_F32_NEG)
+    } : {
+      wa_op(fg, W_F64_NEG)
+    }
+    wa_fpop(fg, a, fbits)
+  } : ? seq(op, "load") {
+    wa_load(fg, a, 0, cb_iv(f, i.o2), 0, 0, 0, cb_iv(f, i.o3), cb_iv(f, i.o4) != 0, cb_iv(f, i.o5) != 0)
+  } : ? seq(op, "loadd") {
+    wa_load(fg, a, 0, cb_iv(f, i.o2), 0, 0, cb_iv(f, i.o3), wa_itemv(f, i.o4, 0), wa_itemv(f, i.o4, 1) != 0, wa_itemv(f, i.o4, 2) != 0)
+  } : ? seq(op, "loadx") {
+    wa_load(fg, a, 1, cb_iv(f, i.o2), wa_itemv(f, i.o3, 0), wa_itemv(f, i.o3, 1), wa_itemv(f, i.o3, 2), wa_itemv(f, i.o4, 0), wa_itemv(f, i.o4, 1) != 0, wa_itemv(f, i.o4, 2) != 0)
+  } : ? seq(op, "store") {
+    wa_store(fg, 0, a, 0, 0, 0, cb_iv(f, i.o2), cb_iv(f, i.o3), cb_iv(f, i.o4) != 0)
+  } : ? seq(op, "stored") {
+    wa_store(fg, 0, a, 0, 0, cb_iv(f, i.o2), cb_iv(f, i.o3), wa_itemv(f, i.o4, 0), wa_itemv(f, i.o4, 1) != 0)
+  } : ? seq(op, "storex") {
+    wa_store(fg, 1, a, wa_itemv(f, i.o2, 0), wa_itemv(f, i.o2, 1), wa_itemv(f, i.o2, 2), cb_iv(f, i.o3), wa_itemv(f, i.o4, 0), wa_itemv(f, i.o4, 1) != 0)
+  } : ? seq(op, "memcpy") {
+    ? cb_iv(f, i.o3) != 0 {
+      wa_get32(fg, a)
+      wa_get32(fg, cb_iv(f, i.o2))
+      bpc(&fg.out, u8(W_I32_CONST))
+      wa_sleb(&fg.out, wa_size32(cb_iv(f, i.o3)))
+      bpc(&fg.out, u8(W_PREFIX_FC))
+      wa_uleb(&fg.out, W_FC_MEMORY_COPY)
+      bpc(&fg.out, 0)
+      bpc(&fg.out, 0)
+    }
+  } : ? seq(op, "memzero") {
+    ? cb_iv(f, i.o2) != 0 {
+      wa_get32(fg, a)
+      bpc(&fg.out, u8(W_I32_CONST))
+      bpc(&fg.out, 0)
+      bpc(&fg.out, u8(W_I32_CONST))
+      wa_sleb(&fg.out, wa_size32(cb_iv(f, i.o2)))
+      bpc(&fg.out, u8(W_PREFIX_FC))
+      wa_uleb(&fg.out, W_FC_MEMORY_FILL)
+      bpc(&fg.out, 0)
+    }
+  } : ? seq(op, "call") {
+    wa_call(fg, i, a)
+  } : ? seq(op, "calli") {
+    wa_calli(fg, i, a)
+  } : ? seq(op, "syscall") {
+    wa_syscall(fg, i, a)
+  } : ? seq(op, "cvt") {
+    wa_cvt(fg, i, a)
+  } : ? seq(op, "intr") {
+    wa_intr(fg, i, a)
+  } : ? seq(op, "label") {
+  } : ? seq(op, "rawbytes") {
+    \eprint("vibec: raw machine bytes cannot run on the wasm target\n")
+    ex(1)
+  } : {
+    \eprint("vibec: wasm backend: unhandled IR op {}\n", op)
+    ex(1)
+  }
+  ^
+}
+
+; the i32 opcode of a 32-bit form operator (wasm.py W32_OPS)
+@ wa_w32_op_code (o %Str) s64 {
+  ? seq(o, "+") {
+    ^ W_I32_ADD
+  } : ? seq(o, "-") {
+    ^ W_I32_SUB
+  } : ? seq(o, "*") {
+    ^ W_I32_MUL
+  } : ? seq(o, "&") {
+    ^ W_I32_AND
+  } : ? seq(o, "|") {
+    ^ W_I32_OR
+  }
+  ^ W_I32_XOR
+}
+
+; push the i32 0 or 1 of a compare into vreg v (wasm.py put_bool; -1 drops it)
+@ wa_put_bool (fg *%WF, v s64) v {
+  ? v == WA_NONE {
+    wa_op(fg, W_DROP)
+  } : ? fg.w32.p[v] != 0 {
+    wa_put32(fg, v)
+  } : {
+    wa_op(fg, W_I64_EXTEND_I32_U)
+    wa_put(fg, v)
+  }
+  ^
+}
+
+; an integer compare of the operands c and d (wasm.py cmp, cmpi), on i32 when both are exact
+@ wa_int_cmp (fg *%WF, i %Ins, a s64) v {
+  $ f *%Front = fg.f
+  $ sg b = cb_iv(f, i.o5) != 0
+  $ c s64 = cb_iv(f, i.o3)
+  $ is_cmp b = seq(i.op, "cmp")
+  $ d s64 = cb_iv(f, i.o4)
+  $~ ok b = wa_exact32(fg, c, sg)
+  ? ok {
+    ? is_cmp {
+      ok = wa_exact32(fg, d, sg)
+    } : {
+      ok = (wa_fits(d) & wa_form_bit(sg)) != 0
+    }
+  }
+  ? ok {
+    wa_get32(fg, c)
+    ? is_cmp {
+      wa_get32(fg, d)
+    } : {
+      bpc(&fg.out, u8(W_I32_CONST))
+      wa_sleb(&fg.out, wa_s32(d))
+    }
+    bpc(&fg.out, u8(wa_icmp_op(ivt(f, i.o2), sg, 1)))
+  } : {
+    wa_get(fg, c)
+    ? is_cmp {
+      wa_get(fg, d)
+    } : {
+      wa_i64c(fg, d)
+    }
+    bpc(&fg.out, u8(wa_icmp_op(ivt(f, i.o2), sg, 0)))
+  }
+  wa_put_bool(fg, a)
+  ^
+}
+
+; a float binary operator (wasm.py fbin): the bits are the instruction's e operand
+@ wa_fbin (fg *%WF, i %Ins, a s64) v {
+  $ f *%Front = fg.f
+  $ bits s64 = cb_iv(f, i.o5)
+  $ o %Str = ivt(f, i.o2)
+  wa_fpush(fg, cb_iv(f, i.o3), bits)
+  wa_fpush(fg, cb_iv(f, i.o4), bits)
+  ? bits == 32 {
+    ? seq(o, "+") {
+      wa_op(fg, W_F32_ADD)
+    } : ? seq(o, "-") {
+      wa_op(fg, W_F32_SUB)
+    } : ? seq(o, "*") {
+      wa_op(fg, W_F32_MUL)
+    } : {
+      wa_op(fg, W_F32_DIV)
+    }
+  } : {
+    ? seq(o, "+") {
+      wa_op(fg, W_F64_ADD)
+    } : ? seq(o, "-") {
+      wa_op(fg, W_F64_SUB)
+    } : ? seq(o, "*") {
+      wa_op(fg, W_F64_MUL)
+    } : {
+      wa_op(fg, W_F64_DIV)
+    }
+  }
+  wa_fpop(fg, a, bits)
+  ^
+}
+
+; the i64 binary operator o on the two operands on the stack, then the narrowing of type t (wasm.py
+; binop): signed when t is a signed integer
+@ wa_binop (fg *%WF, o %Str, t s64) v {
+  $ f *%Front = fg.f
+  $ sg b = (t >= 0) && (wa_kind(f, t) == TY_INT) && f.tys.p[t].signed
+  ? seq(o, "+") {
+    wa_op(fg, W_I64_ADD)
+  } : ? seq(o, "-") {
+    wa_op(fg, W_I64_SUB)
+  } : ? seq(o, "*") {
+    wa_op(fg, W_I64_MUL)
+  } : ? seq(o, "&") {
+    wa_op(fg, W_I64_AND)
+  } : ? seq(o, "|") {
+    wa_op(fg, W_I64_OR)
+  } : ? seq(o, "^") {
+    wa_op(fg, W_I64_XOR)
+  } : ? seq(o, "<<") {
+    wa_op(fg, W_I64_SHL)
+  } : ? seq(o, "/") {
+    ? sg {
+      wa_op(fg, W_I64_DIV_S)
+    } : {
+      wa_op(fg, W_I64_DIV_U)
+    }
+  } : ? seq(o, "%") {
+    ? sg {
+      wa_call_helper(fg, "srem")
+    } : {
+      wa_op(fg, W_I64_REM_U)
+    }
+  } : ? seq(o, ">>") {
+    ? sg {
+      wa_op(fg, W_I64_SHR_S)
+    } : {
+      wa_op(fg, W_I64_SHR_U)
+    }
+  } : {
+    \eprint("vibec: wasm backend: unknown integer operator {}\n", o)
+    ex(1)
+  }
+  wa_narrow(fg, t)
+  ^
+}
+
+; call a helper function by name (wasm.py call_helper)
+@ wa_call_helper (fg *%WF, name %Str) v {
+  bpc(&fg.out, u8(W_CALL))
+  wa_uleb(&fg.out, wa_helper_idx(fg.wg, name))
+  ^
+}
+
+; the arguments of a call operand (its vregs), each pushed
+@ wa_push_args (fg *%WF, lst s64) v {
+  $ f *%Front = fg.f
+  * k 0 ivlen(f, lst) {
+    wa_get(fg, cb_iv(f, ivitem(f, lst, k)))
+  }
+  ^
+}
+
+; a call of an IR function, or of a C extern (wasm.py call)
+@ wa_call (fg *%WF, i %Ins, a s64) v {
+  $ f *%Front = fg.f
+  $ name %Str = ivt(f, i.o2)
+  ? wa_is_extern_used(fg.wg, name) {
+    wa_extern_call(fg, i, a)
+    ^
+  }
+  $ index s64 = wa_func_idx(fg.wg, name)
+  wa_push_args(fg, i.o3)
+  bpc(&fg.out, u8(W_CALL))
+  wa_uleb(&fg.out, index)
+  ? (a == WA_NONE) && wa_is_wide(f, wa_func_ret(fg.wg, name)) {
+    wa_op(fg, W_DROP)
+    wa_op(fg, W_DROP)
+  } : {
+    wa_put(fg, a)
+  }
+  ^
+}
+
+; a call of a C function declared with @< (wasm.py extern_call)
+@ wa_extern_call (fg *%WF, i %Ins, a s64) v {
+  $ f *%Front = fg.f
+  $ name %Str = ivt(f, i.o2)
+  $ ext %Ext = oval(&f.externs, omfind(&f.externs, name))
+  ? ext.variadic {
+    \eprint("vibec: variadic C functions are not available on the wasm target\n")
+    ex(1)
+  }
+  * k 0 ivlen(f, i.o3) {
+    wa_get(fg, cb_iv(f, ivitem(f, i.o3, k)))
+    ? k < ext.ps.n {
+      $ t s64 = ext.ps.p[k]
+      ? (wa_kind(f, t) == TY_FLOAT) && (f.tys.p[t].bits == 32) {
+        wa_op(fg, W_F32_DEMOTE_F64)
+      } : ? wa_ext_type(f, t) == W_I32 {
+        wa_op(fg, W_I32_WRAP_I64)
+      }
+    }
+  }
+  bpc(&fg.out, u8(W_CALL))
+  wa_uleb(&fg.out, wa_ext_idx(fg.wg, name))
+  ? wa_kind(f, ext.rt) == TY_VOID {
+    ? a != WA_NONE {
+      wa_i64c(fg, 0)
+      wa_put(fg, a)
+    }
+    ^
+  }
+  $ rt s64 = wa_ext_type(f, ext.rt)
+  ? rt == W_F32 {
+    wa_op(fg, W_F64_PROMOTE_F32)
+  } : ? rt == W_I32 {
+    ? (wa_kind(f, ext.rt) == TY_INT) && f.tys.p[ext.rt].signed {
+      wa_op(fg, W_I64_EXTEND_I32_S)
+    } : {
+      wa_op(fg, W_I64_EXTEND_I32_U)
+    }
+    wa_narrow(fg, ext.rt)
+  }
+  ? a == WA_NONE {
+    wa_op(fg, W_DROP)
+  } : {
+    wa_put(fg, a)
+  }
+  ^
+}
+
+; an indirect call through a function pointer (wasm.py calli)
+@ wa_calli (fg *%WF, i %Ins, a s64) v {
+  $ f *%Front = fg.f
+  * k 0 ivlen(f, i.o3) {
+    ? fg.rmk.p[cb_iv(f, ivitem(f, i.o3, k))] == 0 {
+      ? wa_vkind(fg, cb_iv(f, ivitem(f, i.o3, k))) == W_V128 {
+        \eprint("vibec: vector arguments to a function pointer are not available\n")
+        ex(1)
+      }
+    }
+  }
+  $~ params %Vec<s64> = vnew()
+  * k 0 ivlen(f, i.o4) {
+    $ flag s64 = cb_iv(f, ivitem(f, i.o4, k))
+    ? flag != 0 {
+      vpush(&params, W_F64)
+    } : {
+      vpush(&params, W_I64)
+    }
+  }
+  $~ results %Vec<s64> = vnew()
+  ? cb_iv(f, i.o5) != 0 {
+    vpush(&results, W_F64)
+  } : {
+    vpush(&results, W_I64)
+  }
+  * k 0 ivlen(f, i.o3) {
+    wa_get(fg, cb_iv(f, ivitem(f, i.o3, k)))
+  }
+  wa_get(fg, cb_iv(f, i.o2))
+  wa_op(fg, W_I32_WRAP_I64)
+  bpc(&fg.out, u8(W_CALL_INDIRECT))
+  wa_uleb(&fg.out, wa_type_idx(fg.wg, &params, &results))
+  bpc(&fg.out, 0)
+  wa_put(fg, a)
+  ^
+}
+
+; a system call (wasm.py syscall): the calls the host runs, or the ones the wasm module keeps itself
+@ wa_syscall (fg *%WF, i %Ins, a s64) v {
+  $ f *%Front = fg.f
+  $ num s64 = cb_iv(f, i.o2)
+  $ n s64 = ivlen(f, i.o3)
+  ? (num == 60) || (num == 231) {
+    wa_arg(fg, i.o3, 0)
+    wa_op(fg, W_I32_WRAP_I64)
+    bpc(&fg.out, u8(W_CALL))
+    wa_uleb(&fg.out, wa_vibe_idx(fg.wg, "exit"))
+    bpc(&fg.out, u8(W_UNREACHABLE))
+    ^
+  }
+  ? num == 1 {
+    * k 0 3 {
+      wa_arg(fg, i.o3, k)
+      wa_op(fg, W_I32_WRAP_I64)
+    }
+    bpc(&fg.out, u8(W_CALL))
+    wa_uleb(&fg.out, wa_vibe_idx(fg.wg, "write"))
+    wa_op(fg, W_I64_EXTEND_I32_S)
+  } : ? num == 9 {
+    wa_arg(fg, i.o3, 1)
+    wa_call_helper(fg, "mmap")
+  } : ? num == 10 {
+    wa_i64c(fg, 0)
+  } : ? num == 11 {
+    wa_arg(fg, i.o3, 0)
+    wa_arg(fg, i.o3, 1)
+    wa_call_helper(fg, "munmap")
+  } : ? num == 228 {
+    wa_arg(fg, i.o3, 1)
+    wa_call_helper(fg, "clock")
+  } : {
+    bpc(&fg.out, u8(W_I32_CONST))
+    wa_sleb(&fg.out, num)
+    * k 0 6 {
+      wa_arg(fg, i.o3, k)
+    }
+    bpc(&fg.out, u8(W_CALL))
+    wa_uleb(&fg.out, wa_vibe_idx(fg.wg, "sys"))
+  }
+  wa_put(fg, a)
+  ^
+}
+
+; argument k of a syscall: its value, or 0 when the call has fewer
+@ wa_arg (fg *%WF, lst s64, k s64) v {
+  ? k < ivlen(fg.f, lst) {
+    wa_get(fg, cb_iv(fg.f, ivitem(fg.f, lst, k)))
+  } : {
+    wa_i64c(fg, 0)
+  }
+  ^
+}
+
+; the conversions (wasm.py cvt)
+@ wa_cvt (fg *%WF, i %Ins, a s64) v {
+  $ f *%Front = fg.f
+  $ src s64 = cb_iv(f, i.o2)
+  $ ft s64 = cb_ty(f, i.o3)
+  $ tt s64 = cb_ty(f, i.o4)
+  ? (wa_kind(f, ft) == TY_FLOAT) && (wa_kind(f, tt) == TY_FLOAT) {
+    wa_fpush(fg, src, f.tys.p[tt].bits)
+    wa_fpop(fg, a, f.tys.p[tt].bits)
+    ^
+  }
+  wa_get(fg, src)
+  $ unsigned64 b = (wa_kind(f, ft) == TY_INT) && (!f.tys.p[ft].signed) && (f.tys.p[ft].size == 8)
+  ? wa_kind(f, ft) == TY_FLOAT {
+    ? fg.fl32.p[src] == 1 {
+      wa_fconv(fg, 32, 64)
+    } : {
+      wa_fconv(fg, 64, 64)
+    }
+    ? (wa_kind(f, tt) == TY_INT) && (!f.tys.p[tt].signed) && (f.tys.p[tt].size == 8) {
+      wa_call_helper(fg, "f2u")
+    } : {
+      wa_call_helper(fg, "f2i")
+      wa_narrow(fg, tt)
+    }
+  } : ? wa_kind(f, tt) == TY_FLOAT {
+    ? f.tys.p[tt].bits == 32 {
+      ? unsigned64 {
+        wa_op(fg, W_F32_CONVERT_I64_U)
+      } : {
+        wa_op(fg, W_F32_CONVERT_I64_S)
+      }
+      wa_fpop(fg, a, 32)
+      ^
+    }
+    ? unsigned64 {
+      wa_op(fg, W_F64_CONVERT_I64_U)
+    } : {
+      wa_op(fg, W_F64_CONVERT_I64_S)
+    }
+    wa_fpop(fg, a, 64)
+    ^
+  } : {
+    wa_narrow(fg, tt)
+  }
+  wa_put(fg, a)
+  ^
+}
+
+; the scalar intrinsics, and the vector ones (wasm.py intr)
+@ wa_intr (fg *%WF, i %Ins, a s64) v {
+  $ f *%Front = fg.f
+  $ name %Str = ivt(f, i.o2)
+  ? cb_isvec(name) {
+    wa_vector_op(fg, i, a)
+    ^
+  }
+  $~ x0 s64 = -1
+  ? ivlen(f, i.o3) > 0 {
+    x0 = cb_iv(f, ivitem(f, i.o3, 0))
+  }
+  ? seq(name, "sqrt") {
+    $~ bits s64 = 64
+    ? cb_iv(f, i.o5) == 32 {
+      bits = 32
+    }
+    wa_fpush(fg, x0, bits)
+    ? bits == 32 {
+      wa_op(fg, W_F32_SQRT)
+    } : {
+      wa_op(fg, W_F64_SQRT)
+    }
+    wa_fpop(fg, a, bits)
+    ^
+  } : ? seq(name, "bits") {
+    wa_get(fg, x0)
+    wa_op(fg, W_I64_REINTERPRET_F64)
+  } : ? seq(name, "fbits") {
+    wa_get(fg, x0)
+    wa_op(fg, W_F64_REINTERPRET_I64)
+  } : ? seq(name, "popcnt") {
+    wa_get(fg, x0)
+    wa_op(fg, W_I64_POPCNT)
+  } : ? seq(name, "clz") {
+    wa_get(fg, x0)
+    wa_op(fg, W_I64_CLZ)
+  } : ? seq(name, "ctz") {
+    wa_get(fg, x0)
+    wa_op(fg, W_I64_CTZ)
+  } : ? seq(name, "bswap") {
+    wa_get(fg, x0)
+    wa_call_helper(fg, "bswap")
+  } : ? seq(name, "rdtsc") {
+    bpc(&fg.out, u8(W_CALL))
+    wa_uleb(&fg.out, wa_vibe_idx(fg.wg, "now"))
+    bpc(&fg.out, u8(W_F64_CONST))
+    wa_f64(&fg.out, 1000000.0)
+    wa_op(fg, W_F64_MUL)
+    bpc(&fg.out, u8(W_PREFIX_FC))
+    wa_uleb(&fg.out, W_FC_I64_TRUNC_SAT_F64_S)
+  } : ? seq(name, "pause") {
+    ^
+  } : ? seq(name, "cas") {
+    wa_get(fg, x0)
+    wa_op(fg, W_I32_WRAP_I64)
+    bpc(&fg.out, u8(W_LOCAL_TEE))
+    wa_uleb(&fg.out, fg.t32)
+    bpc(&fg.out, u8(W_I64_LOAD))
+    bpc(&fg.out, 3)
+    bpc(&fg.out, 0)
+    wa_get(fg, cb_iv(f, ivitem(f, i.o3, 1)))
+    wa_op(fg, W_I64_EQ)
+    bpc(&fg.out, u8(W_IF))
+    bpc(&fg.out, u8(W_I64))
+    wa_local_get(fg, fg.t32)
+    wa_get(fg, cb_iv(f, ivitem(f, i.o3, 2)))
+    bpc(&fg.out, u8(W_I64_STORE))
+    bpc(&fg.out, 3)
+    bpc(&fg.out, 0)
+    wa_i64c(fg, 1)
+    bpc(&fg.out, u8(W_ELSE))
+    wa_i64c(fg, 0)
+    bpc(&fg.out, u8(W_END))
+  } : ? seq(name, "xadd") {
+    wa_get(fg, x0)
+    wa_op(fg, W_I32_WRAP_I64)
+    bpc(&fg.out, u8(W_LOCAL_TEE))
+    wa_uleb(&fg.out, fg.t32)
+    bpc(&fg.out, u8(W_I64_LOAD))
+    bpc(&fg.out, 3)
+    bpc(&fg.out, 0)
+    bpc(&fg.out, u8(W_LOCAL_SET))
+    wa_uleb(&fg.out, fg.t64)
+    wa_local_get(fg, fg.t32)
+    wa_local_get(fg, fg.t64)
+    wa_get(fg, cb_iv(f, ivitem(f, i.o3, 1)))
+    wa_op(fg, W_I64_ADD)
+    bpc(&fg.out, u8(W_I64_STORE))
+    bpc(&fg.out, 3)
+    bpc(&fg.out, 0)
+    wa_local_get(fg, fg.t64)
+  } : ? seq(name, "load") {
+    wa_get32(fg, x0)
+    bpc(&fg.out, u8(W_I64_LOAD))
+    bpc(&fg.out, 3)
+    bpc(&fg.out, 0)
+  } : ? seq(name, "store") {
+    wa_get32(fg, x0)
+    wa_get(fg, cb_iv(f, ivitem(f, i.o3, 1)))
+    bpc(&fg.out, u8(W_I64_STORE))
+    bpc(&fg.out, 3)
+    bpc(&fg.out, 0)
+    ^
+  } : ? seq(name, "clone") {
+    \eprint("vibec: threads are not available on the wasm target yet\n")
+    ex(1)
+  } : {
+    \eprint("vibec: wasm backend: unknown intrinsic {}\n", name)
+    ex(1)
+  }
+  wa_put(fg, a)
+  ^
+}

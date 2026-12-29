@@ -1,0 +1,6 @@
+; flags: --dump=ast
+; err: e03_mark_on_param.vibe:4:12: a mark goes on a shader entry's parameter only (@\vertex, @\fragment, @\compute) (at \)
+; exit: 1
+@ f (x f32 \loc(0)) f32 {
+  ^ x
+}

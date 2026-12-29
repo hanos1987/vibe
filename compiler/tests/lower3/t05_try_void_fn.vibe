@@ -1,0 +1,13 @@
+<<"std.vibe"
+
+; `!` in a function that returns nothing: an error
+@ pick (n s64) %Res<s64, s64> {
+  ^ %Res|Ok(n)
+}
+@ use () v {
+  $ v s64 = pick(1)!
+}
+@! () s64 {
+  use()
+  ^ 0
+}

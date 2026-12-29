@@ -1,0 +1,6 @@
+; flags: --dump=ast
+; err: e04_bad_mark_arg.vibe:4:28: a mark argument is an integer or a name, e.g. \loc(0, flat) (at 1.5)
+; exit: 1
+@\fragment fs (x vec4 \loc(1.5)) vec4 {
+  ^ x
+}

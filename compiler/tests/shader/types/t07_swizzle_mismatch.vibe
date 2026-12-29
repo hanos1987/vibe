@@ -1,0 +1,10 @@
+; flags: --check
+; err: t07_swizzle_mismatch.vibe:5:3: type mismatch: expected vec3, got vec2
+; exit: 1
+@ sw (v vec4) vec3 {
+  $ q vec3 = v.xy
+  ^ q
+}
+@! () s64 {
+  ^ 0
+}

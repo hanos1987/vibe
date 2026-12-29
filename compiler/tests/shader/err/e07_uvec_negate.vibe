@@ -1,0 +1,8 @@
+; err: e07_uvec_negate.vibe:4:5: - needs a float or signed vector or matrix, got uvec2
+; exit: 1
+@ f (h uvec2) uvec2 {
+  ^ -h
+}
+@! () s64 {
+  ^ 0
+}

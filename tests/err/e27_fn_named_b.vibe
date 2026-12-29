@@ -1,0 +1,7 @@
+; err: a function cannot be named b
+@ b (x s64) s64 {
+  ^ x
+}
+@! () s64 {
+  ^ 0
+}

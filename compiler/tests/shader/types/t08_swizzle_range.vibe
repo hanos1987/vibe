@@ -1,0 +1,9 @@
+; flags: --check
+; err: t08_swizzle_range.vibe:5:6: vec2 has no component 'z'
+; exit: 1
+@ sw (v vec2) f32 {
+  ^ v.z
+}
+@! () s64 {
+  ^ 0
+}

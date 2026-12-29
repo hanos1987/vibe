@@ -1,0 +1,5 @@
+<<"heap.vibe"
+@! () s64 {
+  $ t %Str = \fmt("{{literal}} and {{{}}}", 5)
+  ^ t.n
+}

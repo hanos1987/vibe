@@ -1,0 +1,20 @@
+%Ops { f @(s64, s64) s64, n s64 }
+@ add (a s64, b s64) s64 {
+  ^ a + b
+}
+@ mul (a s64, b s64) s64 {
+  ^ a * b
+}
+@ choose (k s64) @(s64, s64) s64 {
+  ? k > 0 {
+    ^ @add
+  }
+  ^ @mul
+}
+@! () s64 {
+  $ f @(s64, s64) s64 = @add
+  $ g @(s64, s64) s64 = choose(0)
+  $ o %Ops = %Ops{ f: @mul, n: 2 }
+  $ h @(s64, s64) s64 = o.f
+  ^ f(3, 4) + g(5, 6) + h(2, 7) + choose(1)(1, 1)
+}

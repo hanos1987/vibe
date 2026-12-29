@@ -1,0 +1,197 @@
+; bigfree: blocks of 1 MB and over go back to the system and are used again. Blocks are stamped, so two
+; live blocks that overlap are found. Without reuse every part but (b) asks for far more than 4 GB, which
+; a 32-bit WebAssembly memory cannot give; live memory stays under 400 MB.
+; out: same size ok
+; out: zeroed ok
+; out: random sizes ok
+; out: merged neighbours ok
+; out: growing block ok
+; exit: 0
+<<"heap.vibe"
+
+$$ MB s64 = 1048576
+$$ PG s64 = 65536
+
+$~ rng s64 = 12345
+
+; a random number, 0 .. n - 1, the same sequence on every run
+@ rnd (n s64) s64 {
+  rng = ((rng * 1103515245) + 12345) & 0x7FFFFFFF
+  ^ (rng >> 8) % n
+}
+
+; write id at every 64 KiB of the n bytes at p, and in the last word
+@ stamp (p *u8, n s64, id s64) v {
+  $~ k s64 = 0
+  * (k + 8) <= n {
+    $ w *s64 = *s64(p + k)
+    w[0] = (id * 1000003) + k
+    k += PG
+  }
+  $ last *s64 = *s64(p + (((n - 8) / 8) * 8))
+  last[0] = id
+}
+
+; the stamps of the n bytes at p are still id's
+@ stamped (p *u8, n s64, id s64) b {
+  $ le s64 = ((n - 8) / 8) * 8
+  $ last *s64 = *s64(p + le)
+  ? last[0] != id { ^ 0 }
+  $~ k s64 = 0
+  * (k + 8) <= n {
+    $ w *s64 = *s64(p + k)
+    ? (k != le) && (w[0] != ((id * 1000003) + k)) { ^ 0 }
+    k += PG
+  }
+  ^ 1
+}
+
+@ all_zero (p *u8, n s64) b {
+  $ w *s64 = *s64(p)
+  * k 0 (n / 8) {
+    ? w[k] != 0 { ^ 0 }
+  }
+  ^ 1
+}
+
+@ dirty (p *u8, n s64) v {
+  $ w *s64 = *s64(p)
+  * k 0 (n / 8) {
+    w[k] = -1
+  }
+}
+
+; (a) one 2 MB block, 3000 times: 6 GB in all
+@ same_size () s64 {
+  * i 0 3000 {
+    $ p *u8 = new(2 * MB)
+    ? p == *u8(0) { ^ 1 }
+    stamp(p, 2 * MB, i)
+    ? !stamped(p, 2 * MB, i) { ^ 2 }
+    del(p)
+  }
+  ^ 0
+}
+
+; (b) mapped memory reads zero, also when it was used before; bad calls; freeing twice and in part
+@ zeroed () s64 {
+  $ n s64 = 4 * MB
+  $ p *u8 = mm(n)
+  ? p == *u8(0) { ^ 10 }
+  ? !all_zero(p, n) { ^ 11 }
+  dirty(p, n)
+  ? \11(p, n) != 0 { ^ 12 }
+  ; smaller, then larger than what was freed
+  $ q *u8 = mm(MB)
+  $ r *u8 = mm(6 * MB)
+  ? (q == *u8(0)) || (r == *u8(0)) { ^ 13 }
+  ? !all_zero(q, MB) || !all_zero(r, 6 * MB) { ^ 14 }
+  ? \9(0, 0, 3, 34, -1, 0) != -22 { ^ 15 }
+  ? \9(0, 1 << 62, 3, 34, -1, 0) != -12 { ^ 16 }
+  ? \11(q, 0) != -22 { ^ 17 }
+  ? \11(q + 8, MB) != -22 { ^ 18 }
+  ; the middle half of r is freed: the two ends stay
+  dirty(r, 6 * MB)
+  mu(r + MB, 4 * MB)
+  $ s *u8 = mm(4 * MB)
+  ? s == *u8(0) { ^ 19 }
+  ? !all_zero(s, 4 * MB) { ^ 20 }
+  dirty(s, 4 * MB)
+  $ w *s64 = *s64(r)
+  ? (w[0] != -1) || (w[(MB / 8) - 1] != -1) || (w[(5 * MB) / 8] != -1) { ^ 21 }
+  mu(s, 4 * MB)
+  mu(r, MB)
+  mu(r + (5 * MB), MB)
+  ; q freed twice, then two blocks: they must not be the same memory
+  mu(q, MB)
+  mu(q, MB)
+  $ t *u8 = mm(MB)
+  $ u *u8 = mm(MB)
+  ? (t == *u8(0)) || (u == *u8(0)) { ^ 22 }
+  stamp(t, MB, 1)
+  stamp(u, MB, 2)
+  ? !stamped(t, MB, 1) || !stamped(u, MB, 2) { ^ 23 }
+  mu(t, MB)
+  mu(u, MB)
+  ^ 0
+}
+
+; (c) 32 live blocks of random sizes 1 .. 8 MB, one replaced at a time: about 13 GB in all
+@ random_sizes () s64 {
+  $~ slot [32]*u8
+  $~ size [32]s64
+  $~ id [32]s64
+  * k 0 32 {
+    slot[k] = *u8(0)
+  }
+  * i 0 3000 {
+    $ k s64 = rnd(32)
+    ? slot[k] != *u8(0) {
+      ? !stamped(slot[k], size[k], id[k]) { ^ 30 }
+      del(slot[k])
+    }
+    size[k] = MB + rnd(7 * MB)
+    id[k] = i
+    slot[k] = new(size[k])
+    ? slot[k] == *u8(0) { ^ 31 }
+    stamp(slot[k], size[k], i)
+  }
+  * k 0 32 {
+    ? slot[k] != *u8(0) {
+      ? !stamped(slot[k], size[k], id[k]) { ^ 32 }
+      del(slot[k])
+    }
+  }
+  ^ 0
+}
+
+; (d) 100 blocks, each round a little larger than the last, freed in scrambled order: a freed block never
+; fits the next round alone, only merged with its neighbours. About 9 GB in all
+@ neighbours () s64 {
+  $~ slot [100]*u8
+  * round 0 40 {
+    $ n s64 = MB + (round * PG)
+    * k 0 100 {
+      slot[k] = new(n)
+      ? slot[k] == *u8(0) { ^ 40 }
+      stamp(slot[k], n, (round * 100) + k)
+    }
+    * j 0 100 {
+      $ k s64 = ((j * 37) + round) % 100
+      ? !stamped(slot[k], n, (round * 100) + k) { ^ 41 }
+      del(slot[k])
+    }
+  }
+  ^ 0
+}
+
+; (e) one block that grows by 1 MB a step up to 300 MB: about 45 GB in all
+@ growing () s64 {
+  * i 1 301 {
+    $ p *u8 = new(i * MB)
+    ? p == *u8(0) { ^ 50 }
+    stamp(p, i * MB, i)
+    ? !stamped(p, i * MB, i) { ^ 51 }
+    del(p)
+  }
+  ^ 0
+}
+
+@! () s64 {
+  $~ r s64 = same_size()
+  ? r != 0 { ^ r }
+  ps("same size ok\n")
+  r = zeroed()
+  ? r != 0 { ^ r }
+  ps("zeroed ok\n")
+  r = random_sizes()
+  ? r != 0 { ^ r }
+  ps("random sizes ok\n")
+  r = neighbours()
+  ? r != 0 { ^ r }
+  ps("merged neighbours ok\n")
+  r = growing()
+  ? r != 0 { ^ r }
+  ps("growing block ok\n")
+  ^ 0
+}

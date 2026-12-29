@@ -1,0 +1,152 @@
+; jobs.vibe: 20 jobs, 4 at a time, come back complete and in order, with a timeout kill
+; and a program that is not found; wait4 reports the status and the peak memory and CPU
+; time of a child that allocates and spins; mtime_ns agrees with stat
+; out: pool 20 ok
+; out: parallel ok
+; out: timeout 1 sig 9
+; out: echo hi 0
+; out: spawn -2
+; out: wait4 code 3 rss ok cpu ok
+; out: mtime ok
+; out: exit ok
+; exit: 0
+<<"jobs.vibe"
+
+; a child that touches 32 MB and spins for a while, then exits with status 3
+@ spin_child () s64 {
+  $ p *u8 = mm(33554432)
+  ? p == *u8(0) {
+    ^ 1
+  }
+  * i 0 (33554432 / 4096) {
+    p[(i * 4096)] = 1
+  }
+  $~ acc s64 = 0
+  * j 0 20000000 {
+    acc += j
+  }
+  ? acc == 0 {
+    ^ 2
+  }
+  ^ 3
+}
+
+@ t73_main () %Res<s64, s64> {
+  ; 20 jobs of 0.1 s each, 4 at a time: a sequential run would take 2 s or more, and
+  ; the jobs' own walls would add up to about the run's wall (no absolute time limit,
+  ; so machine load does not decide the result)
+  $~ av [60]%Str
+  $~ jobs [20]%Cmd
+  $~ res [20]%JobRes
+  * i 0 20 {
+    av[(3 * i)] = "/bin/sh"
+    av[((3 * i) + 1)] = "-c"
+    av[((3 * i) + 2)] = fs_cat(fs_cat("sleep 0.1; echo job ", fs_dec(i)), fs_cat("; echo err ", fs_cat(fs_dec(i), " >&2")))
+    jobs[i] = %Cmd{ argv: &av[(3 * i)], nargv: 3, envs: *%Str(0), nenvs: 0, cwd: %Str{ p: *u8(0), n: 0 }, timeout_ms: 0 }
+  }
+  $ t0 s64 = now_ns()
+  jobs_run(&jobs[0], 20, 4, &res[0])!
+  $ wall s64 = (now_ns() - t0)
+  $~ sum s64 = 0
+  * i 0 20 {
+    sum += res[i].wall_ns
+  }
+  $~ bad s64 = 0
+  * i 0 20 {
+    $ want %Str = fs_cat(fs_cat("job ", fs_dec(i)), "\n")
+    $ werr %Str = fs_cat(fs_cat("err ", fs_dec(i)), "\n")
+    ? (res[i].spawn_err != 0) || (res[i].code != 0) || (res[i].sig != 0) || (res[i].timed_out) || (res[i].out != want) || (res[i].errs != werr) {
+      bad += 1
+    }
+  }
+  ? bad == 0 {
+    ps("pool 20 ok")
+  } : {
+    ps("pool bad ")
+    pn(bad)
+  }
+  nl()
+  ; the jobs overlap: a run one job at a time has wall about equal to the sum of the walls,
+  ; and four at a time has it near a quarter of the sum; require under 3/4
+  ? (sum > 0) && ((wall * 4) < (sum * 3)) {
+    ps("parallel ok")
+  } : {
+    ps("parallel slow")
+  }
+  nl()
+
+  ; a job past its timeout is killed; a program not on PATH does not start
+  $~ av2 [6]%Str
+  av2[0] = "/bin/sleep"
+  av2[1] = "5"
+  av2[2] = "/bin/echo"
+  av2[3] = "hi"
+  av2[4] = "no-such-program-vibe"
+  av2[5] = "x"
+  $~ jobs2 [3]%Cmd
+  jobs2[0] = %Cmd{ argv: &av2[0], nargv: 2, envs: *%Str(0), nenvs: 0, cwd: %Str{ p: *u8(0), n: 0 }, timeout_ms: 200 }
+  jobs2[1] = %Cmd{ argv: &av2[2], nargv: 2, envs: *%Str(0), nenvs: 0, cwd: %Str{ p: *u8(0), n: 0 }, timeout_ms: 0 }
+  jobs2[2] = %Cmd{ argv: &av2[4], nargv: 2, envs: *%Str(0), nenvs: 0, cwd: %Str{ p: *u8(0), n: 0 }, timeout_ms: 0 }
+  $~ res2 [3]%JobRes
+  jobs_run(&jobs2[0], 3, 2, &res2[0])!
+  ps("timeout ")
+  pn(s64(res2[0].timed_out))
+  ps(" sig ")
+  pnl(res2[0].sig)
+  ps("echo ")
+  ps(strim(res2[1].out))
+  ps(" ")
+  pnl(res2[1].code)
+  ps("spawn ")
+  pnl(res2[2].spawn_err)
+
+  ; wait4 on a child that allocates and spins
+  $ pid s64 = fork()
+  ? pid == 0 {
+    ex(spin_child())
+  }
+  $ w %Waited = wait4(pid, 0)!
+  ps("wait4 code ")
+  pn(w.code)
+  ? w.maxrss_kb > 16000 {
+    ps(" rss ok")
+  } : {
+    ps(" rss bad")
+  }
+  ; CPU time, user plus system: the C compiler may drop the spin loop, and the user/system
+  ; split is sampled by clock tick, so user alone can read 0 under load; the 32 MB of page
+  ; faults always cost system time
+  ? (w.user_ns + w.sys_ns) > 0 {
+    ps(" cpu ok")
+  } : {
+    ps(" cpu bad")
+  }
+  nl()
+
+  ; a file's mtime: the same seconds and nanoseconds that stat reports
+  $ mt s64 = mtime_ns("/bin/sh")!
+  $ st %Stat = stat("/bin/sh")!
+  ? ((mt / 1000000000) == st.mtime) && ((mt % 1000000000) == st.mtime_ns) && (mt > 1600000000000000000) {
+    ps("mtime ok")
+  } : {
+    ps("mtime bad")
+  }
+  nl()
+  ps("exit ok")
+  nl()
+  ^ %Res|Ok(0)
+}
+
+@! () s64 {
+  ?? t73_main() {
+    |Ok(v) {
+      ^ 0
+    }
+    |Err(e) {
+      ps("error ")
+      pnl(e)
+      ^ 1
+    }
+  }
+  ^ 0
+}

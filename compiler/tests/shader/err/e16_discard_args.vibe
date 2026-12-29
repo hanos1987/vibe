@@ -1,0 +1,9 @@
+; err: e16_discard_args.vibe:4:3: \discard takes 0 argument(s)
+; exit: 1
+@ f () f32 {
+  \discard(1)
+  ^ 1.0
+}
+@! () s64 {
+  ^ 0
+}

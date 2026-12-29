@@ -1,0 +1,16 @@
+; edge case: u32 division by a constant
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  $ m u32 = 4294967295
+  chk(s64(m / u32(7)), 613566756)
+  chk(s64(m % u32(7)), 3)
+  ^ 0
+}

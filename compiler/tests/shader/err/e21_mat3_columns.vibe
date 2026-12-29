@@ -1,0 +1,8 @@
+; err: e21_mat3_columns.vibe:4:5: mat3(...) takes 3 columns of vec3
+; exit: 1
+@ f (c0 vec3, c1 vec3) mat3 {
+  ^ mat3(c0, c1)
+}
+@! () s64 {
+  ^ 0
+}

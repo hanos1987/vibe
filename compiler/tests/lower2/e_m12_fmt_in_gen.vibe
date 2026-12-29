@@ -1,0 +1,8 @@
+<<"heap.vibe"
+@ say<T> (x T) s64 {
+  $ t %Str = \fmt("{} {}", x)
+  ^ t.n
+}
+@! () s64 {
+  ^ say(4) + say(1.5)
+}

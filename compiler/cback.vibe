@@ -1,0 +1,549 @@
+; cback.vibe: the C backend, in VIBE. The port of
+; vibelang/cback.py: the program after prune, printed as C (one C variable per virtual
+; register, as Python prints it), then built by gcc or clang into a static executable.
+; The compiler and the flags are the ones cback.py picks: VIBE_CC, then gcc, clang, cc on
+; PATH; VIBE_CFLAGS adds flags. No optimiser runs here: the C compiler does that.
+;
+;   cb_emit(f *%Front, o *%Buf)              prune_all, then the C text of the program into o
+;   cb_emit_run(src, incs, json, check, o)   the front end over src, then cb_emit (--emit-c)
+;   cb_compile(f *%Front) %Str               the executable bytes, through the C compiler; exits 1
+;                                            when there is no compiler or it fails
+
+<<"proc.vibe"
+<<"opt.vibe"
+
+; ---- text ------------------------------------------------------------------------------
+
+; an empty list of strings
+@ cb_strvec () %Vec<%Str> {
+  ^ vnew<%Str>()
+}
+
+; one line of the C text: s, then a newline
+@ cb_ln (o *%Buf, s %Str) v {
+  bps(o, s)
+  bpc(o, 0x0a)
+  ^
+}
+
+; the C prelude, the entry stub and the main of a hosted program (cback.py PRELUDE and ENTRY)
+@ cb_prelude (o *%Buf) v {
+  cb_ln(o, "")
+  cb_ln(o, "typedef signed char s8; typedef short s16; typedef int s32; typedef long long s64;")
+  cb_ln(o, "typedef unsigned char u8; typedef unsigned short u16; typedef unsigned u32;")
+  cb_ln(o, "typedef unsigned long long u64;")
+  cb_ln(o, "typedef struct { s8 x; } __attribute__((packed, may_alias)) m_s8;")
+  cb_ln(o, "typedef struct { u8 x; } __attribute__((packed, may_alias)) m_u8;")
+  cb_ln(o, "typedef struct { s16 x; } __attribute__((packed, may_alias)) m_s16;")
+  cb_ln(o, "typedef struct { u16 x; } __attribute__((packed, may_alias)) m_u16;")
+  cb_ln(o, "typedef struct { s32 x; } __attribute__((packed, may_alias)) m_s32;")
+  cb_ln(o, "typedef struct { u32 x; } __attribute__((packed, may_alias)) m_u32;")
+  cb_ln(o, "typedef struct { s64 x; } __attribute__((packed, may_alias)) m_s64;")
+  cb_ln(o, "typedef struct { u64 x; } __attribute__((packed, may_alias)) m_u64;")
+  cb_ln(o, "typedef struct { float x; } __attribute__((packed, may_alias)) m_f32;")
+  cb_ln(o, "typedef struct { double x; } __attribute__((packed, may_alias)) m_f64;")
+  cb_ln(o, "#define VIBE_VEC(name, elem, bytes) \\")
+  cb_ln(o, "  typedef elem name __attribute__((vector_size(bytes))); \\")
+  cb_ln(o, "  typedef struct { name x; } __attribute__((packed, may_alias)) m_##name;")
+  cb_ln(o, "VIBE_VEC(f32x4, float, 16) VIBE_VEC(f32x8, float, 32)")
+  cb_ln(o, "VIBE_VEC(f64x2, double, 16) VIBE_VEC(f64x4, double, 32)")
+  cb_ln(o, "VIBE_VEC(s32x4, s32, 16) VIBE_VEC(s32x8, s32, 32)")
+  cb_ln(o, "void *memcpy(void *d, const void *s, unsigned long n) {")
+  cb_ln(o, "  u8 *a = d; const u8 *b = s; while (n--) *a++ = *b++; return d; }")
+  cb_ln(o, "void *memmove(void *d, const void *s, unsigned long n) {")
+  cb_ln(o, "  u8 *a = d; const u8 *b = s;")
+  cb_ln(o, "  if (a < b) while (n--) *a++ = *b++; else while (n--) a[n] = b[n];")
+  cb_ln(o, "  return d; }")
+  cb_ln(o, "void *memset(void *d, int c, unsigned long n) {")
+  cb_ln(o, "  u8 *a = d; while (n--) *a++ = (u8)c; return d; }")
+  cb_ln(o, "int memcmp(const void *x, const void *y, unsigned long n) {")
+  cb_ln(o, "  const u8 *a = x, *b = y;")
+  cb_ln(o, "  for (; n--; a++, b++) if (*a != *b) return *a - *b;")
+  cb_ln(o, "  return 0; }")
+  cb_ln(o, "static __attribute__((noinline)) s64 vibe_clone(s64 fn, s64 arg, s64 top, s64 tid) {")
+  cb_ln(o, "  s64 *sp = (s64*)top; sp[-2] = fn; sp[-1] = arg;")
+  cb_ln(o, "  register s64 rax __asm__(\"rax\") = 56;")
+  cb_ln(o, "  register s64 rdi __asm__(\"rdi\") = 0x350F00; register s64 rsi __asm__(\"rsi\") = (s64)(sp - 2);")
+  cb_ln(o, "  register s64 rdx __asm__(\"rdx\") = tid; register s64 r10 __asm__(\"r10\") = tid;")
+  cb_ln(o, "  register s64 r8 __asm__(\"r8\") = 0;")
+  cb_ln(o, "  s64 ret;")
+  cb_ln(o, "  __asm__ volatile(\"syscall\\n\\ttest %%rax, %%rax\\n\\tjnz 1f\\n\\tpop %%rax\\n\\tpop %%rdi\\n\"")
+  cb_ln(o, "      \"\\tcall *%%rax\\n\\txor %%edi, %%edi\\n\\tmov $60, %%eax\\n\\tsyscall\\n1:\" : \"=a\"(ret)")
+  cb_ln(o, "      : \"a\"(rax), \"r\"(rdi), \"r\"(rsi), \"r\"(rdx), \"r\"(r10), \"r\"(r8) : \"rcx\", \"r11\", \"memory\");")
+  cb_ln(o, "  return ret; }")
+  cb_ln(o, "static inline s64 vibe_f2i(double x) {")
+  cb_ln(o, "  return (x >= -0x1p63 && x < 0x1p63) ? (s64)x : (s64)(1ULL << 63); }")
+  cb_ln(o, "static inline s64 vibe_f2u(double x) {")
+  cb_ln(o, "  if (!(x >= 0)) return vibe_f2i(x);")
+  cb_ln(o, "  return (x < 0x1p64) ? (s64)(u64)x : (s64)(1ULL << 63); }")
+  cb_ln(o, "static inline s64 vibe_bits(double d) { s64 r; __builtin_memcpy(&r, &d, 8); return r; }")
+  cb_ln(o, "static inline double vibe_fbits(s64 x) { double d; __builtin_memcpy(&d, &x, 8); return d; }")
+  cb_ln(o, "static inline __attribute__((always_inline))")
+  cb_ln(o, "s64 vibe_sys(s64 n, s64 a, s64 b, s64 c, s64 d, s64 e, s64 f) {")
+  cb_ln(o, "  register s64 rax __asm__(\"rax\") = n;")
+  cb_ln(o, "  register s64 rdi __asm__(\"rdi\") = a; register s64 rsi __asm__(\"rsi\") = b;")
+  cb_ln(o, "  register s64 rdx __asm__(\"rdx\") = c; register s64 r10 __asm__(\"r10\") = d;")
+  cb_ln(o, "  register s64 r8 __asm__(\"r8\") = e; register s64 r9 __asm__(\"r9\") = f;")
+  cb_ln(o, "  s64 ret;")
+  cb_ln(o, "  __asm__ volatile(\"syscall\" : \"=a\"(ret)")
+  cb_ln(o, "      : \"a\"(rax), \"r\"(rdi), \"r\"(rsi), \"r\"(rdx), \"r\"(r10), \"r\"(r8), \"r\"(r9)")
+  cb_ln(o, "      : \"rcx\", \"r11\", \"memory\");")
+  cb_ln(o, "  return ret; }")
+  cb_ln(o, "")
+}
+@ cb_entry_stub (o *%Buf, sym %Str) v {
+  cb_ln(o, "")
+  cb_ln(o, "__asm__(\".globl _start\\n_start:\\n\"")
+  bps(o, "        \"  mov %rsp, ")
+  bps(o, sym)
+  cb_ln(o, "(%rip)\\n\"")
+  cb_ln(o, "        \"  call vibe_entry\\n\"")
+  cb_ln(o, "        \"  mov %eax, %edi\\n  mov $231, %eax\\n  syscall\\n  ud2\\n\");")
+  cb_ln(o, "")
+}
+
+; the main of a hosted program (cback.py run): the kernel's stack block is argv less one word
+@ cb_hosted_main (o *%Buf, sym %Str) v {
+  cb_ln(o, "int main(int argc, char **argv) {")
+  bps(o, "  *(s64*)g_")
+  bps(o, sym)
+  cb_ln(o, " = (s64)((s64*)argv - 1);")
+  cb_ln(o, "  return (int)vibe_entry();")
+  cb_ln(o, "}")
+  ^
+}
+
+; ---- names and values ------------------------------------------------------------------
+
+; the code point at byte i of s (valid UTF-8)
+@ cb_cp (s %Str, i s64) u64 {
+  $ c u64 = u64(s.p[i])
+  ? c < 128 {
+    ^ c
+  }
+  ? c < 224 {
+    ^ ((c & 0x1f) << 6) | (u64(s.p[i + 1]) & 0x3f)
+  }
+  ? c < 240 {
+    ^ ((c & 0x0f) << 12) | ((u64(s.p[i + 1]) & 0x3f) << 6) | (u64(s.p[i + 2]) & 0x3f)
+  }
+  ^ ((c & 0x07) << 18) | ((u64(s.p[i + 1]) & 0x3f) << 12) | ((u64(s.p[i + 2]) & 0x3f) << 6) | (u64(s.p[i + 3]) & 0x3f)
+}
+
+; cback.py mangle: an ASCII letter or digit as it is, _ as __, any other character as _hex_
+@ cb_mangle (name %Str) %Str {
+  $~ b = bnew()
+  $~ i s64 = 0
+  * i < name.n {
+    $ cp u64 = cb_cp(name, i)
+    $ n s64 = ulen(name.p[i])
+    ? ((cp >= 48) && (cp <= 57)) || ((cp >= 65) && (cp <= 90)) || ((cp >= 97) && (cp <= 122)) {
+      bpc(&b, u8(cp))
+    } : ? cp == 0x5f {
+      bps(&b, "__")
+    } : {
+      bpc(&b, 0x5f)
+      bpx(&b, cp)
+      bpc(&b, 0x5f)
+    }
+    i += n
+  }
+  ^ bstr(&b)
+}
+
+; fn_name: the C name of a function
+@ cb_fname (name %Str) %Str {
+  ? seq(name, "@!") {
+    ^ "vibe_entry"
+  }
+  ^ \fmt("f_{}", cb_mangle(name))
+}
+
+; lab: the C label of an IR label
+@ cb_lab (name %Str) %Str {
+  ^ \fmt("L_{}", cb_mangle(name))
+}
+
+; x.hex() of Python for a finite float: sign, 0x1. or 0x0. (subnormal or zero), 13 hex digits
+; of the fraction, and p with the signed exponent; zero is 0x0.0p+0
+@ cb_fhex (x f64) %Str {
+  $ bits u64 = f64bits(x)
+  $ neg u64 = bits >> 63
+  $ be s64 = s64((bits >> 52) & 0x7ff)
+  $ fr u64 = bits & 0xfffffffffffff
+  $~ b = bnew()
+  ? neg == 1 {
+    bpc(&b, 0x2d)
+  }
+  bps(&b, "0x")
+  ? (be == 0) && (fr == 0) {
+    bps(&b, "0.0p+0")
+    ^ bstr(&b)
+  }
+  $~ e s64 = be - 1023
+  ? be == 0 {
+    bps(&b, "0.")
+    e = -1022
+  } : {
+    bps(&b, "1.")
+  }
+  bphex(&b, fr, 13)
+  bpc(&b, 0x70)
+  ? e < 0 {
+    bpc(&b, 0x2d)
+    bpn(&b, 0 - e)
+  } : {
+    bpc(&b, 0x2b)
+    bpn(&b, e)
+  }
+  ^ bstr(&b)
+}
+
+; the C literal of a float constant (cback.py fconst): NaN, the infinities, or the hex form
+@ cb_flit (x f64) %Str {
+  $ bits u64 = f64bits(x)
+  $ be u64 = (bits >> 52) & 0x7ff
+  $ fr u64 = bits & 0xfffffffffffff
+  ? be == 0x7ff {
+    ? fr != 0 {
+      ^ "__builtin_nan(\"\")"
+    }
+    ? (bits >> 63) == 1 {
+      ^ "-__builtin_inf()"
+    }
+    ^ "__builtin_inf()"
+  }
+  ^ cb_fhex(x)
+}
+
+; ---- operands --------------------------------------------------------------------------
+
+; the integer of pool operand idx: a constant's low 64 bits, or the value of a flag, a type, a
+; slot or a vreg (0 for None)
+@ cb_iv (f *%Front, idx s64) s64 {
+  ^ ivnum(f, idx)
+}
+
+; the text of pool operand idx (a str, a label or an op)
+@ cb_str (f *%Front, idx s64) %Str {
+  ^ ivt(f, idx)
+}
+
+; the integers of a list operand, in order (none for None)
+@ cb_ints (f *%Front, idx s64) %Vec<s64> {
+  $~ xs %Vec<s64> = vnew<s64>()
+  ? idx == 0 {
+    ^ xs
+  }
+  * k 0 ivlen(f, idx) {
+    vpush(&xs, cb_iv(f, ivitem(f, idx, k)))
+  }
+  ^ xs
+}
+
+; the type of pool operand idx, -1 for None
+@ cb_ty (f *%Front, idx s64) s64 {
+  ? idx == 0 {
+    ^ -1
+  }
+  ^ ivnum(f, idx)
+}
+
+; "v3, v4, ..." for the vregs xs (from index from on)
+@ cb_vargs (xs *%Vec<s64>, skip s64) %Str {
+  $~ b = bnew()
+  $~ k s64 = skip
+  * k < xs.n {
+    ? k > skip {
+      bps(&b, ", ")
+    }
+    bps(&b, \fmt("v{}", xs.p[k]))
+    k += 1
+  }
+  ^ bstr(&b)
+}
+
+; ---- types -----------------------------------------------------------------------------
+
+; ctype (cback.py): a float, an int, bool, void; a pointer or an aggregate is void*
+@ cb_ctype (f *%Front, t s64) %Str {
+  $ ty %Ty = f.tys.p[t]
+  ? ty.k == TY_FLOAT {
+    ? ty.bits == 32 {
+      ^ "float"
+    }
+    ^ "double"
+  }
+  ? ty.k == TY_INT {
+    ? ty.signed {
+      ^ \fmt("s{}", ty.size * 8)
+    }
+    ^ \fmt("u{}", ty.size * 8)
+  }
+  ? ty.k == TY_BOOL {
+    ^ "u8"
+  }
+  ? ty.k == TY_VOID {
+    ^ "void"
+  }
+  ^ "void*"
+}
+
+; the type of a parameter or a return value (cback.py ct): a vector by its name, a float as
+; double, anything else as s64
+@ cb_ct (f *%Front, t s64) %Str {
+  $ ty %Ty = f.tys.p[t]
+  ? ty.k == TY_VEC {
+    ^ ty.s
+  }
+  ? ty.k == TY_FLOAT {
+    ^ "double"
+  }
+  ^ "s64"
+}
+
+; narrow (cback.py): the expression e cut to type t (-1 for none)
+@ cb_narrow (f *%Front, e %Str, t s64) %Str {
+  ? t < 0 {
+    ^ e
+  }
+  $ ty %Ty = f.tys.p[t]
+  ? ty.k == TY_BOOL {
+    ^ \fmt("(s64)(u8)({})", e)
+  }
+  ? (ty.k != TY_INT) || (ty.size == 8) {
+    ^ e
+  }
+  ? ty.signed {
+    ^ \fmt("(s64)(s{})({})", ty.size * 8, e)
+  }
+  ^ \fmt("(s64)(u{})({})", ty.size * 8, e)
+}
+
+; mem (cback.py): the memory access of size bytes at addr
+@ cb_mem (addr %Str, size s64, signed b, isf b) %Str {
+  $~ p %Str = "m_u"
+  ? isf {
+    p = "m_f"
+  } : ? signed {
+    p = "m_s"
+  }
+  ^ \fmt("(({}{}*)({}))->x", p, size * 8, addr)
+}
+
+; ---- functions -------------------------------------------------------------------------
+
+; the C prototype of function fi (cback.py proto), without the ; or the body
+@ cb_proto (f *%Front, fi s64) %Str {
+  $ fn %IFn = f.funcs.p[fi]
+  $~ ps %Str = ""
+  $~ k s64 = 0
+  * k < fn.pars.n {
+    $ pr %Par = fn.pars.p[k]
+    ? k > 0 {
+      ps = \fmt("{}, ", ps)
+    }
+    ps = \fmt("{}{} v{}", ps, cb_ct(f, pr.ty), cb_iv(f, pr.home))
+    k += 1
+  }
+  ? fn.pars.n == 0 {
+    ps = "void"
+  }
+  $~ link %Str = "static "
+  ? seq(fn.name, "@!") {
+    link = ""
+  }
+  ^ \fmt("{}{} {}({})", link, cb_ct(f, fn.ret), cb_fname(fn.name), ps)
+}
+
+
+; the signature of a call through a pointer (cback.py fsig): the argument flags, then the result
+@ cb_fsig (f *%Front, argf *%Vec<s64>, retf b) %Str {
+  $~ b = bnew()
+  ? retf {
+    bps(&b, "double")
+  } : {
+    bps(&b, "s64")
+  }
+  bps(&b, "(*)(")
+  ? argf.n == 0 {
+    bps(&b, "void")
+  }
+  * k 0 argf.n {
+    ? k > 0 {
+      bps(&b, ", ")
+    }
+    ? argf.p[k] != 0 {
+      bps(&b, "double")
+    } : {
+      bps(&b, "s64")
+    }
+  }
+  bpc(&b, 0x29)
+  ^ bstr(&b)
+}
+
+; ---- functions and the program ---------------------------------------------------------
+
+; is v one of the parameter vregs pv
+@ cb_ispar (pv *%Vec<s64>, v s64) b {
+  * k 0 pv.n {
+    ? pv.p[k] == v {
+      ^ 1
+    }
+  }
+  ^ 0
+}
+
+; one function (cback.py func): its prototype, the declarations of its vregs and slots, its
+; instructions, and a trap at the end
+@ cb_func (f *%Front, fi s64, o *%Buf) v {
+  $ fn %IFn = f.funcs.p[fi]
+  bps(o, cb_proto(f, fi))
+  cb_ln(o, " {")
+  $~ pv %Vec<s64> = vnew<s64>()
+  * k 0 fn.pars.n {
+    vpush(&pv, cb_iv(f, fn.pars.p[k].home))
+  }
+  $~ ints %Vec<s64> = vnew<s64>()
+  $~ flts %Vec<s64> = vnew<s64>()
+  * v 0 fn.nvreg {
+    $ vt s64 = f.vvt.p[fn.vbase + v]
+    ? cb_ispar(&pv, v) == 0 {
+      ? vt >= 0 {
+        bps(o, \fmt("  {} v{} = ", f.tys.p[vt].s, v))
+        cb_ln(o, "{0};")
+      } : ? f.vfl.p[fn.vbase + v] == 1 {
+        vpush(&flts, v)
+      } : {
+        vpush(&ints, v)
+      }
+    }
+  }
+  ? ints.n > 0 {
+    bps(o, "  s64 ")
+    * k 0 ints.n {
+      ? k > 0 {
+        bps(o, ", ")
+      }
+      bps(o, \fmt("v{} = 0", ints.p[k]))
+    }
+    cb_ln(o, ";")
+  }
+  ? flts.n > 0 {
+    bps(o, "  double ")
+    * k 0 flts.n {
+      ? k > 0 {
+        bps(o, ", ")
+      }
+      bps(o, \fmt("v{} = 0", flts.p[k]))
+    }
+    cb_ln(o, ";")
+  }
+  * s 0 fn.nslot {
+    $ sl %ISlot = f.slots.p[fn.sbase + s]
+    cb_ln(o, \fmt("  u8 sl{}[{}] __attribute__((aligned({})));", s, max(sl.size, 1), max(sl.align, 1)))
+  }
+  $~ k s64 = fn.i0
+  * k < fn.i1 {
+    cb_ins(f, k, o)
+    k += 1
+  }
+  cb_ln(o, "  __builtin_trap();")
+  cb_ln(o, "}")
+}
+
+; the C text of the program (cback.py emit_c): prune, then the prelude, the globals, the rodata,
+; the prototypes, the externs, the entry or the hosted main, and the functions, each on its lines
+@ cb_emit (f *%Front, o *%Buf) v {
+  prune_all(f)
+  cb_prelude(o)
+  $~ pos s64 = 0
+  $~ gi s64 = onext(&f.pglobals, &pos)
+  * gi >= 0 {
+    $ label %Str = okey(&f.pglobals, gi)
+    $ pg %PGlob = oval(&f.pglobals, gi)
+    $~ body = bnew()
+    ? pg.has {
+      bps(&body, " = {")
+      * k 0 pg.init.n {
+        ? k > 0 {
+          bps(&body, ",")
+        }
+        bpn(&body, s64(pg.init.p[k]))
+      }
+      bps(&body, "}")
+    }
+    cb_ln(o, \fmt("static u8 g_{}[{}] __attribute__((aligned({}), used)){};", cb_mangle(label), max(pg.size, 1), max(pg.align, 1), bstr(&body)))
+    gi = onext(&f.pglobals, &pos)
+  }
+  * k 0 f.rodata.n {
+    $ rb %Blob = f.rodata.p[k]
+    $~ rl = bnew()
+    bps(&rl, "{")
+    * j 0 rb.data.n {
+      ? j > 0 {
+        bps(&rl, ",")
+      }
+      bpn(&rl, s64(rb.data.p[j]))
+    }
+    bps(&rl, "};")
+    cb_ln(o, \fmt("static const u8 g_{}[{}] __attribute__((aligned(8))) = {}", cb_mangle(rb.label), max(rb.data.n, 1), bstr(&rl)))
+  }
+  * k 0 f.funcs.n {
+    cb_ln(o, \fmt("{};", cb_proto(f, k)))
+  }
+  $~ xpos s64 = 0
+  $~ xi s64 = onext(&f.externs, &xpos)
+  * xi >= 0 {
+    $ ext %Ext = oval(&f.externs, xi)
+    $~ ab = bnew()
+    * j 0 ext.ps.n {
+      ? j > 0 {
+        bps(&ab, ", ")
+      }
+      bps(&ab, cb_ctype(f, ext.ps.p[j]))
+    }
+    ? ext.variadic {
+      ? ext.ps.n > 0 {
+        bps(&ab, ", ")
+      }
+      bps(&ab, "...")
+    }
+    ? (ext.ps.n == 0) && (ext.variadic == 0) {
+      bps(&ab, "void")
+    }
+    cb_ln(o, \fmt("extern {} {}({});", cb_ctype(f, ext.rt), ext.csym, bstr(&ab)))
+    xi = onext(&f.externs, &xpos)
+  }
+  $ sp %Str = cb_mangle("$g___sp")
+  ? omlen(&f.externs) > 0 {
+    cb_hosted_main(o, sp)
+  } : {
+    cb_entry_stub(o, \fmt("g_{}", sp))
+  }
+  * k 0 f.funcs.n {
+    cb_func(f, k, o)
+  }
+}
+
+; cb_emit over the program of src (the --emit-c path): the front end, then the C text into o
+@ cb_emit_run (src %Str, incs %Vec<%Str>, json s64, check b, o *%Buf) v {
+  $~ ast %Ast = ast_new()
+  $ root %Str = sc_abs(src)
+  $~ f %Front = fe_new(&ast, incs, root, json)
+  f.check = check
+  ; the C backend runs shader code on the CPU too
+  f.shcpu = !check
+  $~ grp %Vec<%Decl> = vnew<%Decl>()
+  fe_load(&f, root, "", 0, &grp, 0)
+  fe_collect(&f)
+  lower_all(&f)
+  ? f.shader && check {
+    ; a shader program checked with --check: no C text (lower_all makes no code for it)
+    ^
+  }
+  cb_emit(&f, o)
+  ^
+}
+

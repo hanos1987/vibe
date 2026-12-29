@@ -1,0 +1,16 @@
+; flags: --emit-wgsl
+%Cell { m mat3, p vec4 }
+%Params { cells [2]%Cell }
+\uniform(0, 0) input_data %Params
+\storage(0, 1) old_cells [2]%Cell
+\storage(0, 2, rw) cells [2]%Cell
+$$ BLOCK u32 = 2
+
+@\compute(BLOCK, 1, 1) bake (gid uvec3 \global_id, lid uvec3 \local_id, ix u32 \local_index, work uvec3 \workgroup_id, size uvec3 \num_workgroups) v {
+  $ i u32 = (gid.x + lid.x + ix + work.x + size.x) % 2
+  $ a %Cell = input_data.cells[i]
+  $ b %Cell = old_cells[i]
+  $ c mat3 = \transpose(a.m * b.m)
+  cells[i] = %Cell{ m: c, p: a.p + b.p }
+  ^
+}

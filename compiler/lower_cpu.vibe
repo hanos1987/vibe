@@ -1,0 +1,1103 @@
+; lower_cpu.vibe: the shader values and operators on the CPU.
+; With f.shcpu (a native x86-64 build), sh_put sends its op here (sh_cpu) and gets ordinary IR back: one
+; scalar op per lane, through the same ld, st and bin ops as scalar CPU code. A vector or matrix is the
+; address of its lanes, a scalar is a register. A vecN lane k is at k x 4 (its element size); a matN is
+; N columns, column c at c x ty_stride(column) and lane r at r x 4 inside it, so the flat lane k of a
+; matrix (memory order, a column at a time) is column k / N, row k % N. A bool lane is one byte.
+;
+; A shader function (f.cur_shf) gets WGSL's arithmetic, scalar or lane by lane:
+; an integer / and % with the divisor 0 and MIN / -1 cases (sh_divmod), shift counts taken & 31, a
+; float to s32 or u32 through shf_f2s and shf_f2u (shader.vibe), and a runtime vector index clamped
+; to the last lane (sh_clamp_index). Other code keeps the plain CPU operators.
+;
+; The maths intrinsics are lane code here, or calls of the shf_ routines
+; of vibelang/stdlib/shader.vibe; discard sets shf_discarded, and a storage write in shader code is
+; skipped while it is set (12.9 item 4). Texture ops call the CPU helpers in shader_texture.vibe.
+; sh_fn_set (below) finds the shader functions, the entries and what they call,
+; known before lowering. Included by lower.vibe after lower_shd.vibe.
+
+<<"heap.vibe"
+<<"front.vibe"
+
+; ---- the lanes of a vector or matrix ----------------------------------------------
+
+; the number of scalar lanes of a vector or matrix type
+@ sh_nlanes (f *%Front, t s64) s64 {
+  ? sh_vec(f, t) {
+    ^ f.tys.p[t].n
+  }
+  ? sh_mat(f, t) {
+    ^ f.tys.p[t].n * f.tys.p[t].n
+  }
+  ^ 1
+}
+
+; the offset of flat lane k of a vector or matrix type t (see the header)
+@ sh_loff (f *%Front, t s64, k s64) s64 {
+  $ esz s64 = tsz(f, sh_elem(f, t))
+  ? sh_mat(f, t) {
+    $ n s64 = f.tys.p[t].n
+    ^ ((k / n) * ty_stride(&f.tys, f.tys.p[t].to)) + ((k % n) * esz)
+  }
+  ^ k * esz
+}
+
+; the address base + off (a 64-bit add, as the pointer arithmetic of lower.vibe)
+@ sh_addr (f *%Front, base s64, off s64) s64 {
+  ? off == 0 {
+    ^ base
+  }
+  $ o s64 = fv_new(f, 0)
+  em(f, "const", kint(f, o), kint(f, off), 0, 0, 0)
+  $ r s64 = fv_new(f, 0)
+  em(f, "bin", kint(f, r), kstr(f, "+"), kint(f, base), kint(f, o), kty(f, tp(f, "u64")))
+  ^ r
+}
+
+; the lane of type et at base + off, loaded
+@ sh_ld (f *%Front, base s64, off s64, et s64) s64 {
+  ^ ld(f, sh_addr(f, base, off), et)
+}
+
+; the lane v of type et stored at base + off
+@ sh_st (f *%Front, base s64, off s64, v s64, et s64) v {
+  st(f, sh_addr(f, base, off), v, et)
+  ^
+}
+
+; flat lane k of the vector or matrix t at base, loaded
+@ sh_get (f *%Front, base s64, t s64, k s64) s64 {
+  ^ sh_ld(f, base, sh_loff(f, t, k), sh_elem(f, t))
+}
+
+; the value of lane k of an operand: a lane of an aggregate at reg, or the scalar reg itself (a
+; scalar operand of a vector op, such as the factor of v * s). et is the lane type.
+@ sh_src (f *%Front, reg s64, t s64, k s64, et s64) s64 {
+  ? sh_any(f, t) {
+    ^ sh_ld(f, reg, sh_loff(f, t, k), et)
+  }
+  ^ reg
+}
+
+; every lane of the vector or matrix at base, in flat order, appended to out (a matrix by column)
+@ sh_flat (f *%Front, base s64, t s64, out *%Vec<s64>) v {
+  * k 0 sh_nlanes(f, t) {
+    vpush(out, sh_get(f, base, t, k))
+  }
+  ^
+}
+
+; stores the lanes regs[pos ..] into the layout of t at base (an array takes its elements in order, a
+; vector or matrix its lanes in flat order, a scalar one value). Returns the position after them.
+@ sh_fill (f *%Front, base s64, t s64, regs %Vec<s64>, pos s64) s64 {
+  $~ k s64 = pos
+  ? tk(f, t) == TY_ARR {
+    $ el s64 = f.tys.p[t].to
+    $ stride s64 = ty_stride(&f.tys, el)
+    * i 0 f.tys.p[t].n {
+      k = sh_fill(f, sh_addr(f, base, i * stride), el, regs, k)
+    }
+    ^ k
+  }
+  ? sh_vec(f, t) || sh_mat(f, t) {
+    * j 0 sh_nlanes(f, t) {
+      sh_st(f, base, sh_loff(f, t, j), regs.p[k], sh_elem(f, t))
+      k += 1
+    }
+    ^ k
+  }
+  st(f, base, regs.p[k], t)
+  ^ k + 1
+}
+
+; ---- lane arithmetic ---------------------------------------------------------------
+
+; the bool result of the branch on c: yes when c is 1, no when it is 0 (a register of type et)
+@ sh_sel (f *%Front, c s64, yes s64, no s64, et s64) s64 {
+  $ d s64 = newv(f, et)
+  $ ly %Str = lab_new(f, "sy")
+  $ ln %Str = lab_new(f, "sn")
+  $ lx %Str = lab_new(f, "sx")
+  em(f, "br", kint(f, c), kstr(f, ly), kstr(f, ln), 0, 0)
+  em(f, "label", kstr(f, ly), 0, 0, 0, 0)
+  em(f, "mov", kint(f, d), kint(f, yes), 0, 0, 0)
+  em(f, "jmp", kstr(f, lx), 0, 0, 0, 0)
+  em(f, "label", kstr(f, ln), 0, 0, 0, 0)
+  em(f, "mov", kint(f, d), kint(f, no), 0, 0, 0)
+  em(f, "label", kstr(f, lx), 0, 0, 0, 0)
+  ^ d
+}
+
+; a constant of type et (an int or a float register)
+@ sh_const (f *%Front, v s64, et s64) s64 {
+  $ r s64 = newv(f, et)
+  em(f, "const", kint(f, r), kint(f, v), 0, 0, 0)
+  ^ r
+}
+
+; the shader integer / or % of x by y (sh_lane, in shader code): the divisor 0 divides as 1, which
+; gives x for / and 0 for %, as WGSL says; a divisor of -1 on a signed lane (where MIN / -1 traps)
+; divides by 1 and negates for /, and gives 0 for %
+@ sh_divmod (f *%Front, op %Str, x s64, y s64, et s64) s64 {
+  $ signed b = (tk(f, et) == TY_INT) && f.tys.p[et].signed
+  $ zc s64 = sh_const(f, 0, et)
+  $ oc s64 = sh_const(f, 1, et)
+  $ dz s64 = fv_new(f, 0)
+  em(f, "cmp", kint(f, dz), kstr(f, "=="), kint(f, y), kint(f, zc), kbool(f, 0))
+  $~ dd s64 = sh_sel(f, dz, oc, y, et)
+  $~ n1 s64 = -1
+  $~ res s64 = -1
+  ? signed {
+    $ mc s64 = sh_const(f, -1, et)
+    $ nm s64 = fv_new(f, 0)
+    em(f, "cmp", kint(f, nm), kstr(f, "=="), kint(f, y), kint(f, mc), kbool(f, 1))
+    n1 = nm
+    dd = sh_sel(f, nm, oc, dd, et)
+  }
+  $ q s64 = newv(f, et)
+  em(f, "bin", kint(f, q), kstr(f, op), kint(f, x), kint(f, dd), kty(f, et))
+  res = q
+  ? signed && seq(op, "/") {
+    $ ng s64 = newv(f, et)
+    em(f, "bin", kint(f, ng), kstr(f, "-"), kint(f, zc), kint(f, x), kty(f, et))
+    res = sh_sel(f, n1, ng, q, et)
+  }
+  ^ res
+}
+
+; the value x op y on lanes of type et: the arithmetic and shift ops, & | ^ on integers, and && || on
+; bools (both sides evaluated). Shader code takes WGSL's integer rules (sh_divmod and the & 31 shift).
+@ sh_lane (f *%Front, op %Str, x s64, y s64, et s64) s64 {
+  ? tk(f, et) == TY_BOOL {
+    $~ bo %Str = "&"
+    ? seq(op, "||") {
+      bo = "|"
+    }
+    $ bd s64 = fv_new(f, 0)
+    em(f, "bin", kint(f, bd), kstr(f, bo), kint(f, x), kint(f, y), kty(f, tp(f, "u32")))
+    ^ bd
+  }
+  ? tk(f, et) == TY_FLOAT {
+    $ fd s64 = fv_new(f, 1)
+    em(f, "fbin", kint(f, fd), kstr(f, op), kint(f, x), kint(f, y), kint(f, f.tys.p[et].bits))
+    ^ fd
+  }
+  ? f.cur_shf && ((op == "/") || (op == "%")) {
+    ^ sh_divmod(f, op, x, y, et)
+  }
+  $~ cnt s64 = y
+  ? f.cur_shf && ((op == "<<") || (op == ">>")) {
+    $ m31 s64 = sh_const(f, 31, tp(f, "u32"))
+    $ mk s64 = fv_new(f, 0)
+    em(f, "bin", kint(f, mk), kstr(f, "&"), kint(f, y), kint(f, m31), kty(f, tp(f, "u32")))
+    cnt = mk
+  }
+  $ d s64 = newv(f, et)
+  em(f, "bin", kint(f, d), kstr(f, op), kint(f, x), kint(f, cnt), kty(f, et))
+  ^ d
+}
+
+; x < y and the other comparisons of the names of \eq \ne \lt \le \gt \ge, on lanes of type et: a bool
+@ sh_cmp (f *%Front, cop %Str, x s64, y s64, et s64) s64 {
+  $ d s64 = fv_new(f, 0)
+  ? tk(f, et) == TY_FLOAT {
+    em(f, "fcmp", kint(f, d), kstr(f, cop), kint(f, x), kint(f, y), kint(f, f.tys.p[et].bits))
+    ^ d
+  }
+  $ signed b = (tk(f, et) == TY_INT) && f.tys.p[et].signed
+  em(f, "cmp", kint(f, d), kstr(f, cop), kint(f, x), kint(f, y), kbool(f, signed))
+  ^ d
+}
+
+; the cmp op text of an intrinsic name (eq ne lt le gt ge)
+@ sh_cmp_text (name %Str) %Str {
+  ? seq(name, "eq") {
+    ^ "=="
+  } : ? seq(name, "ne") {
+    ^ "!="
+  } : ? seq(name, "lt") {
+    ^ "<"
+  } : ? seq(name, "le") {
+    ^ "<="
+  } : ? seq(name, "gt") {
+    ^ ">"
+  }
+  ^ ">="
+}
+
+; -x on a float or signed lane of type et
+@ sh_neg (f *%Front, x s64, et s64) s64 {
+  ? tk(f, et) == TY_FLOAT {
+    $ fd s64 = fv_new(f, 1)
+    em(f, "fun", kint(f, fd), kstr(f, "-"), kint(f, x), kint(f, f.tys.p[et].bits), 0)
+    ^ fd
+  }
+  $ d s64 = newv(f, et)
+  em(f, "un", kint(f, d), kstr(f, "-"), kint(f, x), kty(f, et), 0)
+  ^ d
+}
+
+; !x on a bool lane: x == 0
+@ sh_not (f *%Front, x s64) s64 {
+  $ z s64 = sh_const(f, 0, tp(f, "b"))
+  $ d s64 = fv_new(f, 0)
+  em(f, "cmp", kint(f, d), kstr(f, "=="), kint(f, x), kint(f, z), kbool(f, 0))
+  ^ d
+}
+
+; a float to s32 or u32 in shader code: shf_f2s or shf_f2u (shader.vibe) truncates and clamps
+@ sh_f2i (f *%Front, x s64, to s64) s64 {
+  $~ fn %Str = "shf_f2s"
+  ? !f.tys.p[to].signed {
+    fn = "shf_f2u"
+  }
+  $~ args %Vec<s64> = vnew<s64>()
+  $~ flags %Vec<s64> = vnew<s64>()
+  vpush(&args, kint(f, x))
+  vpush(&flags, kbool(f, 1))
+  $ d s64 = newv(f, to)
+  em(f, "call", kint(f, d), kstr(f, fn), klist(f, args), klist(f, flags), kbool(f, 0))
+  f.cur_calls = 1
+  vfree(&args)
+  vfree(&flags)
+  ^ d
+}
+
+; x converted from lane type from to lane type to (a conversion that is not a cast of one type)
+@ sh_conv (f *%Front, x s64, from s64, to s64) s64 {
+  ? teq(f, from, to) {
+    ^ x
+  }
+  ? f.cur_shf && (tk(f, from) == TY_FLOAT) && (tk(f, to) == TY_INT) {
+    ^ sh_f2i(f, x, to)
+  }
+  $ d s64 = newv(f, to)
+  em(f, "cvt", kint(f, d), kint(f, x), kty(f, from), kty(f, to), 0)
+  ^ d
+}
+
+; the index of a vector or matrix read or write in shader code, clamped to 0 .. n-1 (WGSL allows any
+; index in range; the clamp is WGSL's out-of-range rule, 12.5)
+@ sh_clamp_index (f *%Front, iv s64, it s64, n s64) s64 {
+  $ signed b = (tk(f, it) == TY_INT) && f.tys.p[it].signed
+  $ zc s64 = sh_const(f, 0, it)
+  $ lo s64 = fv_new(f, 0)
+  em(f, "cmp", kint(f, lo), kstr(f, "<"), kint(f, iv), kint(f, zc), kbool(f, signed))
+  $ low s64 = sh_sel(f, lo, zc, iv, it)
+  $ lm s64 = sh_const(f, n - 1, it)
+  $ hi s64 = fv_new(f, 0)
+  em(f, "cmp", kint(f, hi), kstr(f, ">"), kint(f, low), kint(f, lm), kbool(f, signed))
+  ^ sh_sel(f, hi, lm, low, it)
+}
+
+; a feature this build does not have yet: the first such one is the message the build stops with
+@ sh_nope (f *%Front, msg %Str) v {
+  ? f.shnot.n == 0 {
+    f.shnot = msg
+  }
+  ^
+}
+
+; a result of type t that an op which stopped the build does not write: a slot or a register
+@ sh_res (f *%Front, t s64) s64 {
+  ? tagg(f, t) {
+    ^ sh_slot(f, t)
+  }
+  ^ newv(f, t)
+}
+
+; ---- the ops (sh_put on f.shcpu) ---------------------------------------------------
+
+; the CPU form of one shader op: op is the kind (shbin, shscale, shun, shcon, shconst, shintr, shtex)
+@ sh_cpu (f *%Front, op %Str, name %Str, t s64, args %Vec<s64>, ats %Vec<s64>) s64 {
+  ? seq(op, "shbin") {
+    ^ sh_c_bin(f, name, t, args, ats)
+  } : ? seq(op, "shscale") {
+    ^ sh_c_scale(f, name, t, args, ats)
+  } : ? seq(op, "shun") {
+    ^ sh_c_un(f, name, t, args, ats)
+  } : ? seq(op, "shcon") {
+    ^ sh_c_con(f, name, t, args, ats)
+  } : ? seq(op, "shconst") {
+    ^ sh_c_const(f, t, args)
+  } : ? seq(op, "shintr") {
+    ^ sh_c_intr(f, name, t, args, ats)
+  }
+  ^ sh_c_texture(f, name, t, args, ats)
+}
+
+; x op y for vectors and matrices: the componentwise ops of one type, the shifts (a uvec or u32
+; count), the bool && and ||, and the products mat * vec, vec * mat and mat * mat
+@ sh_c_bin (f *%Front, name %Str, t s64, args %Vec<s64>, ats %Vec<s64>) s64 {
+  $ x s64 = args.p[0]
+  $ y s64 = args.p[1]
+  $ tx s64 = ats.p[0]
+  $ ty s64 = ats.p[1]
+  $ dst s64 = sh_slot(f, t)
+  $ et s64 = sh_elem(f, t)
+  ? sh_mat(f, tx) && sh_vec(f, ty) && seq(name, "*") {
+    $ n s64 = f.tys.p[tx].n
+    * r 0 n {
+      $~ acc s64 = -1
+      * k 0 n {
+        $ m s64 = sh_ld(f, x, sh_loff(f, tx, (k * n) + r), et)
+        $ v s64 = sh_ld(f, y, sh_loff(f, ty, k), et)
+        ? k == 0 {
+          acc = sh_lane(f, "*", m, v, et)
+        } : {
+          acc = sh_lane(f, "+", acc, sh_lane(f, "*", m, v, et), et)
+        }
+      }
+      sh_st(f, dst, sh_loff(f, t, r), acc, et)
+    }
+    ^ dst
+  }
+  ? sh_vec(f, tx) && sh_mat(f, ty) && seq(name, "*") {
+    $ n s64 = f.tys.p[ty].n
+    * c 0 n {
+      $~ acc s64 = -1
+      * k 0 n {
+        $ v s64 = sh_ld(f, x, sh_loff(f, tx, k), et)
+        $ m s64 = sh_ld(f, y, sh_loff(f, ty, (c * n) + k), et)
+        ? k == 0 {
+          acc = sh_lane(f, "*", v, m, et)
+        } : {
+          acc = sh_lane(f, "+", acc, sh_lane(f, "*", v, m, et), et)
+        }
+      }
+      sh_st(f, dst, sh_loff(f, t, c), acc, et)
+    }
+    ^ dst
+  }
+  ? sh_mat(f, tx) && sh_mat(f, ty) && seq(name, "*") {
+    $ n s64 = f.tys.p[tx].n
+    * c 0 n {
+      * r 0 n {
+        $~ acc s64 = -1
+        * k 0 n {
+          $ a s64 = sh_ld(f, x, sh_loff(f, tx, (k * n) + r), et)
+          $ b s64 = sh_ld(f, y, sh_loff(f, ty, (c * n) + k), et)
+          ? k == 0 {
+            acc = sh_lane(f, "*", a, b, et)
+          } : {
+            acc = sh_lane(f, "+", acc, sh_lane(f, "*", a, b, et), et)
+          }
+        }
+        sh_st(f, dst, sh_loff(f, t, (c * n) + r), acc, et)
+      }
+    }
+    ^ dst
+  }
+  * k 0 sh_nlanes(f, t) {
+    $ xl s64 = sh_src(f, x, tx, k, et)
+    $ yl s64 = sh_src(f, y, ty, k, et)
+    sh_st(f, dst, sh_loff(f, t, k), sh_lane(f, name, xl, yl, et), et)
+  }
+  ^ dst
+}
+
+; v * s, s * v and m * s: each lane of the aggregate times the scalar (the op is * or /)
+@ sh_c_scale (f *%Front, name %Str, t s64, args %Vec<s64>, ats %Vec<s64>) s64 {
+  $ dst s64 = sh_slot(f, t)
+  $ et s64 = sh_elem(f, t)
+  $ aggfirst b = sh_any(f, ats.p[0])
+  $~ ax s64 = args.p[0]
+  $~ sc s64 = args.p[1]
+  $~ at s64 = ats.p[0]
+  ? !aggfirst {
+    ax = args.p[1]
+    sc = args.p[0]
+    at = ats.p[1]
+  }
+  * k 0 sh_nlanes(f, t) {
+    $ al s64 = sh_ld(f, ax, sh_loff(f, at, k), et)
+    $~ rl s64 = al
+    ? aggfirst {
+      rl = sh_lane(f, name, al, sc, et)
+    } : {
+      rl = sh_lane(f, name, sc, al, et)
+    }
+    sh_st(f, dst, sh_loff(f, t, k), rl, et)
+  }
+  ^ dst
+}
+
+; -v and !v on each lane
+@ sh_c_un (f *%Front, name %Str, t s64, args %Vec<s64>, ats %Vec<s64>) s64 {
+  $ dst s64 = sh_slot(f, t)
+  $ et s64 = sh_elem(f, t)
+  * k 0 sh_nlanes(f, t) {
+    $ xl s64 = sh_ld(f, args.p[0], sh_loff(f, ats.p[0], k), et)
+    $~ rl s64 = xl
+    ? seq(name, "!") {
+      rl = sh_not(f, xl)
+    } : {
+      rl = sh_neg(f, xl, et)
+    }
+    sh_st(f, dst, sh_loff(f, t, k), rl, et)
+  }
+  ^ dst
+}
+
+; the constructors: splat, convert (lane by lane, a float to integer one saturating in shader code),
+; build (scalars and vectors, in flat order) and bitcast (the same bits, one lane at a time or through a
+; slot for a scalar)
+@ sh_c_con (f *%Front, name %Str, t s64, args %Vec<s64>, ats %Vec<s64>) s64 {
+  ? seq(name, "splat") {
+    $ dst s64 = sh_slot(f, t)
+    $ et s64 = sh_elem(f, t)
+    * k 0 sh_nlanes(f, t) {
+      sh_st(f, dst, sh_loff(f, t, k), args.p[0], et)
+    }
+    ^ dst
+  }
+  ? seq(name, "convert") {
+    $ dst s64 = sh_slot(f, t)
+    $ et s64 = sh_elem(f, t)
+    $ ts0 s64 = ats.p[0]
+    $ es s64 = sh_elem(f, ts0)
+    * k 0 sh_nlanes(f, t) {
+      $ xl s64 = sh_ld(f, args.p[0], sh_loff(f, ts0, k), es)
+      sh_st(f, dst, sh_loff(f, t, k), sh_conv(f, xl, es, et), et)
+    }
+    ^ dst
+  }
+  ? seq(name, "build") {
+    $~ regs %Vec<s64> = vnew<s64>()
+    * i 0 args.n {
+      ? sh_any(f, ats.p[i]) {
+        sh_flat(f, args.p[i], ats.p[i], &regs)
+      } : {
+        vpush(&regs, args.p[i])
+      }
+    }
+    $ dst s64 = sh_slot(f, t)
+    sh_fill(f, dst, t, regs, 0)
+    vfree(&regs)
+    ^ dst
+  }
+  ; bitcast: the lanes of a vector are read again with the new type; a scalar goes through a slot
+  ? sh_vec(f, t) {
+    $ dst s64 = sh_slot(f, t)
+    $ et s64 = sh_elem(f, t)
+    * k 0 sh_nlanes(f, t) {
+      sh_st(f, dst, sh_loff(f, t, k), sh_ld(f, args.p[0], sh_loff(f, ats.p[0], k), et), et)
+    }
+    ^ dst
+  }
+  $ sl s64 = fs_new(f, 4, 4, "shbc")
+  $ sa s64 = fv_new(f, 0)
+  em(f, "lea", kint(f, sa), kslot(f, sl), 0, 0, 0)
+  st(f, sa, args.p[0], ats.p[0])
+  ^ ld(f, sa, t)
+}
+
+; a $$ constant: its lanes (flat order, from sh_fold) written into its layout
+@ sh_c_const (f *%Front, t s64, args %Vec<s64>) s64 {
+  $ dst s64 = sh_slot(f, t)
+  sh_fill(f, dst, t, args, 0)
+  ^ dst
+}
+
+; the intrinsics on lanes: select, all, any, the comparisons \eq \ne \lt \le \gt \ge, and the maths
+; ones (sh_c_math, G2b).
+@ sh_c_intr (f *%Front, name %Str, t s64, args %Vec<s64>, ats %Vec<s64>) s64 {
+  ? seq(name, "select") {
+    ; select(f, t, c): c a bool (one choice for every lane) or a bvec (one bool per lane)
+    $ tf s64 = ats.p[0]
+    $ tt s64 = ats.p[1]
+    $ tc s64 = ats.p[2]
+    ? !sh_any(f, t) {
+      ^ sh_sel(f, args.p[2], args.p[1], args.p[0], t)
+    }
+    $ dst s64 = sh_slot(f, t)
+    $ et s64 = sh_elem(f, t)
+    * k 0 sh_nlanes(f, t) {
+      $ c s64 = sh_src(f, args.p[2], tc, k, tp(f, "b"))
+      $ a s64 = sh_ld(f, args.p[0], sh_loff(f, tf, k), et)
+      $ b s64 = sh_ld(f, args.p[1], sh_loff(f, tt, k), et)
+      sh_st(f, dst, sh_loff(f, t, k), sh_sel(f, c, b, a, et), et)
+    }
+    ^ dst
+  }
+  ? seq(name, "all") || seq(name, "any") {
+    $~ acc s64 = sh_const(f, 0, tp(f, "u32"))
+    $~ bo %Str = "|"
+    ? seq(name, "all") {
+      acc = sh_const(f, 1, tp(f, "u32"))
+      bo = "&"
+    }
+    * k 0 sh_nlanes(f, ats.p[0]) {
+      $ l s64 = sh_get(f, args.p[0], ats.p[0], k)
+      $ na s64 = fv_new(f, 0)
+      em(f, "bin", kint(f, na), kstr(f, bo), kint(f, acc), kint(f, l), kty(f, tp(f, "u32")))
+      acc = na
+    }
+    ^ acc
+  }
+  ? word_in(name, "eq ne lt le gt ge") {
+    $ dst s64 = sh_slot(f, t)
+    $ tx s64 = ats.p[0]
+    $ et s64 = sh_elem(f, tx)
+    $ cop %Str = sh_cmp_text(name)
+    * k 0 sh_nlanes(f, t) {
+      $ xl s64 = sh_ld(f, args.p[0], sh_loff(f, tx, k), et)
+      $ yl s64 = sh_ld(f, args.p[1], sh_loff(f, ats.p[1], k), et)
+      sh_st(f, dst, sh_loff(f, t, k), sh_cmp(f, cop, xl, yl, et), tp(f, "b"))
+    }
+    ^ dst
+  }
+  ? word_in(name, SH_MATH) {
+    ^ sh_c_math(f, name, t, args, ats)
+  }
+  sh_nope(f, \fmt("\\{} on the CPU is not built yet", name))
+  ^ sh_res(f, t)
+}
+
+; ---- the shader functions ---------------------------------
+
+; the call names in a tree of nodes (v is a value index), each once, in order, into names
+@ sh_walk (a *%Ast, v s64, seen *%SMap<s64>, names *%Vec<%Str>) v {
+  $ x %Val = a.vals.p[v]
+  ? x.k == V_NODE {
+    $ n s64 = x.n
+    ? a.nodes.p[n].kind == K_CALL {
+      $ nm %Str = fstr(a, n, "name")
+      ? !smhas(seen, nm) {
+        smset(seen, nm, 1)
+        vpush(names, nm)
+      }
+    }
+    $ nv %Vec<s64> = a.nodes.p[n].fv
+    * i 0 nv.n {
+      sh_walk(a, nv.p[i], seen, names)
+    }
+  } : ? (x.k == V_LIST) || (x.k == V_TUP) {
+    $ its *%Vec<s64> = v_items(a, v)
+    * i 0 its.n {
+      sh_walk(a, its.p[i], seen, names)
+    }
+  }
+  ^
+}
+
+; the shader functions of the program, before any is lowered: the entries, and every function they
+; call (directly or through others), by the names lower_fn uses (an entry is "@name"). Over-approximate:
+; a callee that is not a shader function fails shader_pass for its caller anyway.
+@ sh_fn_set (f *%Front) v {
+  $ a *%Ast = f.ast
+  $~ fnd %SMap<s64> = smnew<s64>()
+  $~ work %Vec<s64> = vnew<s64>()
+  * i 0 f.decls.n {
+    $ d s64 = f.decls.p[i].node
+    $ k s64 = a.nodes.p[d].kind
+    ? k == K_FN {
+      smset(&fnd, dn(a, d), d)
+    } : ? k == K_ENTRY {
+      smset(&f.shfn, \fmt("@{}", dn(a, d)), 1)
+      vpush(&work, d)
+    }
+  }
+  $~ wi s64 = 0
+  * wi < work.n {
+    $ d s64 = work.p[wi]
+    wi += 1
+    $~ seen %SMap<s64> = smnew<s64>()
+    $~ names %Vec<%Str> = vnew<%Str>()
+    sh_walk(a, nd_val(a, d, "body"), &seen, &names)
+    * j 0 names.n {
+      $ nm %Str = names.p[j]
+      ? smhas(&fnd, nm) && (!smhas(&f.shfn, nm)) {
+        smset(&f.shfn, nm, 1)
+        vpush(&work, smget(&fnd, nm, -1))
+      }
+    }
+  }
+  ^
+}
+
+; ---- the maths intrinsics ---------------------------------
+
+; the names sh_c_intr sends to sh_c_math
+$ SH_MATH %Str = "abs sign floor ceil round trunc fract sqrt inversesqrt exp exp2 log log2 sin cos tan asin acos atan atan2 pow saturate min max clamp mix step smoothstep fma dot cross length distance normalize reflect refract faceforward transpose determinant countOneBits reverseBits firstLeadingBit firstTrailingBit dpdx dpdy fwidth dpdxFine dpdyFine dpdxCoarse dpdyCoarse fwidthFine fwidthCoarse"
+
+; the derivatives: on the CPU a derivative is 0 (one fragment alone in its quad)
+$ SH_DERIV %Str = "dpdx dpdy fwidth dpdxFine dpdyFine dpdxCoarse dpdyCoarse fwidthFine fwidthCoarse"
+
+; a float constant v of lane type et (f32 or f64) in a register
+@ sh_fc (f *%Front, v f64, et s64) s64 {
+  $ r s64 = newv(f, et)
+  em(f, "fconst", kint(f, r), kflt(f, v), kint(f, f.tys.p[et].bits), 0, 0)
+  ^ r
+}
+
+; 0 or 1 of lane type et (a float or an integer)
+@ sh_zero (f *%Front, et s64) s64 {
+  ? tk(f, et) == TY_FLOAT {
+    ^ sh_fc(f, 0.0, et)
+  }
+  ^ sh_const(f, 0, et)
+}
+
+@ sh_one (f *%Front, et s64) s64 {
+  ? tk(f, et) == TY_FLOAT {
+    ^ sh_fc(f, 1.0, et)
+  }
+  ^ sh_const(f, 1, et)
+}
+
+; the name of a shader.vibe routine or global in this program: the library's own name, or std.name when the
+; program declares one of the same name (nm_prefix in front.vibe renames the library's)
+@ sh_lib_name (f *%Front, name %Str) %Str {
+  $ pre %Str = \fmt("std.{}", name)
+  ? omhas(&f.fns, pre) || omhas(&f.globals, pre) {
+    ^ pre
+  }
+  ^ name
+}
+
+; a call of a shader.vibe routine on the registers regs (f32 ones when isf, else integers), returning rt
+@ sh_callf (f *%Front, fn %Str, regs %Vec<s64>, isf b, rt s64) s64 {
+  $~ args %Vec<s64> = vnew<s64>()
+  $~ flags %Vec<s64> = vnew<s64>()
+  * i 0 regs.n {
+    vpush(&args, kint(f, regs.p[i]))
+    vpush(&flags, kbool(f, isf))
+  }
+  $ d s64 = newv(f, rt)
+  em(f, "call", kint(f, d), kstr(f, sh_lib_name(f, fn)), klist(f, args), klist(f, flags), kbool(f, isfp_t(f, rt)))
+  f.cur_calls = 1
+  vfree(&args)
+  vfree(&flags)
+  ^ d
+}
+
+; a one-register list (the arguments of sh_callf)
+@ sh_regs1 (x s64) %Vec<s64> {
+  $~ v %Vec<s64> = vnew<s64>()
+  vpush(&v, x)
+  ^ v
+}
+
+@ sh_regs2 (x s64, y s64) %Vec<s64> {
+  $~ v %Vec<s64> = vnew<s64>()
+  vpush(&v, x)
+  vpush(&v, y)
+  ^ v
+}
+
+; sqrt of a float lane (the hardware op, as \sqrt on a scalar)
+@ sh_sqrt_lane (f *%Front, x s64, et s64) s64 {
+  $ d s64 = fv_new(f, 1)
+  em(f, "intr", kint(f, d), kstr(f, "sqrt"), klist1(f, kint(f, x)), 0, kint(f, f.tys.p[et].bits))
+  ^ d
+}
+
+; min and max of two lanes of type et: the one that is smaller (larger), the first when they are equal
+@ sh_lmin (f *%Front, x s64, y s64, et s64) s64 {
+  $ c s64 = sh_cmp(f, "<", y, x, et)
+  ^ sh_sel(f, c, y, x, et)
+}
+
+@ sh_lmax (f *%Front, x s64, y s64, et s64) s64 {
+  $ c s64 = sh_cmp(f, ">", y, x, et)
+  ^ sh_sel(f, c, y, x, et)
+}
+
+; the destination of a lane-wise op of type t: a new slot for a vector, -1 for a scalar
+@ sh_dst (f *%Front, t s64) s64 {
+  ? sh_any(f, t) {
+    ^ sh_slot(f, t)
+  }
+  ^ -1
+}
+
+; the value v of lane k of the result of type t: stored in the slot dst when t is an aggregate
+@ sh_out (f *%Front, dst s64, t s64, k s64, v s64, et s64) s64 {
+  ? sh_any(f, t) {
+    sh_st(f, dst, sh_loff(f, t, k), v, et)
+  }
+  ^ v
+}
+
+; the dot product of the lanes of x and y (of type t, a vector or a scalar), a scalar of type et
+@ sh_dot (f *%Front, x s64, y s64, t s64, et s64) s64 {
+  $~ acc s64 = -1
+  * k 0 sh_nlanes(f, t) {
+    $ p s64 = sh_lane(f, "*", sh_src(f, x, t, k, et), sh_src(f, y, t, k, et), et)
+    ? k == 0 {
+      acc = p
+    } : {
+      acc = sh_lane(f, "+", acc, p, et)
+    }
+  }
+  ^ acc
+}
+
+; the length of x: the square root of its dot product with itself (|x| for a scalar)
+@ sh_len (f *%Front, x s64, t s64, et s64) s64 {
+  ^ sh_sqrt_lane(f, sh_dot(f, x, x, t, et), et)
+}
+
+; the distance between x and y: the length of their difference
+@ sh_dist (f *%Front, x s64, y s64, t s64, et s64) s64 {
+  $~ acc s64 = -1
+  * k 0 sh_nlanes(f, t) {
+    $ d s64 = sh_lane(f, "-", sh_src(f, x, t, k, et), sh_src(f, y, t, k, et), et)
+    $ p s64 = sh_lane(f, "*", d, d, et)
+    ? k == 0 {
+      acc = p
+    } : {
+      acc = sh_lane(f, "+", acc, p, et)
+    }
+  }
+  ^ sh_sqrt_lane(f, acc, et)
+}
+
+; the cross product of two vec3 (t is their type)
+@ sh_cross (f *%Front, a s64, b s64, t s64, et s64) s64 {
+  $ a0 s64 = sh_src(f, a, t, 0, et)
+  $ a1 s64 = sh_src(f, a, t, 1, et)
+  $ a2 s64 = sh_src(f, a, t, 2, et)
+  $ b0 s64 = sh_src(f, b, t, 0, et)
+  $ b1 s64 = sh_src(f, b, t, 1, et)
+  $ b2 s64 = sh_src(f, b, t, 2, et)
+  $ x0 s64 = sh_lane(f, "-", sh_lane(f, "*", a1, b2, et), sh_lane(f, "*", a2, b1, et), et)
+  $ x1 s64 = sh_lane(f, "-", sh_lane(f, "*", a2, b0, et), sh_lane(f, "*", a0, b2, et), et)
+  $ x2 s64 = sh_lane(f, "-", sh_lane(f, "*", a0, b1, et), sh_lane(f, "*", a1, b0, et), et)
+  $ dst s64 = sh_dst(f, t)
+  sh_out(f, dst, t, 0, x0, et)
+  sh_out(f, dst, t, 1, x1, et)
+  sh_out(f, dst, t, 2, x2, et)
+  ^ dst
+}
+
+; the transpose of the matrix at m (type t): flat lane k is the source lane (k % n) n + k / n
+@ sh_transpose (f *%Front, m s64, t s64) s64 {
+  $ dst s64 = sh_slot(f, t)
+  $ et s64 = sh_elem(f, t)
+  $ n s64 = f.tys.p[t].n
+  * k 0 sh_nlanes(f, t) {
+    $ src s64 = ((k % n) * n) + (k / n)
+    sh_st(f, dst, sh_loff(f, t, k), sh_ld(f, m, sh_loff(f, t, src), et), et)
+  }
+  ^ dst
+}
+
+; refract(i, n, eta): zero when k = 1 - eta^2 (1 - (n.i)^2) is below 0, else eta i - (eta (n.i) + sqrt k) n
+@ sh_refract (f *%Front, args %Vec<s64>, ats %Vec<s64>, t s64, et s64) s64 {
+  $ ii s64 = args.p[0]
+  $ nn s64 = args.p[1]
+  $ eta s64 = args.p[2]
+  $ d s64 = sh_dot(f, nn, ii, ats.p[0], et)
+  $ one s64 = sh_one(f, et)
+  $ z s64 = sh_zero(f, et)
+  $ e2 s64 = sh_lane(f, "*", eta, eta, et)
+  $ dd s64 = sh_lane(f, "*", d, d, et)
+  $ kk s64 = sh_lane(f, "-", one, sh_lane(f, "*", e2, sh_lane(f, "-", one, dd, et), et), et)
+  $ neg s64 = sh_cmp(f, "<", kk, z, et)
+  $ sq s64 = sh_sqrt_lane(f, kk, et)
+  $ c s64 = sh_lane(f, "+", sh_lane(f, "*", eta, d, et), sq, et)
+  $ dst s64 = sh_dst(f, t)
+  * k 0 sh_nlanes(f, t) {
+    $ iv s64 = sh_src(f, ii, ats.p[0], k, et)
+    $ nv s64 = sh_src(f, nn, ats.p[1], k, et)
+    $ val s64 = sh_lane(f, "-", sh_lane(f, "*", eta, iv, et), sh_lane(f, "*", c, nv, et), et)
+    sh_out(f, dst, t, k, sh_sel(f, neg, z, val, et), et)
+  }
+  ^ dst
+}
+
+; the value of lane k of a lane-wise maths op: xs are the lanes of its operands, pre the scalar the op
+; needs over the whole operands (n . i for reflect, |v| for normalize, iref . i for faceforward)
+@ sh_lane_fn (f *%Front, name %Str, xs %Vec<s64>, pre s64, et s64) s64 {
+  ? word_in(name, SH_DERIV) {
+    ^ sh_zero(f, et)
+  }
+  $ x s64 = xs.p[0]
+  ? seq(name, "abs") {
+    $ c s64 = sh_cmp(f, "<", x, sh_zero(f, et), et)
+    ^ sh_sel(f, c, sh_neg(f, x, et), x, et)
+  }
+  ? seq(name, "sign") {
+    $ one s64 = sh_one(f, et)
+    $ z s64 = sh_zero(f, et)
+    $ cp s64 = sh_cmp(f, ">", x, z, et)
+    $ cn s64 = sh_cmp(f, "<", x, z, et)
+    ^ sh_lane(f, "-", sh_sel(f, cp, one, z, et), sh_sel(f, cn, one, z, et), et)
+  }
+  ? seq(name, "min") {
+    ^ sh_lmin(f, x, xs.p[1], et)
+  }
+  ? seq(name, "max") {
+    ^ sh_lmax(f, x, xs.p[1], et)
+  }
+  ? seq(name, "clamp") {
+    ^ sh_lmin(f, sh_lmax(f, x, xs.p[1], et), xs.p[2], et)
+  }
+  ? seq(name, "saturate") {
+    ^ sh_lmin(f, sh_lmax(f, x, sh_zero(f, et), et), sh_one(f, et), et)
+  }
+  ? seq(name, "step") {
+    ; step(edge, x): 0 when x is below the edge, else 1
+    $ c s64 = sh_cmp(f, "<", xs.p[1], x, et)
+    ^ sh_sel(f, c, sh_zero(f, et), sh_one(f, et), et)
+  }
+  ? seq(name, "mix") {
+    ; a (1 - t) + b t
+    $ one s64 = sh_one(f, et)
+    $ ta s64 = sh_lane(f, "*", x, sh_lane(f, "-", one, xs.p[2], et), et)
+    ^ sh_lane(f, "+", ta, sh_lane(f, "*", xs.p[1], xs.p[2], et), et)
+  }
+  ? seq(name, "smoothstep") {
+    ; t = clamp((x - e0) / (e1 - e0), 0, 1), then t t (3 - 2 t)
+    $ u s64 = sh_lane(f, "/", sh_lane(f, "-", xs.p[2], x, et), sh_lane(f, "-", xs.p[1], x, et), et)
+    $ tt s64 = sh_lmin(f, sh_lmax(f, u, sh_zero(f, et), et), sh_one(f, et), et)
+    $ two s64 = sh_fc(f, 2.0, et)
+    $ three s64 = sh_fc(f, 3.0, et)
+    ^ sh_lane(f, "*", sh_lane(f, "*", tt, tt, et), sh_lane(f, "-", three, sh_lane(f, "*", two, tt, et), et), et)
+  }
+  ? seq(name, "fma") {
+    ; computed in f64 and rounded once
+    $ f64t s64 = tp(f, "f64")
+    $ pa s64 = sh_lane(f, "*", sh_conv(f, x, et, f64t), sh_conv(f, xs.p[1], et, f64t), f64t)
+    $ s s64 = sh_lane(f, "+", pa, sh_conv(f, xs.p[2], et, f64t), f64t)
+    ^ sh_conv(f, s, f64t, et)
+  }
+  ? seq(name, "sqrt") {
+    ^ sh_sqrt_lane(f, x, et)
+  }
+  ? seq(name, "inversesqrt") {
+    ^ sh_lane(f, "/", sh_one(f, et), sh_sqrt_lane(f, x, et), et)
+  }
+  ? seq(name, "normalize") {
+    ^ sh_lane(f, "/", x, pre, et)
+  }
+  ? seq(name, "reflect") {
+    ; i - 2 (n.i) n, with x = i and xs[1] = n
+    $ two s64 = sh_fc(f, 2.0, et)
+    ^ sh_lane(f, "-", x, sh_lane(f, "*", sh_lane(f, "*", two, pre, et), xs.p[1], et), et)
+  }
+  ? seq(name, "faceforward") {
+    ; n when iref.i is below 0, else -n
+    $ c s64 = sh_cmp(f, "<", pre, sh_zero(f, et), et)
+    ^ sh_sel(f, c, x, sh_neg(f, x, et), et)
+  }
+  ? seq(name, "countOneBits") {
+    ; the bits of the 32-bit lane, zero-extended, through the 64-bit popcnt
+    $ u32t s64 = tp(f, "u32")
+    $ u64t s64 = tp(f, "u64")
+    $ x64 s64 = sh_conv(f, sh_conv(f, x, et, u32t), u32t, u64t)
+    $ pc s64 = fv_new(f, 0)
+    em(f, "intr", kint(f, pc), kstr(f, "popcnt"), klist1(f, kint(f, x64)), 0, 0)
+    ^ sh_conv(f, pc, u64t, et)
+  }
+  ? seq(name, "reverseBits") {
+    ^ sh_callf(f, "shf_rev", sh_regs1(x), 0, et)
+  }
+  ? seq(name, "firstTrailingBit") {
+    ^ sh_callf(f, "shf_ft", sh_regs1(x), 0, et)
+  }
+  ? seq(name, "firstLeadingBit") {
+    ; a negative s32 finds the highest bit that differs from its sign bit: the highest set bit of ~x
+    $~ v s64 = x
+    ? (tk(f, et) == TY_INT) && f.tys.p[et].signed {
+      $ c s64 = sh_cmp(f, "<", x, sh_const(f, 0, et), et)
+      $ inv s64 = sh_lane(f, "^", x, sh_const(f, -1, et), et)
+      v = sh_sel(f, c, inv, x, et)
+    }
+    ^ sh_callf(f, "shf_fl", sh_regs1(v), 0, et)
+  }
+  ; the two-operand routines
+  ? seq(name, "pow") || seq(name, "atan2") {
+    ^ sh_callf(f, \fmt("shf_{}", name), sh_regs2(x, xs.p[1]), 1, et)
+  }
+  ; the one-operand routines of shader.vibe, on f32
+  ^ sh_callf(f, \fmt("shf_{}", name), sh_regs1(x), 1, et)
+}
+
+; the maths intrinsics on lanes (sh_c_intr sends them here): a scalar result for dot, length, distance
+; and determinant; for the rest, lane k of each operand into lane k of the result
+@ sh_c_math (f *%Front, name %Str, t s64, args %Vec<s64>, ats %Vec<s64>) s64 {
+  $ et s64 = sh_elem(f, t)
+  ? seq(name, "dot") {
+    ^ sh_dot(f, args.p[0], args.p[1], ats.p[0], et)
+  }
+  ? seq(name, "length") {
+    ^ sh_len(f, args.p[0], ats.p[0], et)
+  }
+  ? seq(name, "distance") {
+    ^ sh_dist(f, args.p[0], args.p[1], ats.p[0], et)
+  }
+  ? seq(name, "determinant") {
+    $~ fn %Str = "shf_det2"
+    ? f.tys.p[ats.p[0]].n == 3 {
+      fn = "shf_det3"
+    } : ? f.tys.p[ats.p[0]].n == 4 {
+      fn = "shf_det4"
+    }
+    ^ sh_callf(f, fn, sh_regs1(args.p[0]), 0, et)
+  }
+  ? seq(name, "transpose") {
+    ^ sh_transpose(f, args.p[0], ats.p[0])
+  }
+  ? seq(name, "cross") {
+    ^ sh_cross(f, args.p[0], args.p[1], ats.p[0], et)
+  }
+  ? seq(name, "refract") {
+    ^ sh_refract(f, args, ats, t, et)
+  }
+  ; the whole-operand scalar of normalize (|v|), reflect (n.i) and faceforward (iref.i)
+  $~ pre s64 = -1
+  ? seq(name, "normalize") {
+    pre = sh_len(f, args.p[0], ats.p[0], et)
+  } : ? seq(name, "reflect") {
+    pre = sh_dot(f, args.p[1], args.p[0], ats.p[0], et)
+  } : ? seq(name, "faceforward") {
+    pre = sh_dot(f, args.p[2], args.p[1], ats.p[0], et)
+  }
+  $ dst s64 = sh_dst(f, t)
+  $~ res s64 = -1
+  * k 0 sh_nlanes(f, t) {
+    $~ xs %Vec<s64> = vnew<s64>()
+    * i 0 args.n {
+      vpush(&xs, sh_src(f, args.p[i], ats.p[i], k, et))
+    }
+    res = sh_out(f, dst, t, k, sh_lane_fn(f, name, xs, pre, et), et)
+    vfree(&xs)
+  }
+  ? sh_any(f, t) {
+    ^ dst
+  }
+  ^ res
+}
+
+; the label of the flag shf_discarded (its library name, see sh_lib_name)
+@ sh_flag_label (f *%Front) %Str {
+  ^ \fmt("$g_{}", sh_lib_name(f, "shf_discarded"))
+}
+
+; discard on the CPU: sets shf_discarded, and execution goes on
+@ sh_discard (f *%Front) v {
+  $ g s64 = fv_new(f, 0)
+  em(f, "leag", kint(f, g), kstr(f, sh_flag_label(f)), 0, 0, 0)
+  st(f, g, sh_const(f, 1, tp(f, "s32")), tp(f, "s32"))
+  ^
+}
+
+; a write to a storage binding in shader code is skipped while shf_discarded is set (12.9 item 4):
+; sh_guard_open starts the store (the branch past it, to the label it returns), sh_guard_close ends it
+@ sh_guard_open (f *%Front) %Str {
+  $ g s64 = fv_new(f, 0)
+  em(f, "leag", kint(f, g), kstr(f, sh_flag_label(f)), 0, 0, 0)
+  $ dv s64 = ld(f, g, tp(f, "s32"))
+  $ lw %Str = lab_new(f, "sw")
+  $ le %Str = lab_new(f, "se")
+  em(f, "br", kint(f, dv), kstr(f, le), kstr(f, lw), 0, 0)
+  em(f, "label", kstr(f, lw), 0, 0, 0, 0)
+  ^ le
+}
+
+@ sh_guard_close (f *%Front, le %Str) v {
+  em(f, "label", kstr(f, le), 0, 0, 0, 0)
+  ^
+}
+
+; is an assignment's target a write to a binding in shader code on the CPU (its root name is a binding,
+; not a local)
+@ sh_guarded (f *%Front, target s64) b {
+  ? !(f.shcpu && f.cur_shf) {
+    ^ 0
+  }
+  $ a *%Ast = f.ast
+  $ rn %Str = sh_root(a, target)
+  ? rn.n == 0 {
+    ^ 0
+  }
+  ^ (scope_get(f, f.cur_scope, rn) < 0) && omhas(&f.binds, rn)
+}
+
+; Coordinates live in ordinary vector slots. Only texture coordinates with
+; scalar integer operands need widening for the CPU library's calling convention.
+@ sh_widen_coord (f *%Front, value s64, ty s64) s64 {
+  $ wide s64 = tp(f, "s64")
+  $ r s64 = newv(f, wide)
+  em(f, "cvt", kint(f, r), kint(f, value), kty(f, ty), kty(f, wide), 0)
+  ^ r
+}
+
+@ sh_c_texture (f *%Front, name %Str, t s64, args %Vec<s64>, ats %Vec<s64>) s64 {
+  $ tn %Str = ts(f, ats.p[0])
+  $~ kind s64 = 0
+  ? word_in(tn, "tex2d_array image2d_array") { kind = 1 }
+  ? word_in(tn, "tex3d image3d") { kind = 2 }
+  ? seq(tn, "texcube") { kind = 3 }
+  $ wide s64 = tp(f, "s64")
+  $ kd s64 = sh_const(f, kind, wide)
+  $ zero s64 = sh_const(f, 0, wide)
+  $~ layer s64 = zero
+  $~ level s64 = zero
+  $~ call %Str = ""
+  $~ regs %Vec<s64> = vnew<s64>()
+  $~ float_arg s64 = -1
+  $~ dest s64 = -1
+  vpush(&regs, args.p[0])
+  ? seq(name, "textureNumLayers") {
+    ^ sh_callf(f, "shf_texture_layers", regs, b(0), t)
+  }
+  ? seq(name, "textureDimensions") {
+    ? args.n == 2 { level = sh_widen_coord(f, args.p[1], ats.p[1]) }
+    call = "shf_texture_dimensions"
+    dest = sh_slot(f, t)
+    vpush(&regs, level)
+    vpush(&regs, kd)
+    vpush(&regs, dest)
+  } : ? seq(name, "textureStore") {
+    call = "shf_image_store"
+    ? kind == 1 { layer = sh_widen_coord(f, args.p[2], ats.p[2]) }
+    vpush(&regs, args.p[1])
+    vpush(&regs, layer)
+    vpush(&regs, kd)
+    vpush(&regs, args.p[args.n - 1])
+  } : ? seq(name, "textureLoad") {
+    call = "shf_texture_load"
+    ? kind == 1 { layer = sh_widen_coord(f, args.p[2], ats.p[2]) }
+    level = sh_widen_coord(f, args.p[args.n - 1], ats.p[args.n - 1])
+    dest = sh_slot(f, tp(f, "uvec4"))
+    vpush(&regs, args.p[1])
+    vpush(&regs, layer)
+    vpush(&regs, level)
+    vpush(&regs, kd)
+    vpush(&regs, dest)
+  } : {
+    call = "shf_texture_sample"
+    ? kind == 1 { layer = sh_widen_coord(f, args.p[3], ats.p[3]) }
+    $~ lod s64 = -1
+    ? seq(name, "textureSampleLevel") {
+      lod = args.p[args.n - 1]
+    } : {
+      lod = newv(f, tp(f, "f32"))
+      em(f, "fconst", kint(f, lod), kflt(f, 0.0), kint(f, 32), 0, 0)
+    }
+    dest = sh_slot(f, t)
+    vpush(&regs, args.p[1])
+    vpush(&regs, args.p[2])
+    vpush(&regs, layer)
+    float_arg = regs.n
+    vpush(&regs, lod)
+    vpush(&regs, kd)
+    vpush(&regs, dest)
+  }
+  $~ inputs %Vec<s64> = vnew<s64>()
+  $~ flags %Vec<s64> = vnew<s64>()
+  * i 0 regs.n {
+    vpush(&inputs, kint(f, regs.p[i]))
+    vpush(&flags, kbool(f, i == float_arg))
+  }
+  em(f, "call", 0, kstr(f, sh_lib_name(f, call)), klist(f, inputs), klist(f, flags), kbool(f, 0))
+  f.cur_calls = 1
+  ? (dest >= 0) && (!tagg(f, t)) {
+    ^ ld(f, dest, t)
+  }
+  ^ dest
+}

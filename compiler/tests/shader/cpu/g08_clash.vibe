@@ -1,0 +1,15 @@
+; g08_clash.vibe: a CPU-only program (no shader types or intrinsics) that defines its own shf_floor
+; compiles and runs: shader.vibe is not loaded for it, so the name is the program's own. The routine adds
+; 1, so shf_floor(2.5) is 3.5 (printed by the f64 format as 3.500000).
+; run:
+; out: user 3.500000
+<<"heap.vibe"
+
+@ shf_floor (x f64) f64 {
+  ^ x + 1.0
+}
+
+@! () s64 {
+  \print("user {}\n", shf_floor(2.5))
+  ^ 0
+}

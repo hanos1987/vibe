@@ -1,0 +1,26 @@
+; edge case: cse keys the operation and its operands in order: the same value through different
+; ops is not one key, a commuted pair is not one key, the same op on the same operands is one, and
+; a redefined operand is not
+; compiled in every mode; exit 0 when every check passes, else the number of the check that failed
+@! () s64 {
+  $~ a s64 = 5
+  $~ b s64 = 7
+  $~ x s64 = a + b
+  $~ y s64 = b + a
+  $~ z s64 = a + b
+  ? (x != 12) { ^ 1 }
+  ? (y != 12) { ^ 2 }
+  ? (z != x) { ^ 3 }
+  $~ p s64 = a * 2
+  $~ q s64 = a << 1
+  ? (p != q) { ^ 4 }
+  $~ w s64 = a + 1
+  $~ u s64 = a - (0 - 1)
+  ? (w != u) { ^ 5 }
+  a = 9
+  $~ v s64 = a + b
+  ? (v != 16) { ^ 6 }
+  ? (x != 12) { ^ 7 }
+  ? ((a * b) == x) { ^ 8 }
+  ^ 0
+}

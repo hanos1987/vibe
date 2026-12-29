@@ -1,0 +1,13 @@
+%Acc { v s64 }
+@ bump (p *s64) v {
+  p' = p' + 1
+}
+@ take (x s64, a %Acc) s64 {
+  bump(&x)
+  a.v += x
+  ^ x + a.v
+}
+@! () s64 {
+  $ a %Acc = %Acc{ v: 2 }
+  ^ take(5, a) + a.v
+}

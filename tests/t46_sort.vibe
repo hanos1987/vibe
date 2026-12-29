@@ -1,0 +1,186 @@
+; coll.vibe: stable merge sort on structs, s64 and %Str; 0, 1, 2 and 100,000 elements
+; out: zero n=0
+; out: one idx=7
+; out: two 1 0
+; out: stable sorted-violations=0 stable-violations=0 n=1000
+; out: identical=1
+; out: desc 5 4 3 2 1
+; out: s64 n=100000 sorted=1 same-sum=1
+; out: rec n=100000 sorted-violations=0 stable-violations=0
+; out: [][app][apple][apple][banana][pear]
+<<"coll.vibe"
+
+%Rec { key s64, idx s64 }
+
+@ rec_less (c *u8, a %Rec, b %Rec) b {
+  ^ a.key < b.key
+}
+
+; less for s64 that reads its direction from *c: 1 means descending
+@ ctx_less (c *u8, a s64, b s64) b {
+  $ desc = *s64(c)'
+  ? desc == 1 {
+    ^ a > b
+  }
+  ^ a < b
+}
+
+; xorshift64: a stream of pseudo-random words from the state at st
+@ rnd (st *u64) u64 {
+  $~ x = st'
+  x ^= (x << 13)
+  x ^= (x >> 7)
+  x ^= (x << 17)
+  st' = x
+  ^ x
+}
+
+; count adjacent pairs out of order, and equal keys out of their input order
+@ rec_order (v *%Vec<%Rec>, bad_sort *s64, bad_stable *s64) v {
+  * i 1 v.n {
+    $ a = v.p[i - 1]
+    $ b = v.p[i]
+    ? a.key > b.key {
+      bad_sort' += 1
+    }
+    ? (a.key == b.key) && (a.idx > b.idx) {
+      bad_stable' += 1
+    }
+  }
+}
+
+@ small_tests () v {
+  $~ z = vnew<%Rec>()
+  sort(&z, @rec_less, *u8(0))
+  ps("zero n=")
+  pnl(z.n)
+  $~ one = vnew<%Rec>()
+  one.vpush(%Rec{ key: 4, idx: 7 })
+  sort(&one, @rec_less, *u8(0))
+  ps("one idx=")
+  pnl(one.p[0].idx)
+  $~ two = vnew<%Rec>()
+  two.vpush(%Rec{ key: 9, idx: 0 })
+  two.vpush(%Rec{ key: 3, idx: 1 })
+  sort(&two, @rec_less, *u8(0))
+  ps("two ")
+  pn(two.p[0].idx)
+  pc(` )
+  pnl(two.p[1].idx)
+}
+
+@ stable_tests () v {
+  ; keys 0..6 repeat, so each key has many equal elements
+  $~ v = vnew<%Rec>()
+  * i 0 1000 {
+    v.vpush(%Rec{ key: (i % 7), idx: i })
+  }
+  sort(&v, @rec_less, *u8(0))
+  $~ bs = 0
+  $~ bt = 0
+  rec_order(&v, &bs, &bt)
+  ps("stable sorted-violations=")
+  pn(bs)
+  ps(" stable-violations=")
+  pn(bt)
+  ps(" n=")
+  pnl(v.n)
+  ; all keys equal: the order must not change at all
+  $~ same = vnew<%Rec>()
+  * i 0 300 {
+    same.vpush(%Rec{ key: 5, idx: i })
+  }
+  sort(&same, @rec_less, *u8(0))
+  $~ ident = 1
+  * i 0 300 {
+    ? same.p[i].idx != i {
+      ident = 0
+    }
+  }
+  ps("identical=")
+  pnl(ident)
+  ; a context pointer picks the direction
+  $~ mode s64 = 1
+  $~ d = vnew<s64>()
+  d.vpush(3)
+  d.vpush(1)
+  d.vpush(2)
+  d.vpush(5)
+  d.vpush(4)
+  sort(&d, @ctx_less, *u8(&mode))
+  ps("desc ")
+  * i 0 d.n {
+    ? i > 0 {
+      pc(` )
+    }
+    pn(d.p[i])
+  }
+  nl()
+}
+
+@ big_tests () v {
+  $~ st u64 = 88172645463325252
+  $~ w = vnew<s64>()
+  $~ sum0 = 0
+  * i 0 100000 {
+    $ x = s64(rnd(&st))
+    w.vpush(x)
+    sum0 += x
+  }
+  sort_s64(&w)
+  $~ sorted = 1
+  $~ sum1 = 0
+  * i 0 100000 {
+    sum1 += w.p[i]
+    ? (i > 0) && (w.p[i - 1] > w.p[i]) {
+      sorted = 0
+    }
+  }
+  ps("s64 n=")
+  pn(w.n)
+  ps(" sorted=")
+  pn(sorted)
+  ps(" same-sum=")
+  pnl(s64(sum0 == sum1))
+  ; records with 1000 distinct keys: the sort must be stable on 100,000 of them
+  $~ st2 u64 = 2463534242
+  $~ r = vnew<%Rec>()
+  * i 0 100000 {
+    r.vpush(%Rec{ key: s64(rnd(&st2) % 1000), idx: i })
+  }
+  sort(&r, @rec_less, *u8(0))
+  $~ bs2 = 0
+  $~ bt2 = 0
+  rec_order(&r, &bs2, &bt2)
+  ps("rec n=")
+  pn(r.n)
+  ps(" sorted-violations=")
+  pn(bs2)
+  ps(" stable-violations=")
+  pnl(bt2)
+}
+
+@ str_tests () v {
+  $~ words = vnew<%Str>()
+  words.vpush("pear")
+  words.vpush("apple")
+  words.vpush("app")
+  words.vpush("")
+  words.vpush("banana")
+  words.vpush("apple")
+  sort_str(&words)
+  * i 0 words.n {
+    pc(`[)
+    ps(words.p[i])
+    pc(`])
+  }
+  nl()
+}
+
+@! () s64 {
+  small_tests()
+  stable_tests()
+  big_tests()
+  str_tests()
+  ^ 0
+}

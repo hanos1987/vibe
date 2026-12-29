@@ -1,0 +1,32 @@
+; A splat of a literal or a $$ constant is one constant vector (v128.const on wasm).
+; The values must match a splat of a variable, lane for lane.
+; out: 4
+; out: -7
+; out: 12
+; out: same
+; exit: 0
+<<"std.vibe"
+<<"heap.vibe"
+
+$$ SCALE f32 = 0.25
+$$ COUNT s32 = 3
+
+@! () s64 {
+  $ a f32x4 = f32x4(0.25)
+  $ b f32x4 = f32x4(SCALE)
+  $ c f32x4 = a * 2.0
+  $ t f32 = \vsum(a + b + c)
+  pnl(s64(t))
+  $ d s32x4 = s32x4(-7)
+  pnl(s64(\vget(d, 1)))
+  $ e s32x4 = s32x4(COUNT)
+  pnl(s64(\vsum(e)))
+  $~ z f32 = 0.25
+  $ v f32x4 = f32x4(z)
+  ? \vsum(v) == \vsum(a) {
+    \print("same\n")
+  } : {
+    \print("different\n")
+  }
+  ^ 0
+}

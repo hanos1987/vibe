@@ -1,0 +1,9 @@
+; flags: --emit-wgsl
+
+@\fragment shade () vec4 {
+  $~ color vec4
+  ? 1 {
+    color = vec4(1.0)
+  }
+  ^ color
+}

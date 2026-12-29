@@ -1,0 +1,294 @@
+; copy_heap: cp and set against byte-loop references, and heap blocks surviving reuse
+; out: cp plain bad=0
+; out: cp left bad=0
+; out: cp right bad=0
+; out: set bad=0
+; out: heap ok
+<<"heap.vibe"
+
+; a byte that depends on the index and a seed
+@ tpat (i s64, seed s64) u8 {
+  $ v s64 = ((i * 37) + (seed * 91) + (i >> 3))
+  ^ u8(v & 255)
+}
+
+@ tfill (p *u8, n s64, seed s64) v {
+  $~ i s64 = 0
+  * (i < n) {
+    p[i] = tpat(i, seed)
+    i = (i + 1)
+  }
+  ^
+}
+
+; count the bytes that do not match the pattern
+@ tcheck (p *u8, n s64, seed s64) s64 {
+  $~ i s64 = 0
+  $~ bad s64 = 0
+  * (i < n) {
+    ? (p[i] != tpat(i, seed)) {
+      bad = (bad + 1)
+    }
+    i = (i + 1)
+  }
+  ^ bad
+}
+
+; count the bytes that differ between two buffers
+@ tdiff (a *u8, b *u8, n s64) s64 {
+  $~ i s64 = 0
+  $~ bad s64 = 0
+  * (i < n) {
+    ? (a[i] != b[i]) {
+      bad = (bad + 1)
+    }
+    i = (i + 1)
+  }
+  ^ bad
+}
+
+; reference copy: a plain forward byte loop
+@ trefcp (d *u8, s *u8, n s64) v {
+  $~ i s64 = 0
+  * (i < n) {
+    d[i] = s[i]
+    i = (i + 1)
+  }
+  ^
+}
+
+; reference fill: a plain byte loop
+@ trefset (d *u8, c u8, n s64) v {
+  $~ i s64 = 0
+  * (i < n) {
+    d[i] = c
+    i = (i + 1)
+  }
+  ^
+}
+
+; cp with separate source and destination, every length and offset
+@ cp_plain () s64 {
+  $~ sb [256]u8
+  $~ d1 [256]u8
+  $~ d2 [256]u8
+  $~ bad s64 = 0
+  $~ n s64 = 0
+  * (n <= 40) {
+    $~ o s64 = 0
+    * (o < 8) {
+      tfill(&sb[0], 256, ((n * 8) + o))
+      set(&d1[0], 0, 256)
+      set(&d2[0], 0, 256)
+      cp(&d1[(7 - o)], &sb[o], n)
+      trefcp(&d2[(7 - o)], &sb[o], n)
+      bad = (bad + tdiff(&d1[0], &d2[0], 256))
+      o = (o + 1)
+    }
+    n = (n + 1)
+  }
+  ^ bad
+}
+
+; cp overlapping with d < s: the forward reference is a true memmove here
+@ cp_left () s64 {
+  $~ a [256]u8
+  $~ b [256]u8
+  $~ bad s64 = 0
+  $~ dist s64 = 1
+  * (dist <= 9) {
+    $~ n s64 = 0
+    * (n <= 40) {
+      tfill(&a[0], 256, ((dist * 41) + n))
+      tfill(&b[0], 256, ((dist * 41) + n))
+      cp(&a[16], &a[(16 + dist)], n)
+      trefcp(&b[16], &b[(16 + dist)], n)
+      bad = (bad + tdiff(&a[0], &b[0], 256))
+      n = (n + 1)
+    }
+    dist = (dist + 1)
+  }
+  ^ bad
+}
+
+; cp overlapping with d > s: the forward byte loop smears the pattern
+@ cp_right () s64 {
+  $~ a [256]u8
+  $~ b [256]u8
+  $~ bad s64 = 0
+  $~ dist s64 = 1
+  * (dist <= 9) {
+    $~ n s64 = 0
+    * (n <= 40) {
+      tfill(&a[0], 256, ((dist * 43) + n))
+      tfill(&b[0], 256, ((dist * 43) + n))
+      cp(&a[(16 + dist)], &a[16], n)
+      trefcp(&b[(16 + dist)], &b[16], n)
+      bad = (bad + tdiff(&a[0], &b[0], 256))
+      n = (n + 1)
+    }
+    dist = (dist + 1)
+  }
+  ^ bad
+}
+
+; set for every length, offset and byte value
+@ set_all () s64 {
+  $~ a [256]u8
+  $~ b [256]u8
+  $ vals [5]u8 = [0, 1, 127, 128, 255]
+  $~ bad s64 = 0
+  $~ n s64 = 0
+  * (n <= 40) {
+    $~ o s64 = 0
+    * (o < 8) {
+      $~ k s64 = 0
+      * (k < 5) {
+        tfill(&a[0], 256, ((n * 8) + o))
+        tfill(&b[0], 256, ((n * 8) + o))
+        set(&a[o], vals[k], n)
+        trefset(&b[o], vals[k], n)
+        bad = (bad + tdiff(&a[0], &b[0], 256))
+        k = (k + 1)
+      }
+      o = (o + 1)
+    }
+    n = (n + 1)
+  }
+  ^ bad
+}
+
+; heap block i: every 8th-ish one is 64 KB, 128 KB or 256 KB, the rest 40..299 bytes
+@ thsz (i s64) s64 {
+  $ r s64 = (i % 8)
+  ? (r == 0) {
+    ^ 65536
+  }
+  ? (r == 1) {
+    ^ 131072
+  }
+  ? (r == 2) {
+    ^ 262144
+  }
+  ^ (40 + ((i * 53) % 260))
+}
+
+; returns 0 when every check passes
+@ theap () s64 {
+  $~ live [64]*u8
+  $~ lsz [64]s64
+  $~ sm [64]*u8
+  $~ smn [64]s64
+  $~ bad s64 = 0
+  $~ i s64 = 0
+  * (i < 64) {
+    $ n s64 = thsz(i)
+    $ p *u8 = new(n)
+    ? (p == *u8(0)) {
+      ^ 1
+    }
+    tfill(p, n, (i + 1))
+    live[i] = p
+    lsz[i] = n
+    i = (i + 1)
+  }
+
+  ; free the big blocks, then take many small ones
+  i = 0
+  * (i < 64) {
+    ? (lsz[i] >= 65536) {
+      del(live[i])
+      live[i] = *u8(0)
+    }
+    i = (i + 1)
+  }
+  $~ j s64 = 0
+  * (j < 64) {
+    $ m s64 = (40 + ((j * 71) % 261))
+    $ q *u8 = new(m)
+    ? (q == *u8(0)) {
+      ^ 1
+    }
+    tfill(q, m, (100 + j))
+    sm[j] = q
+    smn[j] = m
+    j = (j + 1)
+  }
+
+  ; every block still holds its bytes and has room for its size
+  i = 0
+  * (i < 64) {
+    ? (live[i] != *u8(0)) {
+      bad = (bad + tcheck(live[i], lsz[i], (i + 1)))
+      ? (cap_of(live[i]) < lsz[i]) {
+        bad = (bad + 1)
+      }
+    }
+    bad = (bad + tcheck(sm[i], smn[i], (100 + i)))
+    ? (cap_of(sm[i]) < smn[i]) {
+      bad = (bad + 1)
+    }
+    i = (i + 1)
+  }
+
+  ; grow a block: the old bytes must move with it
+  $ g *u8 = renew(live[3], ((lsz[3] * 2) + 100))
+  ? (g == *u8(0)) {
+    ^ 1
+  }
+  bad = (bad + tcheck(g, lsz[3], 4))
+  ? (cap_of(g) < ((lsz[3] * 2) + 100)) {
+    bad = (bad + 1)
+  }
+  live[3] = g
+
+  ; shrink: the same pointer comes back
+  $ sp *u8 = renew(live[4], (lsz[4] / 2))
+  ? (sp != live[4]) {
+    bad = (bad + 1)
+  }
+  bad = (bad + tcheck(sp, lsz[4], 5))
+
+  ; renew of null is new
+  $ z *u8 = renew(*u8(0), 50)
+  ? (z == *u8(0)) {
+    ^ 1
+  }
+  ? (cap_of(z) < 50) {
+    bad = (bad + 1)
+  }
+
+  i = 0
+  * (i < 64) {
+    ? (live[i] != *u8(0)) {
+      del(live[i])
+    }
+    del(sm[i])
+    i = (i + 1)
+  }
+  del(z)
+  ^ bad
+}
+
+@! () s64 {
+  $ bad1 s64 = cp_plain()
+  $ bad2 s64 = cp_left()
+  $ bad3 s64 = cp_right()
+  $ bad4 s64 = set_all()
+  $ hb s64 = theap()
+  ps("cp plain bad=")
+  pnl(bad1)
+  ps("cp left bad=")
+  pnl(bad2)
+  ps("cp right bad=")
+  pnl(bad3)
+  ps("set bad=")
+  pnl(bad4)
+  ? (hb == 0) {
+    ps("heap ok\n")
+  } : {
+    ps("heap bad=")
+    pnl(hb)
+  }
+  ^ 0
+}

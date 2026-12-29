@@ -1,0 +1,10 @@
+; err: e49_c_call.vibe:5:18: shader 'fs': shader code can't call the C function 'puts'
+; exit: 1
+@< "c" puts (*u8) s32
+@\fragment fs (o f32 \loc(0)) vec4 {
+  $~ n s32 = puts(0)
+  ^ vec4(o)
+}
+@! () s64 {
+  ^ 0
+}

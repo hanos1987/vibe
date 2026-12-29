@@ -1,0 +1,13 @@
+; generic names reached through a diamond of includes
+; out: 3
+; out: 5
+<<"std.vibe"
+<<"lib/gs_h.vibe"
+<<"lib/gs_c.vibe"
+<<"lib/gs_t.vibe"
+
+@! () s64 {
+  pnl(usage())
+  pnl(hg<s64>(5))
+  ^ 0
+}

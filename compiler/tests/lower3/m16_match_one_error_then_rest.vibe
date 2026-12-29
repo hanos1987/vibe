@@ -1,0 +1,21 @@
+<<"std.vibe"
+
+; two bad statements in one function: only the first error is reported, the next function is still checked
+%| Sh {
+  |Zed
+  |Zap
+}
+@ f (s %Sh) s64 {
+  ?? s {
+    |Zed { ^ 1 }
+    |Zap { ^ 2 }
+  }
+  ^ 0
+}
+@ g () s64 {
+  $ q s64 = 1 + (2 * "x")
+  ^ q
+}
+@! () s64 {
+  ^ 0
+}

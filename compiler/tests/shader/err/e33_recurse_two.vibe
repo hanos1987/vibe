@@ -1,0 +1,14 @@
+; err: e33_recurse_two.vibe:7:7: shader functions can't recurse ('ga' -> 'gb' -> 'ga')
+; exit: 1
+@ ga (x f32) f32 {
+  ^ gb(x)
+}
+@ gb (x f32) f32 {
+  ^ ga(x)
+}
+@\fragment fs (o f32 \loc(0)) vec4 {
+  ^ vec4(ga(o))
+}
+@! () s64 {
+  ^ 0
+}

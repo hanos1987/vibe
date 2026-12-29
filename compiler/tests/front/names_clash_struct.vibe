@@ -1,0 +1,6 @@
+<<"fs.vibe"
+%Ent { a s64 }
+@! () s64 {
+  $ e %Ent = %Ent{ a: 1 }
+  ^ e.a
+}

@@ -1,0 +1,6 @@
+; err: array length must be an integer constant
+$$ N f64 = 2.5
+$ a [N]u8
+@! () s64 {
+  ^ 0
+}

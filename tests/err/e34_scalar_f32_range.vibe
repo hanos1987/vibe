@@ -1,0 +1,5 @@
+; err: does not fit in f32
+@! () s64 {
+  $ x f32 = 1e300
+  ^ 0
+}

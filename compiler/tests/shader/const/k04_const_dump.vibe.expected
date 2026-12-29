@@ -1,0 +1,19 @@
+type "Str" struct 16 8 T
+field "p" *u8 0
+field "n" s64 8
+fn "@!" [] s64
+global "__sp" *u8 "$g___sp" F
+gdata "$g___sp" 8 8 _
+const "K" vec2 2 4
+const "M" mat2 1 0 0 1
+const "A" [2]vec2 1 2 2 4
+const "N" s64 3
+const "IV" ivec3 1 -2 3
+const "NEG" vec3 -0.5 -1 -2
+decl "k04_const_dump.vibe" GlobalDecl "K"
+decl "k04_const_dump.vibe" GlobalDecl "M"
+decl "k04_const_dump.vibe" GlobalDecl "A"
+decl "k04_const_dump.vibe" GlobalDecl "N"
+decl "k04_const_dump.vibe" GlobalDecl "IV"
+decl "k04_const_dump.vibe" GlobalDecl "NEG"
+decl "k04_const_dump.vibe" FnDecl "@!"

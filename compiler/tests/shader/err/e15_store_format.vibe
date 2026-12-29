@@ -1,0 +1,10 @@
+; err: e15_store_format.vibe:5:3: \textureStore: the value is a uvec4 for this image, got vec4
+; exit: 1
+\image(2, 0, r32uint) cnt image2d
+@ f () vec4 {
+  \textureStore(cnt, ivec2(1, 2), vec4(1.0))
+  ^ vec4(1.0)
+}
+@! () s64 {
+  ^ 0
+}

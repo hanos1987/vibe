@@ -1,0 +1,10 @@
+; err: e76_uniform_bool_field.vibe:4:1: uniform 'cam' can't hold b in field 'flag': use u32 for a flag
+; exit: 1
+%Cam { view mat4, flag b }
+\uniform(0, 0) cam %Cam
+@\fragment fs (o vec2 \loc(0)) vec4 {
+  ^ vec4(cam.view[0].x)
+}
+@! () s64 {
+  ^ 0
+}

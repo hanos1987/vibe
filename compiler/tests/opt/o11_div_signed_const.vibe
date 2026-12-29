@@ -1,0 +1,19 @@
+; edge case: signed division and remainder round toward zero
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  chk((-7 / 2), -3)
+  chk((7 / -2), -3)
+  chk((-7 % 2), -1)
+  chk((7 % -2), 1)
+  chk((-9 / -4), 2)
+  chk((-9 % -4), -1)
+  ^ 0
+}

@@ -1,0 +1,7 @@
+; err: cannot find 'no_such_file.wgsl'
+<<"std.vibe"
+$ src %Str = \embed("no_such_file.wgsl")
+@! () s64 {
+  \1(1, src.p, src.n)
+  ^ 0
+}

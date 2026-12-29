@@ -1,0 +1,11 @@
+%Cell { v vec4 }
+\storage(0, 0) cells [64]%Cell
+\storage(0, 1, rw) out [64]%Cell
+@\compute(8, 8, 1) bake (gid uvec3 \global_id) v {
+  $ i u32 = gid.x
+  out[i].v = cells[i].v * 2.0
+  ^
+}
+@! () s64 {
+  ^ 0
+}

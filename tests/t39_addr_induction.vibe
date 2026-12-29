@@ -1,0 +1,80 @@
+; address induction: indexed accesses in loops whose index is a counter,
+; or an invariant plus a counter (also through a copy), with steps of 1, 2
+; and 3, a read after the step, a conditional step, and byte arrays
+; out: 1032
+; out: -107
+; out: 98949
+; out: 2125
+; out: 137745
+<<"std.vibe"
+
+@! () s64 {
+  $ n = 23
+  $ m = n * n
+  $ a *s64 = *s64(mm(m * 8))
+  $ b *s64 = *s64(mm(m * 8))
+  $ c *s64 = *s64(mm(m * 8))
+  $ q *u8 = *u8(mm(m + 8))
+  * i 0 m {
+    a[i] = ((i * 7) % 19) - 9
+    b[i] = (i * i) % 13
+    q[i] = u8(i % 256)
+  }
+  * i 0 n {
+    * j 0 n {
+      $~ s = 0
+      * k 0 n {
+        s += a[(i * n) + k] * b[(k * n) + j]
+      }
+      c[(i * n) + j] = s
+    }
+  }
+  $~ sum = 0
+  $ off = 5
+  $~ k = 0
+  * k < m {
+    sum += a[k] + b[off + k]
+    k += 3
+  }
+  pnl(sum)
+  $~ t = 0
+  $~ r = 0
+  * t < n {
+    $ u = t
+    r += c[(u * n) + u] + a[t]
+    t += 1
+    r += a[t]
+  }
+  pnl(r)
+  $~ d = m - 1
+  $~ w = 0
+  * d >= 0 {
+    w += (s64(q[d]) * 3) + c[d]
+    d -= 2
+  }
+  pnl(w)
+  $~ e = 0
+  * e < m {
+    c[e] = a[e] - b[e]
+    e += 2
+  }
+  $~ g = 0
+  $~ h = 0
+  * g < m {
+    h += b[g]
+    ? (g % 3) == 0 { g += 2 } : { g += 1 }
+  }
+  pnl(h)
+  $~ x = 0
+  * x < m {
+    x += 1
+    c[x] = c[x] + x
+  }
+  $~ z = 0
+  * z < m {
+    z += 1
+    sum += c[z - 1]
+  }
+  pnl(sum)
+  ^ 0
+}

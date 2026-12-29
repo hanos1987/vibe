@@ -1,0 +1,214 @@
+; Command-line flags, written in VIBE. Include it yourself: <<"flags.vibe"
+;
+;   fl_new () %Flags                                       an empty option table
+;   fl_bool (f *%Flags, name %Str, short u8, help %Str) v  --name, or -c; off unless given
+;   fl_val (f *%Flags, name %Str, short u8, dflt %Str, help %Str) v
+;                                                          --name V, --name=V, -c V or -cV
+;   fl_parse (f *%Flags, args *%Vec<%Str>) %Res<s64, %Str> the arguments after the program
+;                                                          name; Ok gives the positional count
+;   fl_argv (f *%Flags) %Res<s64, %Str>                   the same, from argc() and arg()
+;   fl_on (f *%Flags, name %Str) b                         the option was given
+;   fl_str (f *%Flags, name %Str) %Str                     a value option's value (dflt if not given)
+;   fl_int (f *%Flags, name %Str) s64                      the value as a decimal number (sint)
+;   fl_int_chk (f *%Flags, name %Str) %Res<s64, s64>       the same, Err if it is not one (sint_chk)
+;   fl_usage (f *%Flags, prog %Str) %Str                   the usage text, a heap %Str; del(r.p) when done
+;   f.pos                                                  the positional arguments, in order
+;
+; Use short 0 for an option with no short form. Rules: options may come anywhere, and -- ends
+; them, so what follows is positional. -abc is three bool options. In a cluster a value option
+; takes the rest of it (-n5) or the next argument (-n 5). A value option takes the next argument
+; even when it starts with -. A lone - is positional. Errors, as Err messages: an unknown option,
+; a value option with no value, and a value given to a bool option. A repeated option keeps its
+; last value.
+
+<<"heap.vibe"
+
+%FSpec { name %Str, short u8, val b, dflt %Str, help %Str, given b, value %Str }
+
+%Flags { specs %Vec<%FSpec>, pos %Vec<%Str> }
+
+@ fl_new () %Flags {
+  ^ %Flags{ specs: vnew<%FSpec>(), pos: vnew<%Str>() }
+}
+
+@ fl_bool (f *%Flags, name %Str, short u8, help %Str) v {
+  vpush(&f.specs, %FSpec{ name: name, short: short, val: b(0), dflt: "", help: help, given: b(0), value: "" })
+}
+
+@ fl_val (f *%Flags, name %Str, short u8, dflt %Str, help %Str) v {
+  vpush(&f.specs, %FSpec{ name: name, short: short, val: b(1), dflt: dflt, help: help, given: b(0), value: dflt })
+}
+
+; the index of the option called name, or -1
+@ fl_long (f *%Flags, name %Str) s64 {
+  * k 0 f.specs.n {
+    ? seq(f.specs.p[k].name, name) {
+      ^ k
+    }
+  }
+  ^ -1
+}
+
+; the index of the option with short form c, or -1
+@ fl_short (f *%Flags, c u8) s64 {
+  * k 0 f.specs.n {
+    ? (f.specs.p[k].short != 0) && (f.specs.p[k].short == c) {
+      ^ k
+    }
+  }
+  ^ -1
+}
+
+@ fl_parse (f *%Flags, args *%Vec<%Str>) %Res<s64, %Str> {
+  $~ i s64 = 0
+  $~ only_pos b = 0
+  * i < args.n {
+    $ a = args.p[i]
+    ? only_pos || (a.n < 2) || (a.p[0] != `-) {
+      vpush(&f.pos, a)
+      i += 1
+    } : ? seq(a, "--") {
+      only_pos = 1
+      i += 1
+    } : ? a.p[1] == `- {
+      $ eq = sidx(a, `=)
+      $~ stop s64 = a.n
+      ? eq >= 0 {
+        stop = eq
+      }
+      $ name = ssub(a, 2, stop)
+      $ k = fl_long(f, name)
+      ? k < 0 {
+        ^ %Res|Err(\fmt("unknown option --{}", name))
+      }
+      ? f.specs.p[k].val {
+        ? eq >= 0 {
+          f.specs.p[k].value = ssub(a, eq + 1, a.n)
+        } : {
+          ? (i + 1) >= args.n {
+            ^ %Res|Err(\fmt("option --{} needs a value", name))
+          }
+          f.specs.p[k].value = args.p[i + 1]
+          i += 1
+        }
+      } : ? eq >= 0 {
+        ^ %Res|Err(\fmt("option --{} takes no value", name))
+      }
+      f.specs.p[k].given = b(1)
+      i += 1
+    } : {
+      ; a cluster of short options, such as -vn5
+      $~ j s64 = 1
+      $~ done b = 0
+      * (j < a.n) && (done == 0) {
+        $ c = a.p[j]
+        $ k = fl_short(f, c)
+        ? k < 0 {
+          ^ %Res|Err(\fmt("unknown option -{c}", c))
+        }
+        f.specs.p[k].given = b(1)
+        ? f.specs.p[k].val {
+          ? (j + 1) < a.n {
+            f.specs.p[k].value = ssub(a, j + 1, a.n)
+          } : {
+            ? (i + 1) >= args.n {
+              ^ %Res|Err(\fmt("option -{c} needs a value", c))
+            }
+            f.specs.p[k].value = args.p[i + 1]
+            i += 1
+          }
+          done = b(1)
+        }
+        j += 1
+      }
+      i += 1
+    }
+  }
+  ^ %Res|Ok(f.pos.n)
+}
+
+@ fl_argv (f *%Flags) %Res<s64, %Str> {
+  $~ args %Vec<%Str> = vnew<%Str>()
+  * i 1 argc() {
+    vpush(&args, arg(i))
+  }
+  $ r = fl_parse(f, &args)
+  vfree(&args)
+  ^ r
+}
+
+@ fl_on (f *%Flags, name %Str) b {
+  $ k = fl_long(f, name)
+  ? k < 0 {
+    ^ 0
+  }
+  ^ f.specs.p[k].given
+}
+
+@ fl_str (f *%Flags, name %Str) %Str {
+  $ k = fl_long(f, name)
+  ? k < 0 {
+    ^ ""
+  }
+  ^ f.specs.p[k].value
+}
+
+@ fl_int (f *%Flags, name %Str) s64 {
+  ^ sint(fl_str(f, name))
+}
+
+@ fl_int_chk (f *%Flags, name %Str) %Res<s64, s64> {
+  ^ sint_chk(fl_str(f, name))
+}
+
+; the left column of the usage line for one option, a heap %Str
+@ fl_left (sp *%FSpec) %Str {
+  $~ b = bnew()
+  ? sp.short != 0 {
+    bpc(&b, `-)
+    bpc(&b, sp.short)
+    bps(&b, ", ")
+  } : {
+    bps(&b, "    ")
+  }
+  bps(&b, "--")
+  bps(&b, sp.name)
+  ? sp.val {
+    bps(&b, " VALUE")
+  }
+  ^ bstr(&b)
+}
+
+; the usage text: one line per option, the help aligned after the longest left column
+@ fl_usage (f *%Flags, prog %Str) %Str {
+  $~ out = bnew()
+  bps(&out, "usage: ")
+  bps(&out, prog)
+  bps(&out, " [options] [arguments]\n")
+  $~ width s64 = 0
+  * k 0 f.specs.n {
+    $ l = fl_left(&f.specs.p[k])
+    ? l.n > width {
+      width = l.n
+    }
+    del(l.p)
+  }
+  * k 0 f.specs.n {
+    $ l = fl_left(&f.specs.p[k])
+    bps(&out, "  ")
+    bps(&out, l)
+    * m 0 (width - l.n) {
+      bpc(&out, ` )
+    }
+    bps(&out, "  ")
+    bps(&out, f.specs.p[k].help)
+    ? f.specs.p[k].val && (f.specs.p[k].dflt.n > 0) {
+      bps(&out, " (default ")
+      bps(&out, f.specs.p[k].dflt)
+      bpc(&out, `))
+    }
+    bpc(&out, 10)
+    del(l.p)
+  }
+  ^ bstr(&out)
+}

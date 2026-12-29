@@ -1,0 +1,43 @@
+; run:
+; out: compute done
+<<"../../../../examples/shaders/compute_array.vibe"
+<<"heap.vibe"
+
+@! () s64 {
+  $~ data [120]u8
+  pixels = %ShTexture{ bytes: %Str{ p: &data[0], n: 120 }, width: 5, height: 3, layers: 2, levels: 1, format: TEX_RGBA8UNORM }
+  * z 0 2 {
+    * y 0 4 {
+      * x 0 8 {
+        bake(uvec3(u32(x), u32(y), u32(z)))
+      }
+    }
+  }
+  sampled_pixels = pixels
+  nearest = %ShSampler{ linear: 0, repeat: 0 }
+  * z 0 2 {
+    * y 0 3 {
+      * x 0 5 {
+        inspect(uvec3(u32(x), u32(y), u32(z)))
+      }
+    }
+  }
+  * i 0 30 {
+    $ p s64 = i * 4
+    ? packed[i] != *u32(&data[p])' { ^ 1 }
+    $ z s64 = i / 15
+    $ x s64 = i % 5
+    $ y s64 = (i / 5) % 3
+    ? (data[p] != u8((x * 47) + z)) || (data[p + 1] != u8((y * 89) + z)) || (data[p + 2] != u8(z * 255)) || (data[p + 3] != 255) {
+      ^ 1
+    }
+  }
+  ? argc() > 1 {
+    * i 0 30 {
+      $ p s64 = i * 4
+      \print("{} {} {} {}\n", data[p], data[p + 1], data[p + 2], data[p + 3])
+    }
+  }
+  ps("compute done\n")
+  ^ 0
+}

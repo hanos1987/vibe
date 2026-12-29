@@ -1,0 +1,8 @@
+; err: e56_loc_matrix.vibe:3:23: \loc needs an f32, s32 or u32 scalar or vector, got mat2
+; exit: 1
+@\fragment fs (o mat2 \loc(0)) vec4 {
+  ^ vec4(1.0)
+}
+@! () s64 {
+  ^ 0
+}

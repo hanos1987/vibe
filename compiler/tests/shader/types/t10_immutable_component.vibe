@@ -1,0 +1,10 @@
+; flags: --check
+; err: t10_immutable_component.vibe:5:3: 'v' is immutable; declare it with $~ to assign
+; exit: 1
+@ asg (v vec3) vec3 {
+  v.x = 1.0
+  ^ v
+}
+@! () s64 {
+  ^ 0
+}

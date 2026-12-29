@@ -1,0 +1,44 @@
+; sha256: the NIST vectors, the padding edges (55 to 65, 119, 120, 128 bytes), hexenc
+; out: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+; out: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+; out: 248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1
+; out: cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1
+; out: 9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318
+; out: b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a
+; out: 7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34
+; out: ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb
+; out: 635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0
+; out: 31eba51c313a5c08226adf18d4a359cfdfd8d2e816b13f4af952f7ea6584dcfb
+; out: 2f3d335432c70b580af0e8e1b3674a7c020d683aa5f73aaaedfdc55af904c21c
+; out: 6836cf13bac400e9105071cd6af47084dfacad4e5e302c94bfed24e013afb73e
+; out: 00ff7f
+; out: 186
+<<"sha256.vibe"
+
+@ show (s %Str) v {
+  $ h %Str = sha256_hex(s)
+  ps(h)
+  nl()
+  del(h.p)
+}
+
+@! () s64 {
+  show("")
+  show("abc")
+  show("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+  show("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")
+  $~ buf *u8 = new(200)
+  set(buf, `a, 200)
+  $ lens [8]s64 = [55, 56, 63, 64, 65, 119, 120, 128]
+  * k 0 8 {
+    show(%Str{ p: buf, n: lens[k] })
+  }
+  $ raw [3]u8 = [0, 255, 127]
+  $ hx %Str = hexenc(raw, 3)
+  ps(hx)
+  nl()
+  del(hx.p)
+  $ d [32]u8 = sha256("abc")
+  pnl(s64(d[0]))
+  ^ 0
+}

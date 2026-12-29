@@ -1,0 +1,21 @@
+; edge case: cse keys a float constant by its 64 bits: 0.0 and -0.0 are apart, two NaNs with the
+; same payload are together, and a NaN with another payload is apart from them
+; compiled in every mode; exit 0 when every check passes, else the number of the check that failed
+@! () s64 {
+  $ z f64 = 0.0
+  $ nz f64 = -0.0
+  $ z2 f64 = 0.0
+  $ n1 f64 = \fbits(0x7ff8000000000001)
+  $ n2 f64 = \fbits(0x7ff8000000000001)
+  $ n3 f64 = \fbits(0x7ff8000000000002)
+  ? (\bits(z) != \bits(z2)) { ^ 1 }
+  ? (\bits(z) == \bits(nz)) { ^ 2 }
+  ? ((1.0 / nz) > 0.0) { ^ 3 }
+  ? ((1.0 / z) < 0.0) { ^ 4 }
+  ? (\bits(n1) != \bits(n2)) { ^ 5 }
+  ? (\bits(n1) == \bits(n3)) { ^ 6 }
+  $ s f64 = z + nz
+  $ t f64 = z2 + nz
+  ? (\bits(s) != \bits(t)) { ^ 7 }
+  ^ 0
+}

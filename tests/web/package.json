@@ -1,0 +1,9 @@
+{
+  "name": "vibe-web-tests",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Browser checks for the VIBE web target (tests/web)",
+  "devDependencies": {
+    "playwright": "1.66.1"
+  }
+}

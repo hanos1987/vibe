@@ -1,0 +1,8 @@
+; err: e27_vec_literal_of_scalar_var.vibe:4:15: vec2(...) takes scalars and vectors of f32, got s32
+; exit: 1
+@ f (s s32) vec2 {
+  ^ vec2(1.0, s)
+}
+@! () s64 {
+  ^ 0
+}

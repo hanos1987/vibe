@@ -1,0 +1,4 @@
+; flags: --dump=ast
+@\vertex full (vid u32 \vertex_index, iid u32 \instance_index) vec4 \position {
+  ^ vec4(0.0, 0.0, 0.0, 1.0)
+}

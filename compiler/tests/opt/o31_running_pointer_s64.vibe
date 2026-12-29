@@ -1,0 +1,24 @@
+; edge case: walk an array with a moving pointer
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  $~ a [5]s64 = [1, 2, 3, 4, 5]
+  $~ p *s64 = &a[0]
+  $~ i s64 = 0
+  $~ sum s64 = 0
+  * (i < 5) {
+    sum = (sum + p[0])
+    p = (p + 1)
+    i = (i + 1)
+  }
+  chk(sum, 15)
+  chk((p - &a[0]), 5)
+  ^ 0
+}

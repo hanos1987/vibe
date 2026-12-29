@@ -1,0 +1,16 @@
+; edge case: conditions the folder can decide
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  ? (1 < 2) { chk(1, 1) } : { chk(1, 0) }
+  ? (3 == 4) { chk(2, 0) } : { chk(2, 2) }
+  ? (u8(255) == u8(255)) { chk(3, 3) }
+  ^ 0
+}

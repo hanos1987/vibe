@@ -1,0 +1,764 @@
+; Chrome DevTools Protocol driver over ws.vibe: launch Chrome headless, open pages, drive them.
+; Include it yourself: <<"cdp.vibe". It needs Linux, and TMPDIR (or /tmp) for the profile folder.
+;
+;   cdp_open(exe %Str, extra %Vec<%Str>, ms s64) %Res<%Cdp, %Str>
+;       Chrome at exe (an absolute path), headless, with the switches Playwright 1.66 adds to a
+;       headless launch (the list is in cdp_switches), then extra, then a temp profile and
+;       --remote-debugging-port=0. Waits up to ms for DevToolsActivePort, then connects to the browser.
+;   cdp_new_page(c *%Cdp, w s64, h s64) %Res<s64, %Str>
+;       a new about:blank page at w x h CSS pixels, now the current page. Its errors start empty.
+;   cdp_close_page(c *%Cdp) v                 closes the current page
+;   cdp_goto(c *%Cdp, url %Str, ms s64) %Res<s64, %Str>      Page.navigate, then the load event
+;   cdp_eval(c *%Cdp, expr %Str) %Res<*%JV, %Str>            Runtime.evaluate, awaitPromise, returnByValue:
+;                                                            the value as a tree (nil when undefined)
+;   cdp_eval_str(c *%Cdp, expr %Str) %Res<%Str, %Str>        the value as text ("" if not a string)
+;   cdp_wait_true(c *%Cdp, expr %Str, ms s64) %Res<s64, %Str>  poll the expression until true
+;   cdp_pump(c *%Cdp, ms s64) %Res<s64, %Str>                 handle page events for ms
+;   cdp_rect(c *%Cdp, sel %Str) %Res<%Rect, %Str>            getBoundingClientRect of the first match
+;   cdp_shot(c *%Cdp, path %Str, sel %Str) %Res<s64, %Str>   PNG of the viewport, or of sel's box; the bytes
+;   cdp_move(c *%Cdp, x f64, y f64, buttons s64) %Res<s64, %Str>   mouse move (buttons 1 while dragging)
+;   cdp_down(c *%Cdp) / cdp_up(c *%Cdp) %Res<s64, %Str>      left button at the last mouse position
+;   cdp_wheel(c *%Cdp, dy f64) %Res<s64, %Str>               wheel at the last mouse position
+;   cdp_key(c *%Cdp, down s64, key %Str, code %Str, vk s64, text %Str) %Res<s64, %Str>
+;                                                            key down (1) or up (0), as Playwright sends it
+;   cdp_close(c *%Cdp) v                      Browser.close, then SIGKILL to Chrome's process group, then the
+;                                             profile folder is removed. Safe on any state; call it on every exit path.
+;
+; c.errors (%Vec<%Str>) holds the current page's console errors and uncaught exceptions, in order, as
+; "console: text" and "pageerror: text". c.loaded is 1 after the load event of the current page.
+;
+; Everything is one command at a time on one connection. Commands time out after CDP_TIMEOUT ms.
+; Errors are heap strings. The JSON trees come from json.vibe and are freed with the process.
+
+<<"ws.vibe"
+<<"json.vibe"
+<<"fs.vibe"
+<<"heap.vibe"
+
+$$ CDP_TIMEOUT s64 = 60000    ; ms to wait for the reply to one command
+$$ CDP_LAUNCH  s64 = 30000    ; ms to wait for Chrome to write DevToolsActivePort
+
+%Cdp {
+  ws %Ws
+  wsup b
+  next s64
+  pid s64
+  dir %Str
+  session %Str
+  target %Str
+  loaded b
+  errors %Vec<%Str>
+  requests %Vec<%Str>
+  w s64
+  h s64
+  mx f64
+  my f64
+}
+
+%Rect { x f64, y f64, w f64, h f64, sx f64, sy f64 }
+
+; the features Playwright 1.66 disables on every Chromium launch (its disabledFeatures list)
+$ CDP_DISABLED [17]%Str = [
+  "AvoidUnnecessaryBeforeUnloadCheckSync", "DestroyProfileOnBrowserClose", "HttpsUpgrades",
+  "HttpsFirstBalancedModeAutoEnable", "LensOverlay", "MediaRouter", "PaintHolding",
+  "SuppressFullscreenFromUnfocusedView", "ThirdPartyStoragePartitioning",
+  "AvoidCorsURLLoaderRestartOnRedirect", "TcpPortRandomizationWin", "OptimizationHints",
+  "NetworkTimeServiceQuerying", "AimEnabled", "PreconnectToSearch", "msForceBrowserSignIn",
+  "msEdgeUpdateLaunchServicesPreferredVersion"
+]
+
+; ---- errors and JSON helpers ----------------------------------------------------------
+
+; the errno as text, with what it was doing
+@ cdp_fail (what %Str, e s64) %Str {
+  ^ \fmt("{}: errno {}", what, e)
+}
+
+; an Ok value, or the errno turned into a message
+@ cdp_e<T> (r %Res<T, s64>, what %Str) %Res<T, %Str> {
+  ?? r {
+    |Ok(v) {
+      ^ %Res|Ok(v)
+    }
+    |Err(e) {
+      ^ %Res|Err(cdp_fail(what, e))
+    }
+  }
+  ^ %Res|Err(what)
+}
+
+; s as a JSON string, quotes included
+@ jq (s %Str) %Str {
+  $~ b %Buf = bnew()
+  jesc(&b, s)
+  ^ bstr(&b)
+}
+
+; the member key of v, or nil; nil in, nil out
+@ cdp_get (v *%JV, key %Str) *%JV {
+  ? v == *%JV(0) {
+    ^ *%JV(0)
+  }
+  ^ jget(v, key)
+}
+
+; the text of a string value; the JSON text of any other value; "" for nil
+@ cdp_text (v *%JV) %Str {
+  ? v == *%JV(0) {
+    ^ ""
+  }
+  $ x %JV = v'
+  ?? x {
+    |Str(s) {
+      ^ s
+    }
+    |_ {
+      ^ jstr(v)
+    }
+  }
+  ^ ""
+}
+
+; a boolean value: true only for Bool(1)
+@ cdp_bool (v *%JV) b {
+  ? v == *%JV(0) {
+    ^ 0
+  }
+  $ x %JV = v'
+  ?? x {
+    |Bool(t) {
+      ^ t
+    }
+    |_ {
+    }
+  }
+  ^ 0
+}
+
+; a JSON text as a tree, or the message of the parse error
+@ cdp_json (s %Str) %Res<*%JV, %Str> {
+  $ r %Res<*%JV, %JErr> = jparse(s)
+  ?? r {
+    |Ok(v) {
+      ^ %Res|Ok(v)
+    }
+    |Err(e) {
+      ^ %Res|Err(\fmt("json: {} at {}", e.msg, e.at))
+    }
+  }
+  ^ %Res|Err("json")
+}
+
+; the absolute path of p (p is taken from the current folder when it is relative)
+@ cdp_abs (p %Str) %Str {
+  ? (p.n > 0) && (p.p[0] == `/) {
+    ^ p
+  }
+  $~ buf [4096]u8
+  $ k s64 = \79(&buf[0], 4096)
+  ? k <= 0 {
+    ^ p
+  }
+  $ cwd %Str = fs_dupn(&buf[0], (k - 1))
+  ^ pjoin(cwd, p)
+}
+
+; ---- launching Chrome -----------------------------------------------------------------
+
+; the Playwright 1.66 switches for a headless Chromium launch, in its order
+@ cdp_switches (av *%Vec<%Str>) v {
+  vpush(av, "--disable-field-trial-config")
+  vpush(av, "--disable-background-networking")
+  vpush(av, "--disable-background-timer-throttling")
+  vpush(av, "--disable-backgrounding-occluded-windows")
+  vpush(av, "--disable-back-forward-cache")
+  vpush(av, "--disable-breakpad")
+  vpush(av, "--disable-component-extensions-with-background-pages")
+  vpush(av, "--disable-component-update")
+  vpush(av, "--no-default-browser-check")
+  vpush(av, "--disable-default-apps")
+  vpush(av, "--disable-dev-shm-usage")
+  vpush(av, "--disable-edgeupdater")
+  vpush(av, "--disable-extensions")
+  $~ dis %Buf = bnew()
+  bps(&dis, "--disable-features=")
+  * i 0 17 {
+    ? i > 0 {
+      bpc(&dis, `,)
+    }
+    bps(&dis, CDP_DISABLED[i])
+  }
+  vpush(av, bstr(&dis))
+  vpush(av, "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies")
+  vpush(av, "--allow-pre-commit-input")
+  vpush(av, "--disable-hang-monitor")
+  vpush(av, "--disable-ipc-flooding-protection")
+  vpush(av, "--disable-popup-blocking")
+  vpush(av, "--disable-prompt-on-repost")
+  vpush(av, "--disable-renderer-backgrounding")
+  vpush(av, "--disable-updater-scheduler")
+  vpush(av, "--force-color-profile=srgb")
+  vpush(av, "--metrics-recording-only")
+  vpush(av, "--optimization-guide-performance-class=8")
+  vpush(av, "--no-first-run")
+  vpush(av, "--password-store=basic")
+  vpush(av, "--use-mock-keychain")
+  vpush(av, "--no-service-autorun")
+  vpush(av, "--disable-search-engine-choice-screen")
+  vpush(av, "--unsafely-disable-devtools-self-xss-warnings")
+  vpush(av, "--enable-unsafe-swiftshader")
+  vpush(av, "--edge-skip-compat-layer-relaunch")
+  vpush(av, "--disable-stack-profiler")
+  vpush(av, "--disable-infobars")
+  vpush(av, "--disable-sync")
+  vpush(av, "--do-not-de-elevate")
+  vpush(av, "--headless")
+  vpush(av, "--hide-scrollbars")
+  vpush(av, "--mute-audio")
+  vpush(av, "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4")
+  vpush(av, "--no-sandbox")
+  ^
+}
+
+; the whole argv: the program, the switches, extra, then the profile, the debugging port and
+; --no-startup-window (Playwright's launch ends the same way; pages come from Target.createTarget)
+@ cdp_argv (exe %Str, extra %Vec<%Str>, prof %Str) %Vec<%Str> {
+  $~ av %Vec<%Str> = vnew<%Str>()
+  vpush(&av, exe)
+  cdp_switches(&av)
+  * i 0 extra.n {
+    vpush(&av, extra.p[i])
+  }
+  vpush(&av, fs_cat("--user-data-dir=", prof))
+  vpush(&av, "--remote-debugging-port=0")
+  vpush(&av, "--no-startup-window")
+  ^ av
+}
+
+; fork and exec av[0] with av as its argv and the process environment. stdin is /dev/null, and
+; stdout and stderr go to log. Chrome leads a new process group, so one kill reaches all its processes.
+@ cdp_spawn (av %Vec<%Str>, log %Str) %Res<s64, %Str> {
+  $ path *u8 = fs_cstr(av.p[0])
+  $ argv **u8 = **u8(alloc((av.n + 1) * 8))
+  * i 0 av.n {
+    argv[i] = fs_cstr(av.p[i])
+  }
+  argv[av.n] = *u8(0)
+  $~ n s64 = 0
+  * envp(n) != *u8(0) {
+    n += 1
+  }
+  $ ep **u8 = **u8(alloc((n + 1) * 8))
+  * i 0 n {
+    ep[i] = envp(i)
+  }
+  ep[n] = *u8(0)
+  $ lfd s64 = fo(fs_cstr(log), (O_WRONLY | O_CREAT) | (O_TRUNC | O_CLOEXEC), 420)
+  ? lfd < 0 {
+    ^ %Res|Err(cdp_fail("log", lfd))
+  }
+  $ nul s64 = fo("/dev/null".p, O_RDONLY | O_CLOEXEC, 0)
+  $ kid s64 = fork()
+  ? kid == 0 {
+    \109(0, 0)
+    dup2(nul, 0)
+    dup2(lfd, 1)
+    dup2(lfd, 2)
+    exec(path, argv, ep)
+    ex(127)
+  }
+  fc(lfd)
+  fc(nul)
+  ? kid < 0 {
+    ^ %Res|Err(cdp_fail("fork", kid))
+  }
+  ^ %Res|Ok(kid)
+}
+
+; the port and the browser path from DevToolsActivePort ("port" line, then "/devtools/..." line, which may lack its LF)
+@ cdp_devtools (path %Str, port *s64, wpath *%Str) b {
+  $ r %Res<%Str, s64> = read_file(path)
+  ?? r {
+    |Err(e) {
+      ^ 0
+    }
+    |Ok(txt) {
+      $ nl s64 = sidx(txt, `\n)
+      ? nl <= 0 {
+        ^ 0
+      }
+      $ rest %Str = ssub(txt, nl + 1, txt.n)
+      $~ nl2 s64 = sidx(rest, `\n)
+      ? nl2 < 0 {
+        nl2 = rest.n
+      }
+      ? (nl2 == 0) || (rest.p[0] != `/) {
+        ^ 0
+      }
+      port' = nat(ssub(txt, 0, nl))
+      wpath' = ssub(rest, 0, nl2)
+      ^ 1
+    }
+  }
+  ^ 0
+}
+
+; wait for Chrome's reaping: 1 when its pid is gone (reaped), 0 when it ran past ms
+@ cdp_reap (pid s64, ms s64) b {
+  $~ st s32 = 0
+  $ dl s64 = now_ns() + (ms * 1000000)
+  * 1 {
+    $ r s64 = \61(pid, &st, 1, 0)
+    ? r != 0 {
+      ^ 1
+    }
+    ? now_ns() > dl {
+      ^ 0
+    }
+    nap(20)
+  }
+  ^ 0
+}
+
+; the browser: profile folder, spawn, DevToolsActivePort, then the browser connection
+@ cdp_start (c *%Cdp, exe %Str, extra %Vec<%Str>, ms s64) %Res<s64, %Str> {
+  $~ tmp %Str = env("TMPDIR")
+  ? tmp.n == 0 {
+    tmp = "/tmp"
+  }
+  $ dir %Str = fs_cat(tmp, fs_cat("/vibe-cdp-", fs_cat(fs_dec(pid()), fs_cat("-", fs_dec(now_ns())))))
+  c.dir = dir
+  $ mk s64 = cdp_e(mkdirp(dir), "mkdir")!
+  $ prof %Str = fs_cat(dir, "/profile")
+  $ mp s64 = cdp_e(mkdirp(prof), "mkdir")!
+  $ av %Vec<%Str> = cdp_argv(exe, extra, prof)
+  $ kid s64 = cdp_spawn(av, fs_cat(dir, "/chrome.log"))!
+  c.pid = kid
+  $ active %Str = fs_cat(prof, "/DevToolsActivePort")
+  $~ port s64 = 0
+  $~ wpath %Str = ""
+  $~ dl s64 = now_ns() + (ms * 1000000)
+  * 1 {
+    ? cdp_devtools(active, &port, &wpath) {
+      *<
+    }
+    $~ st s32 = 0
+    ? \61(kid, &st, 1, 0) == kid {
+      c.pid = 0
+      ^ %Res|Err(fs_cat("Chrome exited before it listened; see ", fs_cat(dir, "/chrome.log")))
+    }
+    ? now_ns() > dl {
+      ^ %Res|Err("Chrome did not write DevToolsActivePort in time")
+    }
+    nap(20)
+  }
+  $ url %Str = \fmt("ws://127.0.0.1:{}{}", port, wpath)
+  c.ws = cdp_e(ws_dial(url, 10000), "dial the browser")!
+  c.wsup = 1
+  c.next = 1
+  ^ %Res|Ok(0)
+}
+
+; launch Chrome and connect to it. On failure the browser and its profile are cleaned up.
+@ cdp_open (exe %Str, extra %Vec<%Str>, ms s64) %Res<%Cdp, %Str> {
+  $~ c %Cdp
+  c.errors = vnew<%Str>()
+  c.requests = vnew<%Str>()
+  $ r %Res<s64, %Str> = cdp_start(&c, exe, extra, ms)
+  ?? r {
+    |Ok(x) {
+    }
+    |Err(e) {
+      cdp_close(&c)
+      ^ %Res|Err(e)
+    }
+  }
+  ^ %Res|Ok(c)
+}
+
+; Browser.close, then SIGKILL to the process group, then the profile is removed
+@ cdp_close (c *%Cdp) v {
+  ? c.wsup {
+    $ bye %Str = "{\"id\":0,\"method\":\"Browser.close\"}"
+    $ sr %Res<s64, s64> = ws_send(&c.ws, WS_TEXT, bye.p, bye.n)
+    ws_close(&c.ws)
+    c.wsup = 0
+  }
+  ? c.pid > 0 {
+    $ gone b = cdp_reap(c.pid, 3000)
+    \62(-c.pid, 9)
+    $~ st s32 = 0
+    ? !gone {
+      $ rr s64 = \61(c.pid, &st, 0, 0)
+    }
+    c.pid = 0
+  }
+  ? c.dir.n > 0 {
+    $ gone %Res<s64, s64> = rmtree(c.dir)
+    c.dir = ""
+  }
+  ^
+}
+
+; ---- commands and replies --------------------------------------------------------------
+
+; one command on session sid ("" for the browser): its reply's result, nil when there is none.
+; Events that arrive first are handled, not returned.
+@ cdp_send (c *%Cdp, sid %Str, method %Str, params %Str) %Res<*%JV, %Str> {
+  $ id s64 = c.next
+  c.next += 1
+  $~ sp %Str = ""
+  ? sid.n > 0 {
+    sp = \fmt(",\"sessionId\":{}", jq(sid))
+  }
+  $ msg %Str = \fmt("{{\"id\":{},\"method\":{},\"params\":{}{}}}", id, jq(method), params, sp)
+  $ sr %Res<s64, s64> = ws_send(&c.ws, WS_TEXT, msg.p, msg.n)
+  ?? sr {
+    |Ok(x) {
+    }
+    |Err(e) {
+      ^ %Res|Err(cdp_fail(\fmt("send {}", method), e))
+    }
+  }
+  $ dl s64 = now_ns() + (CDP_TIMEOUT * 1000000)
+  * 1 {
+    $ left s64 = (dl - now_ns()) / 1000000
+    ? left <= 0 {
+      ^ %Res|Err(\fmt("no reply to {}", method))
+    }
+    $ r %Res<*%JV, s64> = cdp_next(c, left)
+    ?? r {
+      |Err(e) {
+        ^ %Res|Err(cdp_fail(method, e))
+      }
+      |Ok(v) {
+        ? v != *%JV(0) {
+          $ iv *%JV = cdp_get(v, "id")
+          ? iv != *%JV(0) {
+            ? jnum(iv) == f64(id) {
+              $ er *%JV = cdp_get(v, "error")
+              ? er != *%JV(0) {
+                ^ %Res|Err(\fmt("{}: {}", method, cdp_text(cdp_get(er, "message"))))
+              }
+              ^ %Res|Ok(cdp_get(v, "result"))
+            }
+          }
+        }
+      }
+    }
+  }
+  ^ %Res|Err("unreachable")
+}
+
+; a command on the current page's session
+@ cdp_call (c *%Cdp, method %Str, params %Str) %Res<*%JV, %Str> {
+  ^ cdp_send(c, c.session, method, params)
+}
+
+; the text of the arguments of a console call, joined with spaces
+@ cdp_args (p *%JV) %Str {
+  $~ b %Buf = bnew()
+  $ args *%JV = cdp_get(p, "args")
+  ? args == *%JV(0) {
+    ^ bstr(&b)
+  }
+  $ av %JV = args'
+  ?? av {
+    |Arr(xs) {
+      * i 0 xs.n {
+        ? i > 0 {
+          bpc(&b, 32)
+        }
+        $ x *%JV = xs.p[i]
+        $~ t %Str = cdp_text(cdp_get(x, "value"))
+        ? t.n == 0 {
+          t = cdp_text(cdp_get(x, "description"))
+        }
+        bps(&b, t)
+      }
+    }
+    |_ {
+    }
+  }
+  ^ bstr(&b)
+}
+
+; one error line for the current page
+@ cdp_line (c *%Cdp, prefix %Str, text %Str) v {
+  vpush(&c.errors, \fmt("{}{}", prefix, text))
+  ^
+}
+
+; record a page event: load, console errors and uncaught exceptions. Other sessions are ignored.
+@ cdp_event (c *%Cdp, v *%JV) v {
+  $ m %Str = cdp_text(cdp_get(v, "method"))
+  ? m.n == 0 {
+    ^
+  }
+  $ sid %Str = cdp_text(cdp_get(v, "sessionId"))
+  ? (sid.n > 0) && (!seq(sid, c.session)) {
+    ^
+  }
+  $ p *%JV = cdp_get(v, "params")
+  ? seq(m, "Page.loadEventFired") {
+    c.loaded = 1
+  } : ? seq(m, "Network.requestWillBeSent") {
+    vpush(&c.requests, cdp_text(cdp_get(cdp_get(p, "request"), "url")))
+  } : ? seq(m, "Runtime.consoleAPICalled") {
+    $ ty %Str = cdp_text(cdp_get(p, "type"))
+    ? seq(ty, "error") {
+      cdp_line(c, "console: ", cdp_args(p))
+    }
+  } : ? seq(m, "Runtime.exceptionThrown") {
+    $ exd *%JV = cdp_get(p, "exceptionDetails")
+    $~ d %Str = cdp_text(cdp_get(cdp_get(exd, "exception"), "description"))
+    ? d.n == 0 {
+      d = cdp_text(cdp_get(exd, "text"))
+    }
+    cdp_line(c, "pageerror: ", d)
+  } : ? seq(m, "Log.entryAdded") {
+    $ en *%JV = cdp_get(p, "entry")
+    $ lv %Str = cdp_text(cdp_get(en, "level"))
+    ? seq(lv, "error") {
+      cdp_line(c, "console: ", cdp_text(cdp_get(en, "text")))
+    }
+  }
+  ^
+}
+
+; the next message from the browser within ms: its tree, or nil for a binary message. Err(NET_ETIME)
+; at the limit, and Err(WS_EOF) when Chrome closed the connection.
+@ cdp_next (c *%Cdp, ms s64) %Res<*%JV, s64> {
+  $ m %WsMsg = ws_recv(&c.ws, ms)!
+  ? m.op == WS_CLOSE {
+    ^ %Res|Err(WS_EOF)
+  }
+  ? m.op != WS_TEXT {
+    ^ %Res|Ok(*%JV(0))
+  }
+  $ pr %Res<*%JV, %Str> = cdp_json(m.data)
+  ?? pr {
+    |Ok(v) {
+      cdp_event(c, v)
+      ^ %Res|Ok(v)
+    }
+    |Err(e) {
+      ^ %Res|Err(-22)
+    }
+  }
+  ^ %Res|Err(-22)
+}
+
+; handle events for ms
+@ cdp_pump (c *%Cdp, ms s64) %Res<s64, %Str> {
+  $ dl s64 = now_ns() + (ms * 1000000)
+  * 1 {
+    $ left s64 = (dl - now_ns()) / 1000000
+    ? left <= 0 {
+      ^ %Res|Ok(0)
+    }
+    $ r %Res<*%JV, s64> = cdp_next(c, left)
+    ?? r {
+      |Ok(v) {
+      }
+      |Err(e) {
+        ? e != NET_ETIME {
+          ^ %Res|Err(cdp_fail("events", e))
+        }
+      }
+    }
+  }
+  ^ %Res|Ok(0)
+}
+
+; ---- pages ---------------------------------------------------------------------------
+
+; a new page at w x h, made current
+@ cdp_new_page (c *%Cdp, w s64, h s64) %Res<s64, %Str> {
+  ^ cdp_new_page_in(c, w, h, "")
+}
+
+; The context is optional. An isolated context gives each benchmark load a cold cache.
+@ cdp_new_page_in (c *%Cdp, w s64, h s64, context %Str) %Res<s64, %Str> {
+  $~ args %Str = "{\"url\":\"about:blank\"}"
+  ? context.n > 0 {
+    args = \fmt("{{\"url\":\"about:blank\",\"browserContextId\":{}}}", jq(context))
+  }
+  $ tr *%JV = cdp_send(c, "", "Target.createTarget", args)!
+  $ tid %Str = cdp_text(cdp_get(tr, "targetId"))
+  $ pr *%JV = cdp_send(c, "", "Target.attachToTarget", \fmt("{{\"targetId\":{},\"flatten\":true}}", jq(tid)))!
+  $ sid %Str = cdp_text(cdp_get(pr, "sessionId"))
+  c.session = sid
+  c.target = tid
+  c.loaded = 0
+  c.errors.n = 0
+  c.requests.n = 0
+  c.w = w
+  c.h = h
+  $ e1 *%JV = cdp_call(c, "Page.enable", "{}")!
+  $ e2 *%JV = cdp_call(c, "Runtime.enable", "{}")!
+  $ e3 *%JV = cdp_call(c, "Log.enable", "{}")!
+  $ e4 *%JV = cdp_call(c, "Emulation.setDeviceMetricsOverride", \fmt("{{\"width\":{},\"height\":{},\"deviceScaleFactor\":1,\"mobile\":false,\"screenWidth\":{},\"screenHeight\":{}}}", w, h, w, h))!
+  $ e5 *%JV = cdp_call(c, "Emulation.setFocusEmulationEnabled", "{\"enabled\":true}")!
+  ; the same fonts and media Playwright sets; without the font names, headless shell draws text with other glyph smoothing
+  $ e6 *%JV = cdp_call(c, "Page.setFontFamilies", "{\"fontFamilies\":{\"standard\":\"Times New Roman\",\"fixed\":\"Monospace\",\"serif\":\"Times New Roman\",\"sansSerif\":\"Arial\",\"cursive\":\"Comic Sans MS\",\"fantasy\":\"Impact\"}}")!
+  $ e7 *%JV = cdp_call(c, "Emulation.setEmulatedMedia", "{\"media\":\"\",\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":\"light\"},{\"name\":\"prefers-reduced-motion\",\"value\":\"no-preference\"},{\"name\":\"forced-colors\",\"value\":\"none\"},{\"name\":\"prefers-contrast\",\"value\":\"no-preference\"}]}")!
+  ^ %Res|Ok(0)
+}
+
+; close the current page
+@ cdp_close_page (c *%Cdp) v {
+  ? c.target.n > 0 {
+    $ cr %Res<*%JV, %Str> = cdp_send(c, "", "Target.closeTarget", \fmt("{{\"targetId\":{}}}", jq(c.target)))
+    c.target = ""
+    c.session = ""
+  }
+  ^
+}
+
+; wait for the load event of the current page, up to ms
+@ cdp_wait_loaded (c *%Cdp, ms s64) %Res<s64, %Str> {
+  $ dl s64 = now_ns() + (ms * 1000000)
+  * (c.loaded == 0) {
+    $ left s64 = (dl - now_ns()) / 1000000
+    ? left <= 0 {
+      ^ %Res|Err("the load event did not come")
+    }
+    $ r %Res<*%JV, s64> = cdp_next(c, left)
+    ?? r {
+      |Ok(v) {
+      }
+      |Err(e) {
+        ? e != NET_ETIME {
+          ^ %Res|Err(cdp_fail("load", e))
+        }
+      }
+    }
+  }
+  ^ %Res|Ok(0)
+}
+
+; navigate the current page to url, then wait up to ms for its load event
+@ cdp_goto (c *%Cdp, url %Str, ms s64) %Res<s64, %Str> {
+  c.loaded = 0
+  $ nr *%JV = cdp_call(c, "Page.navigate", \fmt("{{\"url\":{}}}", jq(url)))!
+  $ et %Str = cdp_text(cdp_get(nr, "errorText"))
+  ? et.n > 0 {
+    ^ %Res|Err(\fmt("navigate to {}: {}", url, et))
+  }
+  ^ cdp_wait_loaded(c, ms)
+}
+
+; evaluate expr in the current page: its value as a tree, nil for undefined
+@ cdp_eval (c *%Cdp, expr %Str) %Res<*%JV, %Str> {
+  $ r *%JV = cdp_call(c, "Runtime.evaluate", \fmt("{{\"expression\":{},\"returnByValue\":true,\"awaitPromise\":true}}", jq(expr)))!
+  $ exd *%JV = cdp_get(r, "exceptionDetails")
+  ? exd != *%JV(0) {
+    ^ %Res|Err(\fmt("evaluate {}: {}", expr, cdp_text(cdp_get(cdp_get(exd, "exception"), "description"))))
+  }
+  ^ %Res|Ok(cdp_get(cdp_get(r, "result"), "value"))
+}
+
+; the value of expr as text (JSON text for non-strings)
+@ cdp_eval_str (c *%Cdp, expr %Str) %Res<%Str, %Str> {
+  $ v *%JV = cdp_eval(c, expr)!
+  ^ %Res|Ok(cdp_text(v))
+}
+
+; poll expr until it is true, up to ms. Each poll is a Runtime.evaluate, with events handled between.
+@ cdp_wait_true (c *%Cdp, expr %Str, ms s64) %Res<s64, %Str> {
+  $ dl s64 = now_ns() + (ms * 1000000)
+  $ test %Str = \fmt("!!({})", expr)
+  * 1 {
+    $ v *%JV = cdp_eval(c, test)!
+    ? cdp_bool(v) {
+      ^ %Res|Ok(1)
+    }
+    ? now_ns() > dl {
+      ^ %Res|Err(\fmt("timed out waiting for {}", expr))
+    }
+    $ pz s64 = cdp_pump(c, 50)!
+  }
+  ^ %Res|Ok(0)
+}
+
+; getBoundingClientRect of the first element matching sel, in viewport pixels, with the scroll offset
+@ cdp_rect (c *%Cdp, sel %Str) %Res<%Rect, %Str> {
+  $ js %Str = \fmt("(() => {{ const e = document.querySelector({}); if (!e) return null; const r = e.getBoundingClientRect(); return {{ x: r.left, y: r.top, w: r.width, h: r.height, sx: window.scrollX, sy: window.scrollY }}; }})()", jq(sel))
+  $ v *%JV = cdp_eval(c, js)!
+  ? cdp_get(v, "x") == *%JV(0) {
+    ^ %Res|Err(\fmt("no element matches {}", sel))
+  }
+  ^ %Res|Ok(%Rect{ x: jnum(cdp_get(v, "x")), y: jnum(cdp_get(v, "y")), w: jnum(cdp_get(v, "w")), h: jnum(cdp_get(v, "h")), sx: jnum(cdp_get(v, "sx")), sy: jnum(cdp_get(v, "sy")) })
+}
+
+; a PNG of the viewport (sel "") or of the box of sel, written to path. Returns its size in bytes.
+@ cdp_shot (c *%Cdp, path %Str, sel %Str) %Res<s64, %Str> {
+  $~ clip %Str = \fmt("{{\"x\":0,\"y\":0,\"width\":{},\"height\":{},\"scale\":1}}", c.w, c.h)
+  ? sel.n > 0 {
+    $ rc %Rect = cdp_rect(c, sel)!
+    clip = \fmt("{{\"x\":{.3},\"y\":{.3},\"width\":{.3},\"height\":{.3},\"scale\":1}}", rc.x + rc.sx, rc.y + rc.sy, rc.w, rc.h)
+  }
+  ^ cdp_capture(c, path, clip, "false")
+}
+
+@ cdp_full_shot (c *%Cdp, path %Str) %Res<s64, %Str> {
+  $ metrics *%JV = cdp_call(c, "Page.getLayoutMetrics", "{}")!
+  $ size *%JV = cdp_get(metrics, "cssContentSize")
+  $ w s64 = s64(jnum(cdp_get(size, "width")))
+  $ h s64 = s64(jnum(cdp_get(size, "height")))
+  $ clip %Str = \fmt("{{\"x\":0,\"y\":0,\"width\":{},\"height\":{},\"scale\":1}}", w, h)
+  ^ cdp_capture(c, path, clip, "true")
+}
+
+@ cdp_capture (c *%Cdp, path %Str, clip %Str, beyond %Str) %Res<s64, %Str> {
+  $ sr *%JV = cdp_call(c, "Page.captureScreenshot", \fmt("{{\"format\":\"png\",\"clip\":{},\"captureBeyondViewport\":{}}}", clip, beyond))!
+  $ png %Str = b64_dec(cdp_text(cdp_get(sr, "data")))!
+  $ wn s64 = cdp_e(write_file(path, png), "write the screenshot")!
+  ^ %Res|Ok(png.n)
+}
+
+; ---- input ---------------------------------------------------------------------------
+
+; a mouse event at x, y (CSS pixels); the position is remembered for down, up and wheel
+@ cdp_mouse (c *%Cdp, typ %Str, x f64, y f64, button %Str, buttons s64, clicks s64) %Res<s64, %Str> {
+  $ m *%JV = cdp_call(c, "Input.dispatchMouseEvent", \fmt("{{\"type\":{},\"x\":{.3},\"y\":{.3},\"button\":{},\"buttons\":{},\"clickCount\":{},\"modifiers\":0}}", jq(typ), x, y, jq(button), buttons, clicks))!
+  c.mx = x
+  c.my = y
+  ^ %Res|Ok(0)
+}
+
+; move the mouse to x, y; buttons is 1 while the left button is held (a drag)
+@ cdp_move (c *%Cdp, x f64, y f64, buttons s64) %Res<s64, %Str> {
+  ^ cdp_mouse(c, "mouseMoved", x, y, "none", buttons, 0)
+}
+
+; left button down and up at the last position, as a click
+@ cdp_down (c *%Cdp) %Res<s64, %Str> {
+  ^ cdp_mouse(c, "mousePressed", c.mx, c.my, "left", 1, 1)
+}
+
+@ cdp_up (c *%Cdp) %Res<s64, %Str> {
+  ^ cdp_mouse(c, "mouseReleased", c.mx, c.my, "left", 0, 1)
+}
+
+; a wheel step of dy at the last position
+@ cdp_wheel (c *%Cdp, dy f64) %Res<s64, %Str> {
+  $ m *%JV = cdp_call(c, "Input.dispatchMouseEvent", \fmt("{{\"type\":\"mouseWheel\",\"x\":{.3},\"y\":{.3},\"deltaX\":0,\"deltaY\":{.3},\"button\":\"none\",\"buttons\":0,\"clickCount\":0,\"modifiers\":0}}", c.mx, c.my, dy))!
+  ^ %Res|Ok(0)
+}
+
+; a key down (down 1, with text when it has one, as Playwright sends it) or up (down 0)
+@ cdp_key (c *%Cdp, down s64, key %Str, code %Str, vk s64, text %Str) %Res<s64, %Str> {
+  $~ typ %Str = "keyUp"
+  $~ extra %Str = ""
+  ? down != 0 {
+    typ = "rawKeyDown"
+    ? text.n > 0 {
+      typ = "keyDown"
+      extra = \fmt(",\"text\":{},\"unmodifiedText\":{}", jq(text), jq(text))
+    }
+  }
+  $ m *%JV = cdp_call(c, "Input.dispatchKeyEvent", \fmt("{{\"type\":{},\"key\":{},\"code\":{},\"windowsVirtualKeyCode\":{},\"nativeVirtualKeyCode\":{},\"autoRepeat\":false,\"modifiers\":0{}}}", jq(typ), jq(key), jq(code), vk, vk, extra))!
+  ^ %Res|Ok(0)
+}

@@ -1,0 +1,34 @@
+; flags: --emit-wgsl
+<<"../intr/i06_textures.vibe"
+
+\texture(3, 0) sky texcube
+\texture(3, 1) uints utex2d
+
+@ look_up (t tex2d_array, s sampler, uv vec2, layer u32) vec4 {
+  ^ \textureSample(t, s, uv, layer)
+}
+
+@\fragment shade (uv vec2 \loc(0)) vec4 {
+  $ p vec3 = vec3(uv, 1.0)
+  $ dim uvec2 = \textureDimensions(sky)
+  $ a vec4 = \textureSampleLevel(sky, lin, p, 0.0)
+  $ b vec4 = look_up(clips, lin, uv, u32(1))
+  $ u uvec4 = \textureLoad(uints, uvec2(0), 0)
+  ^ samp(uv, p) + a + b + vec4(u) + vec4(vec2(dim), 0.0, 0.0)
+}
+
+\image(4, 0, rgba32float) another image2d_array
+
+@ write_pixel (image image2d_array) v {
+  \textureStore(image, ivec2(0), 0, vec4(1.0))
+}
+
+@ write_uint (image image2d) v {
+  \textureStore(image, ivec2(0), uvec4(17))
+}
+
+@\compute(1, 1, 1) paint () v {
+  write_pixel(cache)
+  write_pixel(another)
+  write_uint(cnt)
+}

@@ -1,0 +1,14 @@
+; flags: --emit-wgsl
+; exit: 1
+; err: w14_var_uniformity.vibe:11:12: \dpdx needs uniform control flow: the '?' at line 10 depends on 'gate' (control flow)
+
+@\fragment shade (p f32 \loc(0)) vec4 {
+  $~ gate b = 0
+  ? p > 0.0 {
+    gate = 1
+  }
+  ? gate {
+    ^ vec4(\dpdx(p))
+  }
+  ^ vec4(0.0)
+}

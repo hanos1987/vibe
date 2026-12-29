@@ -1,0 +1,20 @@
+<<"std.vibe"
+
+; the returned value is fixed before the deferred code runs
+@ f () s64 {
+  $~ x s64 = 5
+  ~ x = 99
+  ^ x
+}
+@ g () s64 {
+  $~ x s64 = 5
+  ~ x += 1000
+  ? x > 0 {
+    ~ x += 1
+    ^ x * 2
+  }
+  ^ x
+}
+@! () s64 {
+  ^ f() + g()
+}

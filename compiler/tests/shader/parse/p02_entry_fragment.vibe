@@ -1,0 +1,5 @@
+; flags: --dump=ast
+%FOut { c vec4 \loc(0), d vec4 \loc(1), z f32 \frag_depth }
+@\fragment fs (uv vec2 \loc(0, flat), o %FOut) vec4 \loc(1) {
+  ^ o.c
+}

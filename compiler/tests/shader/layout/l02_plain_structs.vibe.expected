@@ -1,0 +1,16 @@
+type "Str" struct 16 8 T
+field "p" *u8 0
+field "n" s64 8
+type "Plain" struct 24 8 T
+field "a" s32 0
+field "b" s64 8
+field "c" u8 16
+type "Pair" struct 16 8 T
+field "a" f32 0
+field "b" f64 8
+fn "@!" [] s64
+global "__sp" *u8 "$g___sp" F
+gdata "$g___sp" 8 8 _
+decl "l02_plain_structs.vibe" StructDecl "Plain"
+decl "l02_plain_structs.vibe" StructDecl "Pair"
+decl "l02_plain_structs.vibe" FnDecl "@!"

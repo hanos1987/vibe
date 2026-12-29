@@ -1,0 +1,338 @@
+; opt_inline.vibe: inlining and the driver of the optimiser, in VIBE.
+; The port of inline, _inlinable, _splice and optimise in vibelang/opt.py. Included by
+; opt.vibe.
+;
+;   opt_all(f *%Front, native b) v   two inlining rounds (each from the bodies as they
+;                          stood at its start), prune, then the passes of each function, three
+;                          rounds at most. The result is the program's pool f.ins, with each
+;                          function's run in its i0 .. i1.
+;
+; The bodies a round inlines are copied at the start of the round (opt.py snaps them the same way),
+; so a function's own inlined body is not seen by the rest of the round. A callee's vregs and
+; slots are read where they were at the snapshot: its vbase and sbase are kept in the snapshot.
+
+<<"heap.vibe"
+<<"coll.vibe"
+<<"opt_util.vibe"
+
+$$ OPT_INL_MAX s64 = 40
+$$ OPT_INL_GROW s64 = 4000
+
+; one inlinable function as it stood at the start of a round: its index in f.funcs, its body in the
+; snapshot pool (i0 .. i1), and the vreg and slot blocks it had then
+%Snap { kf s64, i0 s64, i1 s64, calls b, vbase s64, nvreg s64, sbase s64, nslot s64, name %Str }
+
+; the fields of an instruction that hold a vreg (opt.py _VFIELDS); -1 for an op that is not there
+@ opt_vfield_list (op s64) %Vec<s64> {
+  $~ r %Vec<s64> = vnew<s64>()
+  ? (op == OP_CONST) || (op == OP_FCONST) || (op == OP_LEA) || (op == OP_LEAF) || (op == OP_LEAG) || (op == OP_LEAS) || (op == OP_MEMZERO) || (op == OP_BR) || (op == OP_RET) || (op == OP_CALL) || (op == OP_SYSCALL) || (op == OP_INTR) {
+    vpush(&r, 1)
+  } : ? (op == OP_MOV) || (op == OP_LOAD) || (op == OP_STORE) || (op == OP_MEMCPY) || (op == OP_CALLI) || (op == OP_CVT) {
+    vpush(&r, 1)
+    vpush(&r, 2)
+  } : ? (op == OP_BIN) || (op == OP_CMP) || (op == OP_FCMP) || (op == OP_FBIN) {
+    vpush(&r, 1)
+    vpush(&r, 3)
+    vpush(&r, 4)
+  } : ? (op == OP_UN) || (op == OP_FUN) {
+    vpush(&r, 1)
+    vpush(&r, 3)
+  } : ? (op == OP_LABEL) || (op == OP_JMP) || (op == OP_TRAP) {
+    ; no vreg
+  }
+  ^ r
+}
+
+; one field (1..5) of an instruction, and its setter
+@ ifield (ins *%Ins, n s64) s64 {
+  ? n == 1 {
+    ^ ins.o1
+  } : ? n == 2 {
+    ^ ins.o2
+  } : ? n == 3 {
+    ^ ins.o3
+  } : ? n == 4 {
+    ^ ins.o4
+  }
+  ^ ins.o5
+}
+
+@ iset (ins *%Ins, n s64, v s64) v {
+  ? n == 1 {
+    ins.o1 = v
+  } : ? n == 2 {
+    ins.o2 = v
+  } : ? n == 3 {
+    ins.o3 = v
+  } : ? n == 4 {
+    ins.o4 = v
+  } : {
+    ins.o5 = v
+  }
+  ^
+}
+
+; _inlinable: short, not main, and only ops that _VFIELDS knows
+@ opt_inlinable (f *%Front, k s64) b {
+  $ i0 s64 = f.funcs.p[k].i0
+  $ i1 s64 = f.funcs.p[k].i1
+  ? ((i1 - i0) > OPT_INL_MAX) || seq(f.funcs.p[k].name, "@!") {
+    ^ 0
+  }
+  * i i0 i1 {
+    ? !opt_known_op(f.ins.p[i].k) {
+      ^ 0
+    }
+  }
+  ^ 1
+}
+
+; the ops in opt.py's _VFIELDS
+@ opt_known_op (op s64) b {
+  ^ (op == OP_CONST) || (op == OP_FCONST) || (op == OP_MOV) || (op == OP_LEA) || (op == OP_LEAF) || (op == OP_LEAG) || (op == OP_LEAS) || (op == OP_BIN) || (op == OP_UN) || (op == OP_CMP) || (op == OP_FCMP) || (op == OP_FBIN) || (op == OP_FUN) || (op == OP_LOAD) || (op == OP_STORE) || (op == OP_MEMCPY) || (op == OP_MEMZERO) || (op == OP_BR) || (op == OP_RET) || (op == OP_CALL) || (op == OP_CALLI) || (op == OP_SYSCALL) || (op == OP_INTR) || (op == OP_CVT) || (op == OP_LABEL) || (op == OP_JMP) || (op == OP_TRAP)
+}
+
+; the caller's vreg for callee vreg x (opt.py _splice's v): made the first time it is seen
+@ opt_vmap (f *%Front, k s64, sp %Snap, vmap *%Vec<s64>, x s64) s64 {
+  ? vmap.p[x] == -1 {
+    $ flt b = f.vfl.p[sp.vbase + x] != 0
+    $ nv s64 = ov_new(f, k, flt)
+    vmap.p[x] = nv
+    $ vt s64 = f.vvt.p[sp.vbase + x]
+    ? vt != -1 {
+      f.vvt.p[f.funcs.p[k].vbase + nv] = vt
+    }
+  }
+  ^ vmap.p[x]
+}
+
+; the IV of a caller vreg x as an operand, made the first time a function's splices meet it: kc
+; keeps its pool index by vreg (-1 for none). An IV is never changed after it is made, so the
+; splices of one function share it (an operand may share an index: ir.vibe's pool rule).
+@ kint_vreg (f *%Front, kc *%Vec<s64>, x s64) s64 {
+  * kc.n <= x {
+    vpush(kc, -1)
+  }
+  ? kc.p[x] == -1 {
+    kc.p[x] = kint(f, x)
+  }
+  ^ kc.p[x]
+}
+
+; _splice: the body of one inlined call, appended to out. The callee's parameters are copied into
+; its vregs, its returns move the value to the call's result and jump to the end, and its slots and
+; labels are new in the caller. body is the snapshot pool, sp the callee's snapshot.
+@ opt_splice (f *%Front, k s64, call %Ins, body *%Vec<%Ins>, sp %Snap, serial s64, out *%Vec<%Ins>, kc *%Vec<s64>) v {
+  $ cname %Str = f.funcs.p[k].name
+  $ done %Str = \fmt("{}$i{}_{}", ".inl_done", serial, cname)
+  $~ vmap %Vec<s64> = ivec(sp.nvreg, -1)
+  $~ smap %Vec<s64> = ivec(sp.nslot, -1)
+  $ args %Vec<s64> = opt_items(f, call.o3)
+  $ pars %Vec<%Par> = f.funcs.p[sp.kf].pars
+  $~ np s64 = pars.n
+  ? args.n < np {
+    np = args.n
+  }
+  * q 0 np {
+    $ pv s64 = opt_vmap(f, k, sp, &vmap, ivn(f, pars.p[q].home))
+    vpush(out, ins_new("mov", kint_vreg(f, kc, pv), args.p[q], 0, 0, 0))
+  }
+  $ cnt s64 = sp.i1 - sp.i0
+  * j 0 cnt {
+    $ ci %Ins = body.p[sp.i0 + j]
+    $ op %Str = ci.op
+    ? seq(op, "ret") {
+      ? (ci.o1 != 0) && (call.o1 != 0) {
+        $ rv s64 = opt_vmap(f, k, sp, &vmap, ivn(f, ci.o1))
+        vpush(out, ins_new("mov", call.o1, kint_vreg(f, kc, rv), 0, 0, 0))
+      }
+      vpush(out, ins_new("jmp", kstr(f, done), 0, 0, 0, 0))
+      *>
+    }
+    $~ n %Ins = ci
+    $ fl %Vec<s64> = opt_vfield_list(ci.k)
+    * q 0 fl.n {
+      $ fld s64 = fl.p[q]
+      $ pool s64 = ifield(&ci, fld)
+      ? pool != 0 {
+        iset(&n, fld, kint_vreg(f, kc, opt_vmap(f, k, sp, &vmap, ivn(f, pool))))
+      }
+    }
+    vfree(&fl)
+    ? seq(op, "call") || seq(op, "calli") || seq(op, "syscall") || seq(op, "intr") {
+      $~ items %Vec<s64> = vnew<s64>()
+      * q 0 ivlen(f, ci.o3) {
+        vpush(&items, kint_vreg(f, kc, opt_vmap(f, k, sp, &vmap, ivn(f, ivitem(f, ci.o3, q)))))
+      }
+      n.o3 = klist(f, items)
+      vfree(&items)
+    }
+    ? seq(op, "lea") {
+      $ sn0 s64 = ivnum(f, ci.o2)
+      ? smap.p[sn0] == -1 {
+        $ sl %ISlot = f.slots.p[sp.sbase + sn0]
+        smap.p[sn0] = os_new(f, k, sl.size, sl.align, sl.name)
+      }
+      n.o2 = kslot(f, smap.p[sn0])
+    } : ? seq(op, "label") || seq(op, "jmp") {
+      n.o1 = kstr(f, \fmt("{}$i{}_{}", ivt(f, ci.o1), serial, cname))
+    } : ? seq(op, "br") {
+      n.o2 = kstr(f, \fmt("{}$i{}_{}", ivt(f, ci.o2), serial, cname))
+      n.o3 = kstr(f, \fmt("{}$i{}_{}", ivt(f, ci.o3), serial, cname))
+    }
+    vpush(out, n)
+  }
+  vpush(out, ins_new("label", kstr(f, done), 0, 0, 0, 0))
+  vfree(&vmap)
+  vfree(&smap)
+  vfree(&args)
+  ^
+}
+
+; inline: two rounds; each round copies the inlinable bodies, then splices the calls to them
+@ opt_inline (f *%Front) v {
+  $~ serial s64 = 0
+  $~ rnd s64 = 0
+  * rnd < 2 {
+    rnd += 1
+    $~ sn %Vec<%Ins> = vnew<%Ins>()
+    $~ nsn s64 = 0
+    $~ nfn s64 = 0
+    * k 0 f.funcs.n {
+      ? opt_inlinable(f, k) {
+        nsn += f.funcs.p[k].i1 - f.funcs.p[k].i0
+        nfn += 1
+      }
+    }
+    vreserve(&sn, nsn)
+    $~ snaps %Vec<%Snap> = vnew<%Snap>()
+    vreserve(&snaps, nfn)
+    $~ names %SMap<s64> = smnew<s64>()
+    * k 0 f.funcs.n {
+      ? opt_inlinable(f, k) {
+        $ sb s64 = sn.n
+        $ i0 s64 = f.funcs.p[k].i0
+        $ i1 s64 = f.funcs.p[k].i1
+        * i i0 i1 {
+          vpush(&sn, f.ins.p[i])
+        }
+        vpush(&snaps, %Snap{ kf: k, i0: sb, i1: sn.n, calls: f.funcs.p[k].calls, vbase: f.funcs.p[k].vbase, nvreg: f.funcs.p[k].nvreg, sbase: f.funcs.p[k].sbase, nslot: f.funcs.p[k].nslot, name: f.funcs.p[k].name })
+        smset(&names, f.funcs.p[k].name, snaps.n - 1)
+      }
+    }
+    $~ nins %Vec<%Ins> = vnew<%Ins>()
+    ; the inlined bodies add to the pool: a room of half again (one copy at most on the way)
+    vreserve(&nins, f.ins.n + (f.ins.n / 2))
+    $~ out %Vec<%Ins> = vnew<%Ins>()
+  $~ kc %Vec<s64> = vnew<s64>()
+  * k 0 f.funcs.n {
+      $ i0 s64 = f.funcs.p[k].i0
+      $ i1 s64 = f.funcs.p[k].i1
+      $~ hasc b = 0
+      * i i0 i1 {
+        ? (f.ins.p[i].k == OP_CALL) && smhas(&names, ivt(f, f.ins.p[i].o2)) {
+          hasc = 1
+        }
+      }
+      out.n = 0
+      vreserve(&out, i1 - i0)
+      kc.n = 0
+      ? hasc {
+        reloc_fn(f, k)
+      }
+      * i i0 i1 {
+        $ ins %Ins = f.ins.p[i]
+        ? (ins.k == OP_CALL) && smhas(&names, ivt(f, ins.o2)) && (out.n < OPT_INL_GROW) {
+          serial += 1
+          $ ci s64 = smget(&names, ivt(f, ins.o2), -1)
+          $ sp %Snap = snaps.p[ci]
+          opt_splice(f, k, ins, &sn, sp, serial, &out, &kc)
+          f.funcs.p[k].calls = f.funcs.p[k].calls || sp.calls
+        } : {
+          vpush(&out, ins)
+        }
+      }
+      f.funcs.p[k].i0 = nins.n
+      * q 0 out.n {
+        vpush(&nins, out.p[q])
+      }
+      f.funcs.p[k].i1 = nins.n
+    }
+    vfree(&out)
+    vfree(&kc)
+    vfree(&f.ins)
+    f.ins = nins
+    vfree(&sn)
+    vfree(&snaps)
+    smfree(&names)
+  }
+  prune_all(f)
+  ^
+}
+
+; the passes of one function k on its run L (optimise's inner loop, three rounds at most)
+@ opt_fn (f *%Front, k s64, L *%Vec<%Ins>, native b) v {
+  * rep 0 3 {
+    $~ c b = 0
+    c = opt_or(c, opt_fold_consts(f, k, L))
+    c = opt_or(c, opt_fold_unary(f, k, L))
+    c = opt_or(c, opt_copy_prop(f, k, L))
+    c = opt_or(c, opt_fold_addr(f, k, L))
+    c = opt_or(c, opt_imm(f, k, L, native))
+    c = opt_or(c, opt_fuse_index(f, k, L))
+    c = opt_or(c, opt_index_offsets(f, k, L))
+    c = opt_or(c, opt_dce(f, k, L))
+    c = opt_or(c, opt_cse(f, k, L))
+    c = opt_or(c, opt_coalesce(f, k, L))
+    c = opt_or(c, opt_skip_narrow(f, k, L))
+    c = opt_or(c, opt_fuse_br(f, k, L))
+    c = opt_or(c, opt_clean_labels(f, L))
+    c = opt_or(c, opt_licm(f, k, L))
+    c = opt_or(c, opt_strength(f, k, L))
+    c = opt_or(c, opt_reduce(f, k, L))
+    ? !c {
+      *<
+    }
+  }
+  ^
+}
+
+; optimise(prog): inline and prune, then the passes of every function. The run of each function
+; is copied out, optimised, and put in a new pool, which replaces f.ins.
+@ opt_all (f *%Front, native b) v {
+  opt_inline(f)
+  $~ nins %Vec<%Ins> = vnew<%Ins>()
+  vreserve(&nins, f.ins.n)
+  ; reloc_fn copies every function's vregs and slots to the pools' ends: the pools are sized for that
+  $~ nvt s64 = 0
+  $~ nst s64 = 0
+  * k 0 f.funcs.n {
+    nvt += f.funcs.p[k].nvreg
+    nst += f.funcs.p[k].nslot
+  }
+  vreserve(&f.vfl, f.vfl.n + nvt)
+  vreserve(&f.vvt, f.vvt.n + nvt)
+  vreserve(&f.slots, f.slots.n + nst)
+  ; one run buffer for all functions: it is reset per function and keeps its capacity
+  $~ L %Vec<%Ins> = vnew<%Ins>()
+  * k 0 f.funcs.n {
+    reloc_fn(f, k)
+    $ i0 s64 = f.funcs.p[k].i0
+    $ i1 s64 = f.funcs.p[k].i1
+    L.n = 0
+    vreserve(&L, i1 - i0)
+    * i i0 i1 {
+      vpush(&L, f.ins.p[i])
+    }
+    opt_fn(f, k, &L, native)
+    f.funcs.p[k].i0 = nins.n
+    * q 0 L.n {
+      vpush(&nins, L.p[q])
+    }
+    f.funcs.p[k].i1 = nins.n
+  }
+  vfree(&L)
+  vfree(&f.ins)
+  f.ins = nins
+  ^
+}

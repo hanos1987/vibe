@@ -1,0 +1,18 @@
+<<"std.vibe"
+
+; the same variant in two arms: an error, and the rest of the function is skipped
+%| S {
+  |A(s64)
+  |B
+}
+@ f (s %S) s64 {
+  ?? s {
+    |A(x) { ^ x }
+    |A(y) { ^ y }
+    |B { ^ 0 }
+  }
+  ^ 0
+}
+@! () s64 {
+  ^ 0
+}

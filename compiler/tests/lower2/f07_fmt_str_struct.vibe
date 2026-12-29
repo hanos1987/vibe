@@ -1,0 +1,7 @@
+<<"heap.vibe"
+%Pt { x s64 }
+@! () s64 {
+  $ pt %Pt = %Pt{ x: 1 }
+  $ t %Str = \fmt("{}", pt)
+  ^ t.n
+}

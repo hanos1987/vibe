@@ -1,0 +1,24 @@
+<<"std.vibe"
+
+; a generic sum, matched at two instances
+%| Box<T> {
+  |Full(T)
+  |Empty
+}
+@ get (b %Box<s64>) s64 {
+  ?? b {
+    |Full(v) { ^ v }
+    |Empty { ^ -1 }
+  }
+  ^ 0
+}
+@ tag (b %Box<%Str>) s64 {
+  ?? b {
+    |Full(s) { ^ 7 }
+    |_ { ^ 8 }
+  }
+  ^ 0
+}
+@! () s64 {
+  ^ get(%Box<s64>|Full(40)) + tag(%Box<%Str>|Empty)
+}

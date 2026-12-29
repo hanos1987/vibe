@@ -1,0 +1,11 @@
+%Cnt { n s64 }
+@ bump (c *%Cnt) v {
+  ^
+}
+@ make () %Cnt {
+  ^ %Cnt{ n: 1 }
+}
+@! () s64 {
+  make().bump()
+  ^ 0
+}

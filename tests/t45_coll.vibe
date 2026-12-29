@@ -1,0 +1,219 @@
+; coll.vibe: interner, insertion-ordered map, copying string map, growth past 10,000
+; out: 0
+; out: 1
+; out: 0
+; out: 2
+; out: 3
+; out: 1
+; out: -1
+; out: 3
+; out: grey
+; out: red
+; out: []
+; out: bad=0
+; out: 5003
+; out: k4999
+; out: b=1 a=5 c=3
+; out: 3
+; out: b=1 c=3
+; out: 2
+; out: b=1 c=3 a=7
+; out: has a=1 zz=0 get=-9
+; out: b=10 c=3 a=7
+; out: 3
+; out: n=10000 get=9999
+; out: n=6666 ordered=1 last=k9998
+; out: sum=33326667
+; out: n=6667 last=k0
+; out: smap n=10000 k777=777 missing=-1
+; out: smap n=5000 k4=0 k5=1
+<<"coll.vibe"
+
+; "k" and i in decimal, in kb; valid until the next append to kb
+@ kname (kb *%Buf, i s64) %Str {
+  kb.n = 0
+  kb.bps("k")
+  kb.bpn(i)
+  ^ %Str{ p: kb.p, n: kb.n }
+}
+
+@ intern_test () v {
+  $~ it = intern_new()
+  pnl(intern(&it, "red"))
+  pnl(intern(&it, "blue"))
+  pnl(intern(&it, "red"))
+  pnl(intern(&it, ""))
+  pnl(intern_count(&it))
+  pnl(ilookup(&it, "blue"))
+  pnl(ilookup(&it, "green"))
+  ; the interner copies its keys: overwrite the caller's bytes afterwards
+  $~ buf [4]u8
+  buf[0] = `g
+  buf[1] = `r
+  buf[2] = `e
+  buf[3] = `y
+  $ gid = intern(&it, %Str{ p: &buf[0], n: 4 })
+  buf[0] = `X
+  pnl(gid)
+  ps(iname(&it, gid))
+  nl()
+  ps(iname(&it, 0))
+  nl()
+  pc(`[)
+  ps(iname(&it, 9))
+  pc(`])
+  nl()
+  $~ kb = bnew()
+  $~ bad = 0
+  * i 0 5000 {
+    $ id = intern(&it, kname(&kb, i))
+    ? id != (i + 4) {
+      bad += 1
+    }
+  }
+  ps("bad=")
+  pnl(bad)
+  pnl(ilookup(&it, kname(&kb, 4999)))
+  ps(iname(&it, 5003))
+  nl()
+}
+
+@ dumpm (m *%OMap<s64>) v {
+  $~ pos = 0
+  $~ e = onext(m, &pos)
+  $~ first = 1
+  * e >= 0 {
+    ? first == 0 {
+      pc(` )
+    }
+    first = 0
+    ps(okey(m, e))
+    pc(`=)
+    pn(oval(m, e))
+    e = onext(m, &pos)
+  }
+  nl()
+}
+
+@ lastkey (m *%OMap<s64>) %Str {
+  $~ pos = 0
+  $~ e = onext(m, &pos)
+  $~ last %Str
+  * e >= 0 {
+    last = okey(m, e)
+    e = onext(m, &pos)
+  }
+  ^ last
+}
+
+@ omap_test () v {
+  $~ m = omnew<s64>()
+  m.omset("b", 1)
+  m.omset("a", 2)
+  m.omset("c", 3)
+  m.omset("a", 5)
+  dumpm(&m)
+  pnl(m.omlen())
+  m.omdel("a")
+  dumpm(&m)
+  pnl(m.omlen())
+  m.omset("a", 7)
+  dumpm(&m)
+  ps("has a=")
+  pn(s64(m.omhas("a")))
+  ps(" zz=")
+  pn(s64(m.omhas("zz")))
+  ps(" get=")
+  pnl(m.omget("zz", -9))
+  $ r *s64 = m.omref("b")
+  r' = 10
+  dumpm(&m)
+  m.omdel("nope")
+  pnl(m.omlen())
+}
+
+@ growth_map () v {
+  $~ m = omnew<s64>()
+  $~ kb = bnew()
+  * i 0 10000 {
+    m.omset(kname(&kb, i), i)
+  }
+  ps("n=")
+  pn(m.omlen())
+  ps(" get=")
+  pnl(m.omget(kname(&kb, 9999), -1))
+  * i 0 10000 {
+    ? (i % 3) == 0 {
+      m.omdel(kname(&kb, i))
+    }
+  }
+  ps("n=")
+  pn(m.omlen())
+  $~ pos = 0
+  $~ e = onext(&m, &pos)
+  $~ prev = -1
+  $~ ordered = 1
+  * e >= 0 {
+    ? oval(&m, e) <= prev {
+      ordered = 0
+    }
+    prev = oval(&m, e)
+    e = onext(&m, &pos)
+  }
+  ps(" ordered=")
+  pn(ordered)
+  ps(" last=")
+  ps(lastkey(&m))
+  nl()
+  $~ sum = 0
+  $~ pos2 = 0
+  $~ e2 = onext(&m, &pos2)
+  * e2 >= 0 {
+    sum += oval(&m, e2)
+    e2 = onext(&m, &pos2)
+  }
+  ps("sum=")
+  pnl(sum)
+  m.omset(kname(&kb, 0), 0)
+  ps("n=")
+  pn(m.omlen())
+  ps(" last=")
+  ps(lastkey(&m))
+  nl()
+}
+
+@ smap_test () v {
+  $~ sm = smnew<s64>()
+  $~ kb = bnew()
+  * i 0 10000 {
+    sm.smset(kname(&kb, i), i)
+  }
+  ; the map must hold its own copies of the keys
+  set(kb.p, `z, kb.cap)
+  ps("smap n=")
+  pn(sm.smlen())
+  ps(" k777=")
+  pn(sm.smget(kname(&kb, 777), -1))
+  ps(" missing=")
+  pnl(sm.smget(kname(&kb, 10000), -1))
+  * i 0 10000 {
+    ? (i % 2) == 0 {
+      sm.smdel(kname(&kb, i))
+    }
+  }
+  ps("smap n=")
+  pn(sm.smlen())
+  ps(" k4=")
+  pn(s64(sm.smhas(kname(&kb, 4))))
+  ps(" k5=")
+  pnl(s64(sm.smhas(kname(&kb, 5))))
+  sm.smfree()
+}
+
+@! () s64 {
+  intern_test()
+  omap_test()
+  growth_map()
+  smap_test()
+  ^ 0
+}

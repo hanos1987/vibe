@@ -1,0 +1,18 @@
+; err: e74_try_bang.vibe:8:1: shader 'fs' -> 'use': shader code can't use sum types ('%Opt<f32>')
+; err: e74_try_bang.vibe:5:1: shader 'fs' -> 'use' -> 'get': shader code can't use sum types ('%Opt<f32>')
+; exit: 1
+<<"std.vibe"
+@ get (o f32) %Opt<f32> {
+  ^ %Opt<f32>|Some(o)
+}
+@ use (o f32) %Opt<f32> {
+  $ v f32 = (get(o))!
+  ^ %Opt<f32>|Some(v)
+}
+@\fragment fs (o f32 \loc(0)) vec4 {
+  use(o)
+  ^ vec4(o)
+}
+@! () s64 {
+  ^ 0
+}

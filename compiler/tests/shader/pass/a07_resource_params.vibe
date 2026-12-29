@@ -1,0 +1,11 @@
+\texture(1, 0) hist tex2d
+\sampler(1, 1) lin sampler
+@ grab (t tex2d, s sampler, uv vec2) vec4 {
+  ^ \textureSampleLevel(t, s, uv, 0.0)
+}
+@\fragment fs (o vec2 \loc(0)) vec4 {
+  ^ grab(hist, lin, o)
+}
+@! () s64 {
+  ^ 0
+}

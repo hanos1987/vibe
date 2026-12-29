@@ -1,0 +1,20 @@
+; edge case: shift counts known only at run time, 0 to 63
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  $~ acc u64 = 0
+  $~ i s64 = 0
+  * (i < 64) {
+    acc = (acc + (u64(1) << u64(i)))
+    i = (i + 1)
+  }
+  chk(s64(acc), -1)
+  ^ 0
+}

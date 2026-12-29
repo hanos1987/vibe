@@ -1,0 +1,30 @@
+<<"std.vibe"
+
+; a break inside a match inside a loop runs the loop body's defers
+%| Sh {
+  |One(s64)
+  |Nil
+}
+@ f () s64 {
+  $~ acc s64 = 0
+  * i 0 5 {
+    ~ acc += 1000
+    $ s %Sh = %Sh|One(i)
+    ?? s {
+      |One(v) {
+        ? v == 2 {
+          *<
+        }
+        acc += v
+      }
+      |_ {
+        acc += 50
+      }
+    }
+    acc += 1
+  }
+  ^ acc
+}
+@! () s64 {
+  ^ f()
+}

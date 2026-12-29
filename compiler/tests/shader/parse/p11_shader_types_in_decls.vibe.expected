@@ -1,0 +1,65 @@
+StructDecl 2:1
+  name: "Types"
+  fields:
+    [15]
+    - [2]
+      - "a"
+      - TName 2:12
+        name: "vec2"
+    - [2]
+      - "b"
+      - TName 2:20
+        name: "vec3"
+    - [2]
+      - "c"
+      - TName 2:28
+        name: "vec4"
+    - [2]
+      - "d"
+      - TName 2:36
+        name: "ivec2"
+    - [2]
+      - "e"
+      - TName 2:45
+        name: "ivec3"
+    - [2]
+      - "f"
+      - TName 2:54
+        name: "ivec4"
+    - [2]
+      - "g"
+      - TName 2:63
+        name: "uvec2"
+    - [2]
+      - "h"
+      - TName 2:72
+        name: "uvec3"
+    - [2]
+      - "i"
+      - TName 2:81
+        name: "uvec4"
+    - [2]
+      - "j"
+      - TName 2:90
+        name: "bvec2"
+    - [2]
+      - "k"
+      - TName 2:99
+        name: "bvec3"
+    - [2]
+      - "l"
+      - TName 2:108
+        name: "bvec4"
+    - [2]
+      - "m"
+      - TName 2:117
+        name: "mat2"
+    - [2]
+      - "n"
+      - TName 2:125
+        name: "mat3"
+    - [2]
+      - "o"
+      - TName 2:133
+        name: "mat4"
+  tparams: _

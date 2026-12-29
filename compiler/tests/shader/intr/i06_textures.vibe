@@ -1,0 +1,27 @@
+\texture(1, 0) hist tex2d
+\texture(1, 1) clips tex2d_array
+\texture(1, 2) depth texdepth2d
+\texture(1, 3) vol tex3d
+\texture(1, 4) ints itex2d
+\sampler(1, 5) lin sampler
+\image(2, 0, r32uint) cnt image2d
+\image(2, 1, rgba16float) cache image2d_array
+\image(2, 2, rgba8unorm) vout image3d
+@ samp (uv vec2, p vec3) vec4 {
+  $ a vec4 = \textureSampleLevel(hist, lin, uv, 0.0)
+  $ b vec4 = \textureSampleLevel(clips, lin, uv, 1, 0.0)
+  $ c f32 = \textureLoad(depth, ivec2(1, 2), 0)
+  $ d vec4 = \textureLoad(clips, ivec2(0, 0), 1, 0)
+  $ e uvec2 = \textureDimensions(hist, 0)
+  $ g u32 = \textureNumLayers(clips)
+  $ h vec4 = \textureSampleLevel(vol, lin, p, 0.0)
+  $ k ivec4 = \textureLoad(ints, uvec2(1, 1), 0)
+  $ f uvec3 = \textureDimensions(vol)
+  \textureStore(cnt, uvec2(1, 2), uvec4(7))
+  \textureStore(cache, ivec2(0, 0), 3, vec4(1.0))
+  \textureStore(vout, uvec3(1, 2, 3), vec4(c))
+  ^ a + b + d + h + vec4(c) + vec4(vec3(f), 1.0)
+}
+@! () s64 {
+  ^ 0
+}

@@ -1,0 +1,13 @@
+@! () s64 {
+  $ a f32x4 = f32x4(4.0)
+  $ b f32x4 = \vsqrt(a)
+  $ c f32x4 = \vmin(a, b)
+  $ d f32x4 = \vmax(a, c)
+  $ e s32x4 = s32x4(3)
+  $ f s32x4 = \vmin(e, e)
+  $ g s32 = \vget(f, 0)
+  ? \vsum(d) > 0.0 {
+    ^ s64(g)
+  }
+  ^ 0
+}

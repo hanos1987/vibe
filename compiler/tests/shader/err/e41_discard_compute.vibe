@@ -1,0 +1,8 @@
+; err: e41_discard_compute.vibe:4:3: \discard() is for fragment shaders only: 'bake' is a compute shader
+; exit: 1
+@\compute(8, 8, 1) bake (gid uvec3 \global_id) v {
+  \discard()
+}
+@! () s64 {
+  ^ 0
+}

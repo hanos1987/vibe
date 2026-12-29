@@ -1,0 +1,30 @@
+; 0.0 and -0.0 are two constants: they compare equal, but 1/x tells them apart
+; out: neg
+; out: pos
+; out: same
+<<"std.vibe"
+
+$$ NZ f64 = -0.0
+
+@! () s64 {
+  $ a f64 = 0.0
+  $ b f64 = NZ
+  ? ((1.0 / b) < 0.0) {
+    ps("neg\n")
+  }
+  ? ((1.0 / a) < 0.0) {
+    ps("bad\n")
+  }
+  $ c f64 = NZ
+  $ d f64 = 0.0
+  ? ((1.0 / d) > 0.0) {
+    ps("pos\n")
+  }
+  ? ((1.0 / c) > 0.0) {
+    ps("bad\n")
+  }
+  ? (a == b) {
+    ps("same\n")
+  }
+  ^ 0
+}

@@ -1,0 +1,23 @@
+; floats through the wasm backend: f64 arithmetic, f32 rounding, sqrt, float to integer casts (including
+; out of range, which gives the most negative value) and a float constant
+; out: 337
+; out: 1100
+; out: 1414
+; out: -9223372036854775808
+; out: 2
+<<"std.vibe"
+
+$$ SCALE f64 = 100.0
+
+@! () s64 {
+  $~ a f64 = 1.5
+  $~ b f64 = 2.25
+  pnl(s64((a * b) * SCALE))
+  $~ g f32 = f32(1.1)
+  pnl(s64(f64(g) * 1000.0))
+  pnl(s64(\sqrt(2.0) * 1000.0))
+  $~ big f64 = 1e300
+  pnl(s64(big))
+  pnl(s64(\sqrt(4.0)))
+  ^ 0
+}

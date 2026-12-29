@@ -1,0 +1,608 @@
+; shader.vibe: the helpers that shader code on the CPU calls.
+; A native build lowers a float to s32 or u32 cast inside a shader function to a call of shf_f2s or
+; shf_f2u, and the compiler loads this file for a shader program (fe_shader_lib). WGSL truncates
+; toward zero and clamps to the range of the type; a NaN gives 0 here (WGSL leaves it undefined, so
+; tests must not depend on it).
+
+<<"shader_texture.vibe"
+
+; a float to s32: truncated toward zero, clamped to -2147483648 .. 2147483647
+@ shf_f2s (x f32) s32 {
+  ? x != x {
+    ^ 0
+  }
+  ? x >= 2147483648.0 {
+    ^ 2147483647
+  }
+  ? x <= -2147483648.0 {
+    ^ -2147483648
+  }
+  ^ s32(s64(x))
+}
+
+; a float to u32: truncated toward zero, clamped to 0 .. 4294967295
+@ shf_f2u (x f32) u32 {
+  ? x != x {
+    ^ 0
+  }
+  ? x <= 0.0 {
+    ^ 0
+  }
+  ? x >= 4294967296.0 {
+    ^ 4294967295
+  }
+  ^ u32(s64(x))
+}
+
+; ---- the maths intrinsics on the CPU ---------------------------
+; Each shf_ routine takes a scalar f32 (or the address of a matrix, or bits) and computes in f64, then
+; rounds once to f32. The f64 kernels below are written here, not taken from math.vibe: floor, ceil,
+; trunc and round return x for NaN and for |x| >= 2^23 (every f32 there is already an integer).
+; Accuracy: the kernels are good to about 1e-13 relative, so the f32 result is within 1 ulp of the
+; correctly rounded value. sin, cos and tan are reduced with two parts of pi/2 and are exact enough for
+; |x| up to about 2^20; above that the reduction loses bits (the sines still stay in [-1, 1]). A
+; NaN gives NaN, and an infinity gives the value of the limit (exp, atan) or NaN (sin and the like).
+
+; set by \discard() on the CPU: a write to a storage binding in shader code is
+; skipped while it is set, and a test reads and resets it
+$~ shf_discarded s32 = 0
+
+$$ SHF_PI f64 = 3.141592653589793
+$$ SHF_PIO2_HI f64 = 1.5707963267341256
+$$ SHF_PIO2_LO f64 = 6.077100506506192e-11
+$$ SHF_LN2 f64 = 0.6931471805599453
+$$ SHF_TWO_OVER_PI f64 = 0.6366197723675814
+$$ SHF_SQRT2 f64 = 1.4142135623730951
+$$ SHF_TAN_PI8 f64 = 0.41421356237309503
+
+@ shf_inf64 () f64 {
+  ^ \fbits(0x7ff0000000000000)
+}
+
+@ shf_nan64 () f64 {
+  ^ \fbits(0x7ff8000000000000)
+}
+
+; floor of a double with |d| < 2^52
+@ shf_fl64 (d f64) f64 {
+  $ i f64 = f64(s64(d))
+  ? i > d {
+    ^ i - 1.0
+  }
+  ^ i
+}
+
+; ceiling of a double with |d| < 2^52
+@ shf_ce64 (d f64) f64 {
+  $ i f64 = f64(s64(d))
+  ? i < d {
+    ^ i + 1.0
+  }
+  ^ i
+}
+
+@ shf_abs64 (x f64) f64 {
+  ? x < 0.0 {
+    ^ 0.0 - x
+  }
+  ^ x
+}
+
+; 2^k for an integer k in -1022 .. 1023, built from its bits
+@ shf_p2 (k s64) f64 {
+  ^ \fbits(u64(k + 1023) << 52)
+}
+
+; e^r for |r| <= 0.5: a Taylor series
+@ shf_exp_r (r f64) f64 {
+  $~ term f64 = 1.0
+  $~ sum f64 = 1.0
+  $~ i s64 = 1
+  * i < 20 {
+    term = (term * r) / f64(i)
+    sum += term
+    i += 1
+  }
+  ^ sum
+}
+
+; e^x for a double: x = k ln2 + r with |r| <= ln2 / 2 (x past +-200 gives inf or 0)
+@ shf_ex64 (x f64) f64 {
+  ? x > 200.0 {
+    ^ shf_inf64()
+  }
+  ? x < -200.0 {
+    ^ 0.0
+  }
+  $ k f64 = shf_fl64((x / SHF_LN2) + 0.5)
+  $ r f64 = x - (k * SHF_LN2)
+  ^ shf_exp_r(r) * shf_p2(s64(k))
+}
+
+; 2^x for a double: x = k + r with |r| <= 1/2, so an integer x is exact
+@ shf_ex264 (x f64) f64 {
+  ? x > 200.0 {
+    ^ shf_inf64()
+  }
+  ? x < -200.0 {
+    ^ 0.0
+  }
+  $ k f64 = shf_fl64(x + 0.5)
+  $ r f64 = (x - k) * SHF_LN2
+  ^ shf_exp_r(r) * shf_p2(s64(k))
+}
+
+; the natural logarithm of a finite double x > 0: the exponent from the bits, the mantissa m in
+; [sqrt(1/2), sqrt(2)), then ln m = 2 atanh((m - 1) / (m + 1))
+@ shf_ln64 (x f64) f64 {
+  $ b u64 = \bits(x)
+  $~ e s64 = s64((b >> 52) & 0x7ff) - 1023
+  $~ m f64 = \fbits((b & 0xfffffffffffff) | 0x3ff0000000000000)
+  ? m > SHF_SQRT2 {
+    m = m * 0.5
+    e += 1
+  }
+  $ s f64 = (m - 1.0) / (m + 1.0)
+  $ s2 f64 = s * s
+  $~ term f64 = s
+  $~ sum f64 = 0.0
+  $~ i s64 = 0
+  * i < 16 {
+    sum += term / f64((2 * i) + 1)
+    term = term * s2
+    i += 1
+  }
+  ^ (2.0 * sum) + (f64(e) * SHF_LN2)
+}
+
+; sin of r for |r| <= pi/4 + a little, and cos of r: Taylor series
+@ shf_sin_r (r f64) f64 {
+  $ r2 f64 = r * r
+  $~ term f64 = r
+  $~ sum f64 = r
+  $~ i s64 = 1
+  * i < 12 {
+    term = (term * (0.0 - r2)) / f64((2 * i) * ((2 * i) + 1))
+    sum += term
+    i += 1
+  }
+  ^ sum
+}
+
+@ shf_cos_r (r f64) f64 {
+  $ r2 f64 = r * r
+  $~ term f64 = 1.0
+  $~ sum f64 = 1.0
+  $~ i s64 = 1
+  * i < 12 {
+    term = (term * (0.0 - r2)) / f64((2 * i) * ((2 * i) - 1))
+    sum += term
+    i += 1
+  }
+  ^ sum
+}
+
+; x reduced by pi/2: the quadrant k (round of x 2 / pi, with |x| clamped to 2^40 so it fits s64)
+@ shf_quad (x f64) s64 {
+  $~ d f64 = x
+  ? d > 1099511627776.0 {
+    d = 1099511627776.0
+  }
+  ? d < -1099511627776.0 {
+    d = -1099511627776.0
+  }
+  ^ s64(shf_fl64((d * SHF_TWO_OVER_PI) + 0.5))
+}
+
+; x - k pi/2, with the two parts of pi/2 (exact products for |k| < 2^20)
+@ shf_red (x f64, k s64) f64 {
+  $ kd f64 = f64(k)
+  ^ ((x - (kd * SHF_PIO2_HI)) - (kd * SHF_PIO2_LO))
+}
+
+@ shf_sin64 (x f64) f64 {
+  $ k s64 = shf_quad(x)
+  $ r f64 = shf_red(x, k)
+  $ q s64 = ((k % 4) + 4) % 4
+  ? q == 0 {
+    ^ shf_sin_r(r)
+  }
+  ? q == 1 {
+    ^ shf_cos_r(r)
+  }
+  ? q == 2 {
+    ^ 0.0 - shf_sin_r(r)
+  }
+  ^ 0.0 - shf_cos_r(r)
+}
+
+@ shf_cos64 (x f64) f64 {
+  $ k s64 = shf_quad(x)
+  $ r f64 = shf_red(x, k)
+  $ q s64 = ((k % 4) + 4) % 4
+  ? q == 0 {
+    ^ shf_cos_r(r)
+  }
+  ? q == 1 {
+    ^ 0.0 - shf_sin_r(r)
+  }
+  ? q == 2 {
+    ^ 0.0 - shf_cos_r(r)
+  }
+  ^ shf_sin_r(r)
+}
+
+; atan of t for |t| <= tan(pi/8), by its series
+@ shf_at_ser (t f64) f64 {
+  $ t2 f64 = t * t
+  $~ term f64 = t
+  $~ sum f64 = t
+  $~ i s64 = 1
+  * i < 30 {
+    term = 0.0 - (term * t2)
+    sum += term / f64((2 * i) + 1)
+    i += 1
+  }
+  ^ sum
+}
+
+; atan of a in [0, 1]: past tan(pi/8) it is pi/4 + atan((a - 1) / (a + 1))
+@ shf_at_small (a f64) f64 {
+  ? a > SHF_TAN_PI8 {
+    ^ (SHF_PI / 4.0) + shf_at_ser((a - 1.0) / (a + 1.0))
+  }
+  ^ shf_at_ser(a)
+}
+
+; atan of a double: for |x| > 1 it is pi/2 - atan(1 / |x|)
+@ shf_at64 (x f64) f64 {
+  $~ ax f64 = shf_abs64(x)
+  $~ r f64 = 0.0
+  ? ax > 1.0 {
+    r = (SHF_PI / 2.0) - shf_at_small(1.0 / ax)
+  } : {
+    r = shf_at_small(ax)
+  }
+  ? x < 0.0 {
+    ^ 0.0 - r
+  }
+  ^ r
+}
+
+; atan2 of two doubles, by the quadrant of (x, y)
+@ shf_at2_64 (y f64, x f64) f64 {
+  ? x > 0.0 {
+    ^ shf_at64(y / x)
+  }
+  ? x < 0.0 {
+    ? y >= 0.0 {
+      ^ shf_at64(y / x) + SHF_PI
+    }
+    ^ shf_at64(y / x) - SHF_PI
+  }
+  ? y > 0.0 {
+    ^ SHF_PI / 2.0
+  }
+  ? y < 0.0 {
+    ^ 0.0 - (SHF_PI / 2.0)
+  }
+  ^ 0.0
+}
+
+; x to the power y for x > 0: e^(y ln x)
+@ shf_pow64 (x f64, y f64) f64 {
+  ? y == 0.0 {
+    ^ 1.0
+  }
+  ? x == 0.0 {
+    ? y > 0.0 {
+      ^ 0.0
+    }
+    ^ shf_inf64()
+  }
+  ^ shf_ex64(y * shf_ln64(x))
+}
+
+; ---- the f32 routines ----------------------------------------------------------------------------
+
+@ shf_floor (x f32) f32 {
+  ? x != x {
+    ^ x
+  }
+  ? (x >= 8388608.0) || (x <= -8388608.0) {
+    ^ x
+  }
+  ^ f32(shf_fl64(f64(x)))
+}
+
+@ shf_ceil (x f32) f32 {
+  ? x != x {
+    ^ x
+  }
+  ? (x >= 8388608.0) || (x <= -8388608.0) {
+    ^ x
+  }
+  ^ f32(shf_ce64(f64(x)))
+}
+
+@ shf_trunc (x f32) f32 {
+  ? x != x {
+    ^ x
+  }
+  ? (x >= 8388608.0) || (x <= -8388608.0) {
+    ^ x
+  }
+  ^ f32(s64(x))
+}
+
+; round half to even: the nearest integer, and the even one of two
+@ shf_round (x f32) f32 {
+  ? x != x {
+    ^ x
+  }
+  ? (x >= 8388608.0) || (x <= -8388608.0) {
+    ^ x
+  }
+  $ d f64 = f64(x)
+  $ t s64 = s64(d)
+  $ r f64 = d - f64(t)
+  $~ n s64 = t
+  ? (r > 0.5) || ((r == 0.5) && ((t % 2) != 0)) {
+    n = t + 1
+  }
+  ? (r < -0.5) || ((r == -0.5) && ((t % 2) != 0)) {
+    n = t - 1
+  }
+  ^ f32(n)
+}
+
+; x - floor x
+@ shf_fract (x f32) f32 {
+  ? x != x {
+    ^ x
+  }
+  ? (x >= 8388608.0) || (x <= -8388608.0) {
+    ^ 0.0
+  }
+  $ d f64 = f64(x)
+  ^ f32(d - shf_fl64(d))
+}
+
+@ shf_exp (x f32) f32 {
+  ? x != x {
+    ^ x
+  }
+  ^ f32(shf_ex64(f64(x)))
+}
+
+@ shf_exp2 (x f32) f32 {
+  ? x != x {
+    ^ x
+  }
+  ^ f32(shf_ex264(f64(x)))
+}
+
+; ln x: NaN below 0, -inf at 0, and inf for inf
+@ shf_log (x f32) f32 {
+  ? x != x {
+    ^ x
+  }
+  ? x < 0.0 {
+    ^ f32(shf_nan64())
+  }
+  ? x == 0.0 {
+    ^ f32(0.0 - shf_inf64())
+  }
+  $ d f64 = f64(x)
+  ? d > 1.0e300 {
+    ^ x
+  }
+  ^ f32(shf_ln64(d))
+}
+
+@ shf_log2 (x f32) f32 {
+  ? x != x {
+    ^ x
+  }
+  ? x < 0.0 {
+    ^ f32(shf_nan64())
+  }
+  ? x == 0.0 {
+    ^ f32(0.0 - shf_inf64())
+  }
+  $ d f64 = f64(x)
+  ? d > 1.0e300 {
+    ^ x
+  }
+  ^ f32(shf_ln64(d) / SHF_LN2)
+}
+
+@ shf_pow (x f32, y f32) f32 {
+  ? (x != x) || (y != y) {
+    ^ x + y
+  }
+  ^ f32(shf_pow64(f64(x), f64(y)))
+}
+
+; the sine and cosine: NaN and the infinities give NaN; the reduction is clamped (see the header)
+@ shf_sin (x f32) f32 {
+  ? x != x {
+    ^ x
+  }
+  $ d f64 = f64(x)
+  ? d > 1.0e300 {
+    ^ f32(shf_nan64())
+  }
+  ? d < -1.0e300 {
+    ^ f32(shf_nan64())
+  }
+  ^ f32(shf_sin64(d))
+}
+
+@ shf_cos (x f32) f32 {
+  ? x != x {
+    ^ x
+  }
+  $ d f64 = f64(x)
+  ? d > 1.0e300 {
+    ^ f32(shf_nan64())
+  }
+  ? d < -1.0e300 {
+    ^ f32(shf_nan64())
+  }
+  ^ f32(shf_cos64(d))
+}
+
+@ shf_tan (x f32) f32 {
+  ? x != x {
+    ^ x
+  }
+  $ d f64 = f64(x)
+  ? d > 1.0e300 {
+    ^ f32(shf_nan64())
+  }
+  ? d < -1.0e300 {
+    ^ f32(shf_nan64())
+  }
+  ^ f32(shf_sin64(d) / shf_cos64(d))
+}
+
+@ shf_asin (x f32) f32 {
+  ? x != x {
+    ^ x
+  }
+  $ d f64 = f64(x)
+  ? (d > 1.0) || (d < -1.0) {
+    ^ f32(shf_nan64())
+  }
+  ^ f32(shf_at2_64(d, \sqrt(1.0 - (d * d))))
+}
+
+@ shf_acos (x f32) f32 {
+  ? x != x {
+    ^ x
+  }
+  $ d f64 = f64(x)
+  ? (d > 1.0) || (d < -1.0) {
+    ^ f32(shf_nan64())
+  }
+  ^ f32(shf_at2_64(\sqrt(1.0 - (d * d)), d))
+}
+
+@ shf_atan (x f32) f32 {
+  ? x != x {
+    ^ x
+  }
+  ^ f32(shf_at64(f64(x)))
+}
+
+@ shf_atan2 (y f32, x f32) f32 {
+  ? (x != x) || (y != y) {
+    ^ x + y
+  }
+  ^ f32(shf_at2_64(f64(y), f64(x)))
+}
+
+; ---- determinants and bit functions (WGSL semantics) ----------------------
+
+; the determinant of the n x n matrix at address m, its columns cs bytes apart (8 for mat2, else 16):
+; lane (row r, column c) is at m + c cs + 4 r. Gaussian elimination with partial pivoting, in f64
+@ shf_detn (m s64, n s64, cs s64) f64 {
+  $~ a [16]f64
+  $~ c s64 = 0
+  * c < n {
+    $~ r s64 = 0
+    * r < n {
+      a[(r * n) + c] = f64(*f32(m + (c * cs) + (r * 4))')
+      r += 1
+    }
+    c += 1
+  }
+  $~ det f64 = 1.0
+  $~ k s64 = 0
+  * k < n {
+    $~ p s64 = k
+    $~ r2 s64 = k + 1
+    * r2 < n {
+      ? shf_abs64(a[(r2 * n) + k]) > shf_abs64(a[(p * n) + k]) {
+        p = r2
+      }
+      r2 += 1
+    }
+    ? p != k {
+      $~ c2 s64 = 0
+      * c2 < n {
+        $ t f64 = a[(k * n) + c2]
+        a[(k * n) + c2] = a[(p * n) + c2]
+        a[(p * n) + c2] = t
+        c2 += 1
+      }
+      det = 0.0 - det
+    }
+    $ piv f64 = a[(k * n) + k]
+    det = det * piv
+    ? piv != 0.0 {
+      $~ r3 s64 = k + 1
+      * r3 < n {
+        $ fct f64 = a[(r3 * n) + k] / piv
+        $~ c3 s64 = k
+        * c3 < n {
+          a[(r3 * n) + c3] = a[(r3 * n) + c3] - (fct * a[(k * n) + c3])
+          c3 += 1
+        }
+        r3 += 1
+      }
+    }
+    k += 1
+  }
+  ^ det
+}
+
+@ shf_det2 (m s64) f32 {
+  ^ f32(shf_detn(m, 2, 8))
+}
+
+@ shf_det3 (m s64) f32 {
+  ^ f32(shf_detn(m, 3, 16))
+}
+
+@ shf_det4 (m s64) f32 {
+  ^ f32(shf_detn(m, 4, 16))
+}
+
+; the bits of v reversed
+@ shf_rev (v u32) u32 {
+  $~ x u32 = v
+  $~ r u32 = 0
+  $~ i s64 = 0
+  * i < 32 {
+    r = (r << 1) | (x & 1)
+    x = x >> 1
+    i += 1
+  }
+  ^ r
+}
+
+; the index of the highest set bit of v, or 0xFFFFFFFF (-1) for 0
+@ shf_fl (v u32) u32 {
+  $~ i s64 = 31
+  * i >= 0 {
+    ? ((v >> u32(i)) & 1) != 0 {
+      ^ u32(i)
+    }
+    i -= 1
+  }
+  ^ 0xFFFFFFFF
+}
+
+; the index of the lowest set bit of v, or 0xFFFFFFFF (-1) for 0
+@ shf_ft (v u32) u32 {
+  $~ i s64 = 0
+  * i < 32 {
+    ? ((v >> u32(i)) & 1) != 0 {
+      ^ u32(i)
+    }
+    i += 1
+  }
+  ^ 0xFFFFFFFF
+}

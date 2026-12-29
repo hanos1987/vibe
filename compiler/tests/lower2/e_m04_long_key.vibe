@@ -1,0 +1,9 @@
+%AVeryLongTypeNameForTestingTheKeyTruncationAtSixtyCharacters { x s64 }
+@ big<T> (x T) s64 {
+  ^ x
+}
+@! () s64 {
+  $ a s64 = big(1)
+  $ b s64 = big(%AVeryLongTypeNameForTestingTheKeyTruncationAtSixtyCharacters{ x: 2 })
+  ^ a + b
+}

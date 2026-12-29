@@ -1,0 +1,25 @@
+; flags: --check
+%VIn { pos vec3 \loc(0), col vec3 \loc(1) }
+%VOut { pos vec4 \position, col vec3 \loc(0) }
+\uniform(0, 0) cam %Cam
+\texture(1, 0) hist tex2d
+\sampler(1, 1) lin sampler
+%Cam { view mat4, tint vec4 }
+@ shade (c vec3, t vec4) vec3 {
+  $~ o vec3 = c
+  o.x = t.w
+  ^ o.zyx
+}
+@\vertex vs (i %VIn) %VOut {
+  $~ o %VOut
+  o.col = shade(i.col, o.pos)
+  ^ o
+}
+@\fragment fs (o %VOut) vec4 {
+  $~ r vec4
+  r.x = o.col.x
+  r.y = o.col.y
+  r.z = o.col.z
+  r.w = 1.0
+  ^ r
+}

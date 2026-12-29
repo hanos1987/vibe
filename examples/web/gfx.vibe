@@ -1,0 +1,85 @@
+; gfx.vibe: 4x4 f32 matrices for 3D programs, written in VIBE. Include it with
+;
+;   <<"gfx.vibe"
+;
+; A matrix is 16 f32 in column-major order, the layout WGSL reads: the element
+; in row r, column c is m[(c * 4) + r]. Each function writes into the matrix
+; it is given. m4_mul is safe when out is the same matrix as a or b.
+
+<<"math.vibe"
+
+@ m4_identity (m *f32) v {
+  * i 0 16 {
+    m[i] = 0.0
+  }
+  m[0] = 1.0
+  m[5] = 1.0
+  m[10] = 1.0
+  m[15] = 1.0
+  ^
+}
+
+; out = a * b
+@ m4_mul (out *f32, a *f32, b *f32) v {
+  $~ t [16]f32
+  * c 0 4 {
+    * r 0 4 {
+      $~ s f32 = 0.0
+      * k 0 4 {
+        s += a[(k * 4) + r] * b[(c * 4) + k]
+      }
+      t[(c * 4) + r] = s
+    }
+  }
+  * i 0 16 {
+    out[i] = t[i]
+  }
+  ^
+}
+
+; a move by (x, y, z)
+@ m4_translate (m *f32, x f32, y f32, z f32) v {
+  m4_identity(m)
+  m[12] = x
+  m[13] = y
+  m[14] = z
+  ^
+}
+
+; a turn by angle a (radians) about the X axis
+@ m4_rotate_x (m *f32, a f32) v {
+  $ c f32 = f32(cos(f64(a)))
+  $ s f32 = f32(sin(f64(a)))
+  m4_identity(m)
+  m[5] = c
+  m[6] = s
+  m[9] = -s
+  m[10] = c
+  ^
+}
+
+; a turn by angle a (radians) about the Y axis
+@ m4_rotate_y (m *f32, a f32) v {
+  $ c f32 = f32(cos(f64(a)))
+  $ s f32 = f32(sin(f64(a)))
+  m4_identity(m)
+  m[0] = c
+  m[2] = -s
+  m[8] = s
+  m[10] = c
+  ^
+}
+
+; a right-handed perspective projection for WebGPU (depth from 0 to 1).
+; fovy is the vertical field of view in radians.
+@ m4_perspective (m *f32, fovy f32, aspect f32, near f32, far f32) v {
+  $ f f64 = cos(f64(fovy) / 2.0) / sin(f64(fovy) / 2.0)
+  m4_identity(m)
+  m[0] = f32(f / f64(aspect))
+  m[5] = f32(f)
+  m[10] = far / (near - far)
+  m[11] = -1.0
+  m[14] = (far * near) / (near - far)
+  m[15] = 0.0
+  ^
+}

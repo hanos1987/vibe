@@ -1,0 +1,7 @@
+%Late { a %Early }
+%Early { x s32 }
+$ l %Late
+
+@! () s64 {
+  ^ 0
+}

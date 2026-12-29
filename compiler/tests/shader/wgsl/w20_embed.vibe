@@ -1,0 +1,14 @@
+; run:
+; out: same embedded WGSL
+
+<<"std.vibe"
+$ embedded %Str = \wgsl("../../../../examples/shaders/triangle.vibe")
+
+@! () s64 {
+  $ other %Str = \wgsl("../../../../examples/shaders/triangle.vibe")
+  ? (embedded == other) && sstarts(other, "struct VIn") {
+    ps("same embedded WGSL\n")
+    ^ 0
+  }
+  ^ 1
+}

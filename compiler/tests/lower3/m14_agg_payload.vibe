@@ -1,0 +1,25 @@
+<<"std.vibe"
+
+; a struct payload is copied into the binder; changing the binder leaves the subject alone
+%Pt { x s64, y s64 }
+%| Shape {
+  |Dot(%Pt)
+  |Line(%Pt, s64)
+}
+@ f (s %Shape) s64 {
+  $~ sh %Shape = s
+  ?? sh {
+    |Dot(p) {
+      ~ p.x = 99
+      ^ p.x
+    }
+    |Line(p, n) {
+      ^ p.x + p.y + n
+    }
+  }
+  ^ 0
+}
+@! () s64 {
+  $ s %Shape = %Shape|Line(%Pt{ x: 1, y: 2 }, 3)
+  ^ f(s) + f(%Shape|Dot(%Pt{ x: 4, y: 5 }))
+}

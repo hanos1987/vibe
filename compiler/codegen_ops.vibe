@@ -1,0 +1,609 @@
+; codegen_ops.vibe: the instructions that codegen.py's CodeGen puts in its calls, arithmetic, SIMD,
+; intrinsics and conversions (gen_call, gen_bin, gen_bini, gen_vec, gen_intr, gen_cvt), part of
+; the code generator. Included at the bottom of codegen.vibe: each function takes the
+; CG state and the %Ins, as codegen.vibe's cg_gen_ins calls them. Operands are the pool indexes of
+; the %Ins fields (see codegen.vibe): cg_int a vreg or integer, cg_tyof a type index, -1 for None.
+; A call's destination is None when ins.o1 is 0 (the pool index of None).
+;
+; Where codegen.py branches on self.opt or on an allocation (self.loc[d][0] == "r"), this file has both
+; forms: the memory form (all_memory, -O0) and the register form (allocate, -O), chosen by the location.
+
+<<"heap.vibe"
+
+$$ CG_CLONE_FLAGS s64 = 0x350F00        ; VM FS FILES SIGHAND THREAD SYSVSEM PARENT_SETTID CHILD_CLEARTID
+$$ CG_INT_MIN s64 = -9223372036854775807 - 1
+
+; the value of ins.o1 is a vreg (not None) when this is true
+@ has_dest (ins %Ins) b {
+  ^ ins.o1 != 0
+}
+
+; ---- calls -------------------------------------------------------------------------
+
+; the call (ins.op "call": a function name in o2) or the indirect call ("calli": a vreg in o2); the
+; arguments go in the ABI registers, the rest on the stack (gen_call in codegen.py)
+@ gen_call (cg *%CG, ins %Ins) v {
+  $ a *%Asm = &cg.asm
+  $ indirect b = seq(ins.op, "calli")
+  $ dest b = has_dest(ins)
+  ? indirect {
+    ; park the target in rax, which is never allocated and never an argument register
+    $ tgt s64 = cg_rd(cg, cg_int(cg, ins.o2), RAX)
+    a_mov_rr(a, RAX, tgt, 1)
+  }
+  $~ ints s64 = 0
+  $~ flts s64 = 0
+  $~ gp %Vec<%PMove> = vnew<%PMove>()
+  $~ xm %Vec<%PMove> = vnew<%PMove>()
+  $~ stk %Vec<%PLate> = vnew<%PLate>()
+  $ nargs s64 = ivlen(cg.fr, ins.o3)
+  * k 0 nargs {
+    $ v s64 = cg_li(cg, ins.o3, k)
+    $ isf b = cg_lb(cg, ins.o4, k)
+    ? isf && (flts < 8) {
+      $ pv %PVal = cg_src_of(cg, v)
+      vpush(&xm, %PMove{ d: flts, k: pv.k, v: pv.v })
+      flts += 1
+    } : ? !isf && (ints < 6) {
+      $ pv %PVal = cg_src_of(cg, v)
+      vpush(&gp, %PMove{ d: CG_INT_ARGS[ints], k: pv.k, v: pv.v })
+      ints += 1
+    } : {
+      vpush(&stk, %PLate{ pv: v, isf: isf, m: mem_base(RBP, 0) })
+    }
+  }
+  ; arguments past the registers go on the stack, first one lowest, in a block kept 16-byte
+  ; aligned; r10 and xmm0 are pure scratch here
+  $ room s64 = ((stk.n * 8) + 15) & ~15
+  ? room != 0 {
+    a_alu_ri(a, "-", RSP, room)
+    * k 0 stk.n {
+      ? stk.p[k].isf {
+        $ x s64 = cg_rdf(cg, stk.p[k].pv, CG_XT0)
+        a_movsd_store_m(a, mem_base(RSP, 8 * k), x, 64)
+      } : {
+        $ r s64 = cg_rd(cg, stk.p[k].pv, R10)
+        a_mov_mr(a, mem_base(RSP, 8 * k), r, 1)
+      }
+    }
+  }
+  cg_parallel_move(cg, gp, 0)
+  cg_parallel_move(cg, xm, 1)
+  ? indirect {
+    a_call_r(a, RAX)
+  } : {
+    a_call(a, cg_str(cg, ins.o2))
+  }
+  ? room != 0 {
+    a_alu_ri(a, "+", RSP, room)
+  }
+  ? dest {
+    ? cg_bool(cg, ins.o5) {
+      cg_donef(cg, cg_int(cg, ins.o1), 0)
+    } : {
+      cg_done(cg, cg_int(cg, ins.o1), RAX)
+    }
+  }
+  ^
+}
+
+; ---- arithmetic --------------------------------------------------------------------
+
+; d = x op y on integers: / and % (signed or unsigned), << and >>, then + - * & | ^ (gen_bin)
+@ gen_bin (cg *%CG, ins %Ins) v {
+  $ a *%Asm = &cg.asm
+  $ d s64 = cg_int(cg, ins.o1)
+  $ o %Str = cg_str(cg, ins.o2)
+  $ ty s64 = cg_tyof(cg, ins.o5)
+  $~ signed b = 0
+  ? ty >= 0 {
+    signed = (cg.fr.tys.p[ty].k == TY_INT) && cg.fr.tys.p[ty].signed
+  }
+  ? seq(o, "/") || seq(o, "%") {
+    $ y s64 = cg_rd(cg, cg_int(cg, ins.o4), R10)
+    ? y != R10 {
+      a_mov_rr(a, R10, y, 1)
+    }
+    $ x s64 = cg_rd(cg, cg_int(cg, ins.o3), RAX)
+    a_mov_rr(a, RAX, x, 1)
+    ? signed {
+      a_cqo(a)
+      a_idiv(a, R10)
+    } : {
+      a_mov_ri(a, RDX, 0)
+      a_div(a, R10)
+    }
+    $~ res s64 = RDX
+    ? seq(o, "/") {
+      res = RAX
+    }
+    cg_narrow(cg, res, ty)
+    cg_done(cg, d, res)
+    ^
+  }
+  ? seq(o, "<<") || seq(o, ">>") {
+    $~ x s64 = cg_rd(cg, cg_int(cg, ins.o3), R10)
+    ? x == RCX {
+      ; rcx is about to hold the count
+      a_mov_rr(a, R10, x, 1)
+      x = R10
+    }
+    $ cnt s64 = cg_rd(cg, cg_int(cg, ins.o4), RCX)
+    ? cnt != RCX {
+      a_mov_rr(a, RCX, cnt, 1)
+    }
+    $~ r s64 = cg_wreg(cg, d, R10)
+    ? r == RCX {
+      r = R10
+    }
+    ? r != x {
+      a_mov_rr(a, r, x, 1)
+    }
+    $~ kind %Str = o
+    ? seq(o, ">>") && !signed {
+      kind = ">>u"
+    }
+    a_shift_cl(a, kind, r)
+    cg_narrow(cg, r, ty)
+    cg_done(cg, d, r)
+    ^
+  }
+  $ x2 s64 = cg_rd(cg, cg_int(cg, ins.o3), R10)
+  $ y s64 = cg_rd(cg, cg_int(cg, ins.o4), R11)
+  $~ r2 s64 = cg_wreg(cg, d, R10)
+  ? seq(o, "+") && (r2 != x2) && (r2 != y) && (cg.loc.p[d].kind == RL_REG) && (x2 != RSP) && (y != RSP) && ((ty < 0) || (cg.fr.tys.p[ty].size == 8)) {
+    ; three-operand add: one lea instead of a copy and an add
+    a_lea(a, r2, mem_index(x2, 0, y, 1))
+    cg_done(cg, d, r2)
+    ^
+  }
+  ? r2 == y {
+    r2 = R10
+    ? r2 == y {
+      ? x2 != R11 {
+        r2 = R11
+      } : {
+        r2 = R10
+      }
+    }
+  }
+  ? r2 != x2 {
+    a_mov_rr(a, r2, x2, 1)
+  }
+  ? seq(o, "*") {
+    a_imul_rr_r(a, r2, y)
+  } : {
+    a_alu_rr_r(a, o, r2, y)
+  }
+  cg_narrow(cg, r2, ty)
+  cg_done(cg, d, r2)
+  ^
+}
+
+; d = x op k with an integer constant k (gen_bini)
+@ gen_bini (cg *%CG, ins %Ins) v {
+  $ a *%Asm = &cg.asm
+  $ d s64 = cg_int(cg, ins.o1)
+  $ o %Str = cg_str(cg, ins.o2)
+  $ k s64 = cg_int(cg, ins.o4)
+  $ ty s64 = cg_tyof(cg, ins.o5)
+  $ x s64 = cg_rd(cg, cg_int(cg, ins.o3), R10)
+  ? (seq(o, "+") || seq(o, "-")) && (cg.loc.p[d].kind == RL_REG) {
+    ; a single lea covers add/sub-with-constant without touching flags
+    $~ disp s64 = k
+    ? seq(o, "-") {
+      disp = -k
+    }
+    ? (disp >= -2147483648) && (disp <= 2147483647) {
+      $ r0 s64 = cg.loc.p[d].reg
+      a_lea(a, r0, mem_base(x, disp))
+      cg_narrow(cg, r0, ty)
+      ^
+    }
+  }
+  $ r s64 = cg_wreg(cg, d, R10)
+  $~ signed b = 0
+  ? ty >= 0 {
+    signed = (cg.fr.tys.p[ty].k == TY_INT) && cg.fr.tys.p[ty].signed
+  }
+  ? seq(o, "/") {
+    ? k == 1 {
+      cg_done(cg, d, x)
+      ^
+    }
+    $ count s64 = log2(k)
+    ? signed {
+      ; Bias a negative dividend by k - 1 to round the shifted result toward zero.
+      a_mov_rr(a, R11, x, 1)
+      a_shift_imm(a, ">>", R11, 63)
+      a_alu_ri(a, "&", R11, k - 1)
+      a_lea(a, r, mem_index(x, 0, R11, 1))
+      a_shift_imm(a, ">>", r, count)
+    } : {
+      a_mov_rr(a, r, x, 1)
+      a_shift_imm(a, ">>u", r, count)
+    }
+    cg_done(cg, d, r)
+    ^
+  }
+  ? seq(o, "<<") || seq(o, ">>") {
+    ? r != x {
+      a_mov_rr(a, r, x, 1)
+    }
+    $~ kind %Str = o
+    ? seq(o, ">>") && !signed {
+      kind = ">>u"
+    }
+    a_shift_imm(a, kind, r, k)
+  } : ? seq(o, "*") {
+    ? is_pow2(k) {
+      ? r != x {
+        a_mov_rr(a, r, x, 1)
+      }
+      a_shift_imm(a, "<<", r, log2(k))
+    } : {
+      a_imul_ri(a, r, x, k)
+    }
+  } : {
+    ? r != x {
+      a_mov_rr(a, r, x, 1)
+    }
+    a_alu_ri(a, o, r, k)
+  }
+  cg_narrow(cg, r, ty)
+  cg_done(cg, d, r)
+  ^
+}
+
+; ---- SIMD (128-bit vectors in xmm registers) ---------------------------------------
+
+; the intrinsics that gen_intr hands to gen_vec
+@ is_vec_intr (name %Str) b {
+  ^ seq(name, "vload") || seq(name, "vstore") || seq(name, "vzero") || seq(name, "vsplat") || seq(name, "vconst") || seq(name, "vbin") || seq(name, "vmin") || seq(name, "vmax") || seq(name, "vsqrt") || seq(name, "vsum") || seq(name, "vget")
+}
+
+; the low lane of xmm0 becomes the scalar d (a 32-bit lane of an i32 vector is sign extended)
+@ vec_scalar_out (cg *%CG, d s64, kind %Str) v {
+  $ a *%Asm = &cg.asm
+  ? seq(kind, "d") {
+    a_movd_rx_r(a, RAX, CG_XT0)
+    a_movsx_r(a, RAX, RAX, 4)
+    cg_done(cg, d, RAX)
+  } : {
+    cg_donef(cg, d, CG_XT0)
+  }
+  ^
+}
+
+; SIMD operations: the vector type's element picks the form (f32 ps, f64 pd, s32 d) (gen_vec)
+@ gen_vec (cg *%CG, ins %Ins) v {
+  $ a *%Asm = &cg.asm
+  $ d s64 = cg_int(cg, ins.o1)
+  $ name %Str = cg_str(cg, ins.o2)
+  $ ety s64 = cg.fr.tys.p[cg_tyof(cg, ins.o5)].to
+  $ en %Str = cg.fr.tys.p[ety].s
+  $~ kind %Str = "d"
+  ? seq(en, "f32") {
+    kind = "ps"
+  } : ? seq(en, "f64") {
+    kind = "pd"
+  }
+  ? seq(name, "vload") {
+    $ p s64 = cg_rd(cg, cg_li(cg, ins.o3, 0), R10)
+    $ x s64 = cg_wregf(cg, d, CG_XT0)
+    a_movups_load(a, x, mem_base(p, 0))
+    cg_donef(cg, d, x)
+  } : ? seq(name, "vstore") {
+    $ p2 s64 = cg_rd(cg, cg_li(cg, ins.o3, 0), R10)
+    $ x2 s64 = cg_rdf(cg, cg_li(cg, ins.o3, 1), CG_XT0)
+    a_movups_store(a, mem_base(p2, 0), x2)
+  } : ? seq(name, "vzero") {
+    $ x3 s64 = cg_wregf(cg, d, CG_XT0)
+    a_xorps_r(a, x3, x3)
+    cg_donef(cg, d, x3)
+  } : ? seq(name, "vconst") {
+    ; a constant splat: 16 bytes read from the rodata label in ins.o4
+    $ x4 s64 = cg_wregf(cg, d, CG_XT0)
+    $ source %Mem = mem_rip(cg_str(cg, ins.o4))
+    ? cg.opt {
+      a_movups_load(a, x4, source)
+    } : {
+      a_lea(a, R10, source)
+      a_movups_load(a, x4, mem_base(R10, 0))
+    }
+    cg_donef(cg, d, x4)
+  } : ? seq(name, "vsplat") {
+    $ x5 s64 = cg_wregf(cg, d, CG_XT0)
+    ? seq(kind, "d") {
+      $ r s64 = cg_rd(cg, cg_li(cg, ins.o3, 0), RAX)
+      a_movd_xr_r(a, x5, r)
+      a_pshufd_r(a, x5, x5, 0)
+    } : {
+      $ s5 s64 = cg_rdf(cg, cg_li(cg, ins.o3, 0), CG_XT1)
+      ? x5 != s5 {
+        a_movaps_r(a, x5, s5)
+      }
+      ? seq(kind, "ps") {
+        a_shufps_r(a, x5, x5, 0)
+      } : {
+        a_unpcklpd_r(a, x5, x5)
+      }
+    }
+    cg_donef(cg, d, x5)
+  } : ? seq(name, "vbin") || seq(name, "vmin") || seq(name, "vmax") {
+    ; vbin's operator is in ins.o4; vmin and vmax are the operators min and max
+    $~ o %Str = ssub(name, 1, name.n)
+    ? seq(name, "vbin") {
+      o = cg_str(cg, ins.o4)
+    }
+    $ left s64 = cg_li(cg, ins.o3, 0)
+    $ right s64 = cg_li(cg, ins.o3, 1)
+    $~ x6 s64 = cg_rdf(cg, left, CG_XT0)
+    $~ y6 s64 = x6
+    ? (left != right) || !cg.opt { y6 = cg_rdf(cg, right, CG_XT1) }
+    $~ r6 s64 = cg_wregf(cg, d, CG_XT0)
+    ? (r6 == y6) && (r6 != x6) {
+      ? seq(o, "+") || seq(o, "*") || seq(o, "&") || seq(o, "|") || seq(o, "^") {
+        $ sw s64 = x6
+        x6 = y6
+        y6 = sw
+      } : {
+        a_movaps_r(a, CG_XT2, y6)
+        y6 = CG_XT2
+      }
+    }
+    ? r6 != x6 {
+      a_movaps_r(a, r6, x6)
+    }
+    a_vop_r(a, o, kind, r6, y6)
+    cg_donef(cg, d, r6)
+  } : ? seq(name, "vsqrt") {
+    $ x7 s64 = cg_rdf(cg, cg_li(cg, ins.o3, 0), CG_XT1)
+    $ r7 s64 = cg_wregf(cg, d, CG_XT0)
+    a_vop_r(a, "sqrt", kind, r7, x7)
+    cg_donef(cg, d, r7)
+  } : ? seq(name, "vsum") {
+    $ x8 s64 = cg_rdf(cg, cg_li(cg, ins.o3, 0), CG_XT1)
+    a_movaps_r(a, CG_XT0, x8)
+    ; (l0+l1, l2+l3, ...)
+    a_hadd_r(a, kind, CG_XT0, CG_XT0)
+    ? !seq(kind, "pd") {
+      ; (l0+l1)+(l2+l3)
+      a_hadd_r(a, kind, CG_XT0, CG_XT0)
+    }
+    vec_scalar_out(cg, d, kind)
+  } : ? seq(name, "vget") {
+    $ x9 s64 = cg_rdf(cg, cg_li(cg, ins.o3, 0), CG_XT1)
+    $ lane s64 = cg_int(cg, ins.o4)
+    ? seq(kind, "pd") {
+      a_movaps_r(a, CG_XT0, x9)
+      ? lane == 1 {
+        a_unpckhpd_r(a, CG_XT0, CG_XT0)
+      }
+    } : {
+      a_pshufd_r(a, CG_XT0, x9, lane)
+    }
+    vec_scalar_out(cg, d, kind)
+  } : {
+    x_die(\fmt("codegen: unknown vector op {}\n", name))
+  }
+  ^
+}
+
+; ---- intrinsics --------------------------------------------------------------------
+
+; the intrinsic call of ins.o2 on the arguments of ins.o3 (gen_intr)
+@ gen_intr (cg *%CG, ins %Ins) v {
+  $ a *%Asm = &cg.asm
+  $ d s64 = cg_int(cg, ins.o1)
+  $ name %Str = cg_str(cg, ins.o2)
+  ? is_vec_intr(name) {
+    gen_vec(cg, ins)
+    ^
+  }
+  ? seq(name, "sqrt") {
+    $ x s64 = cg_rdf(cg, cg_li(cg, ins.o3, 0), CG_XT1)
+    $ t s64 = cg_wregf(cg, d, CG_XT0)
+    a_sqrts_r(a, t, x, cg_int(cg, ins.o5))
+    cg_donef(cg, d, t)
+  } : ? seq(name, "bits") {
+    $ xb s64 = cg_rdf(cg, cg_li(cg, ins.o3, 0), CG_XT0)
+    a_movq_rx_r(a, RAX, xb)
+    cg_done(cg, d, RAX)
+  } : ? seq(name, "fbits") {
+    $ rf s64 = cg_rd(cg, cg_li(cg, ins.o3, 0), RAX)
+    $ tf s64 = cg_wregf(cg, d, CG_XT0)
+    a_movq_xr_r(a, tf, rf)
+    cg_donef(cg, d, tf)
+  } : ? seq(name, "popcnt") || seq(name, "clz") || seq(name, "ctz") {
+    $ rc s64 = cg_rd(cg, cg_li(cg, ins.o3, 0), R10)
+    a_bitcount_r(a, name, RAX, rc)
+    cg_done(cg, d, RAX)
+  } : ? seq(name, "bswap") {
+    $ rb s64 = cg_rd(cg, cg_li(cg, ins.o3, 0), RAX)
+    a_mov_rr(a, RAX, rb, 1)
+    a_bswap(a, RAX)
+    cg_done(cg, d, RAX)
+  } : ? seq(name, "rdtsc") {
+    a_rdtsc(a)
+    a_shift_imm(a, "<<", RDX, 32)
+    a_alu_rr_r(a, "|", RAX, RDX)
+    cg_done(cg, d, RAX)
+  } : ? seq(name, "pause") {
+    a_pause(a)
+  } : ? seq(name, "cas") {
+    $~ p s64 = cg_rd(cg, cg_li(cg, ins.o3, 0), R10)
+    ? p != R10 {
+      a_mov_rr(a, R10, p, 1)
+    }
+    $~ n s64 = cg_rd(cg, cg_li(cg, ins.o3, 2), R11)
+    ? n != R11 {
+      a_mov_rr(a, R11, n, 1)
+    }
+    $ o1 s64 = cg_rd(cg, cg_li(cg, ins.o3, 1), RAX)
+    a_mov_rr(a, RAX, o1, 1)
+    a_lock_cmpxchg(a, mem_base(R10, 0), R11)
+    a_setcc(a, CC_E, RAX)
+    a_movzx_r(a, RAX, RAX, 1)
+    cg_done(cg, d, RAX)
+  } : ? seq(name, "clone") {
+    ; every operand is consumed into r10/r11 or the new stack before an argument register is written
+    $ top s64 = cg_rd(cg, cg_li(cg, ins.o3, 2), R10)
+    ? top != R10 {
+      a_mov_rr(a, R10, top, 1)
+    }
+    $~ r s64 = cg_rd(cg, cg_li(cg, ins.o3, 0), R11)
+    a_mov_mr(a, mem_base(R10, -16), r, 1)
+    r = cg_rd(cg, cg_li(cg, ins.o3, 1), R11)
+    a_mov_mr(a, mem_base(R10, -8), r, 1)
+    r = cg_rd(cg, cg_li(cg, ins.o3, 3), R11)
+    ? r != R11 {
+      a_mov_rr(a, R11, r, 1)
+    }
+    a_lea(a, RSI, mem_base(R10, -16))
+    a_mov_rr(a, RDX, R11, 1)
+    a_mov_rr(a, R10, R11, 1)
+    a_mov_ri(a, RDI, CG_CLONE_FLAGS)
+    a_mov_ri(a, R8, 0)
+    a_mov_ri(a, RAX, 56)
+    a_syscall(a)
+    $ parent %Str = \fmt(".clone{}", cg.asm.buf.n)
+    a_test_rr_r(a, RAX, RAX)
+    a_jcc(a, CC_NE, parent)
+    ; the new thread: its stack holds the function and its argument
+    a_pop(a, RAX)
+    a_pop(a, RDI)
+    a_call_r(a, RAX)
+    a_mov_ri(a, RDI, 0)
+    a_mov_ri(a, RAX, 60)
+    a_syscall(a)
+    a_label(a, parent)
+    cg_done(cg, d, RAX)
+  } : ? seq(name, "load") {
+    $ pl s64 = cg_rd(cg, cg_li(cg, ins.o3, 0), R10)
+    a_mov_rm(a, RAX, mem_base(pl, 0), 1)
+    cg_done(cg, d, RAX)
+  } : ? seq(name, "store") {
+    $ ps s64 = cg_rd(cg, cg_li(cg, ins.o3, 0), R10)
+    $ vs s64 = cg_rd(cg, cg_li(cg, ins.o3, 1), RAX)
+    a_mov_mr(a, mem_base(ps, 0), vs, 1)
+  } : ? seq(name, "xadd") {
+    $~ px s64 = cg_rd(cg, cg_li(cg, ins.o3, 0), R10)
+    ? px != R10 {
+      a_mov_rr(a, R10, px, 1)
+    }
+    $ vx s64 = cg_rd(cg, cg_li(cg, ins.o3, 1), RAX)
+    a_mov_rr(a, RAX, vx, 1)
+    a_lock_xadd(a, mem_base(R10, 0), RAX)
+    cg_done(cg, d, RAX)
+  } : {
+    x_die(\fmt("codegen: unknown intrinsic {}\n", name))
+  }
+  ^
+}
+
+; ---- conversions -------------------------------------------------------------------
+
+; the conversion of ins.o2 from the type ins.o3 to the type ins.o4 (gen_cvt): float to float, float to
+; int (u64 too), int to float (u64 too), and int to int (narrowed)
+@ gen_cvt (cg *%CG, ins %Ins) v {
+  $ a *%Asm = &cg.asm
+  $ d s64 = cg_int(cg, ins.o1)
+  $ s s64 = cg_int(cg, ins.o2)
+  $ ft s64 = cg_tyof(cg, ins.o3)
+  $ tt s64 = cg_tyof(cg, ins.o4)
+  $ fk s64 = cg.fr.tys.p[ft].k
+  $ tk s64 = cg.fr.tys.p[tt].k
+  $ fbits s64 = cg.fr.tys.p[ft].bits
+  $ tbits s64 = cg.fr.tys.p[tt].bits
+  ? (fk == TY_FLOAT) && (tk == TY_FLOAT) {
+    $ x s64 = cg_rdf(cg, s, CG_XT0)
+    $ t s64 = cg_wregf(cg, d, CG_XT0)
+    ? (fbits == 64) && (tbits == 32) {
+      a_cvtsd2ss_r(a, t, x)
+    } : ? (fbits == 32) && (tbits == 64) {
+      a_cvtss2sd_r(a, t, x)
+    } : ? t != x {
+      a_movsd_load_r(a, t, x, 64)
+    }
+    cg_donef(cg, d, t)
+    ^
+  }
+  ? fk == TY_FLOAT {
+    $~ x2 s64 = cg_rdf(cg, s, CG_XT0)
+    ? (tk == TY_INT) && !cg.fr.tys.p[tt].signed && (cg.fr.tys.p[tt].size == 8) {
+      ; u64: values from 2^63 up are converted shifted down by 2^63
+      ? fbits == 32 {
+        a_cvtss2sd_r(a, CG_XT2, x2)
+        x2 = CG_XT2
+      }
+      $ small %Str = \fmt(".u2f{}_s", a.buf.n)
+      $ end %Str = \fmt(".u2f{}_e", a.buf.n)
+      $ bad %Str = \fmt(".u2f{}_b", a.buf.n)
+      a_mov_ri(a, RAX, 0x43F0000000000000)      ; 2^64 as f64
+      a_movq_xr_r(a, CG_XT1, RAX)
+      a_ucomis_r(a, x2, CG_XT1, 64)
+      a_jcc(a, CC_AE, bad)                       ; too big, or NaN
+      a_mov_ri(a, RAX, 0x43E0000000000000)      ; 2^63 as f64
+      a_movq_xr_r(a, CG_XT1, RAX)
+      a_ucomis_r(a, x2, CG_XT1, 64)
+      a_jcc(a, CC_B, small)
+      ? x2 != CG_XT2 {
+        a_movsd_load_r(a, CG_XT2, x2, 64)
+      }
+      a_fbin_r(a, "-", CG_XT2, CG_XT1, 64)
+      a_cvttsd2si_r(a, RAX, CG_XT2, 64)
+      a_mov_ri(a, R10, CG_INT_MIN)
+      a_alu_rr_r(a, "^", RAX, R10)
+      a_jmp(a, end)
+      a_label(a, bad)
+      a_mov_ri(a, RAX, CG_INT_MIN)
+      a_jmp(a, end)
+      a_label(a, small)
+      a_cvttsd2si_r(a, RAX, x2, 64)
+      a_label(a, end)
+      cg_done(cg, d, RAX)
+      ^
+    }
+    $ r s64 = cg_wreg(cg, d, RAX)
+    a_cvttsd2si_r(a, r, x2, fbits)
+    cg_narrow(cg, r, tt)
+    cg_done(cg, d, r)
+    ^
+  }
+  ? tk == TY_FLOAT {
+    $ rs s64 = cg_rd(cg, s, RAX)
+    $ t2 s64 = cg_wregf(cg, d, CG_XT0)
+    ? (fk == TY_INT) && !cg.fr.tys.p[ft].signed && (cg.fr.tys.p[ft].size == 8) {
+      ; u64 with the top bit set: halve (keeping the sticky low bit for correct rounding), convert, double
+      a_mov_rr(a, RAX, rs, 1)
+      a_test_rr_r(a, RAX, RAX)
+      $ pos %Str = \fmt(".f2u{}_p", a.buf.n)
+      $ fend %Str = \fmt(".f2u{}_e", a.buf.n)
+      a_jcc(a, CC_NS, pos)
+      a_mov_rr(a, R10, RAX, 1)
+      a_shift_imm(a, ">>u", R10, 1)
+      a_alu_ri(a, "&", RAX, 1)
+      a_alu_rr_r(a, "|", R10, RAX)
+      a_cvtsi2sd_r(a, t2, R10, tbits)
+      a_fbin_r(a, "+", t2, t2, tbits)
+      a_jmp(a, fend)
+      a_label(a, pos)
+      a_cvtsi2sd_r(a, t2, RAX, tbits)
+      a_label(a, fend)
+      cg_donef(cg, d, t2)
+      ^
+    }
+    a_cvtsi2sd_r(a, t2, rs, tbits)
+    cg_donef(cg, d, t2)
+    ^
+  }
+  $ r0 s64 = cg_rd(cg, s, RAX)
+  $ r1 s64 = cg_wreg(cg, d, RAX)
+  ? r1 != r0 {
+    a_mov_rr(a, r1, r0, 1)
+  }
+  cg_narrow(cg, r1, tt)
+  cg_done(cg, d, r1)
+  ^
+}

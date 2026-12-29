@@ -1,0 +1,25 @@
+<<"std.vibe"
+
+; variants with two and three payload values, bound by name
+%| Ev {
+  |Key(s64, s64)
+  |Move(s64, s64, s64)
+  |Quit
+}
+@ run (e %Ev) s64 {
+  ?? e {
+    |Key(code, mods) {
+      ^ code + mods
+    }
+    |Move(x, y, z) {
+      ^ (x * 100) + (y * 10) + z
+    }
+    |Quit {
+      ^ 0
+    }
+  }
+  ^ 0
+}
+@! () s64 {
+  ^ run(%Ev|Key(5, 6)) + run(%Ev|Move(1, 2, 3)) + run(%Ev|Quit)
+}

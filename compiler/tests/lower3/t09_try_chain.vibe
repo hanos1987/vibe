@@ -1,0 +1,28 @@
+<<"std.vibe"
+
+; `!` on a call that itself uses `!`, in a loop with a break
+@ a (n s64) %Res<s64, s64> {
+  ? n > 2 {
+    ^ %Res|Err(n)
+  }
+  ^ %Res|Ok(n + 1)
+}
+@ bb (n s64) %Res<s64, s64> {
+  $ v s64 = a(n)!
+  ^ %Res|Ok(v * 10)
+}
+@! () s64 {
+  $~ tot s64 = 0
+  * i 0 5 {
+    $ r %Res<s64, s64> = bb(i)
+    ?? r {
+      |Ok(v) {
+        tot += v
+      }
+      |Err(e) {
+        *<
+      }
+    }
+  }
+  ^ tot
+}

@@ -1,0 +1,747 @@
+; num.vibe: integers of any size, and the float text the front end prints, in VIBE. Python ints
+; are unbounded, so the constant folder needs bignums: a %Big is a sign and a magnitude in 32-bit
+; limbs, least significant first, with no zero limb at the top (zero is no limbs, not negative).
+; Included by front.vibe; include it yourself: <<"num.vibe".
+;
+;   bg_new(neg, d) %Big        a %Big from a sign and a magnitude (the magnitude is copied)
+;   bg_s64(x) %Big, bg_u64(x) %Big, bg_dec(t) %Big   from a number, or decimal text (a "-" first)
+;   bg_add bg_sub bg_mul bg_quot bg_rem bg_neg   (*%Big arguments; quot and rem truncate, as
+;                                                 Python's abs(a)//abs(b) with the sign rules)
+;   bg_shl(x, k) bg_shr(x, k)   x * 2**k, and floor(x / 2**k) as Python's >> gives
+;   bg_and bg_or bg_xor bg_not  two's complement, as Python's & | ^ ~ give
+;   bg_cmp(x, y) s64            -1, 0 or 1
+;   bg_low64(x) u64             x mod 2**64 (the bits a store keeps)
+;   bg_pow2(k) %Big             2**k
+;   bg_dec_text(x) %Str         decimal, with "-" first when negative (Python's %d)
+;   bg_to_f64(x) f64            nearest f64 (inf when too big, as const_float makes it)
+;   fmt_g(x) %Str               Python's "%g" % x, exact: 6 significant digits, round half even
+;   f32_round(x) f64            x rounded to f32 (inf past the f32 range), as Python's struct does
+;   f32_fits(x) b               x is finite and rounds to a finite f32 (front.py's f32_fits)
+;   f64_bits_hex(x) %Str        "f" + 16 hex digits of the bits (the dump's float form)
+
+<<"coll.vibe"
+
+%Big { neg b, d %Vec<u32> }
+
+; ---- magnitudes: %Vec<u32>, least significant limb first ----------------------
+
+; drop the zero limbs at the top
+@ mg_mz (m *%Vec<u32>) v {
+  * m.n > 0 {
+    ? m.p[m.n - 1] != 0 {
+      *<
+    }
+    m.n -= 1
+  }
+  ^
+}
+
+@ mg_of (x u64) %Vec<u32> {
+  $~ r %Vec<u32> = vnew<u32>()
+  vpush(&r, u32(x))
+  vpush(&r, u32(x >> 32))
+  mg_mz(&r)
+  ^ r
+}
+
+@ mg_cmp (a *%Vec<u32>, b *%Vec<u32>) s64 {
+  ? a.n != b.n {
+    ? a.n < b.n {
+      ^ 0 - 1
+    }
+    ^ 1
+  }
+  $~ i s64 = a.n - 1
+  * i >= 0 {
+    ? a.p[i] != b.p[i] {
+      ? a.p[i] < b.p[i] {
+        ^ 0 - 1
+      }
+      ^ 1
+    }
+    i -= 1
+  }
+  ^ 0
+}
+
+@ mg_add (a *%Vec<u32>, b *%Vec<u32>) %Vec<u32> {
+  $~ r %Vec<u32> = vnew<u32>()
+  $~ carry u64 = 0
+  $~ i s64 = 0
+  * (i < a.n) || (i < b.n) || (carry != 0) {
+    $~ x u64 = carry
+    ? i < a.n {
+      x += u64(a.p[i])
+    }
+    ? i < b.n {
+      x += u64(b.p[i])
+    }
+    vpush(&r, u32(x))
+    carry = x >> 32
+    i += 1
+  }
+  mg_mz(&r)
+  ^ r
+}
+
+; a - b, for a >= b
+@ mg_sub (a *%Vec<u32>, b *%Vec<u32>) %Vec<u32> {
+  $~ r %Vec<u32> = vnew<u32>()
+  $~ borrow s64 = 0
+  $~ i s64 = 0
+  * i < a.n {
+    $~ x s64 = s64(a.p[i]) - borrow
+    ? i < b.n {
+      x -= s64(b.p[i])
+    }
+    ? x < 0 {
+      x += 4294967296
+      borrow = 1
+    } : {
+      borrow = 0
+    }
+    vpush(&r, u32(x))
+    i += 1
+  }
+  mg_mz(&r)
+  ^ r
+}
+
+@ mg_mul (a *%Vec<u32>, b *%Vec<u32>) %Vec<u32> {
+  $~ r %Vec<u32> = vnew<u32>()
+  $~ k s64 = 0
+  * k < (a.n + b.n) {
+    vpush(&r, 0)
+    k += 1
+  }
+  $~ i s64 = 0
+  * i < a.n {
+    $~ carry u64 = 0
+    $~ j s64 = 0
+    * j < b.n {
+      $ cur u64 = (u64(r.p[i + j]) + (u64(a.p[i]) * u64(b.p[j]))) + carry
+      r.p[i + j] = u32(cur)
+      carry = cur >> 32
+      j += 1
+    }
+    $~ t s64 = i + b.n
+    * carry != 0 {
+      $ cur2 u64 = u64(r.p[t]) + carry
+      r.p[t] = u32(cur2)
+      carry = cur2 >> 32
+      t += 1
+    }
+    i += 1
+  }
+  mg_mz(&r)
+  ^ r
+}
+
+; a * m + c, for a small m and c
+@ mg_muladd (a *%Vec<u32>, m u32, c u32) %Vec<u32> {
+  $~ r %Vec<u32> = vnew<u32>()
+  $~ carry u64 = u64(c)
+  $~ i s64 = 0
+  * i < a.n {
+    $ cur u64 = (u64(a.p[i]) * u64(m)) + carry
+    vpush(&r, u32(cur))
+    carry = cur >> 32
+    i += 1
+  }
+  * carry != 0 {
+    vpush(&r, u32(carry))
+    carry = carry >> 32
+  }
+  mg_mz(&r)
+  ^ r
+}
+
+; the quotient of a by d, and the remainder in rem
+@ mg_divsmall (a *%Vec<u32>, d u32, rem *u32) %Vec<u32> {
+  $~ q %Vec<u32> = vnew<u32>()
+  $~ k s64 = 0
+  * k < a.n {
+    vpush(&q, 0)
+    k += 1
+  }
+  $~ r64 u64 = 0
+  $~ i s64 = a.n - 1
+  * i >= 0 {
+    $ cur u64 = (r64 << 32) | u64(a.p[i])
+    q.p[i] = u32(cur / u64(d))
+    r64 = cur % u64(d)
+    i -= 1
+  }
+  rem[0] = u32(r64)
+  mg_mz(&q)
+  ^ q
+}
+
+; the number of bits of a (0 for zero)
+@ mg_bits (a *%Vec<u32>) s64 {
+  ? a.n == 0 {
+    ^ 0
+  }
+  $~ top u32 = a.p[a.n - 1]
+  $~ b s64 = 32 * (a.n - 1)
+  * top != 0 {
+    b += 1
+    top = top >> 1
+  }
+  ^ b
+}
+
+; bit i of a (0 above the top)
+@ mg_bit (a *%Vec<u32>, i s64) u32 {
+  ? (i < 0) || ((i / 32) >= a.n) {
+    ^ 0
+  }
+  ^ (a.p[i / 32] >> u32(i % 32)) & 1
+}
+
+; a * 2 + bit
+@ mg_dbl (a *%Vec<u32>, bit u32) %Vec<u32> {
+  $~ r %Vec<u32> = vnew<u32>()
+  $~ carry u32 = bit
+  $~ i s64 = 0
+  * i < a.n {
+    $ v u32 = a.p[i]
+    vpush(&r, (v << 1) | carry)
+    carry = v >> 31
+    i += 1
+  }
+  ? carry != 0 {
+    vpush(&r, carry)
+  }
+  ^ r
+}
+
+; a << k, for k >= 0
+@ mg_shl (a *%Vec<u32>, k s64) %Vec<u32> {
+  $~ r %Vec<u32> = vnew<u32>()
+  ? a.n == 0 {
+    ^ r
+  }
+  $~ z s64 = 0
+  * z < (k / 32) {
+    vpush(&r, 0)
+    z += 1
+  }
+  $~ bs s64 = k % 32
+  $~ carry u64 = 0
+  $~ i s64 = 0
+  * i < a.n {
+    $ x u64 = (u64(a.p[i]) << u64(bs)) | carry
+    vpush(&r, u32(x))
+    carry = x >> 32
+    i += 1
+  }
+  ? carry != 0 {
+    vpush(&r, u32(carry))
+  }
+  mg_mz(&r)
+  ^ r
+}
+
+; a >> k, for k >= 0 (the floor of a / 2**k)
+@ mg_shr (a *%Vec<u32>, k s64) %Vec<u32> {
+  $~ r %Vec<u32> = vnew<u32>()
+  $~ ls s64 = k / 32
+  $~ bs u64 = u64(k % 32)
+  $~ i s64 = ls
+  * i < a.n {
+    $~ hi u64 = 0
+    ? (i + 1) < a.n {
+      hi = u64(a.p[i + 1])
+    }
+    $ x u64 = (u64(a.p[i]) >> bs) | (hi << (32 - bs))
+    vpush(&r, u32(x))
+    i += 1
+  }
+  mg_mz(&r)
+  ^ r
+}
+
+; a / b and a % b, for b != 0, by bits
+@ mg_divmod (a *%Vec<u32>, b *%Vec<u32>, q *%Vec<u32>, r *%Vec<u32>) v {
+  $~ rem %Vec<u32> = vnew<u32>()
+  $~ qq %Vec<u32> = vnew<u32>()
+  $~ k s64 = 0
+  * k < a.n {
+    vpush(&qq, 0)
+    k += 1
+  }
+  $~ i s64 = mg_bits(a) - 1
+  * i >= 0 {
+    rem = mg_dbl(&rem, mg_bit(a, i))
+    ? mg_cmp(&rem, b) >= 0 {
+      rem = mg_sub(&rem, b)
+      qq.p[i / 32] = qq.p[i / 32] | (u32(1) << u32(i % 32))
+    }
+    i -= 1
+  }
+  mg_mz(&qq)
+  q[0] = qq
+  r[0] = rem
+  ^
+}
+
+; the low 64 bits of a magnitude
+@ mg_low64 (a *%Vec<u32>) u64 {
+  $~ lo u64 = 0
+  ? a.n > 0 {
+    lo = u64(a.p[0])
+  }
+  ? a.n > 1 {
+    lo = lo | (u64(a.p[1]) << 32)
+  }
+  ^ lo
+}
+
+; the decimal digits of a magnitude, no leading zeros ("0" for zero)
+@ mg_dec (a *%Vec<u32>) %Str {
+  $~ b = bnew()
+  ? a.n == 0 {
+    bpc(&b, `0)
+    ^ bstr(&b)
+  }
+  $~ chunks %Vec<u32> = vnew<u32>()
+  $~ cur %Vec<u32> = mg_muladd(a, 1, 0)
+  * cur.n > 0 {
+    $~ rem u32 = 0
+    cur = mg_divsmall(&cur, 1000000000, &rem)
+    vpush(&chunks, rem)
+  }
+  $~ top s64 = chunks.n - 1
+  * top >= 0 {
+    $~ c s64 = s64(chunks.p[top])
+    $~ digs [9]u8
+    * j 0 9 {
+      digs[8 - j] = u8(48 + (c % 10))
+      c = c / 10
+    }
+    $~ st s64 = 0
+    ? top == (chunks.n - 1) {
+      * (st < 8) && (digs[st] == `0) {
+        st += 1
+      }
+    }
+    bpb(&b, &digs[st], 9 - st)
+    top -= 1
+  }
+  ^ bstr(&b)
+}
+
+; ---- signed integers ---------------------------------------------------------
+
+@ bg_new (neg b, d %Vec<u32>) %Big {
+  $~ dd %Vec<u32> = d
+  mg_mz(&dd)
+  $~ x %Big = %Big{ neg: neg, d: dd }
+  ? dd.n == 0 {
+    x.neg = 0
+  }
+  ^ x
+}
+
+@ bg_zero () %Big {
+  ^ bg_new(0, vnew<u32>())
+}
+
+@ bg_s64 (x s64) %Big {
+  ? x < 0 {
+    $ m u64 = u64(0) - u64(x)
+    ^ bg_new(1, mg_of(m))
+  }
+  ^ bg_new(0, mg_of(u64(x)))
+}
+
+@ bg_u64 (x u64) %Big {
+  ^ bg_new(0, mg_of(x))
+}
+
+; decimal text: digits, with a "-" first when negative
+@ bg_dec (t %Str) %Big {
+  $~ neg b = 0
+  $~ st s64 = 0
+  ? (t.n > 0) && (t.p[0] == `-) {
+    neg = 1
+    st = 1
+  }
+  $~ m %Vec<u32> = vnew<u32>()
+  $~ i s64 = st
+  * i < t.n {
+    m = mg_muladd(&m, 10, u32(t.p[i] - `0))
+    i += 1
+  }
+  ^ bg_new(neg, m)
+}
+
+@ bg_pow2 (k s64) %Big {
+  $ one %Vec<u32> = mg_of(1)
+  ^ bg_new(0, mg_shl(&one, k))
+}
+
+@ bg_neg (x *%Big) %Big {
+  ^ bg_new(!x.neg, x.d)
+}
+
+@ bg_add (x *%Big, y *%Big) %Big {
+  ? x.neg == y.neg {
+    ^ bg_new(x.neg, mg_add(&x.d, &y.d))
+  }
+  ? mg_cmp(&x.d, &y.d) >= 0 {
+    ^ bg_new(x.neg, mg_sub(&x.d, &y.d))
+  }
+  ^ bg_new(y.neg, mg_sub(&y.d, &x.d))
+}
+
+@ bg_sub (x *%Big, y *%Big) %Big {
+  $ ny %Big = bg_neg(y)
+  ^ bg_add(x, &ny)
+}
+
+@ bg_mul (x *%Big, y *%Big) %Big {
+  ^ bg_new(x.neg != y.neg, mg_mul(&x.d, &y.d))
+}
+
+; truncating quotient (y != 0)
+@ bg_quot (x *%Big, y *%Big) %Big {
+  $~ q %Vec<u32> = vnew<u32>()
+  $~ r %Vec<u32> = vnew<u32>()
+  mg_divmod(&x.d, &y.d, &q, &r)
+  ^ bg_new(x.neg != y.neg, q)
+}
+
+; x - y * quot(x, y): the sign follows x (y != 0)
+@ bg_rem (x *%Big, y *%Big) %Big {
+  $~ q %Vec<u32> = vnew<u32>()
+  $~ r %Vec<u32> = vnew<u32>()
+  mg_divmod(&x.d, &y.d, &q, &r)
+  ^ bg_new(x.neg, r)
+}
+
+@ bg_cmp (x *%Big, y *%Big) s64 {
+  ? x.neg != y.neg {
+    ? x.neg {
+      ^ 0 - 1
+    }
+    ^ 1
+  }
+  $ c s64 = mg_cmp(&x.d, &y.d)
+  ? x.neg {
+    ^ 0 - c
+  }
+  ^ c
+}
+
+@ bg_shl (x *%Big, k s64) %Big {
+  ^ bg_new(x.neg, mg_shl(&x.d, k))
+}
+
+; floor(x / 2**k): for a negative x, -(((|x| - 1) >> k) + 1)
+@ bg_shr (x *%Big, k s64) %Big {
+  ? !x.neg {
+    ^ bg_new(0, mg_shr(&x.d, k))
+  }
+  $ one %Vec<u32> = mg_of(1)
+  $ t %Vec<u32> = mg_sub(&x.d, &one)
+  $ u %Vec<u32> = mg_shr(&t, k)
+  ^ bg_new(1, mg_add(&u, &one))
+}
+
+; x mod 2**(32 * w) as w limbs, two's complement
+@ bg_tc (x *%Big, w s64) %Vec<u32> {
+  $~ r %Vec<u32> = vnew<u32>()
+  $ one %Vec<u32> = mg_of(1)
+  $~ t %Vec<u32> = x.d
+  ? x.neg {
+    t = mg_sub(&x.d, &one)
+  }
+  * i 0 w {
+    $~ v u32 = 0
+    ? i < t.n {
+      v = t.p[i]
+    }
+    ? x.neg {
+      v = ~v
+    }
+    vpush(&r, v)
+  }
+  ^ r
+}
+
+; the value of w limbs read as two's complement
+@ bg_from_tc (v *%Vec<u32>) %Big {
+  ? v.n == 0 {
+    ^ bg_zero()
+  }
+  ? (v.p[v.n - 1] >> 31) == 0 {
+    ^ bg_new(0, v[0])
+  }
+  $~ inv %Vec<u32> = vnew<u32>()
+  * i 0 v.n {
+    vpush(&inv, ~v.p[i])
+  }
+  $ one %Vec<u32> = mg_of(1)
+  ^ bg_new(1, mg_add(&inv, &one))
+}
+
+; op: 0 and, 1 or, 2 xor
+@ bg_bitop (x *%Big, y *%Big, op s64) %Big {
+  $~ w s64 = x.d.n + 1
+  ? (y.d.n + 1) > w {
+    w = y.d.n + 1
+  }
+  $~ a %Vec<u32> = bg_tc(x, w)
+  $~ b %Vec<u32> = bg_tc(y, w)
+  $~ r %Vec<u32> = vnew<u32>()
+  * i 0 w {
+    ? op == 0 {
+      vpush(&r, a.p[i] & b.p[i])
+    } : ? op == 1 {
+      vpush(&r, a.p[i] | b.p[i])
+    } : {
+      vpush(&r, a.p[i] ^ b.p[i])
+    }
+  }
+  ^ bg_from_tc(&r)
+}
+
+@ bg_and (x *%Big, y *%Big) %Big {
+  ^ bg_bitop(x, y, 0)
+}
+
+@ bg_or (x *%Big, y *%Big) %Big {
+  ^ bg_bitop(x, y, 1)
+}
+
+@ bg_xor (x *%Big, y *%Big) %Big {
+  ^ bg_bitop(x, y, 2)
+}
+
+; ~x is -x - 1
+@ bg_not (x *%Big) %Big {
+  $ nx %Big = bg_neg(x)
+  $ one %Big = bg_s64(1)
+  ^ bg_sub(&nx, &one)
+}
+
+@ bg_low64 (x *%Big) u64 {
+  $~ lo u64 = mg_low64(&x.d)
+  ? x.neg {
+    lo = u64(0) - lo
+  }
+  ^ lo
+}
+
+@ bg_dec_text (x *%Big) %Str {
+  $~ b = bnew()
+  ? x.neg {
+    bpc(&b, `-)
+  }
+  $ s %Str = mg_dec(&x.d)
+  bps(&b, s)
+  ^ bstr(&b)
+}
+
+; the nearest f64 to x (Python's float(int): round half to even), inf when too big
+@ bg_to_f64 (x *%Big) f64 {
+  $ bl s64 = mg_bits(&x.d)
+  $~ mag f64 = 0.0
+  ? bl <= 53 {
+    mag = f64(mg_low64(&x.d))
+  } : {
+    $~ sh s64 = bl - 53
+    $ t %Vec<u32> = mg_shr(&x.d, sh - 1)
+    $~ rb u64 = u64(t.p[0] & 1)
+    $ top1 %Vec<u32> = mg_shr(&t, 1)
+    $~ m u64 = mg_low64(&top1)
+    $ back %Vec<u32> = mg_shl(&t, sh - 1)
+    $~ sticky b = mg_cmp(&x.d, &back) != 0
+    ? (rb == 1) && (sticky || ((m & 1) == 1)) {
+      m += 1
+      ? m == 9007199254740992 {
+        m = 4503599627370496
+        sh += 1
+      }
+    }
+    ? sh > 971 {
+      mag = \fbits(0x7ff0000000000000)
+    } : {
+      mag = f64(m) * \fbits(u64(1023 + sh) << 52)
+    }
+  }
+  ? x.neg {
+    ^ 0.0 - mag
+  }
+  ^ mag
+}
+
+; ---- floats --------------------------------------------------------------------
+
+; Python's f32_fits: x is finite and rounds to a finite f32
+@ f32_fits (x f64) b {
+  ? (x - x) != 0.0 {
+    ^ 0
+  }
+  ? (f32_round(x) - f32_round(x)) != 0.0 {
+    ^ 0
+  }
+  ^ 1
+}
+
+; x rounded to f32, as an f64: inf past the f32 range (the hardware conversion is
+; round to nearest, ties to even, which is Python's struct.pack("<f")).
+@ f32_round (x f64) f64 {
+  $ y f32 = f32(x)
+  ^ f64(y)
+}
+
+; "f" and the 16 lowercase hex digits of the bits of x (dump-format floats)
+@ f64_bits_hex (x f64) %Str {
+  $~ b = bnew()
+  bpc(&b, `f)
+  bphex(&b, \bits(x), 16)
+  ^ bstr(&b)
+}
+
+; Python's "%g" % x: 6 significant digits, exponent form when the exponent is below -4 or 6
+; and above, trailing zeros dropped. nan, inf and -inf as Python writes them.
+@ fmt_g (x f64) %Str {
+  $ bits u64 = \bits(x)
+  $ neg b = (bits >> 63) == 1
+  $ be u64 = (bits >> 52) & 2047
+  $ fr u64 = bits & 4503599627370495
+  $~ out = bnew()
+  ? be == 2047 {
+    ? fr != 0 {
+      bps(&out, "nan")
+    } : ? neg {
+      bps(&out, "-inf")
+    } : {
+      bps(&out, "inf")
+    }
+    ^ bstr(&out)
+  }
+  ? (be == 0) && (fr == 0) {
+    ? neg {
+      bps(&out, "-0")
+    } : {
+      bps(&out, "0")
+    }
+    ^ bstr(&out)
+  }
+  $~ m u64 = fr
+  $~ e2 s64 = -1074
+  ? be != 0 {
+    m = fr | 4503599627370496
+    e2 = s64(be) - 1075
+  }
+  ; value = m * 2**e2, exactly: D * 10**s with D the digits of N
+  $~ n %Big = bg_u64(m)
+  $~ s s64 = 0
+  ? e2 >= 0 {
+    n = bg_shl(&n, e2)
+  } : {
+    $ five %Big = bg_s64(5)
+    $~ k s64 = 0
+    * k < (0 - e2) {
+      n = bg_mul(&n, &five)
+      k += 1
+    }
+    s = e2
+  }
+  $ ds %Str = mg_dec(&n.d)
+  $~ dl s64 = ds.n
+  $~ dig %Buf = bnew()
+  bps(&dig, ds)
+  ; drop trailing zeros into the exponent
+  * (dl > 1) && (dig.p[dl - 1] == `0) {
+    dl -= 1
+    s += 1
+  }
+  dig.n = dl
+  $~ xe s64 = (dl - 1) + s
+  ? dl > 6 {
+    $~ up b = 0
+    $ r0 u8 = dig.p[6]
+    ? r0 > `5 {
+      up = 1
+    } : ? r0 == `5 {
+      $~ more b = 0
+      * j 7 dl {
+        ? dig.p[j] != `0 {
+          more = 1
+        }
+      }
+      ? more {
+        up = 1
+      } : {
+        up = ((dig.p[5] - `0) % 2) == 1
+      }
+    }
+    dl = 6
+    ? up {
+      $~ i s64 = 5
+      * i >= 0 {
+        ? dig.p[i] != `9 {
+          dig.p[i] = dig.p[i] + 1
+          *<
+        }
+        dig.p[i] = `0
+        i -= 1
+      }
+      ? i < 0 {
+        dig.p[0] = `1
+        xe += 1
+      }
+    }
+    * (dl > 1) && (dig.p[dl - 1] == `0) {
+      dl -= 1
+    }
+  }
+  ? neg {
+    bpc(&out, `-)
+  }
+  ? (xe < (0 - 4)) || (xe >= 6) {
+    bpc(&out, dig.p[0])
+    ? dl > 1 {
+      bpc(&out, `.)
+      bpb(&out, dig.p + 1, dl - 1)
+    }
+    bpc(&out, `e)
+    ? xe < 0 {
+      bpc(&out, `-)
+    } : {
+      bpc(&out, `+)
+    }
+    $~ ax s64 = xe
+    ? ax < 0 {
+      ax = 0 - ax
+    }
+    ? ax < 10 {
+      bpc(&out, `0)
+    }
+    bpn(&out, ax)
+  } : ? xe >= 0 {
+    * i 0 (xe + 1) {
+      ? i < dl {
+        bpc(&out, dig.p[i])
+      } : {
+        bpc(&out, `0)
+      }
+    }
+    ? dl > (xe + 1) {
+      bpc(&out, `.)
+      bpb(&out, dig.p + (xe + 1), dl - (xe + 1))
+    }
+  } : {
+    bps(&out, "0.")
+    * i 0 ((0 - xe) - 1) {
+      bpc(&out, `0)
+    }
+    bpb(&out, dig.p, dl)
+  }
+  ^ bstr(&out)
+}

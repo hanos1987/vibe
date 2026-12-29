@@ -1,0 +1,21 @@
+@ arith (a vec3, b vec3) vec3 {
+  $ s vec3 = a + b
+  $ d vec3 = a - b
+  $ m vec3 = a * b
+  $ q vec3 = a / b
+  ^ (s + d) + (m + q)
+}
+@ ints (a ivec2, b ivec2) ivec2 {
+  $ r ivec2 = (a % b) & (a | b)
+  ^ (r ^ a) * b
+}
+@ shifts (a uvec2, k uvec2) uvec2 {
+  $ l uvec2 = a << k
+  ^ (l >> k) >> 1
+}
+@ minus (v vec4, i ivec3) ivec3 {
+  ^ -i + ivec3(1, 2, 3)
+}
+@! () s64 {
+  ^ 0
+}

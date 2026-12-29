@@ -1,0 +1,16 @@
+; edge case: f32 to integer truncates toward zero
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  chk(s64(f32(3.9)), 3)
+  chk(s64(f32(-3.9)), -3)
+  chk(s64(f32(0.5)), 0)
+  ^ 0
+}

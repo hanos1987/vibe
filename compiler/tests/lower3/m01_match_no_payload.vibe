@@ -1,0 +1,19 @@
+<<"std.vibe"
+
+; a sum whose variants carry no payload
+%| Color {
+  |Red
+  |Green
+  |Blue
+}
+@ code (c %Color) s64 {
+  ?? c {
+    |Red { ^ 1 }
+    |Green { ^ 2 }
+    |Blue { ^ 3 }
+  }
+  ^ 0
+}
+@! () s64 {
+  ^ code(%Color|Red) + code(%Color|Blue)
+}

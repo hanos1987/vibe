@@ -1,0 +1,12 @@
+%VOut { pos vec4 \position, id u32 \loc(0, flat) }
+@\vertex vs (vid u32 \vertex_index) VOut {
+  $~ o VOut
+  o.id = vid
+  ^ o
+}
+@\fragment fs (i VOut) vec4 {
+  ^ vec4(f32(i.id))
+}
+@! () s64 {
+  ^ 0
+}

@@ -1,0 +1,8 @@
+; err: e11_bitcast_vec3.vibe:4:5: \bitcast<u32>: needs u32, s32 or f32 (or vectors of the same length), got vec3
+; exit: 1
+@ f (v vec3) u32 {
+  ^ \bitcast<u32>(v)
+}
+@! () s64 {
+  ^ 0
+}

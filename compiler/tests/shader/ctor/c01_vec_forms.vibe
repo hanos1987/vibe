@@ -1,0 +1,20 @@
+@ forms (v3 vec3, v2 vec2, a2 vec2, b2 vec2) vec4 {
+  $ p vec4 = vec4(1.0, 2.0, 3.0, 4.0)
+  $ q vec4 = vec4(v3, 1.0)
+  $ r vec4 = vec4(v2, 0.0, 1.0)
+  $ t vec4 = vec4(a2, b2)
+  $ u vec3 = vec3(0.5)
+  ^ (p + q) + (r + t) + vec4(u, 1.0)
+}
+@ splat (x f32) vec3 {
+  ^ vec3(x)
+}
+@ conv (iv ivec3) vec3 {
+  ^ vec3(iv)
+}
+@ iconv (v vec2) ivec2 {
+  ^ ivec2(v)
+}
+@! () s64 {
+  ^ 0
+}

@@ -1,0 +1,23 @@
+; c21_mat3_layout.vibe: the host-shareable layout of a mat3: three columns of
+; vec3, each padded to 16 bytes, so 48 bytes in all, and a struct with a mat3 then an f32 puts the f32
+; at byte 48. A mat3 with columns (1, 2, 3), (4, 5, 6), (7, 8, 9): the lane m[1][2] is 6, and the
+; column 1 lane 0 is 16 bytes after column 0 (its address minus the matrix's, printed as 16).
+; run:
+; out: lanes 6 4 9
+; out: stride 16 48
+<<"heap.vibe"
+
+%PadS { m mat3, z f32 }
+
+@! () s64 {
+  $~ p %PadS
+  p.m = mat3(vec3(1.0, 2.0, 3.0), vec3(4.0, 5.0, 6.0), vec3(7.0, 8.0, 9.0))
+  p.z = 1.0
+  \print("lanes {} {} {}\n", s32(p.m[1][2]), s32(p.m[1][0]), s32(p.m[2][2]))
+  $ c0 *f32 = &p.m[0][0]
+  $ c1 *f32 = &p.m[1][0]
+  $ zp *f32 = &p.z
+  $ base u64 = u64(&p)
+  \print("stride {} {}\n", u64(c1) - u64(c0), u64(zp) - base)
+  ^ 0
+}

@@ -1,0 +1,7 @@
+; flags: --emit-wgsl
+; exit: 1
+; err: w12_reserved_entry.vibe:5:1: WGSL entry name 'normalize' is reserved
+
+@\fragment normalize () vec4 {
+  ^ vec4(1.0)
+}

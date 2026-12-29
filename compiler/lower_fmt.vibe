@@ -1,0 +1,308 @@
+; lower_fmt.vibe: the formats, \fmt, \print and \eprint, in VIBE.
+; The port of Front.lower_format. Included by lower.vibe.
+;
+; The format builds a Buf on the stack and calls the heap helpers (bps, bpf, ...) by name, with the
+; values already lowered: each call is a call node whose arguments are the pre-lowered values (the
+; `pre` of lower_call_pre), so the same checks and the same instructions come out as in Python.
+
+<<"heap.vibe"
+<<"front.vibe"
+
+; a call node at the place of e, to function fn, with its values already lowered (pre)
+@ fmt_call (f *%Front, e s64, fn %Str, vals %Vec<%Pre>) %RV {
+  $ a *%Ast = f.ast
+  $ node s64 = nd_at(a, K_CALL, e)
+  nd_put(a, node, "name", v_str(a, fn))
+  $ lst s64 = v_seq(a, 0)
+  * k 0 vals.n {
+    $ dummy s64 = nd_at(a, K_INTLIT, e)
+    nd_put(a, dummy, "v", v_int(a, "0"))
+    v_add(a, lst, v_node(a, dummy))
+  }
+  nd_put(a, node, "args", lst)
+  nd_put(a, node, "targs", v_none())
+  ^ lower_call_pre(f, node, -1, "", 0, vals)
+}
+
+; one lowered value, for fmt_call
+@ fmt_pre (on b, v s64, t s64) %Pre {
+  ^ %Pre{ on: on, v: v, t: t }
+}
+
+; the names the format needs in the program (<<"heap.vibe")
+@ fmt_needs_ok (f *%Front, e s64, fname %Str) b {
+  $ nms %Vec<%Str> = vnew<%Str>()
+  vpush(&nms, "bnew")
+  vpush(&nms, "bps")
+  vpush(&nms, "bpn")
+  vpush(&nms, "bpf")
+  vpush(&nms, "bpx")
+  vpush(&nms, "bpc")
+  vpush(&nms, "bpb")
+  vpush(&nms, "bstr")
+  vpush(&nms, "bfree")
+  vpush(&nms, "wr")
+  vpush(&nms, "bpu")
+  vpush(&nms, "bpcs")
+  * k 0 nms.n {
+    ? !omhas(&f.fns, nms.p[k]) {
+      front_at(f, e, \fmt("\\{} needs <<\"heap.vibe\"", fname))
+      ^ 0
+    }
+  }
+  ^ 1
+}
+
+; the value of a format spec's decimals: an optional sign and digits (Python's int(spec[1:]))
+@ fmt_decimals (spec %Str, out *s64) b {
+  $~ i s64 = 0
+  $~ neg b = 0
+  ? (spec.n > 0) && (spec.p[0] == 0x2d) {
+    neg = 1
+    i = 1
+  } : ? (spec.n > 0) && (spec.p[0] == 0x2b) {
+    i = 1
+  }
+  ? i >= spec.n {
+    ^ 0
+  }
+  $~ v s64 = 0
+  * k i spec.n {
+    ? (spec.p[k] < 0x30) || (spec.p[k] > 0x39) {
+      ^ 0
+    }
+    v = (v * 10) + (s64(spec.p[k]) - 48)
+  }
+  ? neg {
+    v = -v
+  }
+  out' = v
+  ^ 1
+}
+
+; Front.lower_format: \fmt("x={} y={.2}", x, y) builds a %Str on the heap; \print and \eprint write
+; it to stdout and stderr. {} is a value by its type, {.N} a float with N decimals, {x} an integer
+; in hex, {c} a u8 as a character; {{ and }} are literal braces.
+@ lower_format (f *%Front, e s64) %RV {
+  $ a *%Ast = f.ast
+  $ fname %Str = fstr(a, e, "name")
+  $ args %Vec<s64> = node_items(a, nd_val(a, e, "args"))
+  ? (args.n == 0) || (a.nodes.p[args.p[0]].kind != K_STRLIT) {
+    front_at(f, e, \fmt("\\{} needs a literal format string first", fname))
+    ^ dead_rv(f)
+  }
+  ? !fmt_needs_ok(f, e, fname) {
+    ^ dead_rv(f)
+  }
+  $ buf_t s64 = omget(&f.types, "Buf", -1)
+  ? buf_t < 0 {
+    front_at(f, e, \fmt("\\{} needs <<\"heap.vibe\"", fname))
+    ^ dead_rv(f)
+  }
+  $ text %Str = a.vals.p[nd_val(a, args.p[0], "v")].t
+  $ slot s64 = fs_new(f, tsz(f, buf_t), tal(f, buf_t), "fmt")
+  $ b s64 = fv_new(f, 0)
+  em(f, "lea", kint(f, b), kslot(f, slot), 0, 0, 0)
+  $ z s64 = fv_new(f, 0)
+  em(f, "const", kint(f, z), kint(f, 0), 0, 0, 0)
+  em(f, "memzero", kint(f, b), kint(f, tsz(f, buf_t)), 0, 0, 0)
+  $ bpt s64 = ptr_to(f, buf_t)
+  $ bp %Pre = fmt_pre(1, b, bpt)
+  $~ ai s64 = 1
+
+  ; the text so far, as a pending chunk of the format string
+  $~ chunk %Buf = bnew()
+  $~ i s64 = 0
+  * i < text.n {
+    $ ch u8 = text.p[i]
+    ? (ch == 0x7b) && ((i + 1) < text.n) && (text.p[(i + 1)] == 0x7b) {
+      bpc(&chunk, 0x7b)
+      i += 2
+      *>
+    }
+    ? (ch == 0x7d) && ((i + 1) < text.n) && (text.p[(i + 1)] == 0x7d) {
+      bpc(&chunk, 0x7d)
+      i += 2
+      *>
+    }
+    ? ch != 0x7b {
+      bpc(&chunk, ch)
+      i += 1
+      *>
+    }
+    $~ j s64 = i
+    * (j < text.n) && (text.p[j] != 0x7d) {
+      j += 1
+    }
+    ? j >= text.n {
+      front_at(f, e, "unclosed { in format string")
+      ^ dead_rv(f)
+    }
+    $ spec %Str = ssub(text, i + 1, j)
+    i = j + 1
+    fmt_lit(f, e, bp, &chunk)
+    chunk = bnew()
+    ? ai >= args.n {
+      front_at(f, e, "format string has more {} than arguments")
+      ^ dead_rv(f)
+    }
+    $ vr RV = rval(f, args.p[ai], -1)
+    ai += 1
+    $~ v s64 = vr.v
+    $~ t s64 = vr.t
+    ? (spec.n > 0) && (spec.p[0] == 0x2e) {
+      ? tk(f, t) != TY_FLOAT {
+        front_at(f, e, \fmt("{{{}}} needs a float, got {}", spec, ts(f, t)))
+        ^ dead_rv(f)
+      }
+      $ dsp %Str = ssub(spec, 1, spec.n)
+      $~ dec s64 = 6
+      ? dsp.n > 0 {
+        ? !fmt_decimals(dsp, &dec) {
+          front_at(f, e, \fmt("unknown format {{{}}}", spec))
+          ^ dead_rv(f)
+        }
+      }
+      $ dp s64 = fv_new(f, 0)
+      em(f, "const", kint(f, dp), kint(f, dec), 0, 0, 0)
+      $~ fv_s s64 = v
+      ? f.tys.p[t].bits == 32 {
+        $ w s64 = fv_new(f, 1)
+        em(f, "cvt", kint(f, w), kint(f, v), kty(f, t), kty(f, tp(f, "f64")), 0)
+        fv_s = w
+      }
+      fmt_call(f, e, "bpf", fmt_vals3(bp, fmt_pre(1, fv_s, tp(f, "f64")), fmt_pre(1, dp, tp(f, "s64"))))
+    } : ? seq(spec, "x") {
+      ? (tk(f, t) != TY_INT) && (tk(f, t) != TY_PTR) {
+        front_at(f, e, \fmt("{{x}} needs an integer, got {}", ts(f, t)))
+        ^ dead_rv(f)
+      }
+      $~ xv s64 = v
+      ? (tk(f, t) == TY_INT) && (tsz(f, t) < 8) {
+        $ w2 s64 = fv_new(f, 0)
+        $~ ut s64 = tp(f, "u8")
+        ? tsz(f, t) == 2 {
+          ut = tp(f, "u16")
+        } : ? tsz(f, t) == 4 {
+          ut = tp(f, "u32")
+        }
+        em(f, "cvt", kint(f, w2), kint(f, v), kty(f, t), kty(f, ut), 0)
+        xv = w2
+      }
+      fmt_call(f, e, "bpx", fmt_vals2(bp, fmt_pre(1, xv, tp(f, "u64"))))
+    } : ? seq(spec, "c") {
+      fmt_call(f, e, "bpc", fmt_vals2(bp, fmt_pre(1, v, tp(f, "u8"))))
+    } : ? spec.n == 0 {
+      ? teq(f, t, f.str_t) {
+        fmt_call(f, e, "bps", fmt_vals2(bp, fmt_pre(1, v, t)))
+      } : ? tk(f, t) == TY_FLOAT {
+        $ dp2 s64 = fv_new(f, 0)
+        em(f, "const", kint(f, dp2), kint(f, 6), 0, 0, 0)
+        $~ fv2 s64 = v
+        ? f.tys.p[t].bits == 32 {
+          $ w3 s64 = fv_new(f, 1)
+          em(f, "cvt", kint(f, w3), kint(f, v), kty(f, t), kty(f, tp(f, "f64")), 0)
+          fv2 = w3
+        }
+        fmt_call(f, e, "bpf", fmt_vals3(bp, fmt_pre(1, fv2, tp(f, "f64")), fmt_pre(1, dp2, tp(f, "s64"))))
+      } : ? (tk(f, t) == TY_PTR) && teq(f, f.tys.p[t].to, tp(f, "u8")) {
+        fmt_call(f, e, "bpcs", fmt_vals2(bp, fmt_pre(1, v, t)))
+      } : ? tk(f, t) == TY_PTR {
+        fmt_call(f, e, "bpx", fmt_vals2(bp, fmt_pre(1, v, tp(f, "u64"))))
+      } : ? (tk(f, t) == TY_INT) && (!f.tys.p[t].signed) && (tsz(f, t) == 8) {
+        fmt_call(f, e, "bpu", fmt_vals2(bp, fmt_pre(1, v, tp(f, "u64"))))
+      } : ? (tk(f, t) == TY_INT) || (tk(f, t) == TY_BOOL) {
+        fmt_call(f, e, "bpn", fmt_vals2(bp, fmt_pre(1, v, tp(f, "s64"))))
+      } : {
+        front_at(f, e, \fmt("cannot format a {}", ts(f, t)))
+        ^ dead_rv(f)
+      }
+    } : {
+      front_at(f, e, \fmt("unknown format {{{}}}", spec))
+      ^ dead_rv(f)
+    }
+  }
+  fmt_lit(f, e, bp, &chunk)
+  chunk = bnew()
+  ? ai < args.n {
+    front_at(f, e, "format string has fewer {} than arguments")
+    ^ dead_rv(f)
+  }
+  ? fname == "fmt" {
+    ^ fmt_call(f, e, "bstr", fmt_vals1(bp))
+  }
+  $~ fdno s64 = 2
+  ? fname == "print" {
+    fdno = 1
+  }
+  $ fd s64 = fv_new(f, 0)
+  em(f, "const", kint(f, fd), kint(f, fdno), 0, 0, 0)
+  $ pv s64 = fv_new(f, 0)
+  em(f, "load", kint(f, pv), kint(f, b), kint(f, 8), kbool(f, 0), kbool(f, 0))
+  $ o8 s64 = fv_new(f, 0)
+  em(f, "const", kint(f, o8), kint(f, 8), 0, 0, 0)
+  $ na s64 = fv_new(f, 0)
+  em(f, "bin", kint(f, na), kstr(f, "+"), kint(f, b), kint(f, o8), kty(f, tp(f, "u64")))
+  $ nv s64 = fv_new(f, 0)
+  em(f, "load", kint(f, nv), kint(f, na), kint(f, 8), kbool(f, 1), kbool(f, 0))
+  $ r s64 = fv_new(f, 0)
+  $ wa %Vec<s64> = vnew<s64>()
+  vpush(&wa, kint(f, fd))
+  vpush(&wa, kint(f, pv))
+  vpush(&wa, kint(f, nv))
+  $ wf %Vec<s64> = vnew<s64>()
+  vpush(&wf, kbool(f, 0))
+  vpush(&wf, kbool(f, 0))
+  vpush(&wf, kbool(f, 0))
+  em(f, "call", kint(f, r), kstr(f, "wr"), klist(f, wa), klist(f, wf), kbool(f, 0))
+  vfree(&wa)
+  vfree(&wf)
+  $ fa %Vec<s64> = vnew<s64>()
+  vpush(&fa, kint(f, b))
+  $ ff %Vec<s64> = vnew<s64>()
+  vpush(&ff, kbool(f, 0))
+  em(f, "call", 0, kstr(f, "bfree"), klist(f, fa), klist(f, ff), kbool(f, 0))
+  vfree(&fa)
+  vfree(&ff)
+  f.cur_calls = 1
+  ^ %RV{ v: -1, t: tp(f, "v") }
+}
+
+; the values of one, two or three pre-lowered arguments
+@ fmt_vals1 (p1 %Pre) %Vec<%Pre> {
+  $~ out %Vec<%Pre> = vnew<%Pre>()
+  vpush(&out, p1)
+  ^ out
+}
+
+@ fmt_vals2 (p1 %Pre, p2 %Pre) %Vec<%Pre> {
+  $~ out %Vec<%Pre> = vnew<%Pre>()
+  vpush(&out, p1)
+  vpush(&out, p2)
+  ^ out
+}
+
+@ fmt_vals3 (p1 %Pre, p2 %Pre, p3 %Pre) %Vec<%Pre> {
+  $~ out %Vec<%Pre> = vnew<%Pre>()
+  vpush(&out, p1)
+  vpush(&out, p2)
+  vpush(&out, p3)
+  ^ out
+}
+
+; the literal text in the chunk: its bytes in rodata, then bpb(b, p, n) (Front.lower_format's lit)
+@ fmt_lit (f *%Front, e s64, bp %Pre, chunk *%Buf) v {
+  ? chunk.n == 0 {
+    ^
+  }
+  $ n s64 = chunk.n
+  $~ z %Str = bstr(chunk)
+  $ lbl %Str = add_ro(f, %Str{ p: z.p, n: z.n + 1 })
+  $ p s64 = fv_new(f, 0)
+  em(f, "leas", kint(f, p), kstr(f, lbl), 0, 0, 0)
+  $ nn s64 = fv_new(f, 0)
+  em(f, "const", kint(f, nn), kint(f, n), 0, 0, 0)
+  $ pt s64 = ptr_to(f, tp(f, "u8"))
+  fmt_call(f, e, "bpb", fmt_vals3(bp, fmt_pre(1, p, pt), fmt_pre(1, nn, tp(f, "s64"))))
+  ^
+}

@@ -1,0 +1,47 @@
+; c20_ctor.vibe: the constructor forms of the vector and matrix types, run on the CPU and in CPU code only.
+; vec4(v3, w) with v3 (1, 2, 3) and w 4; vec4(v2, z, w); vec4(a2, b2); vec3(s) splat; uvec2 with
+; literal arguments (1664525 and 7 are u32); ivec2 of a vec2 (1.5, -2.5) truncates to (1, -2); vec3 of
+; an ivec3; mat2 from four f32, column by column; \bitcast<u32> of 1.0 and back to 1.0.
+; run:
+; out: v4 1 2 3 4
+; out: v4b 1 2 3 4
+; out: v4c 5 6 7 8
+; out: splat 2 2 2
+; out: u 1664525 7
+; out: conv 1 -2
+; out: vi 1 2 3
+; out: mat2 1 2 3 4
+; out: bc 1065353216
+; out: bcf 16
+<<"heap.vibe"
+
+@! () s64 {
+  $ v3 vec3 = vec3(1.0, 2.0, 3.0)
+  $ v4 vec4 = vec4(v3, 4.0)
+  \print("v4 {} {} {} {}\n", s32(v4.x), s32(v4.y), s32(v4.z), s32(v4.w))
+  $ v2 vec2 = vec2(1.0, 2.0)
+  $ w4 vec4 = vec4(v2, 3.0, 4.0)
+  \print("v4b {} {} {} {}\n", s32(w4.x), s32(w4.y), s32(w4.z), s32(w4.w))
+  $ a2 vec2 = vec2(5.0, 6.0)
+  $ b2 vec2 = vec2(7.0, 8.0)
+  $ c4 vec4 = vec4(a2, b2)
+  \print("v4c {} {} {} {}\n", s32(c4.x), s32(c4.y), s32(c4.z), s32(c4.w))
+  $ sp vec3 = vec3(2.0)
+  \print("splat {} {} {}\n", s32(sp.x), s32(sp.y), s32(sp.z))
+  $ uv uvec2 = uvec2(1664525, 7)
+  \print("u {} {}\n", uv.x, uv.y)
+  $ fv vec2 = vec2(1.5, -2.5)
+  $ cv ivec2 = ivec2(fv)
+  \print("conv {} {}\n", cv.x, cv.y)
+  $ iv ivec3 = ivec3(1, 2, 3)
+  $ fi vec3 = vec3(iv)
+  \print("vi {} {} {}\n", s32(fi.x), s32(fi.y), s32(fi.z))
+  $ m mat2 = mat2(1.0, 2.0, 3.0, 4.0)
+  \print("mat2 {} {} {} {}\n", s32(m[0][0]), s32(m[0][1]), s32(m[1][0]), s32(m[1][1]))
+  $ one f32 = 1.0
+  $ bits u32 = \bitcast<u32>(one)
+  \print("bc {}\n", bits)
+  $ back f32 = \bitcast<f32>(bits)
+  \print("bcf {}\n", s32(back * 16.0))
+  ^ 0
+}

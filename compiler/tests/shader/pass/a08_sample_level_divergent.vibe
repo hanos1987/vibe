@@ -1,0 +1,12 @@
+\texture(1, 0) hist tex2d
+\sampler(1, 1) lin sampler
+@\fragment fs (o vec2 \loc(0)) vec4 {
+  $~ c vec4 = vec4(0.0)
+  ? o.x < 0.5 {
+    c = \textureSampleLevel(hist, lin, o, 0.0)
+  }
+  ^ c
+}
+@! () s64 {
+  ^ 0
+}

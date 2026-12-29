@@ -1,0 +1,555 @@
+; browser_gpu.vibe: the Vibe driver for browser_gpu.mjs. The same jobs, the same screenshots, the same output line.
+;
+;   vibec tests/web/browser_gpu.vibe -o browser_gpu
+;   browser_gpu <web-root> <out-dir> [--compare-wgsl]
+;
+; web-root holds triangle/, cube/ and cube-single/ (each an index.html build), served over HTTP on
+; 127.0.0.1 (a secure context, so navigator.gpu exists). The Chrome flags are the ones browser_gpu.mjs
+; passes, on top of the Playwright switches cdp.vibe adds. The screenshots go to out-dir; the checks on
+; their pixels are made by test_gpu_browser.py. Prints one JSON line on stdout. Set VIBE_CHROME to use
+; another binary.
+;
+; Chromium is the full build with WebGPU on SwiftShader (CPU). The python test sets the Vulkan and
+; ANGLE environment; this driver starts one browser and no GPU process of its own.
+
+<<"cdp.vibe"
+<<"thread.vibe"
+
+$~ SRV_ROOT %Str
+
+$ SRV_TYPES [3]%Str = [".html", ".js", ".wasm"]
+$ SRV_MIME [3]%Str = ["text/html; charset=utf-8", "text/javascript; charset=utf-8", "application/wasm"]
+
+; true when the n bytes at buf end the request head (a blank line)
+@ srv_has_end (buf *u8, n s64) b {
+  * i 0 (n - 3) {
+    ? (buf[i] == 13) && (buf[i + 1] == 10) && (buf[i + 2] == 13) && (buf[i + 3] == 10) {
+      ^ 1
+    }
+  }
+  ^ 0
+}
+
+; the request head into buf, up to cap bytes: its length, or -1
+@ srv_head (fd s64, buf *u8, cap s64) s64 {
+  $~ n s64 = 0
+  * 1 {
+    ? n >= cap {
+      ^ -1
+    }
+    $ r %Res<s64, s64> = tcp_read(fd, &buf[n], (cap - n), 5000)
+    ?? r {
+      |Err(e) {
+        ^ -1
+      }
+      |Ok(k) {
+        ? k == 0 {
+          ^ -1
+        }
+        n += k
+      }
+    }
+    ? srv_has_end(buf, n) {
+      ^ n
+    }
+  }
+  ^ -1
+}
+
+; out[at..] gets s; the new position
+@ srv_put (out *u8, at s64, s *u8, n s64) s64 {
+  cp(&out[at], s, n)
+  ^ at + n
+}
+
+; out[at..] gets the text s; the new position
+@ srv_puts (out *u8, at s64, s %Str) s64 {
+  ^ srv_put(out, at, s.p, s.n)
+}
+
+; send the text s on fd
+@ srv_sends (fd s64, s %Str) v {
+  srv_send(fd, s.p, s.n)
+  ^
+}
+
+; out[at..] gets the decimal digits of x; the new position
+@ srv_num (out *u8, at s64, x s64) s64 {
+  $~ tmp [20]u8
+  $~ k s64 = 0
+  $~ v s64 = x
+  * 1 {
+    tmp[k] = u8(48 + (v % 10))
+    k += 1
+    v = v / 10
+    ? v == 0 {
+      *<
+    }
+  }
+  * j 0 k {
+    out[at + j] = tmp[(k - 1) - j]
+  }
+  ^ at + k
+}
+
+; send the whole block p (n bytes) on fd
+@ srv_send (fd s64, p *u8, n s64) v {
+  $~ at s64 = 0
+  * (at < n) {
+    $ r %Res<s64, s64> = tcp_send(fd, &p[at], (n - at), 10000)
+    ?? r {
+      |Err(e) {
+        ^
+      }
+      |Ok(k) {
+        at += k
+      }
+    }
+  }
+  ^
+}
+
+; the answer for a GET of the path in buf (the request head, n bytes)
+@ srv_answer (fd s64, buf *u8, n s64) v {
+  ? (n < 5) || (buf[0] != `G) || (buf[1] != `E) || (buf[2] != `T) || (buf[3] != 32) {
+    srv_sends(fd, "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nConnection: close\r\n\r\n")
+    ^
+  }
+  $~ e s64 = 4
+  * (e < n) && (buf[e] != 32) {
+    e += 1
+  }
+  $~ tl s64 = 4
+  * (tl < e) && (buf[tl] != `?) {
+    tl += 1
+  }
+  ? (tl <= 4) || (buf[4] != `/) {
+    srv_sends(fd, "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found")
+    ^
+  }
+  ; the target, with the query dropped and a folder's index.html added; ".." is refused
+  $~ tgt s64 = tl - 4
+  $ rl s64 = SRV_ROOT.n
+  $~ extra s64 = 0
+  ? buf[tl - 1] == `/ {
+    extra = 10
+  }
+  $ path *u8 = new(rl + tgt + extra + 1)
+  cp(path, SRV_ROOT.p, rl)
+  cp(&path[rl], &buf[4], tgt)
+  ? extra > 0 {
+    cp(&path[rl + tgt], "index.html".p, 10)
+  }
+  path[(rl + tgt) + extra] = 0
+  $~ dots s64 = 0
+  * i 0 ((rl + tgt) + extra) {
+    ? (path[i] == `.) && (path[i + 1] == `.) {
+      dots = 1
+    }
+  }
+  $~ fd2 s64 = -1
+  ? dots == 0 {
+    fd2 = fo(path, O_RDONLY | O_CLOEXEC, 0)
+  }
+  $~ st [144]u8
+  $~ ok s64 = 0
+  ? fd2 >= 0 {
+    ? \5(fd2, &st[0]) == 0 {
+      $ mode u32 = *u32(&st[24])'
+      ? (mode & 0xF000) == 0x8000 {
+        ok = 1
+      }
+    }
+  }
+  ? ok == 0 {
+    srv_sends(fd, "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found")
+    ? fd2 >= 0 {
+      fc(fd2)
+    }
+    del(path)
+    ^
+  }
+  $ size s64 = fsz(fd2)
+  $~ mime %Str = "application/octet-stream"
+  * i 0 3 {
+    ? endswith_at(path, rl + tgt + extra, SRV_TYPES[i]) {
+      mime = SRV_MIME[i]
+    }
+  }
+  $ hd *u8 = new(512)
+  $~ hn s64 = 0
+  hn = srv_puts(hd, hn, "HTTP/1.1 200 OK\r\nContent-Type: ")
+  hn = srv_put(hd, hn, mime.p, mime.n)
+  hn = srv_puts(hd, hn, "\r\nContent-Length: ")
+  hn = srv_num(hd, hn, size)
+  hn = srv_puts(hd, hn, "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+  srv_send(fd, hd, hn)
+  $ body *u8 = new(65536)
+  * 1 {
+    $ k s64 = rd(fd2, body, 65536)
+    ? k <= 0 {
+      *<
+    }
+    srv_send(fd, body, k)
+  }
+  del(body)
+  del(hd)
+  fc(fd2)
+  del(path)
+  ^
+}
+
+; does the n-byte path at p end with the bytes of suffix? (the path is compared with its end at len)
+@ endswith_at (p *u8, len s64, suffix %Str) b {
+  ? len < suffix.n {
+    ^ 0
+  }
+  * i 0 suffix.n {
+    ? p[(len - suffix.n) + i] != suffix.p[i] {
+      ^ 0
+    }
+  }
+  ^ 1
+}
+
+; one connection: one request, one answer, then the socket is closed
+@ srv_conn (fd s64) v {
+  $ cap s64 = 8192
+  $ buf *u8 = new(cap)
+  $ n s64 = srv_head(fd, buf, cap)
+  ? n < 0 {
+    srv_sends(fd, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+  } : {
+    srv_answer(fd, buf, n)
+  }
+  del(buf)
+  fc(fd)
+  ^
+}
+
+; the listening loop, in its own thread: one thread per connection
+@ srv_accept (lfd s64) v {
+  * 1 {
+    $ a %Res<s64, s64> = tcp_accept(lfd, 0)
+    ?? a {
+      |Err(e) {
+        *<
+      }
+      |Ok(fd) {
+        $ t *%Thread = spawn(@srv_conn, fd)
+      }
+    }
+  }
+  ^
+}
+
+; the value of r, or its message on stderr and exit 1 (for main, which returns s64)
+@ must (r %Res<s64, %Str>, what %Str) s64 {
+  ?? r {
+    |Ok(x) {
+      ^ x
+    }
+    |Err(e) {
+      \eprint("browser_hello: {}: {}\n", what, e)
+      ex(1)
+    }
+  }
+  ^ 0
+}
+
+; the GPU-specific part of the driver: the JS probes and the jobs. The static server above is shared
+; with browser_hello.vibe (the same code, serving the same way).
+
+$ GPU_ARGS [5]%Str = ["--enable-unsafe-webgpu", "--enable-features=Vulkan", "--use-vulkan=swiftshader", "--use-webgpu-adapter=swiftshader", "--use-angle=swiftshader"]
+
+$ GPU_ADAPTER %Str = "(async () => { const a = await navigator.gpu.requestAdapter(); const i = a.info || {}; return JSON.stringify({ vendor: i.vendor, architecture: i.architecture, device: i.device, description: i.description }); })()"
+
+$ GPU_FRAMES %Str = "(() => { const f = window.__vibeFrames; const n = Math.min(f.count, 600); const a = Array.from(f.times.slice(0, n)).sort((x, y) => x - y); const at = (p) => a[Math.min(a.length - 1, Math.floor(p * a.length))]; return JSON.stringify({ frames: f.count, sampled: n, median_ms: at(0.5), p99_ms: at(0.99) }); })()"
+
+$ GPU_TEXT %Str = "(document.querySelector('#out') || {}).textContent || ''"
+
+; what the page printed and what the test is waiting on, as the problem text when the frame loop never started
+; the report: adapter (JSON text), and the lists of JSON pieces ("name":value) for errors, frames and shots,
+; and the problems as JSON strings
+%GpuRep {
+  adapter %Str
+  errs %Vec<%Str>
+  frames %Vec<%Str>
+  wgsl %Vec<%Str>
+  compute %Str
+  shots %Vec<%Str>
+  problems %Vec<%Str>
+}
+
+; the pieces of v joined with commas
+@ gpu_join (v %Vec<%Str>) %Str {
+  $~ b %Buf = bnew()
+  * i 0 v.n {
+    ? i > 0 {
+      bpc(&b, `,)
+    }
+    bps(&b, v.p[i])
+  }
+  ^ bstr(&b)
+}
+
+; the errors of the current page as a JSON array, added to the report under name
+@ gpu_errs (c *%Cdp, rep *%GpuRep, name %Str) v {
+  $~ b %Buf = bnew()
+  bpc(&b, `[)
+  * i 0 c.errors.n {
+    ? i > 0 {
+      bpc(&b, `,)
+    }
+    jesc(&b, c.errors.p[i])
+  }
+  bpc(&b, `])
+  vpush(&rep.errs, \fmt("{}:{}", jq(name), bstr(&b)))
+  ^
+}
+
+; the frame loop has run k frames, or the page's text says why not
+@ gpu_frames_wait (c *%Cdp, k s64) %Res<s64, %Str> {
+  $ r %Res<s64, %Str> = cdp_wait_true(c, \fmt("window.__vibeFrames && window.__vibeFrames.count >= {}", k), 60000)
+  ?? r {
+    |Ok(x) {
+      ^ %Res|Ok(0)
+    }
+    |Err(e) {
+      $ tx %Str = cdp_eval_str(c, GPU_TEXT)!
+      ? tx.n == 0 {
+        ^ %Res|Err(\fmt("the frame loop did not start: {}", e))
+      }
+      ^ %Res|Err(\fmt("the frame loop did not start: {}", tx))
+    }
+  }
+  ^ %Res|Ok(0)
+}
+
+; the frame stats of the page, as JSON text
+@ gpu_frame_stats (c *%Cdp, name %Str, rep *%GpuRep) %Res<s64, %Str> {
+  $ js %Str = cdp_eval_str(c, GPU_FRAMES)!
+  vpush(&rep.frames, \fmt("{}:{}", jq(name), js))
+  ^ %Res|Ok(0)
+}
+
+; a PNG of the element sel, named name in the out folder, listed in the report
+@ gpu_shot (c *%Cdp, outdir %Str, name %Str, key %Str, sel %Str, rep *%GpuRep) %Res<s64, %Str> {
+  $ path %Str = pjoin(outdir, name)
+  $ n s64 = cdp_shot(c, path, sel)!
+  vpush(&rep.shots, \fmt("{}:{}", jq(key), jq(path)))
+  ^ %Res|Ok(0)
+}
+
+; the triangle page: one frame loop, one screenshot, the adapter
+@ gpu_triangle (c *%Cdp, base %Str, outdir %Str, rep *%GpuRep) %Res<s64, %Str> {
+  $ np s64 = cdp_new_page(c, 900, 700)!
+  $ g s64 = cdp_goto(c, \fmt("{}/triangle/", base), 30000)!
+  $ w1 s64 = gpu_frames_wait(c, 3)!
+  rep.adapter = cdp_eval_str(c, GPU_ADAPTER)!
+  $ s1 s64 = gpu_shot(c, outdir, "triangle.png", "triangle", "#gpu", rep)!
+  $ f1 s64 = gpu_frame_stats(c, "triangle", rep)!
+  ^ %Res|Ok(0)
+}
+
+; the cube page: spin, pause, keys, drag and wheel, each followed by a screenshot
+@ gpu_cube (c *%Cdp, base %Str, outdir %Str, rep *%GpuRep) %Res<s64, %Str> {
+  $ np s64 = cdp_new_page(c, 900, 700)!
+  $ g s64 = cdp_goto(c, \fmt("{}/cube/", base), 30000)!
+  $ w1 s64 = gpu_frames_wait(c, 3)!
+  $ box0 %Rect = cdp_rect(c, "#gpu")!
+  $ cl1 s64 = cdp_move(c, box0.x + 20, box0.y + 20, 0)!
+  $ cl2 s64 = cdp_down(c)!
+  $ cl3 s64 = cdp_up(c)!
+  $ bx %Rect = cdp_rect(c, "#gpu")!
+  $ cx f64 = bx.x + (bx.w / 2)
+  $ cy f64 = bx.y + (bx.h / 2)
+  $ p1 s64 = cdp_pump(c, 300)!
+  $ s1 s64 = gpu_shot(c, outdir, "cube-1.png", "cube-1.png", "#gpu", rep)!
+  $ p2 s64 = cdp_pump(c, 500)!
+  $ s2 s64 = gpu_shot(c, outdir, "cube-2.png", "cube-2.png", "#gpu", rep)!
+  $ k1 s64 = cdp_key(c, 1, " ", "Space", 32, " ")!
+  $ k2 s64 = cdp_key(c, 0, " ", "Space", 32, "")!
+  $ p3 s64 = cdp_pump(c, 300)!
+  $ s3 s64 = gpu_shot(c, outdir, "cube-paused.png", "cube-paused.png", "#gpu", rep)!
+  $ p4 s64 = cdp_pump(c, 500)!
+  $ s4 s64 = gpu_shot(c, outdir, "cube-paused-2.png", "cube-paused-2.png", "#gpu", rep)!
+  $ k3 s64 = cdp_key(c, 1, "ArrowRight", "ArrowRight", 39, "")!
+  $ p5 s64 = cdp_pump(c, 300)!
+  $ k4 s64 = cdp_key(c, 0, "ArrowRight", "ArrowRight", 39, "")!
+  $ p6 s64 = cdp_pump(c, 150)!
+  $ s5 s64 = gpu_shot(c, outdir, "cube-after-keys.png", "cube-after-keys.png", "#gpu", rep)!
+  $ m1 s64 = cdp_move(c, cx, cy, 0)!
+  $ d1 s64 = cdp_down(c)!
+  * i 1 16 {
+    $ mv s64 = cdp_move(c, cx + ((150.0 * f64(i)) / 15.0), cy, 1)!
+  }
+  $ u1 s64 = cdp_up(c)!
+  $ p7 s64 = cdp_pump(c, 150)!
+  $ s6 s64 = gpu_shot(c, outdir, "cube-after-drag.png", "cube-after-drag.png", "#gpu", rep)!
+  $ m2 s64 = cdp_move(c, cx, cy, 0)!
+  $ wh s64 = cdp_wheel(c, 300.0)!
+  $ p8 s64 = cdp_pump(c, 250)!
+  $ s7 s64 = gpu_shot(c, outdir, "cube-after-wheel.png", "cube-after-wheel.png", "#gpu", rep)!
+  $ f1 s64 = gpu_frame_stats(c, "cube", rep)!
+  ^ %Res|Ok(0)
+}
+
+; the single-file cube: the same page with the runtime and the module inlined
+@ gpu_single (c *%Cdp, base %Str, outdir %Str, rep *%GpuRep) %Res<s64, %Str> {
+  $ np s64 = cdp_new_page(c, 900, 700)!
+  $ g s64 = cdp_goto(c, \fmt("{}/cube-single/", base), 30000)!
+  $ w1 s64 = gpu_frames_wait(c, 3)!
+  $ p1 s64 = cdp_pump(c, 300)!
+  $ s1 s64 = gpu_shot(c, outdir, "cube-single.png", "cube-single.png", "#gpu", rep)!
+  $ f1 s64 = gpu_frame_stats(c, "single", rep)!
+  ^ %Res|Ok(0)
+}
+
+; the three blocks in order. A block that fails stops the run; its page still gets its errors listed.
+@ gpu_all (c *%Cdp, base %Str, outdir %Str, rep *%GpuRep) %Res<s64, %Str> {
+  $ r1 %Res<s64, %Str> = gpu_triangle(c, base, outdir, rep)
+  gpu_errs(c, rep, "triangle")
+  cdp_close_page(c)
+  ?? r1 {
+    |Err(e) {
+      ^ %Res|Err(e)
+    }
+    |Ok(x) {
+    }
+  }
+  $ r2 %Res<s64, %Str> = gpu_cube(c, base, outdir, rep)
+  gpu_errs(c, rep, "cube")
+  cdp_close_page(c)
+  ?? r2 {
+    |Err(e) {
+      ^ %Res|Err(e)
+    }
+    |Ok(x) {
+    }
+  }
+  $ r3 %Res<s64, %Str> = gpu_single(c, base, outdir, rep)
+  gpu_errs(c, rep, "single")
+  cdp_close_page(c)
+  ?? r3 {
+    |Err(e) {
+      ^ %Res|Err(e)
+    }
+    |Ok(x) {
+    }
+  }
+  ^ %Res|Ok(0)
+}
+
+@ gpu_compare_page (c *%Cdp, base %Str, outdir %Str, rep *%GpuRep, name %Str) %Res<s64, %Str> {
+  $ np s64 = cdp_new_page(c, 900, 700)!
+  $ go s64 = cdp_goto(c, \fmt("{}/{}/?frames=30", base, name), 30000)!
+  $ ready s64 = cdp_wait_true(c, "Array.isArray(window.__vibeWgsl) && window.__vibeWgsl.length > 0 && window.__vibeWgsl.every(report => report !== null)", 30000)!
+  $ messages %Str = cdp_eval_str(c, "JSON.stringify(window.__vibeWgsl)")!
+  vpush(&rep.wgsl, \fmt("{}:{}", jq(name), messages))
+  $ frames s64 = gpu_frames_wait(c, 30)!
+  $ painted %Str = cdp_eval_str(c, "new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done('painted'))))")!
+  $ shot s64 = gpu_shot(c, outdir, \fmt("{}.png", name), name, "#gpu", rep)!
+  ^ gpu_frame_stats(c, name, rep)
+}
+
+@ gpu_compute_check (c *%Cdp, base %Str, rep *%GpuRep) %Res<s64, %Str> {
+  $ np s64 = cdp_new_page(c, 900, 700)!
+  $ go s64 = cdp_goto(c, \fmt("{}/compute-array/", base), 30000)!
+  $ ready s64 = cdp_wait_true(c, "Array.isArray(window.__vibeWgsl) && window.__vibeWgsl.length > 0 && window.__vibeWgsl.every(report => report !== null)", 30000)!
+  $ msgs %Str = cdp_eval_str(c, "JSON.stringify(window.__vibeWgsl)")!
+  vpush(&rep.wgsl, \fmt("{}:{}", jq("compute-array"), msgs))
+  $ done s64 = cdp_wait_true(c, "(document.querySelector('#out')?.textContent || '').includes('compute done') || (document.querySelector('#out')?.textContent || '').includes('readback failed')", 30000)!
+  rep.compute = cdp_eval_str(c, GPU_TEXT)!
+  ^ %Res|Ok(0)
+}
+
+@ gpu_compare (c *%Cdp, base %Str, outdir %Str, rep *%GpuRep) %Res<s64, %Str> {
+  $ names [6]%Str = ["triangle-generated", "triangle-reference", "cube-generated", "cube-reference", "swarm-generated", "swarm-reference"]
+  * i 0 6 {
+    $ name %Str = names[i]
+    $ run %Res<s64, %Str> = gpu_compare_page(c, base, outdir, rep, name)
+    gpu_errs(c, rep, name)
+    cdp_close_page(c)
+    ?? run {
+      |Err(err) {
+        ^ %Res|Err(\fmt("{}: {}", name, err))
+      }
+      |Ok(ok) {
+      }
+    }
+  }
+  $ computed %Res<s64, %Str> = gpu_compute_check(c, base, rep)
+  gpu_errs(c, rep, "compute-array")
+  cdp_close_page(c)
+  ^ computed
+}
+
+@! () s64 {
+  ? argc() < 3 {
+    \eprint("usage: browser_gpu <web-root> <out-dir> [--compare-wgsl]\n")
+    ^ 2
+  }
+  $ webroot %Str = cdp_abs(arg(1))
+  $ out %Str = cdp_abs(arg(2))
+  $ mo s64 = must(cdp_e(mkdirp(out), "mkdir"), "mkdir")
+  SRV_ROOT = webroot
+
+  $ lfd s64 = must(cdp_e(tcp_listen("127.0.0.1", 0), "listen"), "listen")
+  $ port s64 = must(cdp_e(tcp_port(lfd), "port"), "port")
+  $ st *%Thread = spawn(@srv_accept, lfd)
+  $ base %Str = \fmt("http://127.0.0.1:{}", port)
+
+  $~ chrome %Str = env("VIBE_CHROME")
+  ? chrome.n == 0 {
+    ? exists("/usr/bin/chromium") {
+      chrome = "/usr/bin/chromium"
+    } : ? exists("/usr/bin/chromium-browser") {
+      chrome = "/usr/bin/chromium-browser"
+    } : ? exists("/usr/bin/google-chrome") {
+      chrome = "/usr/bin/google-chrome"
+    } : {
+      pe("browser_gpu: set VIBE_CHROME to a Chrome or Chromium binary\n")
+      ex(2)
+    }
+  }
+  $~ extra %Vec<%Str> = vnew<%Str>()
+  * i 0 5 {
+    vpush(&extra, GPU_ARGS[i])
+  }
+  $~ c %Cdp
+  $ oc %Res<%Cdp, %Str> = cdp_open(cdp_abs(chrome), extra, 60000)
+  ?? oc {
+    |Ok(x) {
+      c = x
+    }
+    |Err(e) {
+      \eprint("browser_gpu: {}\n", e)
+      ^ 1
+    }
+  }
+  ~ cdp_close(&c)
+
+  $~ rep %GpuRep = %GpuRep{ adapter: "null", errs: vnew<%Str>(), frames: vnew<%Str>(), wgsl: vnew<%Str>(), compute: "", shots: vnew<%Str>(), problems: vnew<%Str>() }
+  $ ra %Res<s64, %Str> = gpu_all(&c, base, out, &rep)
+  ?? ra {
+    |Err(e) {
+      vpush(&rep.problems, jq(e))
+    }
+    |Ok(x) {
+    }
+  }
+  ? (argc() > 3) && seq(arg(3), "--compare-wgsl") && (rep.problems.n == 0) {
+    ?? gpu_compare(&c, base, out, &rep) {
+      |Err(err) {
+        vpush(&rep.problems, jq(err))
+      }
+      |Ok(ok) {
+      }
+    }
+  }
+  $ line %Str = \fmt("{{\"adapter\":{},\"errors\":{{{}}},\"frames\":{{{}}},\"wgsl\":{{{}}},\"compute\":{},\"shots\":{{{}}},\"problems\":[{}]}}", rep.adapter, gpu_join(rep.errs), gpu_join(rep.frames), gpu_join(rep.wgsl), jq(rep.compute), gpu_join(rep.shots), gpu_join(rep.problems))
+  ps(line)
+  nl()
+  ^ 0
+}

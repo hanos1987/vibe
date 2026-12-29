@@ -1,0 +1,506 @@
+; wasm_fg.vibe: one IR function as one wasm function body, in VIBE (step S9b; the port of the
+; analyses and the structurer of vibelang/wasm.py, FuncGen). The instructions are in wasm_ins.vibe.
+;
+; Every vreg is a wasm local. Some locals are narrower: an f32 local (the value is an exact f32),
+; an i32 local for an address (a32), or for a 32-bit integer (w32, form WA_FORM_S for sign-extended
+; and WA_FORM_Z for zero-extended). The analyses pick them. The structurer turns the reducible IR
+; control flow into nested block, loop and if (Ramsey, "Beyond Relooper", ICFP 2022).
+;
+; Operands are pool indexes into f.ivs, as in ir.vibe: 0 is None, and cb_iv(f, idx) is the value
+; (a vreg number, an int, a slot number). Where wasm.py took None from a field, the test is idx == 0.
+; The structurer's context (wasm.py's list of ("L", t), ("B", t) and ("I", None)) is a %Vec<s64> of
+; codes: t*3 for L, t*3+1 for B and 2 for I; the first match is the branch depth.
+
+%WB { lab %Str, hasl b, b0 s64, b1 s64, term s64 }
+
+; the state of one function. Per-vreg flags and values (lid, hid, f32, rmk, rmv, a32, w32, used, isp),
+; per local slot (soff), per block (rpo, idom, order, loopf, mergef, sc, sn, pc, ps, pe). The blocks
+; are the runs of f.ins[b0 .. b1) with the terminator at f.ins[term] (-1 for none).
+%WF {
+  wg *%WG,
+  f *%Front,
+  name %Str,
+  fi s64,
+  vbase s64,
+  nvreg s64,
+  sbase s64,
+  nslot s64,
+  i0 s64,
+  i1 s64,
+  ret s64,
+  out %Buf,
+  lid %Vec<s64>,
+  hid %Vec<s64>,
+  fl32 %Vec<s64>,
+  rmk %Vec<s64>,
+  rmv %Vec<s64>,
+  a32 %Vec<s64>,
+  w32 %Vec<s64>,
+  used %Vec<s64>,
+  isp %Vec<s64>,
+  rk %Vec<s64>,
+  kd %Vec<s64>,
+  soff %Vec<s64>,
+  frame s64,
+  sp s64,
+  t32 s64,
+  t64 s64,
+  blk %Vec<%WB>,
+  lab %SMap<s64>,
+  sc %Vec<s64>,
+  sn %Vec<s64>,
+  rpo %Vec<s64>,
+  idom %Vec<s64>,
+  order %Vec<s64>,
+  loopf %Vec<s64>,
+  mergef %Vec<s64>,
+  pc %Vec<s64>,
+  ps %Vec<s64>,
+  pe %Vec<s64>
+}
+
+$$ WA_FORM_S s64 = 1
+$$ WA_FORM_Z s64 = 2
+
+; ---- IR types and operands ---------------------------------------------------------
+
+; the kind of type t (TY_...), -1 for None
+@ wa_kind (f *%Front, t s64) s64 {
+  ? t < 0 {
+    ^ -1
+  }
+  ^ f.tys.p[t].k
+}
+
+; a 256-bit vector type
+@ wa_is_wide (f *%Front, t s64) b {
+  ? t < 0 {
+    ^ 0
+  }
+  ^ (f.tys.p[t].k == TY_VEC) && (f.tys.p[t].size == 32)
+}
+
+; the wasm value type of an IR value of type t (wasm.py kind_of): a vector is v128, a float f64
+; (until the f32 analysis says f32), everything else i64
+@ wa_kind_of (f *%Front, t s64) s64 {
+  ? wa_kind(f, t) == TY_VEC {
+    ^ W_V128
+  }
+  ? wa_kind(f, t) == TY_FLOAT {
+    ^ W_F64
+  }
+  ^ W_I64
+}
+
+; the wasm type of a C extern's parameter or result (wasm.py ext_type)
+@ wa_ext_type (f *%Front, t s64) s64 {
+  ? wa_kind(f, t) == TY_FLOAT {
+    ? f.tys.p[t].bits == 32 {
+      ^ W_F32
+    }
+    ^ W_F64
+  }
+  ? (wa_kind(f, t) == TY_INT) && (f.tys.p[t].size == 8) {
+    ^ W_I64
+  }
+  ? (wa_kind(f, t) == TY_INT) || (wa_kind(f, t) == TY_BOOL) || (wa_kind(f, t) == TY_PTR) || (wa_kind(f, t) == TY_FN) {
+    ^ W_I32
+  }
+  \eprint("vibec: extern values of type {} are not available on the wasm target\n", f.tys.p[t].s)
+  ex(1)
+  ^ 0
+}
+
+; an integer type of 32 bits (wasm.py int32)
+@ wa_int32 (f *%Front, t s64) b {
+  ? t < 0 {
+    ^ 0
+  }
+  ^ (f.tys.p[t].k == TY_INT) && (f.tys.p[t].size == 4)
+}
+
+; the wasm kind of vreg v (wasm.py vkind): v128 for a vector, f64 for a float, else i64
+@ wa_vkind (fg *%WF, v s64) s64 {
+  ? fg.f.vvt.p[fg.vbase + v] >= 0 {
+    ^ W_V128
+  }
+  ? fg.f.vfl.p[fg.vbase + v] == 1 {
+    ^ W_F64
+  }
+  ^ W_I64
+}
+
+; does the op write its dest operand (wasm.py WRITES)
+@ wa_is_write_op (op %Str) b {
+  ? seq(op, "const") || seq(op, "fconst") || seq(op, "mov") || seq(op, "lea") || seq(op, "leaf") || seq(op, "leag") || seq(op, "leas") {
+    ^ 1
+  }
+  ? seq(op, "bin") || seq(op, "bini") || seq(op, "un") || seq(op, "cmp") || seq(op, "cmpi") || seq(op, "fcmp") || seq(op, "fbin") || seq(op, "fun") {
+    ^ 1
+  }
+  ? seq(op, "load") || seq(op, "loadd") || seq(op, "loadx") || seq(op, "cvt") || seq(op, "call") || seq(op, "calli") || seq(op, "syscall") || seq(op, "intr") {
+    ^ 1
+  }
+  ^ 0
+}
+
+; item k of a list operand (its pool index; 0 when the list is short)
+@ wa_item (f *%Front, lst s64, k s64) s64 {
+  ? k < ivlen(f, lst) {
+    ^ ivitem(f, lst, k)
+  }
+  ^ 0
+}
+
+; the value of item k of a list operand
+@ wa_itemv (f *%Front, lst s64, k s64) s64 {
+  ^ cb_iv(f, wa_item(f, lst, k))
+}
+
+; the vregs an IR instruction writes (wasm.py ins_writes), as vreg numbers, appended to out
+@ wa_writes (fg *%WF, i %Ins, out *%Vec<s64>) v {
+  ? (i.o1 != 0) && wa_is_write_op(i.op) {
+    vpush(out, cb_iv(fg.f, i.o1))
+  }
+  ^
+}
+
+; the vregs an IR instruction reads (wasm.py ins_reads), with the None operands left out, appended
+; to out as vreg numbers
+@ wa_reads (fg *%WF, i %Ins, out *%Vec<s64>) v {
+  $ f *%Front = fg.f
+  $ op %Str = i.op
+  $~ idx %Vec<s64> = vnew()
+  ? seq(op, "mov") || seq(op, "load") || seq(op, "loadd") || seq(op, "cvt") {
+    vpush(&idx, i.o2)
+  } : ? seq(op, "bin") || seq(op, "fbin") || seq(op, "fcmp") || seq(op, "cmp") {
+    vpush(&idx, i.o3)
+    vpush(&idx, i.o4)
+  } : ? seq(op, "bini") || seq(op, "un") || seq(op, "fun") || seq(op, "cmpi") {
+    vpush(&idx, i.o3)
+  } : ? seq(op, "loadx") {
+    vpush(&idx, i.o2)
+    vpush(&idx, wa_item(f, i.o3, 0))
+  } : ? seq(op, "store") || seq(op, "memcpy") {
+    vpush(&idx, i.o1)
+    vpush(&idx, i.o2)
+  } : ? seq(op, "stored") {
+    vpush(&idx, i.o1)
+    vpush(&idx, i.o3)
+  } : ? seq(op, "storex") {
+    vpush(&idx, i.o1)
+    vpush(&idx, wa_item(f, i.o2, 0))
+    vpush(&idx, i.o3)
+  } : ? seq(op, "memzero") {
+    vpush(&idx, i.o1)
+  } : ? seq(op, "call") || seq(op, "syscall") || seq(op, "intr") {
+    wa_list_into(f, i.o3, &idx)
+  } : ? seq(op, "calli") {
+    wa_list_into(f, i.o3, &idx)
+    vpush(&idx, i.o2)
+  } : ? seq(op, "br") {
+    vpush(&idx, i.o1)
+  } : ? seq(op, "brc") {
+    vpush(&idx, i.o2)
+    ? i.o3 != 0 {
+      vpush(&idx, i.o3)
+    }
+  } : ? seq(op, "fbrc") {
+    vpush(&idx, i.o2)
+    vpush(&idx, i.o3)
+  } : ? seq(op, "ret") {
+    ? i.o1 != 0 {
+      vpush(&idx, i.o1)
+    }
+  }
+  * k 0 idx.n {
+    ? idx.p[k] != 0 {
+      vpush(out, cb_iv(f, idx.p[k]))
+    }
+  }
+  ^
+}
+
+; the pool indexes of the items of a list operand, appended to out
+@ wa_list_into (f *%Front, lst s64, out *%Vec<s64>) v {
+  * k 0 ivlen(f, lst) {
+    vpush(out, ivitem(f, lst, k))
+  }
+  ^
+}
+
+; ---- the function ----------------------------------------------------------------------
+
+; the vregs written or read by the function's run, as a flag per vreg
+@ wa_cand_flags (fg *%WF) %Vec<s64> {
+  $~ cand %Vec<s64> = wa_zeros(fg.nvreg)
+  $~ w %Vec<s64> = vnew()
+  $ i0 s64 = fg.i0
+  $ i1 s64 = fg.i1
+  * k i0 i1 {
+    $ i %Ins = fg.f.ins.p[k]
+    w.n = 0
+    wa_writes(fg, i, &w)
+    wa_reads(fg, i, &w)
+    * q 0 w.n {
+      cand.p[w.p[q]] = 1
+    }
+  }
+  ^ cand
+}
+
+; the vregs that are parameters, as a flag per vreg
+@ wa_param_flags (fg *%WF) %Vec<s64> {
+  $~ pf %Vec<s64> = wa_zeros(fg.nvreg)
+  $ fn %IFn = fg.f.funcs.p[fg.fi]
+  * k 0 fn.pars.n {
+    $ home s64 = cb_iv(fg.f, fn.pars.p[k].home)
+    pf.p[home] = 1
+  }
+  ^ pf
+}
+
+; set up the function's state from IR function fi of the program f (wg is the module)
+@ wa_fg_init (fg *%WF, wg *%WG, f *%Front, fi s64) v {
+  $ fn %IFn = f.funcs.p[fi]
+  fg.wg = wg
+  fg.f = f
+  fg.name = fn.name
+  fg.fi = fi
+  fg.vbase = fn.vbase
+  fg.nvreg = fn.nvreg
+  fg.sbase = fn.sbase
+  fg.nslot = fn.nslot
+  fg.i0 = fn.i0
+  fg.i1 = fn.i1
+  fg.ret = fn.ret
+  fg.out = bnew()
+  fg.lab = smnew()
+  fg.frame = 0
+  fg.sp = -1
+  fg.t32 = 0
+  fg.t64 = 0
+  ^
+}
+
+; a vector of n zeros
+@ wa_zeros (n s64) %Vec<s64> {
+  $~ v %Vec<s64> = vnew()
+  * k 0 n {
+    vpush(&v, 0)
+  }
+  ^ v
+}
+
+; the wasm kinds of the parameters, in order (wasm.py param_kinds)
+@ wa_param_kinds (fg *%WF) %Vec<s64> {
+  $~ r %Vec<s64> = vnew()
+  $ fn %IFn = fg.f.funcs.p[fg.fi]
+  * k 0 fn.pars.n {
+    $ pt s64 = fn.pars.p[k].ty
+    ? wa_is_wide(fg.f, pt) {
+      vpush(&r, W_V128)
+      vpush(&r, W_V128)
+    } : {
+      vpush(&r, wa_kind_of(fg.f, pt))
+    }
+  }
+  ^ r
+}
+
+; the wasm kinds of the results (wasm.py results)
+@ wa_results (fg *%WF) %Vec<s64> {
+  $~ r %Vec<s64> = vnew()
+  ? wa_is_wide(fg.f, fg.ret) {
+    vpush(&r, W_V128)
+    vpush(&r, W_V128)
+  } : {
+    vpush(&r, wa_kind_of(fg.f, fg.ret))
+  }
+  ^ r
+}
+
+; ---- union-find -----------------------------------------------------------------------------
+
+; the root of v in par (path halving)
+@ wa_find (par *%Vec<s64>, v s64) s64 {
+  $~ x s64 = v
+  * par.p[x] != x {
+    par.p[x] = par.p[par.p[x]]
+    x = par.p[x]
+  }
+  ^ x
+}
+
+; ---- the f32 analysis ---------------------------------------------------------------------
+
+; the float vregs of fg that become f32 locals (wasm.py f32_vregs). A group of vregs tied by copies,
+; negations and comparisons is f32 as a whole, when some op writes a member as an exact f32 and no
+; op reads a member as f64. A vector is never f32.
+@ wa_f32_analysis (fg *%WF) v {
+  $ f *%Front = fg.f
+  $~ par %Vec<s64> = wa_zeros(fg.nvreg)
+  $~ reg %Vec<s64> = wa_zeros(fg.nvreg)
+  $~ f64n %Vec<s64> = wa_zeros(fg.nvreg)
+  $~ f32d %Vec<s64> = wa_zeros(fg.nvreg)
+  * k 0 fg.nvreg {
+    par.p[k] = k
+  }
+  $~ pf %Vec<s64> = wa_param_flags(fg)
+  * k 0 fg.nvreg {
+    ? pf.p[k] == 1 {
+      wa_touchv(fg, &reg, &f64n, &f32d, k, 64, 0)
+    }
+  }
+  $ i0 s64 = fg.i0
+  $ i1 s64 = fg.i1
+  * k i0 i1 {
+    $ i %Ins = f.ins.p[k]
+    $ op %Str = i.op
+    ? seq(op, "fconst") {
+      wa_touch(fg, &reg, &f64n, &f32d, i.o1, cb_iv(f, i.o3), 1)
+    } : ? seq(op, "fbin") {
+      wa_touch(fg, &reg, &f64n, &f32d, i.o1, cb_iv(f, i.o5), 1)
+      wa_touch(fg, &reg, &f64n, &f32d, i.o3, cb_iv(f, i.o5), 0)
+      wa_touch(fg, &reg, &f64n, &f32d, i.o4, cb_iv(f, i.o5), 0)
+    } : ? seq(op, "fun") {
+      wa_link(fg, &reg, &par, i.o1, i.o3)
+    } : ? seq(op, "fcmp") {
+      wa_link(fg, &reg, &par, i.o3, i.o4)
+    } : ? seq(op, "mov") {
+      wa_link(fg, &reg, &par, i.o1, i.o2)
+    } : ? seq(op, "load") {
+      ? cb_iv(f, i.o5) != 0 {
+        wa_touch(fg, &reg, &f64n, &f32d, i.o1, wa_bits8(cb_iv(f, i.o3)), 1)
+      }
+    } : ? seq(op, "loadd") || seq(op, "loadx") {
+      ? wa_itemv(f, i.o4, 2) != 0 {
+        wa_touch(fg, &reg, &f64n, &f32d, i.o1, wa_bits8(wa_itemv(f, i.o4, 0)), 1)
+      }
+    } : ? seq(op, "store") {
+      ? cb_iv(f, i.o4) != 0 {
+        wa_touch(fg, &reg, &f64n, &f32d, i.o2, wa_bits8(cb_iv(f, i.o3)), 0)
+      }
+    } : ? seq(op, "stored") || seq(op, "storex") {
+      ? wa_itemv(f, i.o4, 1) != 0 {
+        wa_touch(fg, &reg, &f64n, &f32d, i.o3, wa_bits8(wa_itemv(f, i.o4, 0)), 0)
+      }
+    } : ? seq(op, "cvt") {
+      ? wa_kind(f, cb_ty(f, i.o3)) == TY_FLOAT {
+        wa_touch(fg, &reg, &f64n, &f32d, i.o2, f.tys.p[cb_ty(f, i.o3)].bits, 0)
+      }
+      ? wa_kind(f, cb_ty(f, i.o4)) == TY_FLOAT {
+        wa_touch(fg, &reg, &f64n, &f32d, i.o1, f.tys.p[cb_ty(f, i.o4)].bits, 1)
+      }
+    } : ? seq(op, "intr") {
+      wa_f32_intr(fg, &reg, &f64n, &f32d, &par, i)
+    } : ? seq(op, "call") || seq(op, "calli") {
+      wa_touch_list(fg, &reg, &f64n, &f32d, i.o3, 64, 0)
+      wa_touch(fg, &reg, &f64n, &f32d, i.o1, 64, 1)
+    } : ? seq(op, "ret") {
+      wa_touch(fg, &reg, &f64n, &f32d, i.o1, 64, 0)
+    } : ? seq(op, "fbrc") {
+      wa_link(fg, &reg, &par, i.o2, i.o3)
+    }
+  }
+  ; the roots of the groups that are bad (read as f64) and good (written as f32)
+  $~ badr %Vec<s64> = wa_zeros(fg.nvreg)
+  $~ goodr %Vec<s64> = wa_zeros(fg.nvreg)
+  * v 0 fg.nvreg {
+    ? f64n.p[v] == 1 {
+      badr.p[wa_find(&par, v)] = 1
+    }
+    ? f32d.p[v] == 1 {
+      goodr.p[wa_find(&par, v)] = 1
+    }
+  }
+  * v 0 fg.nvreg {
+    ? reg.p[v] == 1 {
+      $ r s64 = wa_find(&par, v)
+      ? (goodr.p[r] == 1) && (badr.p[r] == 0) {
+        fg.fl32.p[v] = 1
+      }
+    }
+  }
+  ^
+}
+
+; the bit count of a memory access of size bytes
+@ wa_bits8 (size s64) s64 {
+  ^ 8 * size
+}
+
+; record a float vreg touched at width bits (wasm.py touch); idx is an operand, 0 for None
+@ wa_touch (fg *%WF, reg *%Vec<s64>, f64n *%Vec<s64>, f32d *%Vec<s64>, idx s64, bits s64, is_def b) v {
+  ? idx == 0 {
+    ^
+  }
+  wa_touchv(fg, reg, f64n, f32d, cb_iv(fg.f, idx), bits, is_def)
+  ^
+}
+
+; the same for the vreg v
+@ wa_touchv (fg *%WF, reg *%Vec<s64>, f64n *%Vec<s64>, f32d *%Vec<s64>, v s64, bits s64, is_def b) v {
+  ? fg.f.vfl.p[fg.vbase + v] != 1 {
+    ^
+  }
+  ? fg.f.vvt.p[fg.vbase + v] >= 0 {
+    ^
+  }
+  reg.p[v] = 1
+  ? bits == 64 {
+    f64n.p[v] = 1
+  } : ? is_def {
+    f32d.p[v] = 1
+  }
+  ^
+}
+
+; the same for each item of a list operand
+@ wa_touch_list (fg *%WF, reg *%Vec<s64>, f64n *%Vec<s64>, f32d *%Vec<s64>, lst s64, bits s64, is_def b) v {
+  * k 0 ivlen(fg.f, lst) {
+    wa_touch(fg, reg, f64n, f32d, ivitem(fg.f, lst, k), bits, is_def)
+  }
+  ^
+}
+
+; a copy or negation or comparison ties two float operands (wasm.py link)
+@ wa_link (fg *%WF, reg *%Vec<s64>, par *%Vec<s64>, a s64, b s64) v {
+  ? (a == 0) || (b == 0) {
+    ^
+  }
+  $ va s64 = cb_iv(fg.f, a)
+  $ vb s64 = cb_iv(fg.f, b)
+  ? (fg.f.vfl.p[fg.vbase + va] != 1) || (fg.f.vfl.p[fg.vbase + vb] != 1) {
+    ^
+  }
+  reg.p[va] = 1
+  reg.p[vb] = 1
+  par.p[wa_find(par, va)] = wa_find(par, vb)
+  ^
+}
+
+; the intrinsics of the f32 analysis (wasm.py f32_vregs, intr branch)
+@ wa_f32_intr (fg *%WF, reg *%Vec<s64>, f64n *%Vec<s64>, f32d *%Vec<s64>, par *%Vec<s64>, i %Ins) v {
+  $ f *%Front = fg.f
+  $ name2 %Str = ivt(f, i.o2)
+  ? seq(name2, "sqrt") {
+    wa_touch(fg, reg, f64n, f32d, i.o1, cb_iv(f, i.o5), 1)
+    wa_touch(fg, reg, f64n, f32d, wa_item(f, i.o3, 0), cb_iv(f, i.o5), 0)
+  } : ? seq(name2, "vsplat") {
+    $ et s64 = f.tys.p[cb_ty(f, i.o5)].to
+    $~ bits s64 = 64
+    ? wa_kind(f, et) == TY_FLOAT {
+      bits = f.tys.p[et].bits
+    }
+    wa_touch(fg, reg, f64n, f32d, wa_item(f, i.o3, 0), bits, 0)
+  } : ? seq(name2, "bits") {
+    wa_touch(fg, reg, f64n, f32d, wa_item(f, i.o3, 0), 64, 0)
+  } : ? seq(name2, "fbits") {
+    wa_touch(fg, reg, f64n, f32d, i.o1, 64, 1)
+  } : {
+    wa_touch_list(fg, reg, f64n, f32d, i.o3, 64, 0)
+    wa_touch(fg, reg, f64n, f32d, i.o1, 64, 1)
+  }
+  ^
+}

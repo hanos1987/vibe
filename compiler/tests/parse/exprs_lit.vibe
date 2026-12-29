@@ -1,0 +1,9 @@
+$ a s64 = 0x1F
+$ b s64 = 1e3
+$ c s64 = "a\nb"
+$ d s64 = `A
+$ e s64 = [1, 2, [3]]
+$ f s64 = %Pt{ x: 1, y: 2 }
+$ g s64 = %R|Ok(5)
+$ h s64 = %R|None
+$ i s64 = %R|Pair(1, 2)

@@ -1,0 +1,23 @@
+; flags: --emit-wgsl
+<<"../intr/i01_maths.vibe"
+
+@ extra (x f32, v vec3) vec3 {
+  $ y f32 = \asin(x) + \acos(x) + \atan(x) + \tan(x)
+  $ z f32 = \log(x) + \log2(x) + \exp(x) + \inversesqrt(x)
+  $ r f32 = \ceil(y) + \round(y) + \trunc(y) + \saturate(z)
+  $ c vec3 = \cross(v, vec3(x))
+  $ n vec3 = \normalize(c)
+  $ l f32 = \length(c) + \distance(v, c) + \dot(c, n)
+  $ g vec3 = \reflect(v, n) + \refract(v, n, x) + \faceforward(n, v, c)
+  $ m mat3 = mat3(v, n, c)
+  $ f f32 = \determinant(m) + r + l
+  $ k ivec2 = \countOneBits(ivec2(v.xy)) + \reverseBits(ivec2(v.xy))
+  $ j ivec2 = \firstLeadingBit(k) + \firstTrailingBit(k)
+  $ same b = \all(\le(v, n)) && \any(\ge(v, c))
+  ^ \select(g, n, same) + vec3(vec2(j), f)
+}
+
+@\fragment shade (v vec3 \loc(0)) vec4 {
+  $ a vec3 = maths(v.x, v, ivec2(v.xy), uvec3(v))
+  ^ vec4(a + extra(v.x, v), 1.0)
+}

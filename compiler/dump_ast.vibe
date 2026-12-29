@@ -1,0 +1,159 @@
+; dump_ast.vibe: the --dump=ast text, written in VIBE. The port of ast_lines, _ast_node,
+; _ast_value, _ast_item, _has_node and fmt in vibelang/dump.py, and it prints the same bytes
+; (docs/plans/dump-format.md, "--dump=ast"). Include it yourself: <<"dump_ast.vibe".
+;
+;   dump_ast(a, decls, o)   the lines of every top-level node in the list decls, into the %Buf o
+
+<<"ast.vibe"
+
+; the shared value format (dump-format.md): one value, as fmt() writes it
+@ dv_fmt (a *%Ast, v s64, o *%Buf) v {
+  $ x %Val = a.vals.p[v]
+  ? x.k == V_NONE {
+    bpc(o, 0x5f)
+  } : ? x.k == V_BOOL {
+    ? x.n == 1 {
+      bpc(o, 0x54)
+    } : {
+      bpc(o, 0x46)
+    }
+  } : ? x.k == V_INT {
+    bps(o, x.t)
+  } : ? x.k == V_FLT {
+    bpc(o, 0x66)
+    bphex(o, f64bits(x.f), 16)
+  } : ? x.k == V_STR {
+    bpc(o, 0x22)
+    bstr_esc(o, x.t)
+    bpc(o, 0x22)
+  } : ? x.k == V_BYTES {
+    bps(o, "b\"")
+    bbytes_esc(o, x.t)
+    bpc(o, 0x22)
+  } : ? x.k == V_LIST {
+    bpc(o, 0x5b)
+    dv_items(a, v, o)
+    bpc(o, 0x5d)
+  } : ? x.k == V_TUP {
+    bpc(o, 0x28)
+    dv_items(a, v, o)
+    bpc(o, 0x29)
+  }
+  ^
+}
+
+; the items of a list or tuple val, joined by ", "
+@ dv_items (a *%Ast, lst s64, o *%Buf) v {
+  $ items *%Vec<s64> = v_items(a, lst)
+  * i 0 items.n {
+    ? i > 0 {
+      bps(o, ", ")
+    }
+    dv_fmt(a, items.p[i], o)
+  }
+  ^
+}
+
+; does a value hold a node, directly or inside lists and tuples (_has_node)
+@ dv_has_node (a *%Ast, v s64) b {
+  $ x %Val = a.vals.p[v]
+  ? x.k == V_NODE {
+    ^ 1
+  }
+  ? (x.k == V_LIST) || (x.k == V_TUP) {
+    $ items *%Vec<s64> = v_items(a, v)
+    * i 0 items.n {
+      ? dv_has_node(a, items.p[i]) {
+        ^ 1
+      }
+    }
+  }
+  ^ 0
+}
+
+@ dv_spaces (n s64, o *%Buf) v {
+  * i 0 n {
+    bpc(o, 0x20)
+  }
+  ^
+}
+
+; a list item: a node as "- NAME", a list or tuple as "- [n]" and its items deeper,
+; anything else as "- " and fmt
+@ dv_item (a *%Ast, v s64, ind s64, o *%Buf) v {
+  $ x %Val = a.vals.p[v]
+  ? x.k == V_NODE {
+    dv_node(a, x.n, ind, "- ", o)
+  } : ? (x.k == V_LIST) || (x.k == V_TUP) {
+    dv_spaces(ind, o)
+    bps(o, "- [")
+    bpn(o, a.seqs.p[x.n].items.n)
+    bps(o, "]\n")
+    $ items *%Vec<s64> = v_items(a, v)
+    * i 0 items.n {
+      dv_item(a, items.p[i], ind + 2, o)
+    }
+  } : {
+    dv_spaces(ind, o)
+    bps(o, "- ")
+    dv_fmt(a, v, o)
+    bpc(o, 0x0a)
+  }
+  ^
+}
+
+; a field value that holds nodes: a node, or "[n]" and the items
+@ dv_value (a *%Ast, v s64, ind s64, o *%Buf) v {
+  $ x %Val = a.vals.p[v]
+  ? x.k == V_NODE {
+    dv_node(a, x.n, ind, "", o)
+  } : {
+    dv_spaces(ind, o)
+    bpc(o, 0x5b)
+    bpn(o, v_items(a, v).n)
+    bps(o, "]\n")
+    $ items *%Vec<s64> = v_items(a, v)
+    * i 0 items.n {
+      dv_item(a, items.p[i], ind, o)
+    }
+  }
+  ^
+}
+
+; one node: its header "NAME line:col" at ind (after head), then each field at ind + 2
+@ dv_node (a *%Ast, n s64, ind s64, head %Str, o *%Buf) v {
+  $ nd %Nd = a.nodes.p[n]
+  dv_spaces(ind, o)
+  bps(o, head)
+  bps(o, kword(nd.kind, 0))
+  bpc(o, 0x20)
+  bpn(o, nd.line)
+  bpc(o, 0x3a)
+  bpn(o, nd.col)
+  bpc(o, 0x0a)
+  $ last = kcount(nd.kind) + 1
+  * w 1 last {
+    $ v = nd.fv.p[w - 1]
+    dv_spaces(ind + 2, o)
+    bps(o, kword(nd.kind, w))
+    ? dv_has_node(a, v) {
+      bpc(o, 0x3a)
+      bpc(o, 0x0a)
+      dv_value(a, v, ind + 4, o)
+    } : {
+      bps(o, ": ")
+      dv_fmt(a, v, o)
+      bpc(o, 0x0a)
+    }
+  }
+  ^
+}
+
+; the whole dump of the top-level nodes in the list decls
+@ dump_ast (a *%Ast, decls s64, o *%Buf) v {
+  $ items *%Vec<s64> = v_items(a, decls)
+  * i 0 items.n {
+    dv_node(a, a.vals.p[items.p[i]].n, 0, "", o)
+  }
+  ^
+}

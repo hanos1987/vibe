@@ -1,0 +1,13 @@
+$~ log s64 = 0
+@ note (k s64) v {
+  log = log + k
+}
+@ twice (k s64) v {
+  note(k)
+  note(k * 2)
+}
+@! () s64 {
+  twice(3)
+  note(1)
+  ^ log
+}

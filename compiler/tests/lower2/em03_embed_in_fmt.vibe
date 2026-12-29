@@ -1,0 +1,5 @@
+<<"heap.vibe"
+@! () s64 {
+  $ t %Str = \fmt("[{}]", \embed("embed_data.txt"))
+  ^ t.n
+}

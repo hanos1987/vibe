@@ -1,0 +1,93 @@
+; cli_run.vibe: --run. The program is written to a new file in the temp folder (TMPDIR, TEMP or
+; TMP, the first that is a folder, else /tmp), run with this process's environment and standard
+; streams, and removed. The result is the program's exit status, as cli.py returns it.
+; A program ended by a signal gives 128 + the signal number, as cli.py does too.
+
+$$ O_EXCL s64 = 128
+
+@ cr_tmpdir () %Str {
+  $~ t %Str = env("TMPDIR")
+  ? t.n == 0 {
+    t = env("TEMP")
+  }
+  ? t.n == 0 {
+    t = env("TMP")
+  }
+  ? (t.n == 0) || (!sc_isdir(t)) {
+    ^ "/tmp"
+  }
+  ^ t
+}
+
+; the program's blob to a new executable file; its path
+@ cr_write (blob %Str) %Str {
+  $ dir %Str = cr_tmpdir()
+  $~ t s64 = 0
+  $~ path %Str = ""
+  $~ fd s64 = -1
+  * t < 100 {
+    fs_seq += 1
+    path = cli_join(dir, fs_cat(fs_cat("vibe-", fs_dec(pid())), fs_cat(fs_cat("-", fs_dec(now_ns())), fs_cat("-", fs_dec(fs_seq)))))
+    fd = \2(fs_cstr(path), ((O_WRONLY | O_CREAT) | O_EXCL) | O_CLOEXEC, 448)
+    ? fd >= 0 {
+      *<
+    }
+    ? fd != EEXIST {
+      cli_fail(fd, path)
+    }
+    t += 1
+  }
+  ? fd < 0 {
+    \eprint("vibec: cannot make a file to run\n")
+    ex(1)
+  }
+  ?? write_all(fd, blob.p, blob.n) {
+    |Ok(n) {
+    }
+    |Err(e) {
+      fc(fd)
+      cli_fail(e, path)
+    }
+  }
+  fc(fd)
+  \90(fs_cstr(path), 493)
+  ^ path
+}
+
+; runs the program at path with the environment of this process; its exit status
+@ cr_exec (path %Str) s64 {
+  $ child s64 = fork()
+  ? child < 0 {
+    \eprint("vibec: cannot start the program\n")
+    ex(1)
+  }
+  ? child == 0 {
+    $ base *s64 = *s64(__sp)
+    $ nn s64 = base'
+    $ av **u8 = **u8(alloc(16))
+    av[0] = fs_cstr(path)
+    av[1] = *u8(0)
+    exec(fs_cstr(path), av, **u8(&base[(nn + 2)]))
+    ex(127)
+  }
+  $~ st s32 = 0
+  \61(child, &st, 0, 0)
+  $ s s64 = s64(st)
+  ? (s & 127) == 0 {
+    ^ (s >> 8) & 255
+  }
+  ^ 128 + (s & 127)
+}
+
+; --run: the blob is written, run and removed; the exit status is returned
+@ cli_run (blob %Str) s64 {
+  $ path %Str = cr_write(blob)
+  $ code s64 = cr_exec(path)
+  ?? unlink(path) {
+    |Ok(n) {
+    }
+    |Err(e) {
+    }
+  }
+  ^ code
+}

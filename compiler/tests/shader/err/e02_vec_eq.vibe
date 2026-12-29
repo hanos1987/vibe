@@ -1,0 +1,8 @@
+; err: e02_vec_eq.vibe:4:7: '==' is not defined on vec3: use \eq \ne \lt \le \gt \ge, which give a bvec, then \all or \any
+; exit: 1
+@ f (v vec3, w vec3) b {
+  ^ v == w
+}
+@! () s64 {
+  ^ 0
+}

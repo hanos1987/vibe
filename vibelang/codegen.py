@@ -20,6 +20,7 @@ from .x64 import (Asm, Mem, rip, RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI,
 INT_ARG_REGS = [RDI, RSI, RDX, RCX, R8, R9]
 SYS_ARG_REGS = [RDI, RSI, RDX, R10, R8, R9]
 XT0, XT1, XT2 = 0, 1, 2          # xmm scratch
+XCYCLE = 15                      # xmm14/15 are never allocated nor arguments
 
 
 # VM FS FILES SIGHAND THREAD SYSVSEM PARENT_SETTID CHILD_CLEARTID
@@ -204,8 +205,10 @@ class CodeGen:
                 # every destination is also a source: break the cycle
                 d0, k0, v0 = pending[0]
                 if float_regs:
-                    self.asm.movaps(XT2, v0)
-                    tmp = XT2
+                    # xmm2 is an argument register, so it may already hold a
+                    # value this move set writes or still has to read
+                    self.asm.movaps(XCYCLE, v0)
+                    tmp = XCYCLE
                 else:
                     self.asm.mov_rr(R11, v0)
                     tmp = R11
@@ -911,6 +914,12 @@ class CodeGen:
             x = self.wregf(d, XT0)
             a.xorps(x, x)
             self.donef(d, x)
+        elif name == "vconst":
+            # a constant splat: 16 bytes read from the rodata label in ins.d
+            x = self.wregf(d, XT0)
+            a.lea(R10, rip(ins.d))
+            a.movups_load(x, Mem(R10, 0))
+            self.donef(d, x)
         elif name == "vsplat":
             x = self.wregf(d, XT0)
             if kind == "d":
@@ -979,7 +988,7 @@ class CodeGen:
     def gen_intr(self, ins):
         a = self.asm
         d, name, args = ins.a, ins.b, ins.c
-        if name in ("vload", "vstore", "vzero", "vsplat", "vbin", "vmin",
+        if name in ("vload", "vstore", "vzero", "vsplat", "vconst", "vbin", "vmin",
                     "vmax", "vsqrt", "vsum", "vget"):
             return self.gen_vec(ins)
         if name == "sqrt":

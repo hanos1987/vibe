@@ -5,7 +5,7 @@
 #
 # Produces, in packaging/out/:
 #   vibe-<version>.tar.gz        source tarball (contains install.sh)
-#   vibe_<version>_all.deb       Debian/Ubuntu package
+#   vibe_<version>_amd64.deb     Debian/Ubuntu package (x86-64)
 #   vibe-<version>-py3-none-any.whl  and .tar.gz sdist, when `build` is present
 #   SHA256SUMS                   checksums for all of the above
 
@@ -23,7 +23,7 @@ echo "VIBE $VERSION"
 STAGE="$(mktemp -d)"
 DIR="$STAGE/vibe-$VERSION"
 mkdir -p "$DIR"
-for item in vibelang vibec examples tests bench tools packaging \
+for item in vibelang vibec bootstrap examples tests bench tools packaging \
             README.md SPEC.md LICENSE install.sh install.ps1 pyproject.toml; do
     [ -e "$ROOT/$item" ] && cp -R "$ROOT/$item" "$DIR/"
 done

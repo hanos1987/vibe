@@ -1,0 +1,7 @@
+<<"gs_c.vibe"
+
+; uses hg through gs_c, which the scan must still see when this file loads
+@ usage () s64 {
+  $~ z = hg<s64>(3)
+  ^ z
+}

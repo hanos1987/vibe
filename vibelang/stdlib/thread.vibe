@@ -28,7 +28,10 @@ $$ TSTACK s64 = 1048576
   $ t *%Thread = *%Thread(m)
   t.stk = m
   t.tid = 1
-  \10(m + 4096, 4096, 0)
+  ? \10(m + 4096, 4096, 0) != 0 {
+    mu(m, TSTACK)
+    ^ *%Thread(0)
+  }
   $ r s64 = \clone(f, arg, m + TSTACK, &t.tid)
   ? r < 0 {
     mu(m, TSTACK)

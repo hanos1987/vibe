@@ -1,0 +1,27 @@
+; vector intrinsics through the C backend: splat, lane-wise ops, sums, lane reads, square roots,
+; min and max, loads and stores, and a 256-bit vector built through the C compiler
+<<"std.vibe"
+
+@! () s64 {
+  $ v f32x4 = f32x4(1.5)
+  $ w f32x4 = f32x4(2.0)
+  pf(f64(\vsum(v * w)), 2)
+  pc(` )
+  pf(f64(\vget(v, 3)), 2)
+  pc(` )
+  pf(f64(\vget(\vsqrt(w), 1)), 4)
+  pc(` )
+  pf(f64(\vget(\vmin(v, w), 0)), 2)
+  pc(` )
+  pf(f64(\vget(\vmax(v, w), 2)), 2)
+  pc(` )
+  $~ xs [4]s32 = [1, -2, 3, -4]
+  $ si = *s32x4(&xs[0])'
+  pn(s64(\vsum(si)))
+  pc(` )
+  pn(s64(\vget(si, 1)))
+  pc(` )
+  $ d f64x4 = f64x4(2.5) * 1.5
+  pnl(s64(\vsum(d)))
+  ^ 0
+}

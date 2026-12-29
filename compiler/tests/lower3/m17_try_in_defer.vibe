@@ -1,0 +1,21 @@
+<<"std.vibe"
+
+; a `!` inside a deferred statement that is an if
+@ pick (n s64) %Res<s64, s64> {
+  ^ %Res|Ok(n)
+}
+@ f () %Res<s64, s64> {
+  ~ ? (1 == 1) {
+    $~ v s64 = pick(3)!
+    ~ v = 1
+  }
+  ^ %Res|Ok(2)
+}
+@! () s64 {
+  $ r %Res<s64, s64> = f()
+  ?? r {
+    |Ok(v) { ^ v }
+    |Err(e) { ^ e }
+  }
+  ^ 0
+}

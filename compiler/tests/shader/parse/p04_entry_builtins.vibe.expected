@@ -1,0 +1,45 @@
+Entry 2:1
+  stage: "vertex"
+  name: "full"
+  wsize: _
+  params:
+    [2]
+    - [3]
+      - "vid"
+      - TName 2:20
+        name: "u32"
+      - Mark 2:24
+        name: "vertex_index"
+        args: []
+    - [3]
+      - "iid"
+      - TName 2:43
+        name: "u32"
+      - Mark 2:47
+        name: "instance_index"
+        args: []
+  ret:
+    TName 2:64
+      name: "vec4"
+  rmark:
+    Mark 2:69
+      name: "position"
+      args: []
+  body:
+    [1]
+    - Return 3:3
+      value:
+        CastN 3:5
+          ty:
+            TName 3:5
+              name: "vec4"
+          args:
+            [4]
+            - FltLit 3:10
+              v: f0000000000000000
+            - FltLit 3:15
+              v: f0000000000000000
+            - FltLit 3:20
+              v: f0000000000000000
+            - FltLit 3:25
+              v: f3ff0000000000000

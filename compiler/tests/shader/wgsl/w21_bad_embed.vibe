@@ -1,0 +1,8 @@
+; flags: --check
+; exit: 1
+; err: w21_bad_embed.vibe:6:15: \wgsl: w12_reserved_entry.vibe:5:1: WGSL entry name 'normalize' is reserved
+
+@! () s64 {
+  $ sh %Str = \wgsl("w12_reserved_entry.vibe")
+  ^ sh.n
+}

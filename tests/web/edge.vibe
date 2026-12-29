@@ -1,0 +1,41 @@
+; out: 863364647205759403792793646094342186137026561-8446744073709551616-9223372036854775808-3-9223372036854775808-9223372036854775808-3-92233720368547758083005884-128
+; exit: 0
+;
+; Numeric edge cases that must match native: float to int out of range and NaN,
+; u64 of negative floats, bswap, popcnt, clz and ctz of 0, f32 rounding, xadd, narrow wrap.
+<<"std.vibe"
+@! () s64 {
+  $ big f64 = 1e19
+  $ neg f64 = -3.9
+  $ nan f64 = 0.0 / 0.0
+  $ huge f64 = 1e30
+  pn(s64(\popcnt(u64(255))))
+  pn(s64(\clz(u64(1))))
+  pn(s64(\ctz(u64(8))))
+  pn(s64(\clz(u64(0))))
+  pn(s64(\ctz(u64(0))))
+  pn(s64(\bswap(u64(1))))
+  pn(s64(\bits(1.5)))
+  pn(s64(u64(\fbits(4607182418800017408))))
+  pn(s64(u64(big)))
+  pn(s64(big))
+  pn(s64(neg))
+  pn(s64(nan))
+  pn(s64(huge))
+  pn(s64(u64(neg)))
+  pn(s64(u64(nan)))
+  $ f32v f32 = 0.1
+  $ g f32 = f32v * 3.0
+  pn(s64(g * 1000.0))
+  $ cell s64 = 5
+  pn(s64(\xadd(&cell, 3)))
+  pn(cell)
+  pn(\load(&cell))
+  $ a u8 = 250
+  $ b u8 = a + 10
+  pn(s64(b))
+  $ c s8 = 127
+  $ d s8 = c + 1
+  pn(s64(d))
+  ^ 0
+}

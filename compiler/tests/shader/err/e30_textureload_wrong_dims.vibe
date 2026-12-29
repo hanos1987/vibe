@@ -1,0 +1,9 @@
+; err: e30_textureload_wrong_dims.vibe:5:23: \textureLoad: the coordinates are an ivec or uvec of 3 lanes, got ivec2
+; exit: 1
+\texture(1, 0) vol tex3d
+@ f (u vec2) vec4 {
+  ^ \textureLoad(vol, ivec2(1, 2), 0)
+}
+@! () s64 {
+  ^ 0
+}

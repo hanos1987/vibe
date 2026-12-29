@@ -1,0 +1,8 @@
+; err: e23_sqrt_ivec.vibe:4:5: \sqrt needs a float, got ivec2
+; exit: 1
+@ f (v ivec2) ivec2 {
+  ^ \sqrt(v)
+}
+@! () s64 {
+  ^ 0
+}

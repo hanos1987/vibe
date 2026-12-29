@@ -1,0 +1,22 @@
+; edge case: unused values and an unused loop
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  $ a s64 = 6
+  $ b s64 = 7
+  $ unused s64 = (a * b)
+  $~ k s64 = 0
+  * (k < 3) {
+    $ waste s64 = (k * k)
+    k = (k + 1)
+  }
+  chk(a, 6)
+  ^ 0
+}

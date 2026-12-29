@@ -1,0 +1,33 @@
+; c12_shifts.vibe: row 3 of the operator table: ivec2 << and >> with a uvec2 count, and uvec2 >> (a
+; logical shift), in a vertex entry. ivec2 (1, -8) << (33, 2) is (2, -32), since 33 & 31 is 1. The
+; same >> gives (0, -2) (signed, so arithmetic). uvec2 4294967280 >> (4, 4) is (268435455, 268435455).
+; run:
+; out: shl 2 -32
+; out: shr 0 -2
+; out: ushr 268435455 268435455
+<<"heap.vibe"
+
+%PIn { a ivec2 \loc(0, flat), k uvec2 \loc(1, flat), u uvec2 \loc(2, flat), uk uvec2 \loc(3, flat) }
+%POut { pos vec4 \position, l ivec2 \loc(0, flat), r ivec2 \loc(1, flat), ur uvec2 \loc(2, flat) }
+
+@\vertex probe (i %PIn) %POut {
+  $~ o %POut
+  o.pos = vec4(0.0, 0.0, 0.0, 1.0)
+  o.l = i.a << i.k
+  o.r = i.a >> i.k
+  o.ur = i.u >> i.uk
+  ^ o
+}
+
+@! () s64 {
+  $~ i %PIn
+  i.a = ivec2(1, -8)
+  i.k = uvec2(33, 2)
+  i.u = uvec2(4294967280, 4294967280)
+  i.uk = uvec2(4, 4)
+  $ o %POut = probe(i)
+  \print("shl {} {}\n", o.l.x, o.l.y)
+  \print("shr {} {}\n", o.r.x, o.r.y)
+  \print("ushr {} {}\n", o.ur.x, o.ur.y)
+  ^ 0
+}

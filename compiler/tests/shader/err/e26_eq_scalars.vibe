@@ -1,0 +1,8 @@
+; err: e26_eq_scalars.vibe:4:5: \eq needs two vectors, got f32
+; exit: 1
+@ f (s f32, t f32) b {
+  ^ \eq(s, t)
+}
+@! () s64 {
+  ^ 0
+}

@@ -1,0 +1,21 @@
+; edge case: chains of copies through several names
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  $~ a s64 = 5
+  $~ b s64 = a
+  $~ c s64 = b
+  $~ d s64 = c
+  b = (d + 1)
+  a = (b + 1)
+  chk(a, 7)
+  chk(c, 5)
+  ^ 0
+}

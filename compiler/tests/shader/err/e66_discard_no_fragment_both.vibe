@@ -1,0 +1,15 @@
+; err: e66_discard_no_fragment_both.vibe:4:3: \discard() is for fragment shaders only: 'shade' is a vertex shader
+; exit: 1
+@ shade (o vec2) f32 {
+  \discard()
+  ^ o.x
+}
+@\vertex vs (vid u32 \vertex_index) vec4 \position {
+  ^ vec4(shade(vec2(1.0)))
+}
+@\fragment fs (o vec2 \loc(0)) vec4 {
+  ^ vec4(shade(o))
+}
+@! () s64 {
+  ^ 0
+}

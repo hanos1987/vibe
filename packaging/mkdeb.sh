@@ -1,21 +1,23 @@
 #!/bin/sh
 # Build a Debian package for VIBE.
 #
-#   packaging/mkdeb.sh              -> packaging/out/vibe_<version>_all.deb
-#   sudo apt install ./packaging/out/vibe_0.4.0_all.deb
+#   packaging/mkdeb.sh              -> packaging/out/vibe_<version>_amd64.deb
+#   VIBE_DEB_OUT=/some/folder packaging/mkdeb.sh   -> the .deb goes in that folder instead
+#   sudo apt install ./packaging/out/vibe_0.4.0_amd64.deb
 #
-# The compiler is Python, so the package is Architecture: all. The binaries
-# it *emits* are x86-64 Linux, which the description states plainly.
+# Install the launcher and native compiler together under /usr/lib/vibe.
+# The compiler and its output are Linux x86-64 binaries.
 
 set -eu
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$HERE")"
 VERSION="$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' "$ROOT/vibelang/cli.py")"
-MAINTAINER="${VIBE_MAINTAINER:-Ben <benjfeir@protonmail.com>}"
-OUT="$HERE/out"
-PKG="$OUT/vibe_${VERSION}_all"
+MAINTAINER="${VIBE_MAINTAINER:-Ben <204484697+hanos1987@users.noreply.github.com>}"
+OUT="${VIBE_DEB_OUT:-$HERE/out}"
+PKG="$OUT/vibe_${VERSION}_amd64"
 
+[ -x "$ROOT/bin/vibec" ] || "$ROOT/vibec" --version >/dev/null
 rm -rf "$PKG"
 mkdir -p "$PKG/DEBIAN" \
          "$PKG/usr/lib/vibe" \
@@ -26,13 +28,15 @@ mkdir -p "$PKG/DEBIAN" \
 
 cp -R "$ROOT/vibelang" "$PKG/usr/lib/vibe/vibelang"
 cp    "$ROOT/vibec"    "$PKG/usr/lib/vibe/vibec"
+mkdir -p "$PKG/usr/lib/vibe/bin"
+cp "$ROOT/bin/vibec" "$PKG/usr/lib/vibe/bin/vibec"
 cp    "$ROOT"/examples/*.vibe "$PKG/usr/share/vibe/examples/"
 find "$PKG/usr/lib/vibe" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
-chmod 0755 "$PKG/usr/lib/vibe/vibec"
+chmod 0755 "$PKG/usr/lib/vibe/vibec" "$PKG/usr/lib/vibe/bin/vibec"
 
 cat > "$PKG/usr/bin/vibec" <<'SHIM'
 #!/bin/sh
-exec python3 /usr/lib/vibe/vibec "$@"
+exec /usr/lib/vibe/vibec "$@"
 SHIM
 chmod 0755 "$PKG/usr/bin/vibec"
 
@@ -115,8 +119,7 @@ Package: vibe
 Version: $VERSION
 Section: devel
 Priority: optional
-Architecture: all
-Depends: python3 (>= 3.8)
+Architecture: amd64
 Installed-Size: $INSTALLED_KB
 Maintainer: $MAINTAINER
 Homepage: https://github.com/hanos1987/vibe

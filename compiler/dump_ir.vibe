@@ -1,0 +1,297 @@
+; dump_ir.vibe: the --dump=ir0 text, written in VIBE. The
+; port of ir_lines, _fn_ir_lines and _ins_line in vibelang/dump.py, with the shared value format
+; (docs/plans/dump-format.md, "--dump=ir0"). It reads the program the front end built
+; (lower_all) and prints it before any pass. Include it yourself: <<"dump_ir.vibe".
+;
+;   dump_ir(f, o)     the whole program, into the %Buf o, one line each, each with its "\n"
+
+<<"lower.vibe"
+<<"dump_ast.vibe"
+
+; the value of operand v, in the shared format (fmt() in dump.py); pool index 0 is None
+@ iv_fmt (f *%Front, v s64, o *%Buf) v {
+  $ kd s64 = ivk(f, v)
+  ? kd == IV_BOOL {
+    ? ivnum(f, v) == 1 {
+      bpc(o, 0x54)
+    } : {
+      bpc(o, 0x46)
+    }
+  } : ? kd == IV_INT {
+    $ bg %Big = ivbig(f, v)
+    bps(o, bg_dec_text(&bg))
+  } : ? kd == IV_FLT {
+    bpc(o, 0x66)
+    bphex(o, f64bits(ivfv(f, v)), 16)
+  } : ? (kd == IV_STR) || (kd == IV_FUNC) {
+    bpc(o, 0x22)
+    bstr_esc(o, ivt(f, v))
+    bpc(o, 0x22)
+  } : ? kd == IV_BYTES {
+    bps(o, "b\"")
+    bbytes_esc(o, ivt(f, v))
+    bpc(o, 0x22)
+  } : ? kd == IV_TYPE {
+    bps(o, ts(f, ivnum(f, v)))
+  } : ? kd == IV_SLOT {
+    bps(o, \fmt("s{}", ivnum(f, v)))
+  } : ? kd == IV_LIST {
+    ; a tuple (n = 1) prints with parentheses, a list with brackets (dump.py fmt)
+    $~ ob u8 = 0x5b
+    $~ cb u8 = 0x5d
+    ? ivnum(f, v) == 1 {
+      ob = 0x28
+      cb = 0x29
+    }
+    bpc(o, ob)
+    * j 0 ivlen(f, v) {
+      ? j > 0 {
+        bps(o, ", ")
+      }
+      iv_fmt(f, ivitem(f, v, j), o)
+    }
+    bpc(o, cb)
+  } : {
+    bpc(o, 0x5f)
+  }
+  ^
+}
+
+; one instruction (_ins_line): the op, then its operands with the trailing None ones dropped
+@ ins_line (f *%Front, i s64, o *%Buf) v {
+  $ ins %Ins = f.ins.p[i]
+  $ isl b = seq(ins.op, "label")
+  ? !isl {
+    bps(o, "  ")
+  }
+  bps(o, ins.op)
+  $~ cnt s64 = 5
+  * cnt > 0 {
+    ? op_at(&ins, cnt) != 0 {
+      *<
+    }
+    cnt -= 1
+  }
+  $ hi s64 = cnt + 1
+  * k 1 hi {
+    bpc(o, 0x20)
+    iv_fmt(f, op_at(&ins, k), o)
+  }
+  bpc(o, 0x0a)
+  ^
+}
+
+; operand k (1..5) of an instruction, as a pool index
+@ op_at (ins *%Ins, k s64) s64 {
+  ? k == 1 {
+    ^ ins.o1
+  } : ? k == 2 {
+    ^ ins.o2
+  } : ? k == 3 {
+    ^ ins.o3
+  } : ? k == 4 {
+    ^ ins.o4
+  }
+  ^ ins.o5
+}
+
+; the whole program: the header lines, then each function after a blank line
+@ dump_ir (f *%Front, o *%Buf) v {
+  bps(o, "entry ")
+  ? f.entry < 0 {
+    bps(o, "_")
+  } : {
+    bpc(o, 0x22)
+    bstr_esc(o, f.funcs.p[f.entry].name)
+    bpc(o, 0x22)
+  }
+  bpc(o, 0x0a)
+  bps(o, "wide_vectors ")
+  ? f.wide {
+    bps(o, "T")
+  } : {
+    bps(o, "F")
+  }
+  bpc(o, 0x0a)
+  $~ pos s64 = 0
+  $~ gi s64 = onext(&f.pglobals, &pos)
+  * gi >= 0 {
+    $ label %Str = okey(&f.pglobals, gi)
+    $ pg %PGlob = oval(&f.pglobals, gi)
+    $ gty s64 = glob_type(f, label)
+    bps(o, "global ")
+    bps(o, label)
+    bpc(o, 0x20)
+    bps(o, ts(f, gty))
+    bpc(o, 0x20)
+    ? pg.has {
+      bps(o, "b\"")
+      bbytes_esc(o, pg.init)
+      bpc(o, 0x22)
+      bps(o, " F")
+    } : {
+      bps(o, "_ T")
+    }
+    bpc(o, 0x0a)
+    gi = onext(&f.pglobals, &pos)
+  }
+  * k 0 f.rodata.n {
+    bps(o, "rodata ")
+    bps(o, f.rodata.p[k].label)
+    bpc(o, 0x20)
+    bps(o, "b\"")
+    bbytes_esc(o, f.rodata.p[k].data)
+    bps(o, "\"\n")
+  }
+  $~ epos s64 = 0
+  $~ ei s64 = onext(&f.externs, &epos)
+  * ei >= 0 {
+    $ ename %Str = okey(&f.externs, ei)
+    $ ex %Ext = oval(&f.externs, ei)
+    bps(o, "extern ")
+    bps(o, ename)
+    bpc(o, 0x20)
+    bps(o, ex.lib)
+    bpc(o, 0x20)
+    bpc(o, 0x5b)
+    * k 0 ex.ps.n {
+      ? k > 0 {
+        bps(o, ", ")
+      }
+      bps(o, ts(f, ex.ps.p[k]))
+    }
+    bpc(o, 0x5d)
+    bpc(o, 0x20)
+    bps(o, ts(f, ex.rt))
+    bpc(o, 0x20)
+    ? ex.variadic {
+      bps(o, "T")
+    } : {
+      bps(o, "F")
+    }
+    bpc(o, 0x20)
+    ? ex.hascsym {
+      bpc(o, 0x22)
+      bstr_esc(o, ex.csym)
+      bpc(o, 0x22)
+    } : {
+      bps(o, "_")
+    }
+    bpc(o, 0x0a)
+    ei = onext(&f.externs, &epos)
+  }
+  * fi 0 f.funcs.n {
+    dump_fn(f, fi, o)
+  }
+  ^
+}
+
+; the global with label label, its type (f.globals keeps the Python tuple per name)
+@ glob_type (f *%Front, label %Str) s64 {
+  $~ pos s64 = 0
+  $~ gi s64 = onext(&f.globals, &pos)
+  * gi >= 0 {
+    $ g %Glob = oval(&f.globals, gi)
+    ? seq(g.label, label) {
+      ^ g.ty
+    }
+    gi = onext(&f.globals, &pos)
+  }
+  ^ -1
+}
+
+; one function (_fn_ir_lines), preceded by a blank line
+@ dump_fn (f *%Front, fi s64, o *%Buf) v {
+  $ fr %IFn = f.funcs.p[fi]
+  bpc(o, 0x0a)
+  bps(o, "fn ")
+  bps(o, fr.name)
+  bpc(o, 0x0a)
+  * k 0 fr.pars.n {
+    $ pa %Par = fr.pars.p[k]
+    bps(o, "  param ")
+    bps(o, pa.name)
+    bpc(o, 0x20)
+    bps(o, ts(f, pa.ty))
+    bpc(o, 0x20)
+    iv_fmt(f, pa.home, o)
+    bpc(o, 0x0a)
+  }
+  bps(o, "  ret ")
+  bps(o, ts(f, fr.ret))
+  ? fr.sret {
+    bps(o, " sret")
+  }
+  bpc(o, 0x0a)
+  bps(o, \fmt("  vregs {}\n", fr.nvreg))
+  $~ anyf b = 0
+  * v 0 fr.nvreg {
+    ? f.vfl.p[fr.vbase + v] == 1 {
+      anyf = 1
+    }
+  }
+  ? anyf {
+    bps(o, "  float")
+    * v 0 fr.nvreg {
+      ? f.vfl.p[fr.vbase + v] >= 1 {
+        bpc(o, 0x20)
+        bps(o, \fmt("{}", v))
+      }
+    }
+    bpc(o, 0x0a)
+  }
+  $~ anyv b = 0
+  * v 0 fr.nvreg {
+    ? f.vvt.p[fr.vbase + v] >= 0 {
+      anyv = 1
+    }
+  }
+  ? anyv {
+    bps(o, "  vec")
+    * v 0 fr.nvreg {
+      ? f.vvt.p[fr.vbase + v] >= 0 {
+        bpc(o, 0x20)
+        bps(o, \fmt("{}:{}", v, ts(f, f.vvt.p[fr.vbase + v])))
+      }
+    }
+    bpc(o, 0x0a)
+  }
+  * s 0 fr.nslot {
+    $ sl %ISlot = f.slots.p[fr.sbase + s]
+    bps(o, \fmt("  slot s{} {} {} {} ", s, sl.size, sl.align, sl.off))
+    $~ nb = bnew()
+    bpc(&nb, 0x22)
+    bstr_esc(&nb, sl.name)
+    bpc(&nb, 0x22)
+    bps(o, bstr(&nb))
+    bpc(o, 0x0a)
+  }
+  bps(o, "  calls ")
+  ? fr.calls {
+    bps(o, "T")
+  } : {
+    bps(o, "F")
+  }
+  bpc(o, 0x0a)
+  $ i0 s64 = fr.i0
+  $ i1 s64 = fr.i1
+  * i i0 i1 {
+    ins_line(f, i, o)
+  }
+  ^
+}
+
+; --dump=ir0: the front end over the root file src, then the program's dump into o. The
+; check flag is --check (the guards); the errors are printed as a compile prints them
+@ ir0_run (src %Str, incs %Vec<%Str>, json s64, check b, o *%Buf) v {
+  $~ ast %Ast = ast_new()
+  $ root %Str = sc_abs(src)
+  $~ f %Front = fe_new(&ast, incs, root, json)
+  f.check = check
+  $~ grp %Vec<%Decl> = vnew<%Decl>()
+  fe_load(&f, root, "", 0, &grp, 0)
+  fe_collect(&f)
+  lower_all(&f)
+  dump_ir(&f, o)
+  ^
+}

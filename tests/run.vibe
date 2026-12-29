@@ -1,0 +1,891 @@
+; tests/run.vibe: the VIBE test runner, written in VIBE. It is a port of tests/run.py: the same
+; options, expectations (; out:, ; exit:, ; err:), wasm_unsupported.txt skips, output lines,
+; counts and exit codes. Build it with the native compiler, then run the binary from the repo:
+;
+;   ./vibec tests/run.vibe -o /tmp/vibe-run
+;   /tmp/vibe-run                  native x86-64 programs (the default)
+;   /tmp/vibe-run --target=wasm    the same programs as WebAssembly, run in headless Chrome: one
+;                                  browser for the whole run, through tools/wasmrun.vibe --batch
+;   /tmp/vibe-run --target=wasm --node
+;                                  the same, run by node on tools/wasmrun.mjs, one program at a time
+;   /tmp/vibe-run --dir <path>     the tests in <path> instead of tests/
+;   /tmp/vibe-run -I <path>        pass -I <path> to vibec (repeatable)
+;   /tmp/vibe-run --vibec <cmd>    use the compiler command <cmd> instead of ./vibec
+;   /tmp/vibe-run --stage0         run against stage 0 (python3 bootstrap/stage0/vibec0)
+;   /tmp/vibe-run -O0              any other option that starts with - goes to vibec
+;
+; The repo is $VIBE_ROOT when that is set, else the nearest folder, from the current folder up,
+; that holds vibec and tests/ (run.py finds its repo from its own file, so it needs neither).
+; Test programs are built under $TMPDIR (or /tmp). Differences from run.py: the default
+; compiler is ./vibec run directly, so the compiler line has no python3 in front; --vibec
+; splits on spaces and honours quotes and backslashes; a test program still running after
+; 60 s is a FAIL, where run.py stops with a traceback; test programs get /dev/null as stdin.
+; Messages on stderr name tests/run.vibe.
+
+<<"proc.vibe"
+<<"heap.vibe"
+<<"json.vibe"
+
+%Skip { name %Str, why %Str }
+%Exp { out %Vec<%Str>, code s64, err %Str }
+%Cfg { root %Str, cwd %Str, tmp %Str, ntmp s64, wasm b, node b, testdir %Str, compiler %Vec<%Str>, extra %Vec<%Str>, skip %Vec<%Skip> }
+; one wasm test's outcome in the Chrome run: skipped, or good with its reason
+%WJob { skip b, good b, why %Str }
+
+; the text of a file, or exit 1 with the reason
+@ read_or_die (path %Str) %Str {
+  ?? read_file(path) {
+    |Ok(t) {
+      ^ t
+    }
+    |Err(e) {
+      pe("tests/run.vibe: cannot read ")
+      pe(path)
+      pe("\n")
+      ex(1)
+    }
+  }
+  ^ %Str{ p: *u8(0), n: 0 }
+}
+
+; is there a program called name on PATH (or a path to one)
+@ has_prog (name %Str) b {
+  ?? pr_find(name, env("PATH")) {
+    |Ok(p) {
+      ^ 1
+    }
+    |Err(e) {
+      ^ 0
+    }
+  }
+  ^ 0
+}
+
+; the exit status as the subprocess module reports it: -N when signal N ended the process
+@ rc_of (r %Run) s64 {
+  ? r.sig != 0 {
+    ^ -r.sig
+  }
+  ^ r.code
+}
+
+; run a program and wait for it; a program that cannot start ends the runner
+@ must_run (argv *%Str, n s64, ms s64) %Run {
+  ?? run(argv, n, ms) {
+    |Ok(r) {
+      ^ r
+    }
+    |Err(e) {
+      pe("tests/run.vibe: cannot start ")
+      pe(argv[0])
+      pe("\n")
+      ex(1)
+    }
+  }
+  ^ %Run{ code: 0, sig: 0, timed_out: 0, out: %Str{ p: *u8(0), n: 0 }, err: %Str{ p: *u8(0), n: 0 }, wall_ns: 0, user_ns: 0 }
+}
+
+; the python repr of a string, as %r prints it
+@ pyrepr (s %Str) %Str {
+  $~ q u8 = `'
+  ? (sidx(s, `') >= 0) && (sidx(s, `") < 0) {
+    q = `"
+  }
+  $~ bf %Buf = bnew()
+  bpc(&bf, q)
+  * i 0 s.n {
+    $ c u8 = s.p[i]
+    ? c == `\\ {
+      bpc(&bf, `\\)
+      bpc(&bf, `\\)
+    } : ? c == q {
+      bpc(&bf, `\\)
+      bpc(&bf, q)
+    } : ? c == `\n {
+      bpc(&bf, `\\)
+      bpc(&bf, `n)
+    } : ? c == `\r {
+      bpc(&bf, `\\)
+      bpc(&bf, `r)
+    } : ? c == `\t {
+      bpc(&bf, `\\)
+      bpc(&bf, `t)
+    } : ? (s64(c) < 32) || (s64(c) == 127) {
+      bpc(&bf, `\\)
+      bpc(&bf, `x)
+      bpc(&bf, hexdig(s64(c) / 16))
+      bpc(&bf, hexdig(s64(c) % 16))
+    } : {
+      bpc(&bf, c)
+    }
+  }
+  bpc(&bf, q)
+  ^ bstr(&bf)
+}
+
+; a lowercase hex digit for 0 to 15
+@ hexdig (x s64) u8 {
+  ? x < 10 {
+    ^ u8(48 + x)
+  }
+  ^ u8(87 + x)
+}
+
+; a python repr of a list of strings
+@ pylist (v %Vec<%Str>) %Str {
+  $~ bf %Buf = bnew()
+  bpc(&bf, `[)
+  * i 0 v.n {
+    ? i > 0 {
+      bps(&bf, ", ")
+    }
+    bps(&bf, pyrepr(v.p[i]))
+  }
+  bpc(&bf, `])
+  ^ bstr(&bf)
+}
+
+; the string with its ASCII capitals made small
+@ lower_ascii (s %Str) %Str {
+  $~ bf %Buf = bnew()
+  * i 0 s.n {
+    $~ c u8 = s.p[i]
+    ? (c >= `A) && (c <= `Z) {
+      c = u8(s64(c) + 32)
+    }
+    bpc(&bf, c)
+  }
+  ^ bstr(&bf)
+}
+
+; is needle in hay, ignoring ASCII case
+@ contains_ci (hay %Str, needle %Str) b {
+  ^ sfind(lower_ascii(hay), lower_ascii(needle)) >= 0
+}
+
+; the lines of a program's output: split at newlines, empty lines left out
+@ out_lines (s %Str) %Vec<%Str> {
+  $~ v %Vec<%Str> = vnew<%Str>()
+  $~ rest %Str = s
+  $~ fin b = b(0)
+  * !fin {
+    $ line %Str = stok(&rest, `\n, &fin)
+    ? line.n > 0 {
+      vpush(&v, line)
+    }
+  }
+  ^ v
+}
+
+; the same lines in the same order
+@ same_lines (x %Vec<%Str>, y %Vec<%Str>) b {
+  ? x.n != y.n {
+    ^ b(0)
+  }
+  * i 0 x.n {
+    ? !seq(x.p[i], y.p[i]) {
+      ^ b(0)
+    }
+  }
+  ^ b(1)
+}
+
+; the expectations in the leading comments of a test
+@ expectations (path %Str) %Exp {
+  $~ e %Exp = %Exp{ out: vnew<%Str>(), code: 0, err: %Str{ p: *u8(0), n: 0 } }
+  $~ rest %Str = read_or_die(path)
+  $~ fin b = b(0)
+  * !fin {
+    $ tok %Str = strim(stok(&rest, `\n, &fin))
+    ? tok.n == 0 {
+      *>
+    }
+    ? tok.p[0] != `; {
+      *<
+    }
+    $ body %Str = strim(ssub(tok, 1, tok.n))
+    ? sstarts(body, "out:") {
+      vpush(&e.out, strim(ssub(body, 4, body.n)))
+    } : ? sstarts(body, "exit:") {
+      e.code = sint(strim(ssub(body, 5, body.n)))
+    } : ? sstarts(body, "err:") {
+      e.err = strim(ssub(body, 4, body.n))
+    }
+  }
+  ^ e
+}
+
+; the tests a wasm run skips: "name  reason" per line, # starts a comment
+@ load_skips (dir %Str, v *%Vec<%Skip>) v {
+  $ path %Str = pjoin(dir, "wasm_unsupported.txt")
+  ? !exists(path) {
+    ^
+  }
+  $~ rest %Str = read_or_die(path)
+  $~ fin b = b(0)
+  * !fin {
+    $ line %Str = strim(stok(&rest, `\n, &fin))
+    ? line.n == 0 {
+      *>
+    }
+    ? line.p[0] == `# {
+      *>
+    }
+    $~ k s64 = 0
+    * (k < line.n) && !sspace(line.p[k]) {
+      k += 1
+    }
+    $~ why %Str = %Str{ p: *u8(0), n: 0 }
+    ? k < line.n {
+      why = strim(ssub(line, k, line.n))
+    } : {
+      why = "no reason given"
+    }
+    vpush(v, %Skip{ name: ssub(line, 0, k), why: why })
+  }
+  ^
+}
+
+; the reason a test is skipped: the last entry with its name, as a dict keeps it
+@ skip_find (v %Vec<%Skip>, name %Str, why *%Str) b {
+  $~ found b = b(0)
+  * i 0 v.n {
+    ? seq(v.p[i].name, name) {
+      why' = v.p[i].why
+      found = b(1)
+    }
+  }
+  ^ found
+}
+
+; the words of a --vibec command line, as shlex reads them: spaces separate, quotes group,
+; a backslash takes the next byte; a path-like word (with a slash, or a file that exists)
+; is made absolute
+@ command (c *%Cfg, text %Str) %Vec<%Str> {
+  $~ words %Vec<%Str> = vnew<%Str>()
+  $~ bf %Buf = bnew()
+  $~ inword b = b(0)
+  $~ quote u8 = 0
+  $~ k s64 = 0
+  * k < text.n {
+    $ ch u8 = text.p[k]
+    ? (quote == 0) && sspace(ch) {
+      ? inword {
+        vpush(&words, bstr(&bf))
+        bf = bnew()
+        inword = b(0)
+      }
+    } : ? (quote == 0) && ((ch == `') || (ch == `")) {
+      quote = ch
+      inword = b(1)
+    } : ? (ch == `\\) && ((k + 1) < text.n) && ((quote == 0) || (quote == `")) {
+      k += 1
+      bpc(&bf, text.p[k])
+      inword = b(1)
+    } : ? (quote != 0) && (ch == quote) {
+      quote = 0
+    } : {
+      bpc(&bf, ch)
+      inword = b(1)
+    }
+    k += 1
+  }
+  ? inword {
+    vpush(&words, bstr(&bf))
+  }
+  $~ res %Vec<%Str> = vnew<%Str>()
+  * i 0 words.n {
+    $ tk %Str = words.p[i]
+    ? (tk.n > 0) && ((sidx(tk, `/) >= 0) || exists(pjoin(c.cwd, tk))) {
+      vpush(&res, pjoin(c.cwd, tk))
+    } : {
+      vpush(&res, tk)
+    }
+  }
+  ^ res
+}
+
+; the python that runs stage 0: python3 on PATH, as an absolute path
+@ stage0_python () %Str {
+  ?? pr_find("python3", env("PATH")) {
+    |Ok(p) {
+      ^ p
+    }
+    |Err(e) {
+      ^ "python3"
+    }
+  }
+  ^ "python3"
+}
+
+; the compiler command for --stage0: python3 running stage 0, the Python compiler
+@ stage0_cmd (c *%Cfg) %Vec<%Str> {
+  $~ v %Vec<%Str> = vnew<%Str>()
+  vpush(&v, stage0_python())
+  vpush(&v, fs_cat(c.root, "/bootstrap/stage0/vibec0"))
+  ^ v
+}
+
+; is path a folder (a link to one counts)
+@ isdir (path %Str) b {
+  ?? stat(path) {
+    |Ok(st) {
+      ^ ((st.mode & 61440) == 16384)
+    }
+    |Err(e) {
+      ^ b(0)
+    }
+  }
+  ^ b(0)
+}
+
+; the nearest folder, from dir up, that holds vibec and tests/; empty when there is none
+@ find_root (dir %Str) %Str {
+  $~ d %Str = dir
+  * 1 {
+    ? exists(pjoin(d, "vibec")) && isdir(pjoin(d, "tests")) {
+      ^ d
+    }
+    ? d.n <= 1 {
+      *<
+    }
+    d = dirname(d)
+  }
+  ^ %Str{ p: *u8(0), n: 0 }
+}
+
+; the current folder
+@ cwd_str () %Str {
+  $ buf *u8 = alloc(4096)
+  $ r s64 = \79(buf, 4096)
+  ? r < 0 {
+    pe("tests/run.vibe: cannot read the current folder\n")
+    ex(1)
+  }
+  ^ %Str{ p: buf, n: ln(buf) }
+}
+
+; a new name for a compiled test program, in the temporary folder
+@ tmp_name (c *%Cfg) %Str {
+  c.ntmp += 1
+  ^ fs_cat(c.tmp, fs_cat("/vibetest-", fs_cat(fs_dec(pid()), fs_cat("-", fs_dec(c.ntmp)))))
+}
+
+; remove a file if it is there
+@ rm_file (path %Str) v {
+  ?? unlink(path) {
+    |Ok(x) {
+      ^
+    }
+    |Err(e) {
+      ^
+    }
+  }
+  ^
+}
+
+; the vibec command for one source: the compiler, the source, -o and the output, then the flags
+@ compile_cmd (c *%Cfg, src %Str, out %Str) %Vec<%Str> {
+  $~ v %Vec<%Str> = vnew<%Str>()
+  * i 0 c.compiler.n {
+    vpush(&v, c.compiler.p[i])
+  }
+  vpush(&v, src)
+  vpush(&v, "-o")
+  vpush(&v, out)
+  ? c.wasm {
+    vpush(&v, "--target=wasm")
+  }
+  * i 0 c.extra.n {
+    vpush(&v, c.extra.p[i])
+  }
+  ^ v
+}
+
+; run a compiled test: the program itself, or node on tools/wasmrun.mjs for wasm
+@ run_test (c *%Cfg, bin %Str) %Run {
+  $~ v %Vec<%Str> = vnew<%Str>()
+  ? c.wasm {
+    vpush(&v, "node")
+    vpush(&v, fs_cat(c.root, "/tools/wasmrun.mjs"))
+  }
+  vpush(&v, bin)
+  ^ must_run(v.p, v.n, 60000)
+}
+
+; the indented detail of a FAIL: every newline gets four spaces after it
+@ indent4 (s %Str) %Str {
+  $~ bf %Buf = bnew()
+  * i 0 s.n {
+    bpc(&bf, s.p[i])
+    ? s.p[i] == `\n {
+      bps(&bf, "    ")
+    }
+  }
+  ^ bstr(&bf)
+}
+
+; one result line, and under a FAIL its detail
+@ report (good b, name %Str, why %Str) v {
+  ? good {
+    ps("PASS ")
+  } : {
+    ps("FAIL ")
+  }
+  ps(name)
+  ? !good {
+    ps("\n    ")
+    ps(indent4(why))
+  }
+  nl()
+  ^
+}
+
+; the Chrome to run wasm tests in: $VIBE_CHROME, else common system Chrome/Chromium paths
+@ chrome_path () %Str {
+  $ p %Str = env("VIBE_CHROME")
+  ? p.n > 0 {
+    ^ p
+  }
+  ? exists("/usr/bin/chromium") {
+    ^ "/usr/bin/chromium"
+  }
+  ? exists("/usr/bin/chromium-browser") {
+    ^ "/usr/bin/chromium-browser"
+  }
+  ? exists("/usr/bin/google-chrome") {
+    ^ "/usr/bin/google-chrome"
+  }
+  ^ ""
+}
+
+; a member of a JSON object: nil when the object or the member is missing
+@ rn_get (obj *%JV, key %Str) *%JV {
+  ? obj == *%JV(0) {
+    ^ *%JV(0)
+  }
+  ^ jget(obj, key)
+}
+
+; the text of a string member, "" when it is not one
+@ rn_text (obj *%JV, key %Str) %Str {
+  $ v *%JV = rn_get(obj, key)
+  ? v == *%JV(0) {
+    ^ ""
+  }
+  $ x %JV = v'
+  ?? x {
+    |Str(t) {
+      ^ t
+    }
+    |_ {
+    }
+  }
+  ^ ""
+}
+
+; the flag of a boolean member: 1 only for true
+@ rn_flag (obj *%JV, key %Str) b {
+  $ v *%JV = rn_get(obj, key)
+  ? v == *%JV(0) {
+    ^ 0
+  }
+  $ x %JV = v'
+  ?? x {
+    |Bool(t) {
+      ^ t
+    }
+    |_ {
+    }
+  }
+  ^ 0
+}
+
+; the number of a numeric member, as s64; 0 when it is missing
+@ rn_num (obj *%JV, key %Str) s64 {
+  $ v *%JV = rn_get(obj, key)
+  ? v == *%JV(0) {
+    ^ 0
+  }
+  ^ s64(jnum(v))
+}
+
+; tools/wasmrun.vibe built into a file of its own: its path, or "" when the build failed
+@ build_wasmrun (c *%Cfg) %Str {
+  $ bin %Str = tmp_name(c)
+  $~ av %Vec<%Str> = vnew<%Str>()
+  * i 0 c.compiler.n {
+    vpush(&av, c.compiler.p[i])
+  }
+  vpush(&av, fs_cat(c.root, "/tools/wasmrun.vibe"))
+  vpush(&av, "-o")
+  vpush(&av, bin)
+  $ cr %Run = must_run(av.p, av.n, 0)
+  ? rc_of(cr) != 0 {
+    pe("tests/run.vibe: cannot build tools/wasmrun.vibe\n")
+    pe(strim(cr.err))
+    pe("\n")
+    ^ %Str{ p: *u8(0), n: 0 }
+  }
+  ^ bin
+}
+
+; every wasm test, in one browser: compile each one (the skips are marked), then one
+; wasmrun --batch run over the list of builds, then judge each result. got gets one entry per file.
+@ wasm_batch (c *%Cfg, files %Vec<%Str>, got *%Vec<%WJob>) b {
+  $ wr %Str = build_wasmrun(c)
+  ? wr.n == 0 {
+    ^ b(0)
+  }
+  $~ bins %Vec<%Str> = vnew<%Str>()
+  $~ bidx %Vec<s64> = vnew<s64>()
+  * i 0 files.n {
+    $ f %Str = files.p[i]
+    $~ g %WJob = %WJob{ skip: b(0), good: b(0), why: %Str{ p: *u8(0), n: 0 } }
+    $~ why %Str = %Str{ p: *u8(0), n: 0 }
+    ? skip_find(c.skip, ssub(f, 0, (f.n - 5)), &why) {
+      g.skip = b(1)
+      g.why = why
+    } : {
+      $ bin %Str = tmp_name(c)
+      $ cv %Vec<%Str> = compile_cmd(c, pjoin(c.testdir, f), bin)
+      $ cr %Run = must_run(cv.p, cv.n, 0)
+      ? rc_of(cr) != 0 {
+        g.why = fs_cat("compile failed:\n", strim(cr.err))
+      } : {
+        vpush(&bins, bin)
+        vpush(&bidx, i)
+      }
+    }
+    vpush(got, g)
+  }
+  ? bins.n == 0 {
+    rm_file(wr)
+    ^ b(1)
+  }
+
+  $ lp %Str = tmp_name(c)
+  $~ text %Buf = bnew()
+  * k 0 bins.n {
+    bps(&text, bins.p[k])
+    bpc(&text, 10)
+  }
+  ?? write_file(lp, bstr(&text)) {
+    |Ok(x) {
+    }
+    |Err(e) {
+      pe("tests/run.vibe: cannot write the list of wasm builds\n")
+      rm_file(wr)
+      ^ b(0)
+    }
+  }
+  $~ av %Vec<%Str> = vnew<%Str>()
+  vpush(&av, "/bin/sh")
+  vpush(&av, "-c")
+  vpush(&av, "exec \"$0\" --batch < \"$1\"")
+  vpush(&av, wr)
+  vpush(&av, lp)
+  $ br %Run = must_run(av.p, av.n, 0)
+  rm_file(wr)
+  rm_file(lp)
+
+  $ objs %Res<%Vec<*%JV>, %JErr> = jlines(br.out)
+  $~ lines %Vec<*%JV> = vnew<*%JV>()
+  ?? objs {
+    |Ok(v) {
+      lines = v
+    }
+    |Err(e) {
+      pe("tests/run.vibe: wasmrun --batch printed no JSON lines\n")
+      ^ b(0)
+    }
+  }
+  ? lines.n != bins.n {
+    pe("tests/run.vibe: wasmrun --batch gave a different number of results\n")
+    ^ b(0)
+  }
+  * k 0 bins.n {
+    $ obj *%JV = lines.p[k]
+    $ idx s64 = bidx.p[k]
+    $ r %Run = %Run{ code: rn_num(obj, "code"), sig: 0, timed_out: rn_flag(obj, "timeout"), out: %Str{ p: *u8(0), n: 0 }, err: %Str{ p: *u8(0), n: 0 }, wall_ns: 0, user_ns: 0 }
+    r.out = rn_text(obj, "out")
+    r.err = rn_text(obj, "err")
+    $~ why %Str = %Str{ p: *u8(0), n: 0 }
+    $~ g %WJob = got.p[idx]
+    g.good = judge_run(pjoin(c.testdir, files.p[idx]), r, &why)
+    g.why = why
+    got.p[idx] = g
+  }
+  ^ b(1)
+}
+
+; compile one test, run it, and check its stdout and exit status
+@ run_ok (c *%Cfg, path %Str, why *%Str) b {
+  $ bin %Str = tmp_name(c)
+  $ cv %Vec<%Str> = compile_cmd(c, path, bin)
+  $ cr %Run = must_run(cv.p, cv.n, 0)
+  ? rc_of(cr) != 0 {
+    why' = fs_cat("compile failed:\n", strim(cr.err))
+    ^ b(0)
+  }
+  $ r %Run = run_test(c, bin)
+  rm_file(bin)
+  ^ judge_run(path, r, why)
+}
+
+; does the run r of the test at path match its expectations? The reason goes to why when not.
+@ judge_run (path %Str, r %Run, why *%Str) b {
+  $ want %Exp = expectations(path)
+  ? r.timed_out {
+    why' = "timed out after 60 s"
+    ^ b(0)
+  }
+  $ got %Vec<%Str> = out_lines(r.out)
+  ? !same_lines(got, want.out) {
+    why' = fs_cat(fs_cat("stdout mismatch\n  want: ", pylist(want.out)), fs_cat("\n  got:  ", pylist(got)))
+    ^ b(0)
+  }
+  $ rc s64 = rc_of(r)
+  ? rc != want.code {
+    $~ bf %Buf = bnew()
+    bps(&bf, "exit ")
+    bpn(&bf, rc)
+    bps(&bf, ", want ")
+    bpn(&bf, want.code)
+    ? strim(r.err).n > 0 {
+      bps(&bf, "\n  stderr: ")
+      bps(&bf, strim(r.err))
+    }
+    why' = bstr(&bf)
+    ^ b(0)
+  }
+  ^ b(1)
+}
+
+; compile one test, which must fail, and check its diagnostic against the err: line
+@ run_err (c *%Cfg, path %Str, why *%Str) b {
+  $ want %Exp = expectations(path)
+  $ bin %Str = tmp_name(c)
+  $ cv %Vec<%Str> = compile_cmd(c, path, bin)
+  $ cr %Run = must_run(cv.p, cv.n, 0)
+  rm_file(bin)
+  ? rc_of(cr) == 0 {
+    why' = "expected a compile error, but it compiled"
+    ^ b(0)
+  }
+  ? (want.err.n > 0) && !contains_ci(cr.err, want.err) {
+    $~ bf %Buf = bnew()
+    bps(&bf, "wrong diagnostic\n  want substring: ")
+    bps(&bf, pyrepr(want.err))
+    bps(&bf, "\n  got: ")
+    bps(&bf, strim(cr.err))
+    why' = bstr(&bf)
+    ^ b(0)
+  }
+  ^ b(1)
+}
+
+; a file that is a tool, not a test: this runner's own source and the fuzzers (tests/run.py's TOOLS list)
+@ is_tool (name %Str) b {
+  ^ seq(name, "run.vibe") || seq(name, "fuzz.vibe") || seq(name, "fuzz4.vibe") || seq(name, "fuzz_common.vibe")
+}
+
+; the names of the .vibe files in a folder, sorted by name; the tools are left out (is_tool)
+@ vibe_names (dir %Str) %Vec<%Str> {
+  $~ v %Vec<%Str> = vnew<%Str>()
+  ?? ls(dir) {
+    |Ok(es) {
+      * i 0 es.n {
+        ? sends(es.p[i].name, ".vibe") && !is_tool(es.p[i].name) {
+          vpush(&v, es.p[i].name)
+        }
+      }
+    }
+    |Err(e) {
+      pe("tests/run.vibe: cannot list ")
+      pe(dir)
+      pe("\n")
+      ex(1)
+    }
+  }
+  ^ v
+}
+
+; the options, read as tests/run.py reads them; exits 1 on a bad --dir or --target
+@ parse_args (c *%Cfg) v {
+  $~ target %Str = "native"
+  $~ i s64 = 1
+  * i < argc() {
+    $ a %Str = arg(i)
+    ? seq(a, "--target") && ((i + 1) < argc()) {
+      target = arg(i + 1)
+      i += 2
+    } : ? seq(a, "--vibec") && ((i + 1) < argc()) {
+      c.compiler = command(c, arg(i + 1))
+      i += 2
+    } : ? seq(a, "--stage0") {
+      c.compiler = stage0_cmd(c)
+      i += 1
+    } : ? seq(a, "--node") {
+      c.node = b(1)
+      i += 1
+    } : ? seq(a, "--dir") && ((i + 1) < argc()) {
+      c.testdir = pjoin(c.cwd, arg(i + 1))
+      ? !isdir(c.testdir) {
+        pe("tests/run.vibe: --dir ")
+        pe(arg(i + 1))
+        pe(" is not a folder\n")
+        ex(1)
+      }
+      i += 2
+    } : ? seq(a, "-I") && ((i + 1) < argc()) {
+      vpush(&c.extra, "-I")
+      vpush(&c.extra, pjoin(c.cwd, arg(i + 1)))
+      i += 2
+    } : {
+      ? sstarts(a, "--target=") {
+        target = ssub(a, 9, a.n)
+      } : ? sstarts(a, "-") {
+        vpush(&c.extra, a)
+      }
+      i += 1
+    }
+  }
+  ? !seq(target, "native") && !seq(target, "wasm") {
+    pe("tests/run.vibe: --target is native or wasm\n")
+    ex(1)
+  }
+  c.wasm = seq(target, "wasm")
+  ^
+}
+
+@ run_all () s64 {
+  $~ c %Cfg
+  c.cwd = cwd_str()
+  c.root = env("VIBE_ROOT")
+  ? c.root.n == 0 {
+    c.root = find_root(c.cwd)
+  }
+  ? c.root.n == 0 {
+    pe("tests/run.vibe: no folder above this one holds vibec and tests/; run it from the repo or set VIBE_ROOT\n")
+    ^ 1
+  }
+  c.testdir = fs_cat(c.root, "/tests")
+  vpush(&c.compiler, fs_cat(c.root, "/vibec"))
+  $~ tmpbase %Str = env("TMPDIR")
+  ? tmpbase.n == 0 {
+    tmpbase = "/tmp"
+  }
+  c.tmp = tmpbase
+  parse_args(&c)
+  ? c.wasm && c.node && !has_prog("node") {
+    pe("tests/run.vibe: --target=wasm --node needs node on PATH\n")
+    ^ 2
+  }
+  ? c.wasm && !c.node && !exists(chrome_path()) {
+    pe("tests/run.vibe: --target=wasm needs Chrome; set VIBE_CHROME to its path\n")
+    ^ 2
+  }
+  ? c.wasm {
+    load_skips(c.testdir, &c.skip)
+  }
+
+  $~ npass s64 = 0
+  $~ nfail s64 = 0
+  $~ nskip s64 = 0
+  $ files %Vec<%Str> = vibe_names(c.testdir)
+  $~ jobs %Vec<%WJob> = vnew<%WJob>()
+  ? c.wasm && !c.node {
+    ? !wasm_batch(&c, files, &jobs) {
+      ^ 2
+    }
+  }
+  * i 0 files.n {
+    $ f %Str = files.p[i]
+    $~ why %Str = %Str{ p: *u8(0), n: 0 }
+    $~ skip b = b(0)
+    $~ good b = b(0)
+    ? c.wasm && !c.node {
+      skip = jobs.p[i].skip
+      good = jobs.p[i].good
+      why = jobs.p[i].why
+    } : ? c.wasm && skip_find(c.skip, ssub(f, 0, (f.n - 5)), &why) {
+      skip = b(1)
+    } : {
+      good = run_ok(&c, pjoin(c.testdir, f), &why)
+    }
+    ? skip {
+      ps("SKIP ")
+      ps(f)
+      ps("  ")
+      ps(why)
+      nl()
+      nskip += 1
+    } : {
+      report(good, f, why)
+      ? good {
+        npass += 1
+      } : {
+        nfail += 1
+      }
+    }
+  }
+
+  $ edir %Str = pjoin(c.testdir, "err")
+  ? isdir(edir) {
+    $ errs %Vec<%Str> = vibe_names(edir)
+    * i 0 errs.n {
+      $ f %Str = errs.p[i]
+      $~ why %Str = %Str{ p: *u8(0), n: 0 }
+      $ good b = run_err(&c, pjoin(edir, f), &why)
+      report(good, fs_cat("err/", f), why)
+      ? good {
+        npass += 1
+      } : {
+        nfail += 1
+      }
+    }
+  }
+
+  $~ bf %Buf = bnew()
+  bps(&bf, "\n")
+  bpn(&bf, npass)
+  bps(&bf, " passed, ")
+  bpn(&bf, nfail)
+  bps(&bf, " failed, ")
+  bpn(&bf, nskip)
+  bps(&bf, " skipped")
+  ? c.wasm {
+    bps(&bf, " --target=wasm")
+  }
+
+  * i 0 c.extra.n {
+    bps(&bf, " ")
+    bps(&bf, c.extra.p[i])
+  }
+  bps(&bf, "\n")
+  ps(bstr(&bf))
+  $~ cl %Buf = bnew()
+  bps(&cl, "compiler: ")
+  * i 0 c.compiler.n {
+    ? i > 0 {
+      bpc(&cl, ` )
+    }
+    bps(&cl, c.compiler.p[i])
+  }
+  bps(&cl, "\n")
+  ps(bstr(&cl))
+  ? !seq(c.testdir, fs_cat(c.root, "/tests")) {
+    ps("tests from ")
+    ps(c.testdir)
+    nl()
+  }
+  ? nfail != 0 {
+    ^ 1
+  }
+  ^ 0
+}
+
+@! () s64 {
+  ^ run_all()
+}

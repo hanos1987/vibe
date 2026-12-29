@@ -1,0 +1,11 @@
+@ mask (uv vec2, s f32) f32 {
+  ? s < 0.5 {
+    \discard()
+  }
+  $ w vec2 = \fwidth(uv)
+  $ dx vec2 = \dpdx(uv) + \dpdyFine(uv)
+  ^ w.x + dx.y
+}
+@! () s64 {
+  ^ 0
+}

@@ -1,0 +1,25 @@
+struct Cell {
+  m: mat3x3<f32>,
+  p: vec4<f32>,
+}
+
+struct Params {
+  cells: array<Cell, 2>,
+}
+
+@group(0) @binding(0) var<uniform> input_data: Params;
+
+@group(0) @binding(1) var<storage, read> old_cells: array<Cell, 2>;
+
+@group(0) @binding(2) var<storage, read_write> cells_v: array<Cell, 2>;
+
+@compute
+@workgroup_size(2, 1, 1)
+fn bake(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocation_index) ix: u32, @builtin(workgroup_id) work: vec3<u32>, @builtin(num_workgroups) size: vec3<u32>) {
+  let i: u32 = (((((gid.x + lid.x) + ix) + work.x) + size.x) % 2u);
+  let a: Cell = input_data.cells[i];
+  let b: Cell = old_cells[i];
+  let c: mat3x3<f32> = transpose((a.m * b.m));
+  cells_v[i] = Cell(c, (a.p + b.p));
+  return;
+}

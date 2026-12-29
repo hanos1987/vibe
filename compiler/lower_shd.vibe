@@ -1,0 +1,1322 @@
+; lower_shd.vibe: the shader types in the lowering.
+; The operators on vectors and matrices, the constructors, \bitcast<T>, the shader intrinsics, and
+; the $$ constants of vector, matrix and array types, folded here from their expressions. Included
+; by lower.vibe, which calls these from rval, lval, rv_ident, finish_bin, lower_un, lower_bin,
+; lower_cast and lower_intrinsic; fe_collect calls sh_fold for the constants.
+;
+; This is type checking, and the IR it emits is what G2 and G3 will code. A shader vector, matrix
+; or array is an aggregate, so its RV holds the address of a slot (as every aggregate does); a
+; scalar result is a register. sh_put emits one op: an intr whose second operand is the op kind
+; ("shbin", "shscale", "shun", "shcon", "shintr", "shtex", "shconst") and whose fourth is the
+; operator or intrinsic name. Its operands are a list, and ats lists their types; an aggregate
+; result is the first item of the list, the slot the op writes, and the op's own result is 0.
+; --check does not run the IR. With f.shcpu (a native build) sh_put calls sh_cpu (lower_cpu.vibe),
+; which writes ordinary IR for the values, operators, maths and texture intrinsics.
+
+<<"heap.vibe"
+<<"front.vibe"
+
+; the names of the vector and matrix types a constant can have
+$ SH_VALUE_TYPES %Str = "vec2 vec3 vec4 ivec2 ivec3 ivec4 uvec2 uvec3 uvec4 bvec2 bvec3 bvec4 mat2 mat3 mat4"
+
+; the intrinsics of section 3 that this file types (\sqrt stays in lower_intrinsic, which sends its
+; vector form here)
+$ SH_INTR %Str = "abs sign floor ceil round trunc fract exp exp2 log log2 sin cos tan asin acos atan atan2 inversesqrt pow saturate min max clamp mix step smoothstep fma dot cross length distance normalize reflect refract faceforward transpose determinant select all any eq ne lt le gt ge countOneBits reverseBits firstLeadingBit firstTrailingBit dpdx dpdy fwidth dpdxFine dpdyFine dpdxCoarse dpdyCoarse fwidthFine fwidthCoarse textureSampleLevel textureSample textureLoad textureStore textureDimensions textureNumLayers discard"
+
+$ SH_TEX %Str = "textureSampleLevel textureSample textureLoad textureStore textureDimensions textureNumLayers"
+
+; the intrinsic is one of this file's (lower_intrinsic sends it here)
+@ sh_intr_known (name %Str) b {
+  ^ word_in(name, SH_INTR)
+}
+
+; ---- kinds and helpers -------------------------------------------------------------
+
+; a vector or a matrix
+@ sh_vec (f *%Front, t s64) b {
+  ^ (t >= 0) && (tk(f, t) == TY_SHVEC)
+}
+
+@ sh_mat (f *%Front, t s64) b {
+  ^ (t >= 0) && (tk(f, t) == TY_MAT)
+}
+
+@ sh_any (f *%Front, t s64) b {
+  ^ sh_vec(f, t) || sh_mat(f, t)
+}
+
+; the element scalar of a vector (vec3: f32), of a matrix (f32), or the type itself
+@ sh_elem (f *%Front, t s64) s64 {
+  ? t < 0 {
+    ^ t
+  }
+  ? tk(f, t) == TY_SHVEC {
+    ^ f.tys.p[t].to
+  }
+  ? tk(f, t) == TY_MAT {
+    ^ tp(f, "f32")
+  }
+  ^ t
+}
+
+; the vector type of n lanes of the element scalar elem: f32 gives vecN, s32 ivecN, u32 uvecN, b
+; bvecN; -1 for any other element or n
+@ sh_vec_of (f *%Front, elem s64, n s64) s64 {
+  $ en %Str = ts(f, elem)
+  $~ pre %Str = ""
+  ? seq(en, "f32") {
+    pre = "vec"
+  } : ? seq(en, "s32") {
+    pre = "ivec"
+  } : ? seq(en, "u32") {
+    pre = "uvec"
+  } : ? seq(en, "b") {
+    pre = "bvec"
+  }
+  ? pre.n == 0 {
+    ^ -1
+  }
+  ^ smget(&f.prims, \fmt("{}{}", pre, n), -1)
+}
+
+; the kinds an intrinsic takes (sh_kind_ok): 1 a float or vector of f32, 2 a signed or unsigned
+; integer or vector of them, 4 a matrix; the bits add up
+@ sh_kind_ok (f *%Front, t s64, kinds s64) b {
+  ? t < 0 {
+    ^ 0
+  }
+  ? tk(f, t) == TY_MAT {
+    ^ (kinds & 4) != 0
+  }
+  $ el s64 = sh_elem(f, t)
+  ; the shader scalars are 32 bits: f32, s32, u32 (an f64 or s64 is not a shader value)
+  ? (tk(f, el) == TY_FLOAT) && (f.tys.p[el].bits == 32) && ((kinds & 1) != 0) {
+    ^ 1
+  }
+  ? (tk(f, el) == TY_INT) && (f.tys.p[el].bits == 32) && ((kinds & 2) != 0) {
+    ^ 1
+  }
+  ^ 0
+}
+
+@ sh_kind_text (kinds s64) %Str {
+  ? kinds == 1 {
+    ^ "a float or a vector of f32"
+  }
+  ? kinds == 2 {
+    ^ "an integer or a vector of s32 or u32"
+  }
+  ? kinds == 4 {
+    ^ "a matrix"
+  }
+  ^ "a float or an integer (or a vector of them)"
+}
+
+; s32 or u32 (a layer, a level, a texel coordinate of one lane)
+@ sh_int_scalar (f *%Front, t s64) b {
+  ^ (t >= 0) && (teq(f, t, tp(f, "s32")) || teq(f, t, tp(f, "u32")))
+}
+
+; a bvecN (its element is b)
+@ sh_bvec (f *%Front, t s64) b {
+  ^ sh_vec(f, t) && teq(f, sh_elem(f, t), tp(f, "b"))
+}
+
+; the arguments of an intrinsic, once: the count, or an error at the call
+@ sh_argc (f *%Front, e s64, name %Str, args %Vec<s64>, n s64) b {
+  ? args.n == n {
+    ^ 1
+  }
+  front_at(f, e, \fmt("\\{} takes {} argument(s)", name, n))
+  ^ 0
+}
+
+; one op, with the operand registers (or addresses) args and their types ats. An aggregate result is the
+; address of a new slot the op writes, passed first; any other result is a new register. With f.shcpu
+; the op becomes ordinary IR on its lanes (lower_cpu.vibe); otherwise it is the opaque intr.
+@ sh_put (f *%Front, op %Str, name %Str, t s64, args %Vec<s64>, ats %Vec<s64>) s64 {
+  ? f.shcpu {
+    ^ sh_cpu(f, op, name, t, args, ats)
+  }
+  $~ items %Vec<s64> = vnew<s64>()
+  $~ dst s64 = -1
+  ? tagg(f, t) {
+    dst = sh_slot(f, t)
+    vpush(&items, kint(f, dst))
+  }
+  * i 0 args.n {
+    vpush(&items, kint(f, args.p[i]))
+  }
+  ? tagg(f, t) {
+    em(f, "intr", 0, kstr(f, op), klist(f, items), kstr(f, name), kty(f, t))
+    vfree(&items)
+    ^ dst
+  }
+  $ d s64 = newv(f, t)
+  em(f, "intr", kint(f, d), kstr(f, op), klist(f, items), kstr(f, name), kty(f, t))
+  vfree(&items)
+  ^ d
+}
+
+; a new slot for an aggregate of type t: the address of it
+@ sh_slot (f *%Front, t s64) s64 {
+  $ sl s64 = fs_new(f, tsz(f, t), tal(f, t), "shv")
+  $ a s64 = fv_new(f, 0)
+  em(f, "lea", kint(f, a), kslot(f, sl), 0, 0, 0)
+  ^ a
+}
+
+; an op with no value (a texture store)
+
+; ---- operators (section 2) ---------------------------------------------------------
+
+; can the arithmetic op be done on the elements of t: + - * / on floats and integers, and
+; % & | ^ on integers only
+@ sh_arith_ok (f *%Front, t s64, op %Str) b {
+  $ ek s64 = tk(f, sh_elem(f, t))
+  ? (ek == TY_FLOAT) && word_in(op, "+ - * /") {
+    ^ 1
+  }
+  ? (ek == TY_INT) && word_in(op, "+ - * / % & | ^") {
+    ^ 1
+  }
+  ^ 0
+}
+
+; "vector + scalar" and its kin: the message says what to write instead
+@ sh_scalar_msg (f *%Front, e s64, op %Str, x RV, y RV) RV {
+  ? sh_vec(f, x.t) {
+    front_at(f, e, \fmt("type mismatch: {} {} {}: write v {} {}(s) to use a scalar with every component", ts(f, x.t), op, ts(f, y.t), op, ts(f, x.t)))
+  } : {
+    front_at(f, e, \fmt("type mismatch: {} {} {}: write {}(s) {} v to use a scalar with every component", ts(f, x.t), op, ts(f, y.t), ts(f, y.t), op))
+  }
+  ^ dead_rv(f)
+}
+
+; x op y where x or y is a vector or a matrix (finish_bin sends them here). A comparison is an
+; error on a vector: \eq and the others give a bvec.
+@ sh_bin (f *%Front, e s64, op %Str, x RV, y RV) RV {
+  $ at s64 = x.t
+  $ bt s64 = y.t
+  ? is_cmp(op) {
+    front_at(f, e, \fmt("{} is not defined on {}: use \\eq \\ne \\lt \\le \\gt \\ge, which give a bvec, then \\all or \\any", pyrepr(op), ts(f, at)))
+    ^ dead_rv(f)
+  }
+  ? (op == "<<") || (op == ">>") {
+    $~ cnt s64 = -1
+    ? sh_vec(f, at) && (tk(f, sh_elem(f, at)) == TY_INT) {
+      cnt = sh_vec_of(f, tp(f, "u32"), f.tys.p[at].n)
+    }
+    ? (cnt >= 0) && (teq(f, bt, cnt) || teq(f, bt, tp(f, "u32"))) {
+      ^ %RV{ v: sh_put(f, "shbin", op, at, items2(x.v, y.v), items2(x.t, y.t)), t: at }
+    }
+    front_at(f, e, \fmt("{} needs an ivec or uvec on the left, and a uvec of the same length (or a u32) on the right, got {} and {}", pyrepr(op), ts(f, at), ts(f, bt)))
+    ^ dead_rv(f)
+  }
+  ? sh_vec(f, at) && sh_vec(f, bt) {
+    ? teq(f, at, bt) && sh_arith_ok(f, at, op) {
+      ^ %RV{ v: sh_put(f, "shbin", op, at, items2(x.v, y.v), items2(x.t, y.t)), t: at }
+    }
+    front_at(f, e, \fmt("operator {} is not defined on {} and {}: the two vectors must have the same type, and the element type must take the operator", pyrepr(op), ts(f, at), ts(f, bt)))
+    ^ dead_rv(f)
+  }
+  ? sh_vec(f, at) && teq(f, bt, sh_elem(f, at)) && ((op == "*") || (op == "/")) && sh_arith_ok(f, at, op) {
+    ^ %RV{ v: sh_put(f, "shscale", op, at, items2(x.v, y.v), items2(x.t, y.t)), t: at }
+  }
+  ? sh_vec(f, bt) && teq(f, at, sh_elem(f, bt)) && (op == "*") && sh_arith_ok(f, bt, op) {
+    ^ %RV{ v: sh_put(f, "shscale", op, bt, items2(x.v, y.v), items2(x.t, y.t)), t: bt }
+  }
+  ? (sh_vec(f, at) && (!sh_mat(f, bt)) && (!sh_vec(f, bt))) && ((op == "+") || (op == "-")) {
+    ^ sh_scalar_msg(f, e, op, x, y)
+  }
+  ? (sh_vec(f, bt) && (!sh_mat(f, at)) && (!sh_vec(f, at))) && ((op == "+") || (op == "-")) {
+    ^ sh_scalar_msg(f, e, op, x, y)
+  }
+  ; the matrix pairs: mat * vec (same N), vec * mat (same N), mat * mat, mat + - mat, mat * f32, f32 * mat
+  ? (op == "*") && sh_mat(f, at) && sh_vec(f, bt) && (f.tys.p[bt].n == f.tys.p[at].n) && teq(f, sh_elem(f, bt), tp(f, "f32")) {
+    ^ %RV{ v: sh_put(f, "shbin", op, bt, items2(x.v, y.v), items2(x.t, y.t)), t: bt }
+  }
+  ? (op == "*") && sh_vec(f, at) && sh_mat(f, bt) && (f.tys.p[at].n == f.tys.p[bt].n) && teq(f, sh_elem(f, at), tp(f, "f32")) {
+    ^ %RV{ v: sh_put(f, "shbin", op, at, items2(x.v, y.v), items2(x.t, y.t)), t: at }
+  }
+  ? (op == "*") && sh_mat(f, at) && teq(f, at, bt) {
+    ^ %RV{ v: sh_put(f, "shbin", op, at, items2(x.v, y.v), items2(x.t, y.t)), t: at }
+  }
+  ? ((op == "+") || (op == "-")) && sh_mat(f, at) && teq(f, at, bt) {
+    ^ %RV{ v: sh_put(f, "shbin", op, at, items2(x.v, y.v), items2(x.t, y.t)), t: at }
+  }
+  ? (op == "*") && sh_mat(f, at) && teq(f, bt, tp(f, "f32")) {
+    ^ %RV{ v: sh_put(f, "shscale", op, at, items2(x.v, y.v), items2(x.t, y.t)), t: at }
+  }
+  ? (op == "*") && sh_mat(f, bt) && teq(f, at, tp(f, "f32")) {
+    ^ %RV{ v: sh_put(f, "shscale", op, bt, items2(x.v, y.v), items2(x.t, y.t)), t: bt }
+  }
+  front_at(f, e, \fmt("operator {} is not defined on {} and {}", pyrepr(op), ts(f, at), ts(f, bt)))
+  ^ dead_rv(f)
+}
+
+; && and || on two bvecs of one length: both sides are always evaluated, component by component
+@ sh_logic (f *%Front, e s64, op %Str, x RV, y RV) RV {
+  ? sh_bvec(f, x.t) && teq(f, x.t, y.t) {
+    ^ %RV{ v: sh_put(f, "shbin", op, x.t, items2(x.v, y.v), items2(x.t, y.t)), t: x.t }
+  }
+  front_at(f, e, \fmt("{} needs two bvecs of the same length, got {} and {}", pyrepr(op), ts(f, x.t), ts(f, y.t)))
+  ^ dead_rv(f)
+}
+
+; unary - on a float, signed or matrix value, and ! on a bvec
+@ sh_un (f *%Front, e s64, op %Str, v RV) RV {
+  ? seq(op, "!") {
+    ? sh_bvec(f, v.t) {
+      ^ %RV{ v: sh_put(f, "shun", op, v.t, rv_args1(v.v), rv_args1(v.t)), t: v.t }
+    }
+    front_at(f, e, \fmt("! needs a bvec, got {}", ts(f, v.t)))
+    ^ dead_rv(f)
+  }
+  $ el s64 = sh_elem(f, v.t)
+  ? (tk(f, el) == TY_FLOAT) || ((tk(f, el) == TY_INT) && f.tys.p[el].signed) {
+    ^ %RV{ v: sh_put(f, "shun", op, v.t, rv_args1(v.v), rv_args1(v.t)), t: v.t }
+  }
+  front_at(f, e, \fmt("- needs a float or signed vector or matrix, got {}", ts(f, v.t)))
+  ^ dead_rv(f)
+}
+
+; a list of one operand
+@ rv_args1 (v s64) %Vec<s64> {
+  $~ l %Vec<s64> = vnew<s64>()
+  vpush(&l, v)
+  ^ l
+}
+
+; ---- constructors (section 1) ------------------------------------------------------
+
+; the bit kinds \bitcast takes: u32, s32, f32
+@ sh_bc_kind (f *%Front, t s64) b {
+  ^ (t >= 0) && (teq(f, t, tp(f, "u32")) || teq(f, t, tp(f, "s32")) || teq(f, t, tp(f, "f32")))
+}
+
+; T(args) and T(a, b, ...) of a vector or matrix type (the node e is a cast or a multi-argument
+; cast; args are its operands in order)
+@ sh_ctor (f *%Front, e s64, tname %Str, args %Vec<s64>, want s64) RV {
+  $ t s64 = tp(f, tname)
+  ? (t < 0) || (!sh_any(f, t)) {
+    front_at(f, e, \fmt("{}(...) is not a constructor: {} takes no constructor", tname, tname))
+    ^ dead_rv(f)
+  }
+  ? sh_vec(f, t) {
+    $ n s64 = f.tys.p[t].n
+    $ el s64 = f.tys.p[t].to
+    ? args.n == 1 {
+      ; a splat of one scalar (a literal takes the element type), a vector of the same type, or a
+      ; conversion of a vector with n lanes
+      $ x RV = rval(f, args.p[0], el)
+      ? teq(f, x.t, el) {
+        ^ %RV{ v: sh_put(f, "shcon", "splat", t, rv_args1(x.v), rv_args1(x.t)), t: t }
+      }
+      ? teq(f, x.t, t) {
+        ^ x
+      }
+      ; a float to integer conversion saturates inside shader code (section 6, 12.5): sh_conv_lane
+      ; calls shf_f2s or shf_f2u there, and on the CPU outside shaders it is an ordinary conversion
+      ? sh_vec(f, x.t) && (f.tys.p[x.t].n == n) && (tk(f, sh_elem(f, x.t)) != TY_BOOL) && (tk(f, el) != TY_BOOL) {
+        ^ %RV{ v: sh_put(f, "shcon", "convert", t, rv_args1(x.v), rv_args1(x.t)), t: t }
+      }
+      front_at(f, args.p[0], \fmt("{}(x) takes a {} (a splat) or a vector of {} lanes to convert, got {}", tname, ts(f, el), n, ts(f, x.t)))
+      ^ dead_rv(f)
+    }
+    ; several arguments: scalars of the element type, and vectors of it with fewer lanes; the
+    ; lanes must add up to n
+    $~ regs %Vec<s64> = vnew<s64>()
+    $~ tys %Vec<s64> = vnew<s64>()
+    $~ total s64 = 0
+    * i 0 args.n {
+      $ x RV = rval(f, args.p[i], el)
+      ? teq(f, x.t, el) {
+        total += 1
+      } : ? sh_vec(f, x.t) && teq(f, sh_elem(f, x.t), el) {
+        total += f.tys.p[x.t].n
+      } : {
+        front_at(f, args.p[i], \fmt("{}(...) takes scalars and vectors of {}, got {}", tname, ts(f, el), ts(f, x.t)))
+        ^ dead_rv(f)
+      }
+      vpush(&regs, x.v)
+      vpush(&tys, x.t)
+    }
+    ? total != n {
+      front_at(f, e, \fmt("{}(...) needs {} components, got {}", tname, n, total))
+      ^ dead_rv(f)
+    }
+    ^ %RV{ v: sh_put(f, "shcon", "build", t, regs, tys), t: t }
+  }
+  ; a matrix: its columns, or for mat2 four f32 in column order
+  $ mn s64 = f.tys.p[t].n
+  $ col s64 = f.tys.p[t].to
+  ? args.n == mn {
+    $~ regs %Vec<s64> = vnew<s64>()
+    $~ tys %Vec<s64> = vnew<s64>()
+    * i 0 args.n {
+      $ x RV = rval(f, args.p[i], col)
+      ? !teq(f, x.t, col) {
+        front_at(f, args.p[i], \fmt("{}(...) takes {} columns of {}, got {}", tname, mn, ts(f, col), ts(f, x.t)))
+        ^ dead_rv(f)
+      }
+      vpush(&regs, x.v)
+      vpush(&tys, x.t)
+    }
+    ^ %RV{ v: sh_put(f, "shcon", "build", t, regs, tys), t: t }
+  }
+  ? (mn == 2) && (args.n == 4) {
+    $~ regs %Vec<s64> = vnew<s64>()
+    $~ tys %Vec<s64> = vnew<s64>()
+    * i 0 4 {
+      $ x RV = rval(f, args.p[i], tp(f, "f32"))
+      ? !teq(f, x.t, tp(f, "f32")) {
+        front_at(f, args.p[i], \fmt("{}(...) takes four f32 (column by column), got {}", tname, ts(f, x.t)))
+        ^ dead_rv(f)
+      }
+      vpush(&regs, x.v)
+      vpush(&tys, x.t)
+    }
+    ^ %RV{ v: sh_put(f, "shcon", "build", t, regs, tys), t: t }
+  }
+  $~ sfx %Str = ""
+  ? mn == 2 {
+    sfx = " or four f32"
+  }
+  front_at(f, e, \fmt("{}(...) takes {} columns of {}{}", tname, mn, ts(f, col), sfx))
+  ^ dead_rv(f)
+}
+
+; a cast node (K_CAST: one argument; K_CASTN: several) of a vector or matrix type
+@ sh_ctor_node (f *%Front, e s64, want s64) RV {
+  $ a *%Ast = f.ast
+  $ tyn s64 = fnode_opt(a, e, "ty")
+  $ tname %Str = fstr(a, tyn, "name")
+  $~ args %Vec<s64> = vnew<s64>()
+  ? a.nodes.p[e].kind == K_CASTN {
+    args = node_items(a, nd_val(a, e, "args"))
+  } : {
+    vpush(&args, fnode_opt(a, e, "e"))
+  }
+  ^ sh_ctor(f, e, tname, args, want)
+}
+
+; \bitcast<T>(x): the same size, u32, s32 or f32 (or vectors of the same length of them)
+@ sh_intrt (f *%Front, e s64, want s64) RV {
+  $ a *%Ast = f.ast
+  $ name %Str = fstr(a, e, "name")
+  $ args %Vec<s64> = node_items(a, nd_val(a, e, "args"))
+  ? !seq(name, "bitcast") {
+    front_at(f, e, \fmt("\\{}<T>() takes no type argument (only \\bitcast<T>(x))", name))
+    ^ dead_rv(f)
+  }
+  ? !sh_argc(f, e, name, args, 1) {
+    ^ dead_rv(f)
+  }
+  $ t s64 = fe_resolve(f, fnode_opt(a, e, "targ"))
+  $ x RV = rval(f, args.p[0], -1)
+  $~ okb b = 0
+  ? sh_bc_kind(f, t) && sh_bc_kind(f, x.t) {
+    okb = 1
+  }
+  ? sh_vec(f, t) && sh_vec(f, x.t) && (f.tys.p[t].n == f.tys.p[x.t].n) && sh_bc_kind(f, sh_elem(f, t)) && sh_bc_kind(f, sh_elem(f, x.t)) {
+    okb = 1
+  }
+  ? !okb {
+    front_at(f, e, \fmt("\\bitcast<{}>: needs u32, s32 or f32 (or vectors of the same length), got {}", ts(f, t), ts(f, x.t)))
+    ^ dead_rv(f)
+  }
+  ^ %RV{ v: sh_put(f, "shcon", "bitcast", t, rv_args1(x.v), rv_args1(x.t)), t: t }
+}
+
+; ---- intrinsics (section 3) --------------------------------------------------------
+
+; the number of arguments of a numeric intrinsic (-1 for the others)
+@ sh_arity (name %Str) s64 {
+  ? word_in(name, "floor ceil round trunc fract exp exp2 log log2 sin cos tan asin acos atan sign saturate inversesqrt fwidth dpdx dpdy dpdxFine dpdyFine dpdxCoarse dpdyCoarse fwidthFine fwidthCoarse normalize abs length transpose determinant countOneBits reverseBits firstLeadingBit firstTrailingBit") {
+    ^ 1
+  }
+  ? word_in(name, "atan2 pow min max distance reflect dot cross step") {
+    ^ 2
+  }
+  ? word_in(name, "clamp mix smoothstep fma faceforward refract") {
+    ^ 3
+  }
+  ^ -1
+}
+
+; the kinds of the arguments (sh_kind_ok): 1 float, 2 integer, 3 both, 4 matrix
+@ sh_kinds (name %Str) s64 {
+  ? word_in(name, "transpose determinant") {
+    ^ 4
+  }
+  ? word_in(name, "abs min max clamp") {
+    ^ 3
+  }
+  ? word_in(name, "countOneBits reverseBits firstLeadingBit firstTrailingBit") {
+    ^ 2
+  }
+  ^ 1
+}
+
+; may the last argument be an f32 scalar while the others are vectors
+@ sh_lastf32 (name %Str) b {
+  ^ word_in(name, "mix refract")
+}
+
+; the arguments 0 .. m-1 of one type t0 (the first argument's type), with lastf32 the last may be
+; an f32 scalar too. The operands go to regs. Returns t0, or -1 after an error.
+@ sh_gen_args (f *%Front, e s64, name %Str, args %Vec<s64>, m s64, kinds s64, lastf32 b, regs *%Vec<s64>, tys *%Vec<s64>) s64 {
+  $~ w0 s64 = -1
+  ? kinds == 1 {
+    w0 = tp(f, "f32")
+  }
+  $ x0 RV = rval(f, args.p[0], w0)
+  ? !sh_kind_ok(f, x0.t, kinds) {
+    front_at(f, e, \fmt("\\{} takes {}, got {}", name, sh_kind_text(kinds), ts(f, x0.t)))
+    ^ -1
+  }
+  vpush(regs, x0.v)
+  vpush(tys, x0.t)
+  * i 1 m {
+    $ xi RV = rval(f, args.p[i], x0.t)
+    ; refract's eta is an f32 scalar, whatever the vectors are
+    ? seq(name, "refract") && (i == (m - 1)) {
+      ? !teq(f, xi.t, tp(f, "f32")) {
+        front_at(f, e, \fmt("\\refract: eta must be an f32 scalar, got {}", ts(f, xi.t)))
+        ^ -1
+      }
+      vpush(regs, xi.v)
+      vpush(tys, xi.t)
+      ^ x0.t
+    }
+    $ same b = teq(f, xi.t, x0.t)
+    $ scalar_last b = lastf32 && (i == (m - 1)) && sh_vec(f, x0.t) && teq(f, xi.t, tp(f, "f32"))
+    ? !(same || scalar_last) {
+      front_at(f, e, \fmt("\\{}: expected {}, got {}", name, ts(f, x0.t), ts(f, xi.t)))
+      ^ -1
+    }
+    vpush(regs, xi.v)
+    vpush(tys, xi.t)
+  }
+  ^ x0.t
+}
+
+; The step functions apply a scalar argument to every lane of a vector argument.
+@ sh_step_args (f *%Front, e s64, name %Str, args %Vec<s64>, regs *%Vec<s64>, tys *%Vec<s64>) s64 {
+  $ scalar s64 = tp(f, "f32")
+  $~ ty s64 = scalar
+  * i 0 args.n {
+    $ r RV = rval(f, args.p[i], scalar)
+    ? !sh_kind_ok(f, r.t, 1) || ((r.t != scalar) && (ty != scalar) && (!teq(f, r.t, ty))) {
+      front_at(f, e, \fmt("\\{} takes f32 or vectors of the same length, got {}", name, ts(f, r.t)))
+      ^ -1
+    }
+    ? sh_vec(f, r.t) {
+      ty = r.t
+    }
+    vpush(regs, r.v)
+    vpush(tys, r.t)
+  }
+  ^ ty
+}
+
+; a numeric intrinsic of the table above: the arguments of one type, and the result
+@ sh_gen_call (f *%Front, e s64, name %Str, args %Vec<s64>) RV {
+  $~ regs %Vec<s64> = vnew<s64>()
+  $~ tys %Vec<s64> = vnew<s64>()
+  $ m s64 = sh_arity(name)
+  $~ t0 s64 = -1
+  ? word_in(name, "step smoothstep") {
+    t0 = sh_step_args(f, e, name, args, &regs, &tys)
+  } : {
+    t0 = sh_gen_args(f, e, name, args, m, sh_kinds(name), sh_lastf32(name), &regs, &tys)
+  }
+  ? t0 < 0 {
+    ^ dead_rv(f)
+  }
+  $~ rt s64 = t0
+  ? word_in(name, "length distance determinant") {
+    rt = tp(f, "f32")
+  }
+  ? seq(name, "dot") {
+    ? !sh_vec(f, t0) {
+      front_at(f, e, \fmt("\\dot needs vectors of f32, got {}", ts(f, t0)))
+      ^ dead_rv(f)
+    }
+    rt = tp(f, "f32")
+  }
+  ? seq(name, "cross") {
+    ? !(sh_vec(f, t0) && (f.tys.p[t0].n == 3) && teq(f, f.tys.p[t0].to, tp(f, "f32"))) {
+      front_at(f, e, \fmt("\\cross needs two vec3, got {}", ts(f, t0)))
+      ^ dead_rv(f)
+    }
+  }
+  ^ %RV{ v: sh_put(f, "shintr", name, rt, regs, tys), t: rt }
+}
+
+; select(f, t, cond): cond a bool (f and t of one type, scalar or vector) or a bvec (f and t vectors
+; of its length, not bvec)
+@ sh_select (f *%Front, e s64, args %Vec<s64>) RV {
+  $ cond RV = rval(f, args.p[2], tp(f, "b"))
+  $ fr RV = rval(f, args.p[0], -1)
+  $ tv RV = rval(f, args.p[1], fr.t)
+  ? !teq(f, tv.t, fr.t) {
+    front_at(f, e, \fmt("\\select: the two values must have one type, got {} and {}", ts(f, fr.t), ts(f, tv.t)))
+    ^ dead_rv(f)
+  }
+  ? sh_bvec(f, cond.t) {
+    ? !(sh_vec(f, fr.t) && (f.tys.p[fr.t].n == f.tys.p[cond.t].n) && (!sh_bvec(f, fr.t))) {
+      front_at(f, e, \fmt("\\select with a bvec needs vecN, ivecN or uvecN values of its length, got {}", ts(f, fr.t)))
+      ^ dead_rv(f)
+    }
+  } : ? !teq(f, cond.t, tp(f, "b")) {
+    front_at(f, e, \fmt("\\select needs a bool or a bvec condition, got {}", ts(f, cond.t)))
+    ^ dead_rv(f)
+  } : ? sh_mat(f, fr.t) {
+    front_at(f, e, "\\select takes scalars and vectors, not matrices")
+    ^ dead_rv(f)
+  }
+  ^ %RV{ v: sh_put(f, "shintr", "select", fr.t, items3(fr.v, tv.v, cond.v), items3(fr.t, tv.t, cond.t)), t: fr.t }
+}
+
+; \eq \ne \lt \le \gt \ge on two vectors of one type: a bvec of their length (\ne and \eq on bvecs too)
+@ sh_compare (f *%Front, e s64, name %Str, args %Vec<s64>) RV {
+  $ x RV = rval(f, args.p[0], -1)
+  $ y RV = rval(f, args.p[1], x.t)
+  ? !teq(f, x.t, y.t) {
+    front_at(f, e, \fmt("\\{}: expected {}, got {}", name, ts(f, x.t), ts(f, y.t)))
+    ^ dead_rv(f)
+  }
+  $ el s64 = sh_elem(f, x.t)
+  ? !((sh_vec(f, x.t) && (tk(f, el) != TY_BOOL)) || sh_bvec(f, x.t)) {
+    front_at(f, e, \fmt("\\{} needs two vectors, got {}", name, ts(f, x.t)))
+    ^ dead_rv(f)
+  }
+  ? (!(word_in(name, "eq ne"))) && (tk(f, el) == TY_BOOL) {
+    front_at(f, e, \fmt("\\{} needs a float or integer vector, got {}", name, ts(f, x.t)))
+    ^ dead_rv(f)
+  }
+  $ rt s64 = sh_vec_of(f, tp(f, "b"), f.tys.p[x.t].n)
+  ^ %RV{ v: sh_put(f, "shintr", name, rt, items2(x.v, y.v), items2(x.t, y.t)), t: rt }
+}
+
+; all and any: a bool from a bvec
+@ sh_reduce (f *%Front, e s64, name %Str, args %Vec<s64>) RV {
+  $ x RV = rval(f, args.p[0], -1)
+  ? !sh_bvec(f, x.t) {
+    front_at(f, e, \fmt("\\{} needs a bvec, got {}", name, ts(f, x.t)))
+    ^ dead_rv(f)
+  }
+  ^ %RV{ v: sh_put(f, "shintr", name, tp(f, "b"), rv_args1(x.v), rv_args1(x.t)), t: tp(f, "b") }
+}
+
+; the resource type of a texture or sampler argument: a binding name, or a resource parameter;
+; -1 for anything else
+@ sh_res_type (f *%Front, e s64) s64 {
+  $ a *%Ast = f.ast
+  $~ ty s64 = -1
+  ? a.nodes.p[e].kind == K_IDENT {
+    $ name %Str = fstr(a, e, "name")
+    $ ent s64 = scope_get(f, f.cur_scope, name)
+    ? ent >= 0 {
+      ty = f.ents.p[ent].ty
+    } : {
+      ty = omget(&f.binds, name, -1)
+      ? f.shwgsl && f.cur_shf && (ty >= 0) {
+        a.nodes.p[e].shbinding = 1
+      }
+    }
+  }
+  ? f.shwgsl && f.cur_shf {
+    a.nodes.p[e].ty = ty
+  }
+  ^ ty
+}
+
+; the format a binding was declared with (\image(2, 0, r32uint) x ...), or "" for a parameter
+@ sh_res_format (f *%Front, e s64) %Str {
+  $ a *%Ast = f.ast
+  ? a.nodes.p[e].kind == K_IDENT {
+    $ name %Str = fstr(a, e, "name")
+    ? omhas(&f.bfmt, name) {
+      ^ omget(&f.bfmt, name, "")
+    }
+  }
+  ^ ""
+}
+
+; a texture intrinsic (section 3's table): the texture type picks the arguments and the result
+@ sh_tex_operand (r RV, regs *%Vec<s64>, tys *%Vec<s64>) v {
+  vpush(regs, r.v)
+  vpush(tys, r.t)
+  ^
+}
+
+@ sh_tex (f *%Front, e s64, name %Str, args %Vec<s64>) RV {
+  $~ tt s64 = -1
+  ? args.n >= 1 {
+    tt = sh_res_type(f, args.p[0])
+  }
+  ? (tt < 0) || (tk(f, tt) != TY_RES) {
+    front_at(f, e, \fmt("\\{} needs a texture binding (or a texture parameter) first", name))
+    ^ dead_rv(f)
+  }
+  $ tn %Str = ts(f, tt)
+  $~ dim s64 = 2
+  ? seq(tn, "tex3d") || seq(tn, "texcube") || seq(tn, "image3d") {
+    dim = 3
+  }
+  $ arr b = seq(tn, "tex2d_array") || seq(tn, "image2d_array")
+  $ sampled b = seq(tn, "tex2d") || seq(tn, "tex3d") || seq(tn, "texcube") || seq(tn, "tex2d_array")
+  $~ regs %Vec<s64> = vnew<s64>()
+  $~ tys %Vec<s64> = vnew<s64>()
+  sh_tex_operand(rval(f, args.p[0], tt), &regs, &tys)
+  ? seq(name, "textureSampleLevel") || seq(name, "textureSample") {
+    ? !sampled {
+      front_at(f, e, \fmt("\\{} needs a sampled texture (tex2d, tex3d, texcube or tex2d_array), got {}", name, tn))
+      ^ dead_rv(f)
+    }
+    $ lev b = seq(name, "textureSampleLevel")
+    $~ want_n s64 = 3
+    ? arr {
+      want_n += 1
+    }
+    ? lev {
+      want_n += 1
+    }
+    ? !sh_argc(f, e, name, args, want_n) {
+      ^ dead_rv(f)
+    }
+    ? sh_res_type(f, args.p[1]) < 0 {
+      front_at(f, e, \fmt("\\{}: the second argument is a sampler", name))
+      ^ dead_rv(f)
+    }
+    $ sm s64 = sh_res_type(f, args.p[1])
+    ? !seq(ts(f, sm), "sampler") {
+      front_at(f, e, \fmt("\\{}: the second argument is a sampler, got {}", name, ts(f, sm)))
+      ^ dead_rv(f)
+    }
+    sh_tex_operand(rval(f, args.p[1], sm), &regs, &tys)
+    $ uv RV = rval(f, args.p[2], sh_vec_of(f, tp(f, "f32"), dim))
+    ? !teq(f, uv.t, sh_vec_of(f, tp(f, "f32"), dim)) {
+      front_at(f, e, \fmt("\\{}: the coordinates are a vec{}, got {}", name, dim, ts(f, uv.t)))
+      ^ dead_rv(f)
+    }
+    sh_tex_operand(uv, &regs, &tys)
+    $ lastn s64 = args.n - 1
+    * i 3 lastn {
+      $ lr RV = rval(f, args.p[i], tp(f, "s32"))
+      ? !sh_int_scalar(f, lr.t) {
+        front_at(f, args.p[i], \fmt("\\{}: the layer is an s32 or u32, got {}", name, ts(f, lr.t)))
+        ^ dead_rv(f)
+      }
+      sh_tex_operand(lr, &regs, &tys)
+    }
+    ? lev {
+      $ ev RV = rval(f, args.p[args.n - 1], tp(f, "f32"))
+      ? !teq(f, ev.t, tp(f, "f32")) {
+        front_at(f, e, \fmt("\\textureSampleLevel: the level is an f32, got {}", ts(f, ev.t)))
+        ^ dead_rv(f)
+      }
+      sh_tex_operand(ev, &regs, &tys)
+    } : ? arr {
+      $ layer RV = rval(f, args.p[3], tp(f, "s32"))
+      ? !sh_int_scalar(f, layer.t) {
+        front_at(f, args.p[3], "\\textureSample: the layer is an s32 or u32")
+        ^ dead_rv(f)
+      }
+      sh_tex_operand(layer, &regs, &tys)
+    }
+    ^ %RV{ v: sh_put(f, "shtex", name, sh_vec_of(f, tp(f, "f32"), 4), regs, tys), t: sh_vec_of(f, tp(f, "f32"), 4) }
+  }
+  ? seq(name, "textureLoad") {
+    $~ rty s64 = tp(f, "f32")
+    ? seq(tn, "tex2d") || seq(tn, "tex3d") || seq(tn, "tex2d_array") {
+      rty = sh_vec_of(f, tp(f, "f32"), 4)
+    } : ? seq(tn, "itex2d") {
+      rty = sh_vec_of(f, tp(f, "s32"), 4)
+    } : ? seq(tn, "utex2d") {
+      rty = sh_vec_of(f, tp(f, "u32"), 4)
+    } : ? !seq(tn, "texdepth2d") {
+      front_at(f, e, \fmt("\\textureLoad does not take {}", tn))
+      ^ dead_rv(f)
+    }
+    $~ want_n s64 = 3
+    ? arr {
+      want_n = 4
+    }
+    ? !sh_argc(f, e, name, args, want_n) {
+      ^ dead_rv(f)
+    }
+    $ cr RV = rval(f, args.p[1], -1)
+    ? !(sh_vec(f, cr.t) && (f.tys.p[cr.t].n == dim) && sh_int_scalar(f, sh_elem(f, cr.t))) {
+      front_at(f, args.p[1], \fmt("\\textureLoad: the coordinates are an ivec or uvec of {} lanes, got {}", dim, ts(f, cr.t)))
+      ^ dead_rv(f)
+    }
+    sh_tex_operand(cr, &regs, &tys)
+    * i 2 args.n {
+      $ lr RV = rval(f, args.p[i], tp(f, "s32"))
+      ? !sh_int_scalar(f, lr.t) {
+        front_at(f, args.p[i], \fmt("\\textureLoad: the layer and the level are s32 or u32, got {}", ts(f, lr.t)))
+        ^ dead_rv(f)
+      }
+      sh_tex_operand(lr, &regs, &tys)
+    }
+    ^ %RV{ v: sh_put(f, "shtex", name, rty, regs, tys), t: rty }
+  }
+  ? seq(name, "textureStore") {
+    ? !(seq(tn, "image2d") || seq(tn, "image2d_array") || seq(tn, "image3d")) {
+      front_at(f, e, \fmt("\\textureStore needs a storage image, got {}", tn))
+      ^ dead_rv(f)
+    }
+    $~ want_n s64 = 3
+    ? arr {
+      want_n = 4
+    }
+    ? !sh_argc(f, e, name, args, want_n) {
+      ^ dead_rv(f)
+    }
+    $ cr RV = rval(f, args.p[1], -1)
+    ? !(sh_vec(f, cr.t) && (f.tys.p[cr.t].n == dim) && sh_int_scalar(f, sh_elem(f, cr.t))) {
+      front_at(f, args.p[1], \fmt("\\textureStore: the coordinates are a vec{} (ivec or uvec), got {}", dim, ts(f, cr.t)))
+      ^ dead_rv(f)
+    }
+    sh_tex_operand(cr, &regs, &tys)
+    $ format %Str = sh_res_format(f, args.p[0])
+    $~ valt s64 = sh_vec_of(f, tp(f, "f32"), 4)
+    ? seq(format, "r32uint") {
+      valt = sh_vec_of(f, tp(f, "u32"), 4)
+    }
+    ? arr {
+      $ lr RV = rval(f, args.p[2], tp(f, "s32"))
+      ? !sh_int_scalar(f, lr.t) {
+        front_at(f, args.p[2], \fmt("\\textureStore: the layer is an s32 or u32, got {}", ts(f, lr.t)))
+        ^ dead_rv(f)
+      }
+      sh_tex_operand(lr, &regs, &tys)
+    }
+    $ vr RV = rval(f, args.p[args.n - 1], valt)
+    ? (!teq(f, vr.t, valt)) && (!((format.n == 0) && seq(ts(f, vr.t), "uvec4"))) {
+      front_at(f, e, \fmt("\\textureStore: the value is a {} for this image, got {}", ts(f, valt), ts(f, vr.t)))
+      ^ dead_rv(f)
+    }
+    sh_tex_operand(vr, &regs, &tys)
+    $ none s64 = tp(f, "v")
+    ? f.shcpu {
+      sh_c_texture(f, name, none, regs, tys)
+    } : {
+      em(f, "intr", 0, kstr(f, "shtex"), klist(f, regs), kstr(f, name), kty(f, none))
+    }
+    ^ %RV{ v: -1, t: none }
+  }
+  ? seq(name, "textureDimensions") {
+    ? (args.n < 1) || (args.n > 2) {
+      front_at(f, e, \fmt("\\textureDimensions takes 1 or 2 arguments, got {}", args.n))
+      ^ dead_rv(f)
+    }
+    ? args.n == 2 {
+      ? sstarts(tn, "image") {
+        front_at(f, e, "\\textureDimensions: a storage image has no mip level")
+        ^ dead_rv(f)
+      }
+      $ lr RV = rval(f, args.p[1], tp(f, "s32"))
+      ? !sh_int_scalar(f, lr.t) {
+        front_at(f, args.p[1], \fmt("\\textureDimensions: the level is an s32 or u32, got {}", ts(f, lr.t)))
+        ^ dead_rv(f)
+      }
+      sh_tex_operand(lr, &regs, &tys)
+    }
+    ? seq(tn, "texcube") {
+      dim = 2
+    }
+    $ dt s64 = sh_vec_of(f, tp(f, "u32"), dim)
+    ^ %RV{ v: sh_put(f, "shtex", name, dt, regs, tys), t: dt }
+  }
+  ; textureNumLayers
+  ? !arr {
+    front_at(f, e, \fmt("\\textureNumLayers needs an array texture, got {}", tn))
+    ^ dead_rv(f)
+  }
+  ? !sh_argc(f, e, name, args, 1) {
+    ^ dead_rv(f)
+  }
+  ^ %RV{ v: sh_put(f, "shtex", name, tp(f, "u32"), regs, tys), t: tp(f, "u32") }
+}
+
+; an intrinsic of this file: the argument checks, then the result (sh_intrinsic is called from
+; lower_intrinsic, after the name is known to be one of SH_INTR)
+@ sh_intrinsic (f *%Front, e s64, name %Str) RV {
+  $ a *%Ast = f.ast
+  $ args %Vec<s64> = node_items(a, nd_val(a, e, "args"))
+  ? seq(name, "discard") {
+    ? !sh_argc(f, e, name, args, 0) {
+      ^ dead_rv(f)
+    }
+    ; the CPU discard is WGSL's demote (G2b): it sets shf_discarded (lower_cpu.vibe); --check keeps the op
+    ? f.shcpu {
+      sh_discard(f)
+    } : {
+      em(f, "intr", 0, kstr(f, "shintr"), klist(f, vnew<s64>()), kstr(f, name), kty(f, tp(f, "v")))
+    }
+    ^ %RV{ v: -1, t: tp(f, "v") }
+  }
+  ? word_in(name, SH_TEX) {
+    ^ sh_tex(f, e, name, args)
+  }
+  ? seq(name, "select") {
+    ? !sh_argc(f, e, name, args, 3) {
+      ^ dead_rv(f)
+    }
+    ^ sh_select(f, e, args)
+  }
+  ? seq(name, "all") || seq(name, "any") {
+    ? !sh_argc(f, e, name, args, 1) {
+      ^ dead_rv(f)
+    }
+    ^ sh_reduce(f, e, name, args)
+  }
+  ? word_in(name, "eq ne lt le gt ge") {
+    ? !sh_argc(f, e, name, args, 2) {
+      ^ dead_rv(f)
+    }
+    ^ sh_compare(f, e, name, args)
+  }
+  ? word_in(name, "countOneBits reverseBits firstLeadingBit firstTrailingBit dpdx dpdy fwidth dpdxFine dpdyFine dpdxCoarse dpdyCoarse fwidthFine fwidthCoarse") {
+    ? !sh_argc(f, e, name, args, 1) {
+      ^ dead_rv(f)
+    }
+    ^ sh_gen_call(f, e, name, args)
+  }
+  $ m s64 = sh_arity(name)
+  ? m < 0 {
+    front_at(f, e, \fmt("\\{} is not built yet", name))
+    ^ dead_rv(f)
+  }
+  ? !sh_argc(f, e, name, args, m) {
+    ^ dead_rv(f)
+  }
+  ^ sh_gen_call(f, e, name, args)
+}
+
+; \sqrt on a vector of f32 (lower_intrinsic's scalar \sqrt is its own)
+@ sh_sqrt_vec (f *%Front, e s64, t s64, v s64) RV {
+  ? !teq(f, f.tys.p[t].to, tp(f, "f32")) {
+    front_at(f, e, \fmt("\\sqrt needs a float, got {}", ts(f, t)))
+    ^ dead_rv(f)
+  }
+  ^ %RV{ v: sh_put(f, "shintr", "sqrt", t, rv_args1(v), rv_args1(t)), t: t }
+}
+
+; ---- $$ constants (section 6) ------------------------------------------------------
+
+; a type node the shader constant path takes: a vector or matrix name, or an array of them
+@ sh_const_node (a *%Ast, t s64) b {
+  ? a.nodes.p[t].kind == K_TARR {
+    ^ sh_const_node(a, fnode(a, t, "elem"))
+  }
+  ? a.nodes.p[t].kind == K_TNAME {
+    ^ word_in(fstr(a, t, "name"), SH_VALUE_TYPES)
+  }
+  ^ 0
+}
+
+; one lane converted to the element scalar el: float to integer truncates toward zero and clamps to
+; the range of the type (WGSL's cast; a NaN is not a constant here), an integer wraps to u32
+@ sh_cv_conv (f *%Front, c %CV, el s64) %CV {
+  ? tk(f, el) == TY_FLOAT {
+    ? c.isf {
+      ^ c
+    }
+    ^ %CV{ ok: 1, isf: 1, v: bg_zero(), fv: bg_to_f64(&c.v) }
+  }
+  $~ lo f64 = 0.0
+  $~ hi f64 = 4294967295.0
+  ? f.tys.p[el].signed {
+    lo = -2147483648.0
+    hi = 2147483647.0
+  }
+  $~ iv %Big = c.v
+  $ zb %Big = bg_zero()
+  ? c.isf {
+    $~ x f64 = c.fv
+    ? x < lo {
+      x = lo
+    }
+    ? x > hi {
+      x = hi
+    }
+    iv = bg_s64(s64(x))
+  } : ? (!f.tys.p[el].signed) && (bg_cmp(&c.v, &zb) < 0) {
+    $ p32 %Big = bg_pow2(32)
+    iv = bg_add(&c.v, &p32)
+  }
+  ^ %CV{ ok: 1, isf: 0, v: iv, fv: 0.0 }
+}
+
+; one lane of a constant operation: + - * / on floats, + - * on integers (integer / is an error here
+; until it is folded)
+@ sh_lane_op (f *%Front, e s64, op %Str, x %CV, y %CV) %CV {
+  ? x.isf {
+    ? op == "+" {
+      ^ %CV{ ok: 1, isf: 1, v: bg_zero(), fv: x.fv + y.fv }
+    } : ? op == "-" {
+      ^ %CV{ ok: 1, isf: 1, v: bg_zero(), fv: x.fv - y.fv }
+    } : ? op == "*" {
+      ^ %CV{ ok: 1, isf: 1, v: bg_zero(), fv: x.fv * y.fv }
+    }
+    ^ %CV{ ok: 1, isf: 1, v: bg_zero(), fv: x.fv / y.fv }
+  }
+  ? !word_in(op, "+ - *") {
+    front_at(f, e, \fmt("integer {} is not folded in a $$ constant yet: write the result as a literal", pyrepr(op)))
+    ^ x
+  }
+  ? op == "+" {
+    ^ %CV{ ok: 1, isf: 0, v: bg_add(&x.v, &y.v), fv: 0.0 }
+  } : ? op == "-" {
+    ^ %CV{ ok: 1, isf: 0, v: bg_sub(&x.v, &y.v), fv: 0.0 }
+  }
+  ^ %CV{ ok: 1, isf: 0, v: bg_mul(&x.v, &y.v), fv: 0.0 }
+}
+
+; the sum of products for one lane: mx[c*n + r] times vx[c] over the c (a matrix times a vector), or
+; vx[r] times mx[c*n + r] (a vector times a matrix, the column c of the result)
+@ sh_dot_lane (f *%Front, e s64, n s64, mx %Vec<%CV>, mo s64, vx %Vec<%CV>, lane s64, col_mode b) %CV {
+  $~ acc %CV = %CV{ ok: 1, isf: 1, v: bg_zero(), fv: 0.0 }
+  * k 0 n {
+    $~ ml %CV = mx.p[mo + (k * n) + lane]
+    $ vl %CV = vx.p[k]
+    ? col_mode {
+      ml = mx.p[mo + (lane * n) + k]
+    }
+    $ pr %CV = sh_lane_op(f, e, "*", ml, vl)
+    acc = sh_lane_op(f, e, "+", acc, pr)
+  }
+  ^ acc
+}
+
+; x op y for folded constants (xs and ys are their lanes; the types tx and ty): the pairs of
+; section 2, the lanes appended to out. Returns the type, or -1 after an error.
+@ sh_fold_op (f *%Front, e s64, op %Str, tx s64, ty s64, xs %Vec<%CV>, ys %Vec<%CV>, out *%Vec<%CV>) s64 {
+  ? sh_vec(f, tx) && teq(f, tx, ty) && sh_arith_ok(f, tx, op) {
+    * i 0 xs.n {
+      vpush(out, sh_lane_op(f, e, op, xs.p[i], ys.p[i]))
+    }
+    ^ tx
+  }
+  ? sh_vec(f, tx) && teq(f, ty, sh_elem(f, tx)) && ((op == "*") || (op == "/")) && sh_arith_ok(f, tx, op) {
+    * i 0 xs.n {
+      vpush(out, sh_lane_op(f, e, op, xs.p[i], ys.p[0]))
+    }
+    ^ tx
+  }
+  ? sh_vec(f, ty) && teq(f, tx, sh_elem(f, ty)) && (op == "*") && sh_arith_ok(f, ty, op) {
+    * i 0 ys.n {
+      vpush(out, sh_lane_op(f, e, op, xs.p[0], ys.p[i]))
+    }
+    ^ ty
+  }
+  ? (op == "*") && sh_mat(f, tx) && sh_vec(f, ty) && (f.tys.p[ty].n == f.tys.p[tx].n) {
+    $ n s64 = f.tys.p[ty].n
+    * r 0 n {
+      vpush(out, sh_dot_lane(f, e, n, xs, 0, ys, r, b(0)))
+    }
+    ^ ty
+  }
+  ? (op == "*") && sh_vec(f, tx) && sh_mat(f, ty) && (f.tys.p[tx].n == f.tys.p[ty].n) {
+    $ n s64 = f.tys.p[tx].n
+    * c 0 n {
+      vpush(out, sh_dot_lane(f, e, n, ys, 0, xs, c, b(1)))
+    }
+    ^ tx
+  }
+  ? (op == "*") && sh_mat(f, tx) && teq(f, tx, ty) {
+    $ n s64 = f.tys.p[tx].n
+    $ nn s64 = n * n
+    * c 0 nn {
+      $ col s64 = c / n
+      $ row s64 = c % n
+      $~ acc %CV = %CV{ ok: 1, isf: 1, v: bg_zero(), fv: 0.0 }
+      * k 0 n {
+        $ pr %CV = sh_lane_op(f, e, "*", xs.p[(k * n) + row], ys.p[(col * n) + k])
+        acc = sh_lane_op(f, e, "+", acc, pr)
+      }
+      vpush(out, acc)
+    }
+    ^ tx
+  }
+  ? ((op == "+") || (op == "-")) && sh_mat(f, tx) && teq(f, tx, ty) {
+    * i 0 xs.n {
+      vpush(out, sh_lane_op(f, e, op, xs.p[i], ys.p[i]))
+    }
+    ^ tx
+  }
+  ? (op == "*") && sh_mat(f, tx) && teq(f, ty, tp(f, "f32")) {
+    * i 0 xs.n {
+      vpush(out, sh_lane_op(f, e, "*", xs.p[i], ys.p[0]))
+    }
+    ^ tx
+  }
+  ? (op == "*") && sh_mat(f, ty) && teq(f, tx, tp(f, "f32")) {
+    * i 0 ys.n {
+      vpush(out, sh_lane_op(f, e, "*", xs.p[0], ys.p[i]))
+    }
+    ^ ty
+  }
+  front_at(f, e, \fmt("operator {} is not defined on {} and {} in a constant", pyrepr(op), ts(f, tx), ts(f, ty)))
+  ^ -1
+}
+
+; the constructor T(args) of a constant: its lanes are appended to out; the type comes back
+@ sh_fold_ctor (f *%Front, e s64, t s64, tname %Str, argn %Vec<s64>, out *%Vec<%CV>) s64 {
+  ? sh_vec(f, t) {
+    $ n s64 = f.tys.p[t].n
+    $ el s64 = f.tys.p[t].to
+    ? argn.n == 1 {
+      $ start s64 = out.n
+      $ at s64 = sh_fold(f, argn.p[0], el, out)
+      ? at < 0 {
+        ^ -1
+      }
+      ? teq(f, at, el) {
+        $ c0 %CV = out.p[start]
+        * j 1 n {
+          vpush(out, c0)
+        }
+        ^ t
+      }
+      ? teq(f, at, t) {
+        ^ t
+      }
+      ? sh_vec(f, at) && (f.tys.p[at].n == n) && (tk(f, sh_elem(f, at)) != TY_BOOL) && (tk(f, el) != TY_BOOL) {
+        * j 0 n {
+          out.p[start + j] = sh_cv_conv(f, out.p[start + j], el)
+        }
+        ^ t
+      }
+      front_at(f, e, \fmt("{}(x) takes a {} (a splat) or a vector of {} lanes, got {}", tname, ts(f, el), n, ts(f, at)))
+      ^ -1
+    }
+    $~ total s64 = 0
+    * i 0 argn.n {
+      $ at s64 = sh_fold(f, argn.p[i], el, out)
+      ? at < 0 {
+        ^ -1
+      }
+      ? teq(f, at, el) {
+        total += 1
+      } : ? sh_vec(f, at) && teq(f, sh_elem(f, at), el) {
+        total += f.tys.p[at].n
+      } : {
+        front_at(f, argn.p[i], \fmt("{}(...) takes scalars and vectors of {}, got {}", tname, ts(f, el), ts(f, at)))
+        ^ -1
+      }
+    }
+    ? total != n {
+      front_at(f, e, \fmt("{}(...) needs {} components, got {}", tname, n, total))
+      ^ -1
+    }
+    ^ t
+  }
+  $ mn s64 = f.tys.p[t].n
+  $ col s64 = f.tys.p[t].to
+  ? argn.n == mn {
+    * i 0 argn.n {
+      $ at s64 = sh_fold(f, argn.p[i], col, out)
+      ? at < 0 {
+        ^ -1
+      }
+      ? !teq(f, at, col) {
+        front_at(f, argn.p[i], \fmt("{}(...) takes {} columns of {}, got {}", tname, mn, ts(f, col), ts(f, at)))
+        ^ -1
+      }
+    }
+    ^ t
+  }
+  ? (mn == 2) && (argn.n == 4) {
+    * i 0 4 {
+      $ at s64 = sh_fold(f, argn.p[i], tp(f, "f32"), out)
+      ? at < 0 {
+        ^ -1
+      }
+      ? !teq(f, at, tp(f, "f32")) {
+        front_at(f, argn.p[i], \fmt("{}(...) takes four f32, got {}", tname, ts(f, at)))
+        ^ -1
+      }
+    }
+    ^ t
+  }
+  front_at(f, e, \fmt("{}(...) takes {} columns of {}", tname, mn, ts(f, col)))
+  ^ -1
+}
+
+; the value of a constant expression of a shader type, its lanes appended to out (in memory order;
+; a matrix by column). want is the type it must have (its element type for a literal). Returns the
+; type, or -1 when a name it uses is not declared yet (the caller retries), after an error for
+; anything that can never be a constant here.
+@ sh_fold (f *%Front, e s64, want s64, out *%Vec<%CV>) s64 {
+  $ a *%Ast = f.ast
+  $ k s64 = a.nodes.p[e].kind
+  $~ et s64 = want
+  ? (et >= 0) && sh_any(f, et) {
+    et = sh_elem(f, et)
+  }
+  ? k == K_INTLIT {
+    ? et < 0 {
+      front_at(f, e, "a literal in a constant needs a type: write the constant with its type, e.g. $$ K vec2 = vec2(1, 2)")
+      ^ -1
+    }
+    $ bv %Big = int_bg(a, e)
+    ? tk(f, et) == TY_FLOAT {
+      vpush(out, %CV{ ok: 1, isf: 1, v: bg_zero(), fv: bg_to_f64(&bv) })
+      ^ et
+    }
+    ? (tk(f, et) == TY_INT) || (tk(f, et) == TY_BOOL) {
+      vpush(out, %CV{ ok: 1, isf: 0, v: bv, fv: 0.0 })
+      ^ et
+    }
+    front_at(f, e, \fmt("a literal in a constant takes a number type, not {}", ts(f, et)))
+    ^ -1
+  }
+  ? k == K_FLTLIT {
+    ? (et < 0) || (tk(f, et) != TY_FLOAT) {
+      front_at(f, e, \fmt("a float literal in a constant takes f32, not {}", ts(f, et)))
+      ^ -1
+    }
+    vpush(out, %CV{ ok: 1, isf: 1, v: bg_zero(), fv: fnum(a, e) })
+    ^ et
+  }
+  ? (k == K_UN) && seq(fstr(a, e, "op"), "-") {
+    $ start s64 = out.n
+    $ it s64 = sh_fold(f, fnode(a, e, "a"), want, out)
+    ? it < 0 {
+      ^ -1
+    }
+    * i start out.n {
+      $~ c %CV = out.p[i]
+      ? c.isf {
+        c.fv = -c.fv
+      } : {
+        c.v = bg_neg(&c.v)
+      }
+      out.p[i] = c
+    }
+    ^ it
+  }
+  ? k == K_IDENT {
+    $ name %Str = fstr(a, e, "name")
+    ? omhas(&f.shc, name) {
+      $ sc %ShC = omget(&f.shc, name, %ShC{ ls: vnew<%CV>() })
+      * i 0 sc.ls.n {
+        vpush(out, sc.ls.p[i])
+      }
+      $ cc %Const = omget(&f.constants, name, %Const{ ty: -1, isf: 0, iv: bg_zero(), fv: 0.0 })
+      ^ cc.ty
+    }
+    ? omhas(&f.constants, name) {
+      $ c %Const = omget(&f.constants, name, %Const{ ty: -1, isf: 0, iv: bg_zero(), fv: 0.0 })
+      vpush(out, %CV{ ok: 1, isf: c.isf, v: c.iv, fv: c.fv })
+      ^ c.ty
+    }
+    ^ -1
+  }
+  ? (k == K_CAST) || (k == K_CASTN) {
+    $ tyn s64 = fnode_opt(a, e, "ty")
+    ? a.nodes.p[tyn].kind != K_TNAME {
+      front_at(f, e, "a constant constructor takes a vector or matrix name")
+      ^ -1
+    }
+    $ tname %Str = fstr(a, tyn, "name")
+    $ ct s64 = tp(f, tname)
+    ? (ct < 0) || (!sh_any(f, ct)) {
+      front_at(f, e, \fmt("{}(...) is not a constant constructor", tname))
+      ^ -1
+    }
+    $~ argn %Vec<s64> = vnew<s64>()
+    ? k == K_CASTN {
+      argn = node_items(a, nd_val(a, e, "args"))
+    } : {
+      vpush(&argn, fnode_opt(a, e, "e"))
+    }
+    ^ sh_fold_ctor(f, e, ct, tname, argn, out)
+  }
+  ? k == K_ARRLIT {
+    ? (want < 0) || (tk(f, want) != TY_ARR) {
+      front_at(f, e, "an array literal in a constant needs an array type")
+      ^ -1
+    }
+    $ items %Vec<s64> = node_items(a, nd_val(a, e, "items"))
+    ? items.n != f.tys.p[want].n {
+      front_at(f, e, \fmt("the array constant needs {} items, got {}", f.tys.p[want].n, items.n))
+      ^ -1
+    }
+    $ ie s64 = f.tys.p[want].to
+    * i 0 items.n {
+      $ it s64 = sh_fold(f, items.p[i], ie, out)
+      ? it < 0 {
+        ^ -1
+      }
+      ? !teq(f, it, ie) {
+        front_at(f, items.p[i], \fmt("the array constant takes {} items, got {}", ts(f, ie), ts(f, it)))
+        ^ -1
+      }
+    }
+    ^ want
+  }
+  ? (k == K_BIN) && word_in(fstr(a, e, "op"), "+ - * /") {
+    $~ xs %Vec<%CV> = vnew<%CV>()
+    $ op %Str = fstr(a, e, "op")
+    $ tx s64 = sh_fold(f, fnode(a, e, "a"), want, &xs)
+    ? tx < 0 {
+      ^ -1
+    }
+    $~ ys %Vec<%CV> = vnew<%CV>()
+    $~ hy s64 = tx
+    ? sh_any(f, tx) {
+      hy = sh_elem(f, tx)
+    }
+    $ ty s64 = sh_fold(f, fnode(a, e, "b"), hy, &ys)
+    ? ty < 0 {
+      ^ -1
+    }
+    ^ sh_fold_op(f, e, op, tx, ty, xs, ys, out)
+  }
+  front_at(f, e, "a constant is a literal, a $$ name, a vector, matrix or array constructor, an array literal, or + - * / on those")
+  ^ -1
+}
+
+; the value of a $$ constant of a vector, matrix or array type: its lanes as constants, one op (an
+; aggregate, so its address)
+@ sh_const_rv (f *%Front, name %Str, t s64) RV {
+  $ sc %ShC = omget(&f.shc, name, %ShC{ ls: vnew<%CV>() })
+  $~ regs %Vec<s64> = vnew<s64>()
+  * i 0 sc.ls.n {
+    $ lc %CV = sc.ls.p[i]
+    ? lc.isf {
+      $ r s64 = fv_new(f, 1)
+      em(f, "fconst", kint(f, r), kflt(f, lc.fv), kint(f, f.tys.p[tp(f, "f32")].bits), 0, 0)
+      vpush(&regs, r)
+    } : {
+      $ r2 s64 = fv_new(f, 0)
+      em(f, "const", kint(f, r2), kbig(f, lc.v), 0, 0, 0)
+      vpush(&regs, r2)
+    }
+  }
+  ^ %RV{ v: sh_put(f, "shconst", name, t, regs, vnew<s64>()), t: t }
+}
+
+; A CPU shader sees a resource's descriptor address as a handle. The host
+; accesses the same global at its ordinary Vibe struct type.
+@ bind_rv (f *%Front, name %Str, resource b) RV {
+  $~ bt s64 = omget(&f.binds, name, -1)
+  ? f.shcpu {
+    $ g %Glob = omget(&f.globals, name, %Glob{ ty: -1, label: "", mut: 0 })
+    ? !resource { bt = g.ty }
+    $ gv s64 = fv_new(f, 0)
+    em(f, "leag", kint(f, gv), kstr(f, g.label), 0, 0, 0)
+    ^ %RV{ v: gv, t: bt }
+  }
+  $ ba s64 = fv_new(f, 0)
+  em(f, "intr", kint(f, ba), kstr(f, "shbind"), klist(f, vnew<s64>()), kstr(f, name), kty(f, bt))
+  ^ %RV{ v: ba, t: bt }
+}

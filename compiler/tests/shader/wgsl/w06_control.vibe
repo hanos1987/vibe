@@ -1,0 +1,36 @@
+; flags: --emit-wgsl
+%Local { p vec4, n s32 }
+
+@ touch () v {
+  ^
+}
+
+@\fragment shade () vec4 {
+  $ list [2]vec4 = [vec4(0.5), vec4(1.0)]
+  $~ count s32 = 4
+  $~ v %Local = %Local{ n: 0, p: list[0] }
+  * j 0 count {
+    ? j == 0 {
+      count -= 1
+      *>
+    } : ? j == 1 {
+      ? 0 {
+        ^ vec4(0.0)
+      }
+    } : {
+      *<
+    }
+    v.p[j] *= 2.0
+    v.n += 1
+  }
+  * v.n > 0 {
+    v.n -= 1
+  }
+  * 1 {
+    v.p.g = list[1].g
+    *<
+  }
+  touch()
+  v.p.w
+  ^ v.p
+}

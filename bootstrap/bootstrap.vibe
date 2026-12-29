@@ -1,0 +1,394 @@
+; bootstrap.vibe: check the seed, then build the native compiler from this checkout and check
+; that it builds itself the same way twice. Build it with the
+; seed (bootstrap/vibec-seed) or with any vibec, and run it from the checkout:
+;
+;   bootstrap [--root DIR] [--work DIR] [--python]
+;
+; --root DIR   the checkout (default: the current folder). It holds compiler/vibec.vibe,
+;              bootstrap/vibec-seed, bootstrap/vibec-seed.sha256 and vibelang/stdlib.
+; --work DIR   where the stage binaries go (default: a new folder under $TMPDIR, or /tmp).
+; --python     also run the Python chain (bootstrap/stage0/vibec0 builds stage 1, then stage 1
+;              builds stage 2 and stage 2 builds stage 3) and require that its stage 3 equals
+;              the seed chain's stage 3.
+;
+; The seed chain: the seed builds compiler/vibec.vibe into stage 1, stage 1 builds it into
+; stage 2, and stage 2 builds it into stage 3. Stage 2 must equal stage 3. Every compiler run
+; gets VIBE_LIB set to the checkout's stdlib, so the stages need no install.
+;
+; The stdlib has no sha256 yet, so this file has its own (FIPS 180-4).
+;
+; Exit status: 0 pass; 1 a check failed (the seed's hash, a stage that did not build, or a
+; mismatch); 2 usage or I/O error. Run it under the memory cap that every compile gets:
+;   systemd-run --scope -q -p MemoryMax=4G -p CPUQuota=400% -- <bootstrap> --root <checkout>
+
+<<"std.vibe"
+<<"fs.vibe"
+<<"proc.vibe"
+
+$$ BOOT_TIMEOUT_MS s64 = 600000
+
+; ---- SHA-256 ---------------------------------------------------------------
+
+$ sha_init [8]u32 = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+
+$ sha_k [64]u32 = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+]
+
+@ rotr (x u32, n u32) u32 {
+  ^ ((x >> n) | (x << (32 - n)))
+}
+
+; fold the 64-byte block at p into the eight state words hs
+@ sha_block (hs *u32, p *u8) v {
+  $~ w [64]u32
+  * i 0 16 {
+    $ j s64 = (4 * i)
+    w[i] = ((u32(p[j]) << 24) | (u32(p[j + 1]) << 16)) | ((u32(p[j + 2]) << 8) | u32(p[j + 3]))
+  }
+  * i 16 64 {
+    $ x u32 = w[(i - 15)]
+    $ y u32 = w[(i - 2)]
+    $ bs0 u32 = ((rotr(x, 7) ^ rotr(x, 18)) ^ (x >> 3))
+    $ bs1 u32 = ((rotr(y, 17) ^ rotr(y, 19)) ^ (y >> 10))
+    w[i] = w[(i - 16)] + bs0 + w[(i - 7)] + bs1
+  }
+  $~ va u32 = hs[0]
+  $~ vb u32 = hs[1]
+  $~ vc u32 = hs[2]
+  $~ vd u32 = hs[3]
+  $~ ve u32 = hs[4]
+  $~ vf u32 = hs[5]
+  $~ vg u32 = hs[6]
+  $~ vh u32 = hs[7]
+  * i 0 64 {
+    $ cs1 u32 = ((rotr(ve, 6) ^ rotr(ve, 11)) ^ rotr(ve, 25))
+    $ ch u32 = ((ve & vf) ^ ((~ve) & vg))
+    $ t1 u32 = (((vh + cs1) + ch) + sha_k[i]) + w[i]
+    $ cs0 u32 = ((rotr(va, 2) ^ rotr(va, 13)) ^ rotr(va, 22))
+    $ maj u32 = ((va & vb) ^ ((va & vc) ^ (vb & vc)))
+    $ t2 u32 = cs0 + maj
+    vh = vg
+    vg = vf
+    vf = ve
+    ve = vd + t1
+    vd = vc
+    vc = vb
+    vb = va
+    va = t1 + t2
+  }
+  hs[0] += va
+  hs[1] += vb
+  hs[2] += vc
+  hs[3] += vd
+  hs[4] += ve
+  hs[5] += vf
+  hs[6] += vg
+  hs[7] += vh
+}
+
+; SHA-256 of the bytes of s, as 64 lowercase hex digits in a new %Str
+@ sha256_hex (s %Str) %Str {
+  $~ hs [8]u32
+  * i 0 8 {
+    hs[i] = sha_init[i]
+  }
+  $ n s64 = s.n
+  $ nb s64 = ((n + 72) / 64)
+  $ buf *u8 = alloc(nb * 64)
+  set(buf, 0, nb * 64)
+  cp(buf, s.p, n)
+  buf[n] = 128
+  $ bits u64 = (u64(n) * 8)
+  * i 0 8 {
+    buf[((nb * 64) - 1) - i] = u8(bits >> u64(8 * i))
+  }
+  * blk 0 nb {
+    $ q s64 = (blk * 64)
+    sha_block(hs, &buf[q])
+  }
+  $ dig %Str = "0123456789abcdef"
+  $ out *u8 = alloc(65)
+  * i 0 8 {
+    * k 0 8 {
+      $ v u32 = ((hs[i] >> u32((7 - k) * 4)) & 15)
+      out[((i * 8) + k)] = dig.p[u8(v)]
+    }
+  }
+  out[64] = 0
+  ^ %Str{ p: out, n: 64 }
+}
+
+; ---- files and folders -----------------------------------------------------
+
+; read the whole file at path into *out; 0 when it cannot be read
+@ slurp (path %Str, out *%Str) b {
+  ?? read_file(path) {
+    |Ok(s) {
+      out' = s
+      ^ 1
+    }
+    |Err(e) {
+      ^ 0
+    }
+  }
+  ^ 0
+}
+
+; a new empty folder under $TMPDIR (or /tmp); "" when none can be made
+@ new_work () %Str {
+  $~ dir0 %Str = env("TMPDIR")
+  ? dir0.n == 0 {
+    dir0 = "/tmp"
+  }
+  $~ t s64 = 0
+  * t < 100 {
+    $ name %Str = pjoin(dir0, fs_cat(fs_cat("vibe-bootstrap-", fs_dec(pid())), fs_cat("-", fs_dec(t))))
+    $ r s64 = \83(fs_cstr(name), 448)
+    ? r == 0 {
+      ^ name
+    }
+    ? r != EEXIST {
+      ^ ""
+    }
+    t += 1
+  }
+  ^ ""
+}
+
+; make the folder path (and its parents); 0 when that fails
+@ make_dir (path %Str) b {
+  ?? mkdirp(path) {
+    |Ok(r) {
+      ^ 1
+    }
+    |Err(e) {
+      ^ 0
+    }
+  }
+  ^ 0
+}
+
+; ---- running compilers -----------------------------------------------------
+
+; run av[0] with the rest of av, this process's environment and VIBE_LIB set to lib
+@ run_vibe (av *%Str, nav s64, lib %Str) %Res<%Run, s64> {
+  $~ ne s64 = 0
+  * envp(ne) != *u8(0) {
+    ne += 1
+  }
+  $~ ev *%Str = *%Str(alloc(((ne + 1) * #%Str)))
+  $~ k s64 = 0
+  * i 0 ne {
+    $ e *u8 = envp(i)
+    $ es %Str = %Str{ p: e, n: ln(e) }
+    ? !sstarts(es, "VIBE_LIB=") {
+      ev[k] = es
+      k += 1
+    }
+  }
+  ev[k] = fs_cat("VIBE_LIB=", lib)
+  k += 1
+  ^ pspawn(%Cmd{ argv: av, nargv: nav, envs: ev, nenvs: k, cwd: %Str{ p: *u8(0), n: 0 }, timeout_ms: BOOT_TIMEOUT_MS })
+}
+
+; build src into out with exe: exe src -o out, or python3 pre src -o out when pre is set.
+; 0 when the compiler exits 0; 1 when it fails; 2 when it cannot be started.
+@ build_stage (label %Str, exe %Str, pre %Str, src %Str, out %Str, lib %Str) s64 {
+  $~ av *%Str = *%Str(alloc((5 * #%Str)))
+  $~ nav s64 = 1
+  av[0] = exe
+  ? pre.n > 0 {
+    av[1] = pre
+    nav = 2
+  }
+  av[nav] = src
+  av[(nav + 1)] = "-o"
+  av[(nav + 2)] = out
+  nav += 3
+  ?? run_vibe(av, nav, lib) {
+    |Ok(r) {
+      ? (r.sig != 0) || (r.code != 0) || r.timed_out {
+        ps("FAIL: ")
+        ps(label)
+        ps(" did not build\n")
+        pe(r.err)
+        ^ 1
+      }
+      ^ 0
+    }
+    |Err(e) {
+      ps("FAIL: cannot start the compiler for ")
+      ps(label)
+      ps(" (errno ")
+      ps(fs_dec(e))
+      ps(")\n")
+      ^ 2
+    }
+  }
+  ^ 2
+}
+
+; one line per stage: its size and sha256
+@ say_stage (label %Str, b %Str) v {
+  ps(label)
+  ps(": ")
+  ps(fs_dec(b.n))
+  ps(" bytes, sha256 ")
+  ps(sha256_hex(b))
+  nl()
+}
+
+@ usage () v {
+  pe("usage: bootstrap [--root DIR] [--work DIR] [--python]\n")
+}
+
+; ---- main ------------------------------------------------------------------
+
+@! () s64 {
+  $~ root %Str = "."
+  $~ work %Str = ""
+  $~ python b = 0
+  $~ i s64 = 1
+  * i < argc() {
+    $ a %Str = arg(i)
+    ? seq(a, "--python") {
+      python = 1
+      i += 1
+    } : ? seq(a, "--root") && ((i + 1) < argc()) {
+      root = arg((i + 1))
+      i += 2
+    } : ? seq(a, "--work") && ((i + 1) < argc()) {
+      work = arg((i + 1))
+      i += 2
+    } : {
+      usage()
+      ^ 2
+    }
+  }
+
+  $ src %Str = pjoin(root, "compiler/vibec.vibe")
+  $ lib %Str = pjoin(root, "vibelang/stdlib")
+  $ seed_path %Str = pjoin(root, "bootstrap/vibec-seed")
+  $ sums_path %Str = pjoin(root, "bootstrap/vibec-seed.sha256")
+  $ py0 %Str = pjoin(root, "bootstrap/stage0/vibec0")
+  ? !exists(src) || !exists(seed_path) || !exists(pjoin(lib, "std.vibe")) {
+    pe("bootstrap: --root ")
+    pe(root)
+    pe(" is not a checkout (compiler/vibec.vibe, bootstrap/vibec-seed, vibelang/stdlib)\n")
+    ^ 2
+  }
+
+  ; check 1: the seed's hash against the sum file
+  $~ seed_bytes %Str
+  $~ want %Str
+  ? !slurp(seed_path, &seed_bytes) || !slurp(sums_path, &want) {
+    pe("bootstrap: cannot read the seed or bootstrap/vibec-seed.sha256\n")
+    ^ 2
+  }
+  $ seed_hex %Str = sha256_hex(seed_bytes)
+  ? (want.n < 64) || !seq(seed_hex, ssub(want, 0, 64)) {
+    ps("FAIL: bootstrap/vibec-seed does not match bootstrap/vibec-seed.sha256\n")
+    ps("  seed sha256 ")
+    ps(seed_hex)
+    nl()
+    ^ 1
+  }
+  ps("seed sha256 ")
+  ps(seed_hex)
+  ps(" ok\n")
+
+  ; the work folder
+  ? work.n == 0 {
+    work = new_work()
+    ? work.n == 0 {
+      pe("bootstrap: cannot make a work folder under TMPDIR or /tmp\n")
+      ^ 2
+    }
+  } : ? !make_dir(work) {
+    pe("bootstrap: cannot make the work folder ")
+    pe(work)
+    nl()
+    ^ 2
+  }
+  ps("work ")
+  ps(work)
+  nl()
+
+  ; check 2: the seed builds stage 1, stage 1 builds stage 2, stage 2 builds stage 3
+  $ st1 %Str = pjoin(work, "stage1")
+  $ st2 %Str = pjoin(work, "stage2")
+  $ st3 %Str = pjoin(work, "stage3")
+  $~ rc s64 = build_stage("stage 1 (seed)", seed_path, "", src, st1, lib)
+  ? rc != 0 {
+    ^ rc
+  }
+  rc = build_stage("stage 2 (stage 1)", st1, "", src, st2, lib)
+  ? rc != 0 {
+    ^ rc
+  }
+  rc = build_stage("stage 3 (stage 2)", st2, "", src, st3, lib)
+  ? rc != 0 {
+    ^ rc
+  }
+  $~ b1 %Str
+  $~ b2 %Str
+  $~ b3 %Str
+  ? !slurp(st1, &b1) || !slurp(st2, &b2) || !slurp(st3, &b3) {
+    pe("bootstrap: cannot read the stage binaries\n")
+    ^ 2
+  }
+  say_stage("stage 1 (seed)", b1)
+  say_stage("stage 2 (stage 1)", b2)
+  say_stage("stage 3 (stage 2)", b3)
+
+  ? !seq(b2, b3) {
+    ps("FAIL: stage 2 and stage 3 differ\n")
+    ^ 1
+  }
+  ps("stage 2 == stage 3\n")
+
+  ; check 3 (--python): the Python chain's stage 3 equals the seed chain's stage 3
+  $~ verdict %Str = "PASS: seed chain is a fixed point (stage 2 == stage 3)"
+  ? python {
+    $ py1 %Str = pjoin(work, "py-stage1")
+    $ py2 %Str = pjoin(work, "py-stage2")
+    $ py3 %Str = pjoin(work, "py-stage3")
+    rc = build_stage("python stage 1 (stage 0)", "python3", py0, src, py1, lib)
+    ? rc != 0 {
+      ^ rc
+    }
+    rc = build_stage("python stage 2 (python stage 1)", py1, "", src, py2, lib)
+    ? rc != 0 {
+      ^ rc
+    }
+    rc = build_stage("python stage 3 (python stage 2)", py2, "", src, py3, lib)
+    ? rc != 0 {
+      ^ rc
+    }
+    $~ pb3 %Str
+    ? !slurp(py3, &pb3) {
+      pe("bootstrap: cannot read the Python chain's stage 3\n")
+      ^ 2
+    }
+    say_stage("python stage 3", pb3)
+    ? !seq(pb3, b3) {
+      ps("FAIL: the Python chain's stage 3 differs from the seed chain's stage 3\n")
+      ^ 1
+    }
+    ps("python stage 3 == seed stage 3\n")
+    verdict = "PASS: seed chain is a fixed point (stage 2 == stage 3) and the Python chain agrees"
+  }
+  ps(verdict)
+  ps(", sha256 ")
+  ps(sha256_hex(b3))
+  nl()
+  ^ 0
+}

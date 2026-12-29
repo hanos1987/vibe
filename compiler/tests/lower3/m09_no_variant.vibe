@@ -1,0 +1,17 @@
+<<"std.vibe"
+
+; an arm names a variant the sum does not have: an error
+%| S {
+  |A(s64)
+  |B
+}
+@ f (s %S) s64 {
+  ?? s {
+    |A(x) { ^ x }
+    |Zed { ^ 0 }
+  }
+  ^ 0
+}
+@! () s64 {
+  ^ 0
+}

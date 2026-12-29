@@ -1,0 +1,30 @@
+Binding 2:1
+  kind: "uniform"
+  group: 0
+  bind: 0
+  arg: _
+  name: "cam"
+  ty:
+    TNamed 2:20
+      name: "Cam"
+      targs: _
+Binding 3:1
+  kind: "storage"
+  group: 0
+  bind: 1
+  arg: _
+  name: "parts"
+  ty:
+    TNamed 3:22
+      name: "Parts"
+      targs: _
+Binding 4:1
+  kind: "storage"
+  group: 0
+  bind: 2
+  arg: "rw"
+  name: "grid"
+  ty:
+    TNamed 4:25
+      name: "Grid"
+      targs: _

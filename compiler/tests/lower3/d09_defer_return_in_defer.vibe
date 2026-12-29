@@ -1,0 +1,14 @@
+<<"std.vibe"
+
+; a deferred if that returns
+@ f (c b) s64 {
+  $~ acc s64 = 3
+  ~ ? c {
+    ^ acc + 50
+  }
+  ~ acc += 7
+  ^ acc
+}
+@! () s64 {
+  ^ f(1 == 1) + f(1 == 0)
+}

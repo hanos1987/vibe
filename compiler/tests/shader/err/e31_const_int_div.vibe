@@ -1,0 +1,6 @@
+; err: e31_const_int_div.vibe:3:26: integer '/' is not folded in a $$ constant yet: write the result as a literal
+; exit: 1
+$$ V ivec2 = ivec2(4, 4) / ivec2(2, 2)
+@! () s64 {
+  ^ 0
+}

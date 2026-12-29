@@ -1,0 +1,9 @@
+; err: e60_vec3_name.vibe:4:5: 'vec3' is a built-in type name now; rename it (at vec3)
+; exit: 1
+@ f (o f32) f32 {
+  $ vec3 f32 = o
+  ^ vec3
+}
+@! () s64 {
+  ^ 0
+}

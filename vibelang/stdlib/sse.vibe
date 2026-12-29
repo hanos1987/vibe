@@ -1,0 +1,149 @@
+; VIBE Server-Sent Events: an incremental parser for text/event-stream, and the writer.
+; Include it yourself: <<"sse.vibe". It includes http.vibe.
+;
+; Parsing. Bytes go in as they arrive, in any pieces: a line or an event may be split
+; anywhere, and CR, LF and CRLF each end a line.
+;   $~ s %Sse                                      zero is a fresh parser
+;   sse_feed(&s, p, n, cb, ctx)                    cb(ctx, &ev) runs once per event
+;   sse_stream(&r, &s, cb, ctx)!                   the whole body of a %Resp, read and fed
+; An event is dispatched at its blank line, and only if it has data (the spec's
+; rule). Its strings are valid until cb returns. A missing event type is "message".
+; The last event id is kept from one event to the next, as the spec says. Lines
+; beginning with ":" are comments, and an unfinished event at the end is dropped.
+;
+; Writing (server): sse_start, sse_event, sse_comment, sse_end. They make a chunked
+; response, so each call is sent to the client at once.
+
+<<"http.vibe"
+
+%SseEv { event %Str, data %Str, id %Str }
+
+%Sse { line %Gb, data %Gb, event %Gb, id %Gb, has_data b, skip_lf b }
+
+; one line of the stream, without its end: a field, a comment, or the blank line
+@ sse_line (s *%Sse, cb @(*u8, *%SseEv) v, ctx *u8) v {
+  ? s.line.n == 0 {
+    ? s.has_data {
+      $~ ev %SseEv = %SseEv{ event: %Str{ p: s.event.p, n: s.event.n }, data: %Str{ p: s.data.p, n: (s.data.n - 1) }, id: %Str{ p: s.id.p, n: s.id.n } }
+      ? s.event.n == 0 {
+        ev.event = "message"
+      }
+      cb(ctx, &ev)
+    }
+    s.data.n = 0
+    s.event.n = 0
+    s.has_data = 0
+    ^
+  }
+  $ ln %Str = %Str{ p: s.line.p, n: s.line.n }
+  $ colon s64 = sidx(ln, `:)
+  ? colon == 0 {
+    s.line.n = 0
+    ^
+  }
+  $~ name %Str = ln
+  $~ value %Str = %Str{ p: ln.p, n: 0 }
+  ? colon > 0 {
+    name = ssub(ln, 0, colon)
+    value = ssub(ln, (colon + 1), ln.n)
+    ? (value.n > 0) && (value.p[0] == ` ) {
+      value = ssub(value, 1, value.n)
+    }
+  }
+  ? name == "data" {
+    gb_str(&s.data, value)
+    gb_str(&s.data, "\n")
+    s.has_data = 1
+  } : ? name == "event" {
+    s.event.n = 0
+    gb_str(&s.event, value)
+  } : ? name == "id" {
+    s.id.n = 0
+    gb_str(&s.id, value)
+  }
+  s.line.n = 0
+  ^
+}
+
+; the next bytes of the stream: p, n bytes. cb runs for each event that ends in them.
+@ sse_feed (s *%Sse, p *u8, n s64, cb @(*u8, *%SseEv) v, ctx *u8) v {
+  * i 0 n {
+    $ c u8 = p[i]
+    ? s.skip_lf {
+      s.skip_lf = 0
+      ? c == `\n {
+        *>
+      }
+    }
+    ? (c == `\r) || (c == `\n) {
+      sse_line(s, cb, ctx)
+      s.skip_lf = (c == `\r)
+    } : {
+      gb_add(&s.line, &p[i], 1)
+    }
+  }
+  ^
+}
+
+; read a whole event stream from the body of r, feeding each piece as it comes.
+; Returns the number of bytes read.
+@ sse_stream (r *%Resp, s *%Sse, cb @(*u8, *%SseEv) v, ctx *u8) %Res<s64, s64> {
+  $~ part [4096]u8
+  $~ total s64 = 0
+  * 1 {
+    $ k s64 = resp_read(r, &part[0], 4096)!
+    ? k == 0 {
+      *<
+    }
+    sse_feed(s, &part[0], k, cb, ctx)
+    total += k
+  }
+  ^ %Res|Ok(total)
+}
+
+; ---- writing ------------------------------------------------------------------------
+
+; the start of an event stream: 200, text/event-stream, chunked
+@ sse_start (c *%Conn) %Res<s64, s64> {
+  ^ http_chunk_head(c, 200, "OK", "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n")
+}
+
+; one event. event and id may be empty (no line is written for them). data is split
+; at each LF into data lines, so it may hold several lines.
+@ sse_event (c *%Conn, event %Str, id %Str, data %Str) %Res<s64, s64> {
+  $~ g %Gb = %Gb{ p: *u8(0), n: 0, cap: 0 }
+  ? event.n > 0 {
+    gb_str(&g, "event: ")
+    gb_str(&g, event)
+    gb_str(&g, "\n")
+  }
+  ? id.n > 0 {
+    gb_str(&g, "id: ")
+    gb_str(&g, id)
+    gb_str(&g, "\n")
+  }
+  $~ start s64 = 0
+  * i 0 (data.n + 1) {
+    ? (i == data.n) || (data.p[i] == `\n) {
+      gb_str(&g, "data: ")
+      gb_add(&g, &data.p[start], (i - start))
+      gb_str(&g, "\n")
+      start = (i + 1)
+    }
+  }
+  gb_str(&g, "\n")
+  ^ http_chunk(c, g.p, g.n)
+}
+
+; a comment line, which a client ignores (it keeps the connection busy)
+@ sse_comment (c *%Conn, text %Str) %Res<s64, s64> {
+  $~ g %Gb = %Gb{ p: *u8(0), n: 0, cap: 0 }
+  gb_str(&g, ": ")
+  gb_str(&g, text)
+  gb_str(&g, "\n\n")
+  ^ http_chunk(c, g.p, g.n)
+}
+
+@ sse_end (c *%Conn) %Res<s64, s64> {
+  ^ http_chunk_end(c)
+}

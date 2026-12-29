@@ -1,0 +1,31 @@
+; stack slots, pointer arithmetic, a loop with break and continue, and a switch-like chain of
+; comparisons: the IR ops that move values between vregs and slots
+<<"std.vibe"
+
+@ fill (p *s32, n s64) v {
+  * i 0 n {
+    ? i != 2 {
+      p[i] = s32(i) * 10
+    }
+    ? i == 5 {
+      *<
+    }
+  }
+  ^
+}
+
+@! () s64 {
+  $~ local [6]s32 = [0, 0, 0, 0, 0, 0]
+  fill(&local[0], 6)
+  $~ total s64 = 0
+  * i 0 6 {
+    total += s64(local[i])
+  }
+  pnl(total)
+  $~ k s64 = 0
+  * k < 3 {
+    k += 1
+  }
+  pnl(k)
+  ^ 0
+}

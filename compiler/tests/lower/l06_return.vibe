@@ -1,0 +1,24 @@
+@ early (a s64) s64 {
+  ? a < 0 {
+    ^ -1
+  }
+  ^ a * 2
+}
+@ nothing (a s64) v {
+  ? a > 0 {
+    ^
+  }
+  ^
+}
+@ loopret (a s64) s64 {
+  * i 0 a {
+    ? i == 4 {
+      ^ i
+    }
+  }
+  ^ 99
+}
+@! () s64 {
+  nothing(3)
+  ^ early(4) + loopret(9)
+}

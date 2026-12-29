@@ -1,0 +1,43 @@
+; out: parallel worker start and early exit OK
+<<"parallel.vibe"
+
+$~ start_count s64 = 0
+$~ work_count s64 = 0
+$~ stopped_worker s64 = 0
+
+@ limited_start (f @(s64) v, arg s64) *%Thread {
+  start_count += 1
+  ? start_count > 1 { ^ *%Thread(0) }
+  ^ spawn(f, arg)
+}
+
+@ count_work (context s64, block s64, worker s64) b {
+  \xadd(&work_count, 1)
+  ^ 1
+}
+
+@ stop_work (context s64, block s64, worker s64) b {
+  \xadd(&work_count, 1)
+  ? (worker != 0) && \cas(&stopped_worker, 0, 1) {
+    \60(0)
+  }
+  ; Allow the worker to claim a range even if the caller is scheduled first.
+  ? (worker == 0) && (block == 0) {
+    $ period [2]s64 = [0, 1000000]
+    * i 0 2000 {
+      ? \load(&stopped_worker) != 0 { *< }
+      \35(&period[0], 0)
+    }
+  }
+  ^ 1
+}
+
+@! () s64 {
+  ? parallel_run(256, 8, 0, @count_work, @limited_start) != 0 { ^ 1 }
+  ? (start_count != 2) || (work_count != 256) { ^ 2 }
+  work_count = 0
+  ? parallel_blocks(256, 2, 0, @stop_work) != PARALLEL_WORKER_STOPPED { ^ 3 }
+  ? (stopped_worker != 1) || (work_count < 253) || (work_count > 256) { ^ 4 }
+  ps("parallel worker start and early exit OK\n")
+  ^ 0
+}

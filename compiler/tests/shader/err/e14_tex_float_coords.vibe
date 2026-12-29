@@ -1,0 +1,9 @@
+; err: e14_tex_float_coords.vibe:5:24: \textureLoad: the coordinates are an ivec or uvec of 2 lanes, got vec2
+; exit: 1
+\texture(1, 0) hist tex2d
+@ f (u vec2) vec4 {
+  ^ \textureLoad(hist, vec2(1.0, 2.0), 0)
+}
+@! () s64 {
+  ^ 0
+}

@@ -1,0 +1,8 @@
+%Light { pos vec4, col vec4 }
+\uniform(0, 2) lights [4]%Light
+@\fragment fs (o f32 \loc(0)) vec4 {
+  ^ lights[0].col * o
+}
+@! () s64 {
+  ^ 0
+}

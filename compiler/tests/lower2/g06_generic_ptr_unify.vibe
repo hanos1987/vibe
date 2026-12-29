@@ -1,0 +1,9 @@
+@ first<T> (p *T) T {
+  ^ p'
+}
+@! () s64 {
+  $~ arr [3]s64
+  $ p s64 = first(&arr[0])
+  $ q s64 = first(&p)
+  ^ p + q
+}

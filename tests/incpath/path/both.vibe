@@ -1,0 +1,4 @@
+; path/both.vibe: the copy that wins when path comes first
+@ both_value () s64 {
+  ^ 7
+}

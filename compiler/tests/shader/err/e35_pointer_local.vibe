@@ -1,0 +1,9 @@
+; err: e35_pointer_local.vibe:4:3: shader 'fs': shader code can't use pointers or the heap ('*f32' type)
+; exit: 1
+@\fragment fs (o f32 \loc(0)) vec4 {
+  $~ p *f32 = &o
+  ^ vec4(o)
+}
+@! () s64 {
+  ^ 0
+}

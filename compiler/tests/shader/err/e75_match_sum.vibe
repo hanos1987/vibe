@@ -1,0 +1,20 @@
+; err: e75_match_sum.vibe:5:3: shader 'fs' -> 'get': shader code can't use '??' (sum types are CPU only)
+; exit: 1
+<<"std.vibe"
+@ get (o f32) f32 {
+  ?? %Opt<f32>|Some(o) {
+    |Some(v) {
+      ^ v
+    }
+    |None {
+      ^ 0.0
+    }
+  }
+  ^ 0.0
+}
+@\fragment fs (o f32 \loc(0)) vec4 {
+  ^ vec4(get(o))
+}
+@! () s64 {
+  ^ 0
+}

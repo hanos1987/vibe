@@ -1,0 +1,14 @@
+$~ hits s64 = 0
+@ bump (r b) b {
+  hits += 1
+  ^ r
+}
+@! () s64 {
+  $ a b = bump(1 == 0) && bump(1 == 1)
+  $ c b = bump(1 == 1) || bump(1 == 0)
+  $ d b = !a || c
+  ? d && (a || c) {
+    ^ hits
+  }
+  ^ 0
+}

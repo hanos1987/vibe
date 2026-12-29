@@ -1,0 +1,481 @@
+; ir.vibe: the mid-level IR, in VIBE. The port of
+; vibelang/ir.py: the instructions, the virtual registers, the stack slots, the labels, and the
+; functions, with the front end (lower.vibe) as the only writer.
+;
+; Nothing is a pointer. The state lives in %Front (front.vibe), in these pools:
+;   f.ivs    the operand values, a pool; index 0 is None. An instruction's five operands and a
+;            parameter's home are indexes into it. An operand is one of the kinds IV_... below.
+;   f.ins    every instruction of every function, in order. A function's own run is
+;            f.funcs.p[k].i0 up to i1.
+;   f.slots  every stack slot. A function's slots are sbase up to sbase + nslot; a slot is
+;            named by its index in the function (s0, s1, ...), as ir.py numbers them.
+;   f.vfl, f.vvt   each virtual register: its float flag (1 for a float or a vector) and its
+;            vector type (-1 for none). A function's vregs start at vbase; a vreg is named by
+;            its index in the function, as ir.py numbers them.
+;   f.funcs  the functions, in the order the program gets them.
+; The function being lowered keeps its state in the f.cur_... fields of %Front.
+;
+;   iv_none() is 0; kint, kbool, kbig, kflt, kstr, kbytes, kty, kslot, klist, kfn make the others
+;   em(f, op, a, b, c, d, e)               one instruction; a..e are pool indexes (0 for none)
+;   fv_new(f, flt) s64                     a new vreg (local number); fv_vec(f, t) s64 a vector one
+;   fs_new(f, size, align, name) s64       a new slot (local number)
+;   lab_new(f, hint) %Str                  a new label, ".hintN_name" as ir.py's label()
+;   fn_begin(f, name, ret, sret) v         start a function (cur_... fields)
+;   fn_end(f) v                            finish it: its record goes in f.funcs
+;   ent_new(f, kind, val, ty, mut) s64     a scope entry: kind EK_SLOT, EK_VREG or EK_ADDR
+
+<<"num.vibe"
+<<"types.vibe"
+
+; an operand value (what ir.py holds as a Python value), in 16 bytes: its kind k and one number n.
+; IV_NONE is None, IV_BOOL T or F in n, IV_INT an integer (its value in n when it fits s64, else an
+; index into f.bigs), IV_FLT a float (its bits in n), IV_STR a str, IV_BYTES bytes and IV_FUNC a
+; function name (n is an index into f.strs), IV_TYPE a type (an index into f.tys in n), IV_SLOT a
+; slot (its local number in n), IV_LIST a list of pool indexes (n is an index into f.lstart and f.llen).
+; IVS_BIG and IVS_TUP are the storage kinds of a big IV_INT and of a tuple (an IV_LIST with n = 1,
+; made with ktup). Read an operand only through the accessors below, never through f.ivs.p[i].
+%IV { k s64, n s64 }
+
+; one instruction: its op, its op code k (opc_of(op), an OP_ constant below) and its five
+; operands, as pool indexes (0 is None). Only ins_new makes an %Ins, so k and op always agree;
+; the passes switch on k, and the dumps print op.
+%Ins { op %Str, k s64, o1 s64, o2 s64, o3 s64, o4 s64, o5 s64 }
+
+; one stack slot: its size, alignment and offset (0 until prune), and its name
+%ISlot { size s64, align s64, off s64, name %Str }
+
+; one parameter: its name, its type, and its home (a pool index: a vreg or a slot)
+%Par { name %Str, ty s64, home s64 }
+
+; one function: its name, parameters, return type and sret flag, its vreg, slot and
+; instruction runs, and whether it makes calls
+%IFn { name %Str, pars %Vec<%Par>, ret s64, sret b, vbase s64, nvreg s64, sbase s64, nslot s64, i0 s64, i1 s64, calls b }
+
+; a scope entry (Python's tuples): the kind, the value (a vreg, a slot or an address vreg),
+; the type, and the mutable flag
+%Binding { kind s64, val s64, ty s64, mut b }
+
+; a loop: its continue label, its break label, and the number of open defer scopes at its start
+%Loop { cont %Str, brk %Str, dd s64 }
+
+; a rvalue result: the vreg (-1 for None, as a void call gives), and its type
+%RV { v s64, t s64 }
+
+$$ IV_NONE s64 = 0
+$$ IV_BOOL s64 = 1
+$$ IV_INT s64 = 2
+$$ IV_FLT s64 = 3
+$$ IV_STR s64 = 4
+$$ IV_BYTES s64 = 5
+$$ IV_TYPE s64 = 6
+$$ IV_SLOT s64 = 7
+$$ IV_LIST s64 = 8
+$$ IV_FUNC s64 = 9
+$$ IVS_BIG s64 = 10
+$$ IVS_TUP s64 = 11
+
+$$ EK_SLOT s64 = 0
+$$ EK_VREG s64 = 1
+$$ EK_ADDR s64 = 2
+
+; ---- op codes ---------------------------------------------------------------------
+;
+; Ins.k: one code per op text (opc_of). 0 (OP_NONE) is any text not listed. A new op text needs an
+; OP_ constant here and a line in opc_of. The codes are numbered in the order below, but nothing
+; depends on the numbers except that they are distinct.
+
+$$ OP_NONE s64 = 0
+$$ OP_CONST s64 = 1
+$$ OP_FCONST s64 = 2
+$$ OP_MOV s64 = 3
+$$ OP_LEA s64 = 4
+$$ OP_LEAG s64 = 5
+$$ OP_LEAS s64 = 6
+$$ OP_LEAF s64 = 7
+$$ OP_LEA_IDX s64 = 8
+$$ OP_BIN s64 = 9
+$$ OP_BINI s64 = 10
+$$ OP_UN s64 = 11
+$$ OP_CMP s64 = 12
+$$ OP_CMPI s64 = 13
+$$ OP_FCMP s64 = 14
+$$ OP_FBIN s64 = 15
+$$ OP_FUN s64 = 16
+$$ OP_LOAD s64 = 17
+$$ OP_LOADD s64 = 18
+$$ OP_LOADX s64 = 19
+$$ OP_STORE s64 = 20
+$$ OP_STORED s64 = 21
+$$ OP_STOREX s64 = 22
+$$ OP_CVT s64 = 23
+$$ OP_CALL s64 = 24
+$$ OP_CALLI s64 = 25
+$$ OP_SYSCALL s64 = 26
+$$ OP_INTR s64 = 27
+$$ OP_MEMCPY s64 = 28
+$$ OP_MEMZERO s64 = 29
+$$ OP_BR s64 = 30
+$$ OP_BRC s64 = 31
+$$ OP_FBRC s64 = 32
+$$ OP_JMP s64 = 33
+$$ OP_RET s64 = 34
+$$ OP_LABEL s64 = 35
+$$ OP_TRAP s64 = 36
+$$ OP_RAWBYTES s64 = 37
+
+@ opc_of (t %Str) s64 {
+  ? seq(t, "const") {
+    ^ OP_CONST
+  } : ? seq(t, "fconst") {
+    ^ OP_FCONST
+  } : ? seq(t, "mov") {
+    ^ OP_MOV
+  } : ? seq(t, "lea") {
+    ^ OP_LEA
+  } : ? seq(t, "leag") {
+    ^ OP_LEAG
+  } : ? seq(t, "leas") {
+    ^ OP_LEAS
+  } : ? seq(t, "leaf") {
+    ^ OP_LEAF
+  } : ? seq(t, "lea_idx") {
+    ^ OP_LEA_IDX
+  } : ? seq(t, "bin") {
+    ^ OP_BIN
+  } : ? seq(t, "bini") {
+    ^ OP_BINI
+  } : ? seq(t, "un") {
+    ^ OP_UN
+  } : ? seq(t, "cmp") {
+    ^ OP_CMP
+  } : ? seq(t, "cmpi") {
+    ^ OP_CMPI
+  } : ? seq(t, "fcmp") {
+    ^ OP_FCMP
+  } : ? seq(t, "fbin") {
+    ^ OP_FBIN
+  } : ? seq(t, "fun") {
+    ^ OP_FUN
+  } : ? seq(t, "load") {
+    ^ OP_LOAD
+  } : ? seq(t, "loadd") {
+    ^ OP_LOADD
+  } : ? seq(t, "loadx") {
+    ^ OP_LOADX
+  } : ? seq(t, "store") {
+    ^ OP_STORE
+  } : ? seq(t, "stored") {
+    ^ OP_STORED
+  } : ? seq(t, "storex") {
+    ^ OP_STOREX
+  } : ? seq(t, "cvt") {
+    ^ OP_CVT
+  } : ? seq(t, "call") {
+    ^ OP_CALL
+  } : ? seq(t, "calli") {
+    ^ OP_CALLI
+  } : ? seq(t, "syscall") {
+    ^ OP_SYSCALL
+  } : ? seq(t, "intr") {
+    ^ OP_INTR
+  } : ? seq(t, "memcpy") {
+    ^ OP_MEMCPY
+  } : ? seq(t, "memzero") {
+    ^ OP_MEMZERO
+  } : ? seq(t, "br") {
+    ^ OP_BR
+  } : ? seq(t, "brc") {
+    ^ OP_BRC
+  } : ? seq(t, "fbrc") {
+    ^ OP_FBRC
+  } : ? seq(t, "jmp") {
+    ^ OP_JMP
+  } : ? seq(t, "ret") {
+    ^ OP_RET
+  } : ? seq(t, "label") {
+    ^ OP_LABEL
+  } : ? seq(t, "trap") {
+    ^ OP_TRAP
+  } : ? seq(t, "rawbytes") {
+    ^ OP_RAWBYTES
+  }
+  ^ OP_NONE
+}
+
+; ---- operand values ---------------------------------------------------------------
+
+@ iv_add (f *%Front, x %IV) s64 {
+  ; the room check in line (vpush calls vreserve for every operand)
+  ? f.ivs.n == f.ivs.cap {
+    vreserve(&f.ivs, f.ivs.n + 1)
+  }
+  f.ivs.p[f.ivs.n] = x
+  f.ivs.n += 1
+  ^ f.ivs.n - 1
+}
+
+@ iv_none () s64 {
+  ^ 0
+}
+
+@ kint (f *%Front, x s64) s64 {
+  ^ iv_add(f, %IV{ k: IV_INT, n: x })
+}
+
+; an integer: inline when it fits s64 (the same value kint makes), else in f.bigs
+@ kbig (f *%Front, x %Big) s64 {
+  $ lo s64 = s64(bg_low64(&x))
+  $ fit %Big = bg_s64(lo)
+  ? bg_cmp(&x, &fit) == 0 {
+    ^ kint(f, lo)
+  }
+  vpush(&f.bigs, x)
+  ^ iv_add(f, %IV{ k: IVS_BIG, n: f.bigs.n - 1 })
+}
+
+@ kbool (f *%Front, x b) s64 {
+  $~ bn s64 = 0
+  ? x {
+    bn = 1
+  }
+  ^ iv_add(f, %IV{ k: IV_BOOL, n: bn })
+}
+
+@ kflt (f *%Front, x f64) s64 {
+  ^ iv_add(f, %IV{ k: IV_FLT, n: s64(f64bits(x)) })
+}
+
+@ kstr (f *%Front, t %Str) s64 {
+  vpush(&f.strs, t)
+  ^ iv_add(f, %IV{ k: IV_STR, n: f.strs.n - 1 })
+}
+
+@ kbytes (f *%Front, t %Str) s64 {
+  vpush(&f.strs, t)
+  ^ iv_add(f, %IV{ k: IV_BYTES, n: f.strs.n - 1 })
+}
+
+@ kty (f *%Front, t s64) s64 {
+  ^ iv_add(f, %IV{ k: IV_TYPE, n: t })
+}
+
+@ kslot (f *%Front, s s64) s64 {
+  ^ iv_add(f, %IV{ k: IV_SLOT, n: s })
+}
+
+; a list of pool indexes
+@ klist (f *%Front, items %Vec<s64>) s64 {
+  ^ iv_add(f, %IV{ k: IV_LIST, n: lpack(f, items) })
+}
+
+; the items of a list are copied into the flat store f.litems, so the caller keeps its own vector
+; (and may free it). The list's number is its index in f.lstart and f.llen (its start and length).
+@ lpack (f *%Front, items %Vec<s64>) s64 {
+  vpush(&f.lstart, f.litems.n)
+  vpush(&f.llen, items.n)
+  vreserve(&f.litems, f.litems.n + items.n)
+  * k 0 items.n {
+    f.litems.p[f.litems.n + k] = items.p[k]
+  }
+  f.litems.n += items.n
+  ^ f.lstart.n - 1
+}
+
+@ kfn (f *%Front, name %Str) s64 {
+  vpush(&f.strs, name)
+  ^ iv_add(f, %IV{ k: IV_FUNC, n: f.strs.n - 1 })
+}
+
+; ---- reading an operand -----------------------------------------------------------------
+;
+; The only readers of the pool's records. ivk is the kind, ivsmall whether an integer is stored
+; inline, ivn the low word of an integer (0 for other kinds), ivnum the number of an operand (the
+; integer's low word, a bool's 0 or 1, a type or slot number, 1 for a tuple, else 0), ivbig the
+; integer, ivt the text, ivfv the float, ivlen and ivitem the items of a list.
+
+@ ivk (f *%Front, i s64) s64 {
+  $ k s64 = f.ivs.p[i].k
+  ? k == IVS_BIG {
+    ^ IV_INT
+  } : ? k == IVS_TUP {
+    ^ IV_LIST
+  }
+  ^ k
+}
+
+; an integer stored inline (its value in n); a big one is in f.bigs
+@ ivsmall (f *%Front, i s64) b {
+  ^ f.ivs.p[i].k == IV_INT
+}
+
+@ ivn (f *%Front, i s64) s64 {
+  ? f.ivs.p[i].k == IV_INT {
+    ^ f.ivs.p[i].n
+  } : ? f.ivs.p[i].k == IVS_BIG {
+    ^ s64(bg_low64(&f.bigs.p[f.ivs.p[i].n]))
+  }
+  ^ 0
+}
+
+@ ivnum (f *%Front, i s64) s64 {
+  $ k s64 = ivk(f, i)
+  ? k == IV_INT {
+    ^ ivn(f, i)
+  } : ? (k == IV_BOOL) || (k == IV_TYPE) || (k == IV_SLOT) {
+    ^ f.ivs.p[i].n
+  } : ? (k == IV_LIST) && (f.ivs.p[i].k == IVS_TUP) {
+    ^ 1
+  }
+  ^ 0
+}
+
+@ ivbig (f *%Front, i s64) %Big {
+  ? f.ivs.p[i].k == IVS_BIG {
+    ^ f.bigs.p[f.ivs.p[i].n]
+  } : ? f.ivs.p[i].k == IV_INT {
+    ^ bg_s64(f.ivs.p[i].n)
+  }
+  ^ bg_zero()
+}
+
+@ ivt (f *%Front, i s64) %Str {
+  $ k s64 = f.ivs.p[i].k
+  ? (k == IV_STR) || (k == IV_BYTES) || (k == IV_FUNC) {
+    ^ f.strs.p[f.ivs.p[i].n]
+  }
+  ^ ""
+}
+
+@ ivfv (f *%Front, i s64) f64 {
+  ? f.ivs.p[i].k == IV_FLT {
+    ^ \fbits(u64(f.ivs.p[i].n))
+  }
+  ^ 0.0
+}
+
+@ ivty (f *%Front, i s64) s64 {
+  ? ivk(f, i) == IV_TYPE {
+    ^ f.ivs.p[i].n
+  }
+  ^ -1
+}
+
+; the number of items of a list operand (0 for other kinds)
+@ ivlen (f *%Front, i s64) s64 {
+  ? ivk(f, i) == IV_LIST {
+    ^ f.llen.p[f.ivs.p[i].n]
+  }
+  ^ 0
+}
+
+; item k of a list operand (its pool index)
+@ ivitem (f *%Front, i s64, k s64) s64 {
+  ^ f.litems.p[f.lstart.p[f.ivs.p[i].n] + k]
+}
+
+; ---- instructions -----------------------------------------------------------------
+
+; one instruction with its operands (0 for a None operand); the op code is made from the text here
+@ ins_new (op %Str, a s64, b s64, c s64, d s64, e s64) %Ins {
+  ^ %Ins{ op: op, k: opc_of(op), o1: a, o2: b, o3: c, o4: d, o5: e }
+}
+
+; a rewrite of an instruction's op text, with its code (the operands stay)
+@ ins_setop (ins *%Ins, op %Str) v {
+  ins.op = op
+  ins.k = opc_of(op)
+}
+
+; Func.emit: one instruction with its operands (0 for a None operand)
+@ em (f *%Front, op %Str, a s64, b s64, c s64, d s64, e s64) v {
+  ; after an error in the function being lowered nothing is emitted or numbered (see front_fail)
+  ? f.dead {
+    ^
+  }
+  vpush(&f.ins, ins_new(op, a, b, c, d, e))
+  ^
+}
+
+; ---- registers and slots ----------------------------------------------------------
+
+; Func.vreg(is_float): a new virtual register, numbered from 0 in the function
+@ fv_new (f *%Front, flt b) s64 {
+  ? f.dead {
+    ^ 0
+  }
+  $~ fl s64 = 0
+  ? flt {
+    fl = 1
+  }
+  vpush(&f.vfl, fl)
+  vpush(&f.vvt, -1)
+  ^ (f.vfl.n - 1) - f.cur_vbase
+}
+
+; a vector register of type t (newv does this for a vec type)
+@ fv_vec (f *%Front, t s64) s64 {
+  ? f.dead {
+    ^ 0
+  }
+  $ v s64 = fv_new(f, 1)
+  f.vvt.p[f.cur_vbase + v] = t
+  ^ v
+}
+
+; Func.slot(size, align, name): a new stack slot, numbered from 0 in the function
+@ fs_new (f *%Front, size s64, align s64, name %Str) s64 {
+  ? f.dead {
+    ^ 0
+  }
+  vpush(&f.slots, %ISlot{ size: size, align: align, off: 0, name: name })
+  ^ (f.slots.n - 1) - f.cur_sbase
+}
+
+; Func.label(hint): ".<hint><n>_<function name>", the entry function's name being "start"
+@ lab_new (f *%Front, hint %Str) %Str {
+  ? f.dead {
+    ^ ""
+  }
+  f.cur_nlab += 1
+  $~ who %Str = f.cur_name
+  ? seq(who, "@!") {
+    who = "start"
+  }
+  ^ \fmt(".{}{}_{}", hint, f.cur_nlab, who)
+}
+
+; ---- scope entries ----------------------------------------------------------------
+
+@ ent_new (f *%Front, kind s64, val s64, ty s64, mut b) s64 {
+  vpush(&f.ents, %Binding{ kind: kind, val: val, ty: ty, mut: mut })
+  ^ f.ents.n - 1
+}
+
+; ---- functions --------------------------------------------------------------------
+
+; ir.Func(name, [], ret, sret): the function starts with no parameters, no vregs, no slots
+@ fn_begin (f *%Front, name %Str, ret s64, sret b) v {
+  f.cur_name = name
+  f.cur_ret = ret
+  f.cur_sret = -1
+  f.cur_pars = vnew<%Par>()
+  f.cur_vbase = f.vfl.n
+  f.cur_sbase = f.slots.n
+  f.cur_nlab = 0
+  f.cur_calls = 0
+  f.cur_i0 = f.ins.n
+  f.cur_sret_on = sret
+  ^
+}
+
+; the function's record, appended to f.funcs; its runs of instructions, slots and vregs end here
+@ fn_end (f *%Front) v {
+  vpush(&f.funcs, %IFn{ name: f.cur_name, pars: f.cur_pars, ret: f.cur_ret, sret: f.cur_sret_on, vbase: f.cur_vbase, nvreg: f.vfl.n - f.cur_vbase, sbase: f.cur_sbase, nslot: f.slots.n - f.cur_sbase, i0: f.cur_i0, i1: f.ins.n, calls: f.cur_calls })
+  ^
+}
+
+; a parameter of the function being lowered (ir.Func.params), its home a pool index
+@ par_add (f *%Front, name %Str, ty s64, v s64) v {
+  vpush(&f.cur_pars, %Par{ name: name, ty: ty, home: kint(f, v) })
+  ^
+}

@@ -1,0 +1,10 @@
+; flags: --dump=decls
+$$ K vec2 = vec2(1.0, 2.0) * 2.0
+$$ M mat2 = mat2(1.0, 0.0, 0.0, 1.0)
+$$ A [2]vec2 = [vec2(1.0, 2.0), K]
+$$ N s64 = 3
+$$ IV ivec3 = ivec3(1, -2, 3)
+$$ NEG vec3 = -vec3(0.5, 1, 2)
+@! () s64 {
+  ^ N
+}

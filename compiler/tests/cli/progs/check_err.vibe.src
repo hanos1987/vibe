@@ -1,0 +1,6 @@
+<<"std.vibe"
+
+@! () s64 {
+  $ x s64 = "not a number"
+  ^ x
+}

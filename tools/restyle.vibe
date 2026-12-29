@@ -1,0 +1,608 @@
+; tools/restyle.vibe: the VIBE port of tools/restyle.py. It rewrites each file in the economical
+; 0.2 style, in place, and prints "restyled <path>" for it, as restyle.py does. Build it with the
+; native compiler, then run it on the files:
+;
+;   ./vibec tools/restyle.vibe -o /tmp/vibe-restyle
+;   /tmp/vibe-restyle file.vibe ...
+;
+; The changes are the same as restyle.py's: outer parentheses a level does not need, x = x + 1
+; to x += 1, and $~ i s64 = 0 to $~ i = 0 for integer and float literals. The rules are read
+; from the Python one by one, and every regular expression is written out by hand.
+;
+; Exit 0 when every file is done. A file that cannot be read, or is not UTF-8, ends the run with
+; exit 1 at once, and the files before it stay rewritten, as in restyle.py. There is no stdout
+; mode: restyle.py has none either.
+;
+; Differences from restyle.py: \s is Python's full whitespace set. \w and \d are exact for ASCII;
+; for other characters \w is a table of the common letter and digit blocks, not the full Unicode
+; table, and \d is ASCII only. Line ends are read as Python reads them: \r\n and a lone \r end a
+; line like \n does, and the output has \n.
+
+<<"std.vibe"
+<<"heap.vibe"
+<<"fs.vibe"
+
+; the (first, last) codepoint pairs of Python's \s, that is str.isspace()
+$ SPACE [20]s64 = [9, 13, 28, 32, 133, 133, 160, 160, 5760, 5760, 8192, 8202, 8232, 8233, 8239, 8239, 8287, 8287, 12288, 12288]
+$$ NSPACE s64 = 10
+
+; the (first, last) codepoint pairs of Python's \w: ASCII letters, digits and _, then the
+; letter blocks of the common scripts, approximate for non-ASCII
+$ WORD [70]s64 = [0x30, 0x39, 0x41, 0x5A, 0x5F, 0x5F, 0x61, 0x7A, 0xAA, 0xAA, 0xB5, 0xB5, 0xBA, 0xBA, 0xC0, 0xD6, 0xD8, 0xF6, 0xF8, 0x2C1, 0x370, 0x374, 0x376, 0x377, 0x37A, 0x37D, 0x37F, 0x37F, 0x386, 0x386, 0x388, 0x3FF, 0x400, 0x481, 0x48A, 0x52F, 0x531, 0x556, 0x561, 0x587, 0x5D0, 0x5EA, 0x620, 0x64A, 0x660, 0x669, 0x1E00, 0x1FFF, 0x3041, 0x3096, 0x30A1, 0x30FA, 0x3400, 0x4DBF, 0x4E00, 0x9FFF, 0xAC00, 0xD7A3, 0xF900, 0xFAFF, 0xFF10, 0xFF19, 0xFF21, 0xFF3A, 0xFF41, 0xFF5A, 0xFF66, 0xFFDC, 0x20000, 0x2A6DF]
+$$ NWORD s64 = 35
+
+; the binary operators of restyle.py's BIN, in its order
+$ BIN [18]%Str = ["<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "+", "-", "*", "/", "%", "&", "|", "^", "<", ">"]
+
+; the characters that, just before a - & or * (after its spaces), make it a unary operator
+$ PREVSET %Str = "(,=<>!&|+-*/%^["
+
+; the buffers the current line made, freed when the line is done
+$~ pool %Vec<*u8>
+
+; ---- characters ---------------------------------------------------------------------------
+
+; does (first, last) pair k of the table t hold c
+@ in_ranges (c s64, t *s64, np s64) b {
+  * k 0 np {
+    ? (c >= t[2 * k]) && (c <= t[(2 * k) + 1]) {
+      ^ b(1)
+    }
+  }
+  ^ b(0)
+}
+
+; Python's \s
+@ is_space (c s64) b {
+  ^ in_ranges(c, &SPACE[0], NSPACE)
+}
+
+; Python's \w, and the class [\w.\[\]']
+@ is_word (c s64) b {
+  ^ in_ranges(c, &WORD[0], NWORD)
+}
+
+@ in_class (c s64) b {
+  ^ is_word(c) || (c == 46) || (c == 91) || (c == 93) || (c == 39)
+}
+
+; the byte length of the character that starts at byte i
+@ cp_len (s %Str, i s64) s64 {
+  $ c s64 = s64(s.p[i])
+  ? c < 0x80 {
+    ^ 1
+  }
+  ? c < 0xE0 {
+    ^ 2
+  }
+  ? c < 0xF0 {
+    ^ 3
+  }
+  ^ 4
+}
+
+; the codepoint of the character that starts at byte i; s is valid UTF-8
+@ cp_at (s %Str, i s64) s64 {
+  $ n s64 = cp_len(s, i)
+  $~ r s64 = s64(s.p[i])
+  ? n == 1 {
+    ^ r
+  }
+  r = (r & (0xFF >> (n + 1)))
+  * k 1 n {
+    r = ((r << 6) | (s64(s.p[i + k]) & 0x3F))
+  }
+  ^ r
+}
+
+; the byte where the character that ends just before byte i starts
+@ prev_start (s %Str, i s64) s64 {
+  $~ j s64 = i - 1
+  * (j > 0) && ((s64(s.p[j]) & 0xC0) == 0x80) {
+    j -= 1
+  }
+  ^ j
+}
+
+; the codepoint of the last character before byte i that is not whitespace, or -1
+@ prev_nonspace (s %Str, i s64) s64 {
+  $~ e s64 = i
+  * e > 0 {
+    $ j s64 = prev_start(s, e)
+    ? !is_space(cp_at(s, j)) {
+      ^ cp_at(s, j)
+    }
+    e = j
+  }
+  ^ -1
+}
+
+; is the byte at i the start of a whitespace character
+@ sp_at (s %Str, i s64) b {
+  ^ (i < s.n) && is_space(cp_at(s, i))
+}
+
+; is the byte at i the start of a word character
+@ wd_at (s %Str, i s64) b {
+  ^ (i < s.n) && is_word(cp_at(s, i))
+}
+
+; is the byte at i the start of a character in the class [\w.\[\]']
+@ cls_at (s %Str, i s64) b {
+  ^ (i < s.n) && in_class(cp_at(s, i))
+}
+
+; does t occur in s at byte i
+@ at_str (s %Str, i s64, t %Str) b {
+  ^ (i >= 0) && ((i + t.n) <= s.n) && beq(s.p + i, t.p, t.n)
+}
+
+; the string with its leading and trailing whitespace removed, as Python's str.strip()
+@ strip_u (s %Str) %Str {
+  $~ a s64 = 0
+  * sp_at(s, a) {
+    a += cp_len(s, a)
+  }
+  $~ b s64 = s.n
+  * (b > a) && is_space(cp_at(s, prev_start(s, b))) {
+    b = prev_start(s, b)
+  }
+  ^ ssub(s, a, b)
+}
+
+; ---- the rewrite rules, one per regular expression in restyle.py -------------------------
+
+; is s "-?\d+" (ASCII digits)
+@ is_int (s %Str) b {
+  $~ i s64 = 0
+  ? (s.n > 0) && (s.p[0] == `-) {
+    i = 1
+  }
+  ? i >= s.n {
+    ^ b(0)
+  }
+  * i < s.n {
+    ? (s.p[i] < `0) || (s.p[i] > `9) {
+      ^ b(0)
+    }
+    i += 1
+  }
+  ^ b(1)
+}
+
+; is s "-?\d+\.\d+" (ASCII digits)
+@ is_float (s %Str) b {
+  $~ i s64 = 0
+  ? (s.n > 0) && (s.p[0] == `-) {
+    i = 1
+  }
+  $~ nd s64 = 0
+  * (i < s.n) && (s.p[i] >= `0) && (s.p[i] <= `9) {
+    i += 1
+    nd += 1
+  }
+  ? (nd == 0) || (i >= s.n) || (s.p[i] != `.) {
+    ^ b(0)
+  }
+  i += 1
+  $~ nf s64 = 0
+  * (i < s.n) && (s.p[i] >= `0) && (s.p[i] <= `9) {
+    i += 1
+    nf += 1
+  }
+  ? (nf == 0) || (i != s.n) {
+    ^ b(0)
+  }
+  ^ b(1)
+}
+
+; a buffer's bytes, kept until the line is done
+@ own (b *%Buf) %Str {
+  vpush(&pool, b.p)
+  ^ bstr(b)
+}
+
+; the bitmask of the BIN operators at depth 0 of s, as depth0_ops() gives them; bit k is BIN[k]
+@ depth0_ops (s %Str) s64 {
+  $~ ops s64 = 0
+  $~ d s64 = 0
+  $~ i s64 = 0
+  $~ instr s64 = 0
+  * i < s.n {
+    $ c s64 = s64(s.p[i])
+    ? instr != 0 {
+      ? c == 92 {
+        i += 2
+        *>
+      }
+      ? c == instr {
+        instr = 0
+      }
+      i += 1
+      *>
+    }
+    ? c == 34 {
+      instr = c
+    } : ? c == 96 {
+      ? ((i + 1) < s.n) && (s.p[i + 1] == 92) {
+        i += 3
+      } : {
+        i += 2
+      }
+      *>
+    } : ? (c == 40) || (c == 91) || (c == 123) {
+      d += 1
+    } : ? (c == 41) || (c == 93) || (c == 125) {
+      d -= 1
+    } : ? d == 0 {
+      $~ k s64 = 0
+      * k < 18 {
+        ? at_str(s, i, BIN[k]) {
+          $ c2 s64 = prev_nonspace(s, i)
+          $ unary b = (k == 9) || (k == 10) || (k == 13)
+          $ before b = (c2 < 0) || ((c2 < 128) && (sidx(PREVSET, u8(c2)) >= 0))
+          ? !(unary && before) {
+            ops = (ops | (1 << k))
+            i += BIN[k].n - 1
+          }
+          *<
+        }
+        k += 1
+      }
+    }
+    i += 1
+  }
+  ^ ops
+}
+
+; restyle.py's balanced(): the brackets of s close as they open, and none is left over
+@ balanced (s %Str) b {
+  $~ d s64 = 0
+  $~ i s64 = 0
+  $~ instr s64 = 0
+  * i < s.n {
+    $ c s64 = s64(s.p[i])
+    ? instr != 0 {
+      ? c == 92 {
+        i += 2
+        *>
+      }
+      ? c == instr {
+        instr = 0
+      }
+    } : ? c == 34 {
+      instr = c
+    } : ? c == 96 {
+      ? ((i + 1) < s.n) && (s.p[i + 1] == 92) {
+        i += 3
+      } : {
+        i += 2
+      }
+      *>
+    } : ? (c == 40) || (c == 91) || (c == 123) {
+      d += 1
+    } : ? (c == 41) || (c == 93) || (c == 125) {
+      d -= 1
+      ? d < 0 {
+        ^ b(0)
+      }
+    }
+    i += 1
+  }
+  ^ d == 0
+}
+
+; restyle.py's strip_outer(): drop the outer brackets while they add nothing
+@ strip_outer (x %Str) %Str {
+  $~ e %Str = strip_u(x)
+  * (e.n >= 2) && (e.p[0] == 40) && (e.p[e.n - 1] == 41) && balanced(ssub(e, 1, e.n - 1)) {
+    $ inner %Str = strip_u(ssub(e, 1, e.n - 1))
+    $ ops s64 = depth0_ops(inner)
+    ? (ops & (ops - 1)) != 0 {
+      *<
+    }
+    e = inner
+  }
+  ^ e
+}
+
+; the first rule: "$ x s64 = 5" to "$ x = 5" for an integer or float literal, the type dropped
+@ bind_rule (body %Str) %Str {
+  $~ p s64 = 0
+  ? sstarts(body, "$ ") {
+    p = 2
+  } : ? sstarts(body, "$~ ") {
+    p = 3
+  } : {
+    ^ body
+  }
+  $~ q s64 = p
+  * wd_at(body, q) {
+    q += cp_len(body, q)
+  }
+  ? (q == p) || ((q + 8) > body.n) || (body.p[q] != 32) {
+    ^ body
+  }
+  $ ty %Str = ssub(body, q + 1, q + 4)
+  $ is_i b = seq(ty, "s64")
+  $ is_f b = seq(ty, "f64")
+  ? !((is_i || is_f) && sstarts(ssub(body, q + 4, body.n), " = ")) {
+    ^ body
+  }
+  $ rest %Str = ssub(body, q + 7, body.n)
+  $ st %Str = strip_u(rest)
+  $~ ok b = b(0)
+  ? is_i {
+    ok = is_int(st)
+  } : {
+    ok = is_float(st)
+  }
+  ? !ok {
+    ^ body
+  }
+  $~ bf %Buf = bnew()
+  bps(&bf, ssub(body, 0, p - 1))
+  bps(&bf, " ")
+  bps(&bf, ssub(body, p, q))
+  bps(&bf, " = ")
+  bps(&bf, rest)
+  ^ own(&bf)
+}
+
+; the second rule: "x = (x + y)" to "x += y", when the right side is one operator or none
+@ compound_rule (body %Str) %Str {
+  $~ n s64 = body.n
+  $~ k s64 = 0
+  * cls_at(body, k) {
+    k += cp_len(body, k)
+  }
+  ? (k == 0) || !at_str(body, k, " = (") {
+    ^ body
+  }
+  $~ m s64 = k + 4
+  * (m < n) && !sp_at(body, m) {
+    m += cp_len(body, m)
+  }
+  ? ((m == (k + 4)) || (m >= n) || (body.p[m] != 32)) {
+    ^ body
+  }
+  $~ p s64 = m + 1
+  $~ e s64 = p
+  ? (p < n) && (sidx("-+*/%&|^", body.p[p]) >= 0) {
+    e = p + 1
+  } : ? at_str(body, p, "<<") || at_str(body, p, ">>") {
+    e = p + 2
+  } : {
+    ^ body
+  }
+  ? (((e + 3) > n) || (body.p[e] != 32) || (body.p[n - 1] != 41)) {
+    ^ body
+  }
+  ? !seq(ssub(body, 0, k), ssub(body, k + 4, m)) {
+    ^ body
+  }
+  $ rhs %Str = ssub(body, e + 1, n - 1)
+  ? !balanced(rhs) {
+    ^ body
+  }
+  $ wrapped b = (rhs.p[0] == 40) && (rhs.p[rhs.n - 1] == 41)
+  ? !((depth0_ops(rhs) == 0) || wrapped) {
+    ^ body
+  }
+  $~ bf %Buf = bnew()
+  bps(&bf, ssub(body, 0, k))
+  bps(&bf, " ")
+  bps(&bf, ssub(body, p, e))
+  bps(&bf, "= ")
+  bps(&bf, strip_outer(rhs))
+  ^ own(&bf)
+}
+
+; the third rule: "? (c) {", "* (c) {", "?? (e) {", "^ (e)" and "x = (e)" lose their brackets when
+; they add nothing; restyle.py tries the "? ", "* ", "?? ", "^ " form first and then the "x = (" form
+@ bracket_rule (body %Str) %Str {
+  $~ n s64 = body.n
+  $~ p s64 = 0
+  ? sstarts(body, "? ") || sstarts(body, "* ") || sstarts(body, "^ ") {
+    p = 2
+  } : ? sstarts(body, "?? ") {
+    p = 3
+  } : {
+    ^ bracket_assign(body)
+  }
+  ? (p >= n) || (body.p[p] != 40) {
+    ^ body
+  }
+  $~ j s64 = -1
+  $~ tail %Str = %Str{ p: *u8(0), n: 0 }
+  ? ((n - 3) >= (p + 1)) && at_str(body, n - 3, ") {") {
+    j = n - 3
+    tail = " {"
+  } : ? ((n - 1) >= (p + 1)) && (body.p[n - 1] == 41) {
+    j = n - 1
+  }
+  ? j < 0 {
+    ^ body
+  }
+  ? !balanced(ssub(body, p + 1, j)) {
+    ^ body
+  }
+  $~ bf %Buf = bnew()
+  bps(&bf, ssub(body, 0, p))
+  bps(&bf, strip_outer(ssub(body, p, j + 1)))
+  bps(&bf, tail)
+  ^ own(&bf)
+}
+
+; the "x = (e)" form of the third rule
+@ bracket_assign (body %Str) %Str {
+  $~ n s64 = body.n
+  $~ k s64 = 0
+  * cls_at(body, k) {
+    k += cp_len(body, k)
+  }
+  ? (k == 0) || !at_str(body, k, " = (") {
+    ^ body
+  }
+  ? (((n - 1) < (k + 4)) || (body.p[n - 1] != 41)) {
+    ^ body
+  }
+  ? !balanced(ssub(body, k + 4, n - 1)) {
+    ^ body
+  }
+  $~ bf %Buf = bnew()
+  bps(&bf, ssub(body, 0, k + 3))
+  bps(&bf, strip_outer(ssub(body, k + 3, n)))
+  ^ own(&bf)
+}
+
+; restyle.py's restyle_line(): the line without its newline, written to out without one
+@ restyle_line (line %Str, out *%Buf) v {
+  $~ a s64 = 0
+  * sp_at(line, a) {
+    a += cp_len(line, a)
+  }
+  $~ body %Str = ssub(line, a, line.n)
+  $~ comment %Str = %Str{ p: *u8(0), n: 0 }
+  $ semi s64 = sidx(line, `;)
+  ? semi >= 0 {
+    $~ r s64 = semi
+    * (r > a) && sp_at(line, prev_start(line, r)) {
+      r = prev_start(line, r)
+    }
+    body = ssub(line, a, r)
+    comment = ssub(line, r, line.n)
+  }
+  ? body.n == 0 {
+    bps(out, line)
+    ^
+  }
+  body = bind_rule(body)
+  body = compound_rule(body)
+  body = bracket_rule(body)
+  bps(out, ssub(line, 0, a))
+  bps(out, body)
+  bps(out, comment)
+}
+
+; the lines of src with their newlines, as Python's universal newlines read them
+@ restyle_text (src %Str, ob *%Buf) v {
+  $~ ls s64 = 0
+  * ls < src.n {
+    $~ e s64 = ls
+    * (e < src.n) && (src.p[e] != 10) && (src.p[e] != 13) {
+      e += 1
+    }
+    $ line %Str = ssub(src, ls, e)
+    restyle_line(line, ob)
+    * pool.n > 0 {
+      pool.n -= 1
+      del(pool.p[pool.n])
+    }
+    ? e >= src.n {
+      *<
+    }
+    bpc(ob, 10)
+    ? (src.p[e] == 13) && ((e + 1) < src.n) && (src.p[e + 1] == 10) {
+      ls = e + 2
+    } : {
+      ls = e + 1
+    }
+  }
+}
+
+; is s valid UTF-8, as Python's strict decoder reads it
+@ utf8_ok (s %Str) b {
+  $~ i s64 = 0
+  * i < s.n {
+    $ c s64 = s64(s.p[i])
+    $~ need s64 = 0
+    $~ lo s64 = 128
+    $~ hi s64 = 191
+    ? c < 0x80 {
+      i += 1
+      *>
+    }
+    ? (c >= 0xC2) && (c <= 0xDF) {
+      need = 1
+    } : ? (c >= 0xE0) && (c <= 0xEF) {
+      need = 2
+      ? c == 0xE0 {
+        lo = 0xA0
+      }
+      ? c == 0xED {
+        hi = 0x9F
+      }
+    } : ? (c >= 0xF0) && (c <= 0xF4) {
+      need = 3
+      ? c == 0xF0 {
+        lo = 0x90
+      }
+      ? c == 0xF4 {
+        hi = 0x8F
+      }
+    } : {
+      ^ b(0)
+    }
+    ? (i + need) >= s.n {
+      ^ b(0)
+    }
+    * k 1 (need + 1) {
+      $ d s64 = s64(s.p[i + k])
+      ? k == 1 {
+        ? (d < lo) || (d > hi) {
+          ^ b(0)
+        }
+      } : ? (d < 128) || (d > 191) {
+        ^ b(0)
+      }
+    }
+    i += need + 1
+  }
+  ^ b(1)
+}
+
+; the file at path, rewritten in place; exit 1 when it cannot be read or is not UTF-8
+@ restyle_file (path %Str) v {
+  ?? read_file(path) {
+    |Ok(src) {
+      ? !utf8_ok(src) {
+        pe("restyle.vibe: not UTF-8: ")
+        pe(path)
+        pe("\n")
+        ex(1)
+      }
+      $~ ob %Buf = bnew()
+      restyle_text(src, &ob)
+      ?? write_file(path, bstr(&ob)) {
+        |Ok(n) {
+          ^
+        }
+        |Err(e) {
+          pe("restyle.vibe: cannot write ")
+          pe(path)
+          pe("\n")
+          ex(1)
+        }
+      }
+    }
+    |Err(e) {
+      pe("restyle.vibe: cannot read ")
+      pe(path)
+      pe("\n")
+      ex(1)
+    }
+  }
+}
+
+@! () s64 {
+  $ n s64 = argc()
+  * i 1 n {
+    $ path %Str = arg(i)
+    restyle_file(path)
+    ps("restyled ")
+    ps(path)
+    ps("\n")
+  }
+  ^ 0
+}

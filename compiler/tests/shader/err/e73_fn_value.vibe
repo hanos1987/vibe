@@ -1,0 +1,12 @@
+; err: e73_fn_value.vibe:7:3: shader 'fs': shader code can't use function pointers
+; exit: 1
+@ twice (x f32) f32 {
+  ^ x * 2.0
+}
+@\fragment fs (o f32 \loc(0)) vec4 {
+  $~ g @(f32) f32 = @twice
+  ^ vec4(g(o))
+}
+@! () s64 {
+  ^ 0
+}

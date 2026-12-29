@@ -3,6 +3,7 @@
 ; kernel through the \N syscall form. No libc.
 
 <<"sys.vibe"
+<<"fpcore.vibe"
 
 ; ---- process ---------------------------------------------------------------
 
@@ -117,6 +118,18 @@
 
 @ cp (d *u8, s *u8, n s64) v {
   $~ i = 0
+  ; word copy is safe when d is not inside (s, s+n); the byte loop keeps the smear case
+  ? (n >= 8) && ((s64(d) <= s64(s)) || (s64(d) >= (s64(s) + n))) {
+    $ dw *u64 = *u64(d)
+    $ sw *u64 = *u64(s)
+    $~ w s64 = n / 8
+    $~ j = 0
+    * j < w {
+      dw[j] = sw[j]
+      j += 1
+    }
+    i = w * 8
+  }
   * i < n {
     d[i] = s[i]
     i += 1
@@ -126,6 +139,21 @@
 
 @ set (d *u8, c u8, n s64) v {
   $~ i = 0
+  ; the 8-byte pattern of c, stored one word at a time
+  $~ pat u64 = u64(c)
+  pat = pat | (pat << 8)
+  pat = pat | (pat << 16)
+  pat = pat | (pat << 32)
+  ? n >= 8 {
+    $ dw *u64 = *u64(d)
+    $~ w s64 = n / 8
+    $~ j = 0
+    * j < w {
+      dw[j] = pat
+      j += 1
+    }
+    i = w * 8
+  }
   * i < n {
     d[i] = c
     i += 1
@@ -344,52 +372,191 @@
   ^ tok
 }
 
-; signed decimal to integer, with an optional leading - ; stops at the
-; first non-digit
-@ sint (s %Str) s64 {
-  $~ i = 0
+; ---- number readers ----------------------------------------------------------
+; sint and sfloat read the number at the start of s and ignore what follows it;
+; text with no number reads as 0. Use sint_chk and sfloat_chk for input that
+; may be wrong: they take the whole of s or return an error.
+
+$$ NUM_EINVAL s64 = -22                  ; not a number, or bytes left over
+$$ NUM_ERANGE s64 = -34                  ; a number the type cannot hold
+
+%SNum { v s64, n s64, over b }           ; value, bytes read, out of range
+
+@ sint_scan (s %Str) %SNum {
+  $~ i s64 = 0
   $~ neg b = 0
-  ? (s.n > 0) && (s.p[0] == `-) {
-    neg = 1
+  ? (s.n > 0) && ((s.p[0] == `-) || (s.p[0] == `+)) {
+    neg = (s.p[0] == `-)
     i = 1
   }
-  $~ v = 0
+  $~ lim u64 = 0x7FFFFFFFFFFFFFFF
+  ? neg {
+    lim = 0x8000000000000000
+  }
+  $~ v u64 = 0
+  $~ over b = 0
+  $~ nd s64 = 0
   * (i < s.n) && (s.p[i] >= `0) && (s.p[i] <= `9) {
-    v = (v * 10) + s64(s.p[i] - `0)
+    $ d u64 = u64(s.p[i] - `0)
+    ? v > ((lim - d) / 10) {
+      over = 1
+      v = lim
+    }
+    ? !over {
+      v = (v * 10) + d
+    }
     i += 1
+    nd += 1
+  }
+  ? nd == 0 {
+    ^ %SNum{ v: 0, n: 0, over: 0 }
   }
   ? neg {
-    ^ -v
+    v = 0 - v
   }
-  ^ v
+  ^ %SNum{ v: s64(v), n: i, over: over }
 }
 
-; decimal with an optional fraction and sign, e.g. "-3.25"
-@ sfloat (s %Str) f64 {
-  $~ i = 0
-  $~ neg b = 0
-  ? (s.n > 0) && (s.p[0] == `-) {
-    neg = 1
+; signed decimal to integer, with an optional sign; stops at the first
+; non-digit (so "2e5" reads as 2). Past the range of s64 it gives the nearest
+; end of the range.
+@ sint (s %Str) s64 {
+  $ r %SNum = sint_scan(s)
+  ^ r.v
+}
+
+; all of s as an integer: an optional sign and digits, nothing else
+@ sint_chk (s %Str) %Res<s64, s64> {
+  $ r %SNum = sint_scan(s)
+  ? (r.n == 0) || (r.n != s.n) {
+    ^ %Res|Err(NUM_EINVAL)
+  }
+  ? r.over {
+    ^ %Res|Err(NUM_ERANGE)
+  }
+  ^ %Res|Ok(r.v)
+}
+
+; true if the three bytes at s[i] are a, b, c (lower case), ignoring case.
+; (No string literals here: they would be kept in every program.)
+@ snum_is (s %Str, i s64, a u8, b u8, c u8) b {
+  ? (s.n - i) < 3 {
+    ^ 0
+  }
+  ^ ((s.p[i] | 32) == a) && ((s.p[i + 1] | 32) == b) && ((s.p[i + 2] | 32) == c)
+}
+
+@ snum_digits (s %Str, i s64) s64 {
+  $~ j s64 = i
+  * (j < s.n) && (s.p[j] >= `0) && (s.p[j] <= `9) {
+    j += 1
+  }
+  ^ j - i
+}
+
+; the number of bytes of s that are a float: an optional sign, then "inf",
+; "infinity" or "nan" in any case, or digits with an optional point (at least
+; one digit on either side of it) and an optional exponent. 0 if there is none.
+@ sfloat_len (s %Str) s64 {
+  $~ i s64 = 0
+  ? (s.n > 0) && ((s.p[0] == `-) || (s.p[0] == `+)) {
     i = 1
   }
-  $~ v = 0.0
-  * (i < s.n) && (s.p[i] >= `0) && (s.p[i] <= `9) {
-    v = (v * 10.0) + f64(s64(s.p[i] - `0))
-    i += 1
+  ? snum_is(s, i, `n, `a, `n) {
+    ^ i + 3
   }
+  ? snum_is(s, i, `i, `n, `f) {
+    ? snum_is(s, i + 3, `i, `n, `i) && ((s.n - i) >= 8) {
+      ? ((s.p[i + 6] | 32) == `t) && ((s.p[i + 7] | 32) == `y) {
+        ^ i + 8
+      }
+    }
+    ^ i + 3
+  }
+  $~ nd s64 = snum_digits(s, i)
+  i += nd
   ? (i < s.n) && (s.p[i] == `.) {
     i += 1
-    $~ scale = 0.1
-    * (i < s.n) && (s.p[i] >= `0) && (s.p[i] <= `9) {
-      v += f64(s64(s.p[i] - `0)) * scale
-      scale *= 0.1
-      i += 1
+    $ nf s64 = snum_digits(s, i)
+    i += nf
+    nd += nf
+  }
+  ? nd == 0 {
+    ^ 0
+  }
+  ? (i < s.n) && ((s.p[i] | 32) == `e) {
+    $~ j s64 = i + 1
+    ? (j < s.n) && ((s.p[j] == `-) || (s.p[j] == `+)) {
+      j += 1
+    }
+    $ ne s64 = snum_digits(s, j)
+    ? ne > 0 {
+      i = j + ne
     }
   }
-  ? neg {
-    ^ -v
+  ^ i
+}
+
+; the value of s, where n = sfloat_len(s) and n > 0
+@ sfloat_val (s %Str, n s64) f64 {
+  $~ i s64 = 0
+  $~ sign u64 = 0
+  ? (s.p[0] == `-) || (s.p[0] == `+) {
+    i = 1
+    ? s.p[0] == `- {
+      sign = 0x8000000000000000
+    }
   }
-  ^ v
+  $ c u8 = s.p[i] | 32
+  ? c == `i {
+    ^ \fbits(sign | 0x7FF0000000000000)
+  }
+  ? c == `n {
+    ^ \fbits(sign | 0x7FF8000000000000)
+  }
+  ^ \fbits(fp_exact(ssub(s, 0, n)))
+}
+
+; decimal text to f64, correctly rounded: "-3.25", "2.7e-05", ".5", "inf",
+; "nan". Stops at the first byte that does not fit. Too large gives inf, too
+; small gives 0.
+@ sfloat (s %Str) f64 {
+  $ n s64 = sfloat_len(s)
+  ? n == 0 {
+    ? (s.n > 0) && (s.p[0] == `-) {
+      ^ \fbits(0x8000000000000000)
+    }
+    ^ 0.0
+  }
+  ^ sfloat_val(s, n)
+}
+
+; all of s as a float, with the syntax of sfloat. NUM_ERANGE for a finite number
+; too large for f64 (it would read as inf) or too small (it would read as 0).
+; "inf" and "nan" written out are accepted.
+@ sfloat_chk (s %Str) %Res<f64, s64> {
+  $ n s64 = sfloat_len(s)
+  ? (n == 0) || (n != s.n) {
+    ^ %Res|Err(NUM_EINVAL)
+  }
+  $ x f64 = sfloat_val(s, n)
+  $ mag u64 = \bits(x) & 0x7FFFFFFFFFFFFFFF
+  $ last u8 = s.p[n - 1] | 32
+  $ word b = (last == `f) || (last == `n) || (last == `y)
+  ? (mag == 0x7FF0000000000000) && (!word) {
+    ^ %Res|Err(NUM_ERANGE)
+  }
+  ? mag == 0 {
+    * i 0 n {
+      ? (s.p[i] | 32) == `e {
+        *<
+      }
+      ? (s.p[i] >= `1) && (s.p[i] <= `9) {
+        ^ %Res|Err(NUM_ERANGE)
+      }
+    }
+  }
+  ^ %Res|Ok(x)
 }
 
 ; the number of bytes of the UTF-8 character starting with byte c

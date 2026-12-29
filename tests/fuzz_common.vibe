@@ -1,0 +1,756 @@
+; tests/fuzz_common.vibe: the parts the two fuzzers share, written in VIBE: a deterministic random
+; number generator, the --vibec command line split into words, the repo root, a job runner that
+; runs several compiles or programs at once, and the driver that makes the batches, builds each
+; program in every mode, runs the builds and compares them. The WebAssembly builds run in one
+; headless Chrome (tools/wasmrun.vibe --batch), or by node with --node. tests/fuzz.vibe and tests/fuzz4.vibe
+; each give it a program generator. It is included by them, and it is not a test (both runners
+; skip it).
+
+<<"std.vibe"
+<<"heap.vibe"
+<<"fs.vibe"
+<<"proc.vibe"
+<<"jobs.vibe"
+<<"json.vibe"
+
+; ---- random numbers --------------------------------------------------------------------
+; xorshift64*: the same seed always gives the same programs. The numbers are not the ones
+; Python's random module gives, so the programs differ from the ones tests/fuzz.py makes.
+
+%Rng { s u64 }
+
+; a generator for seed; a few outputs are dropped so that nearby seeds start apart
+@ rng_new (seed s64) %Rng {
+  $~ r %Rng = %Rng{ s: (u64(seed) * 2862933555777941757) + 88172645463325252 }
+  * i 0 4 {
+    rnext(&r)
+  }
+  ^ r
+}
+
+@ rnext (r *%Rng) u64 {
+  $~ x u64 = r.s
+  x = x ^ (x >> 12)
+  x = x ^ (x << 25)
+  x = x ^ (x >> 27)
+  r.s = x
+  ^ x * 2685821657736338717
+}
+
+; a number from 0 up to n - 1 (n > 0)
+@ rnd (r *%Rng, n s64) s64 {
+  ^ s64(rnext(r) % u64(n))
+}
+
+; a number from lo up to hi, both included
+@ rrange (r *%Rng, lo s64, hi s64) s64 {
+  ^ lo + rnd(r, (hi - lo) + 1)
+}
+
+; a float from 0 up to, not including, 1
+@ rfloat (r *%Rng) f64 {
+  ^ f64(s64(rnext(r) >> 11)) / 9007199254740992.0
+}
+
+; a number from 0 up to hi, both included, for 64-bit unsigned values too
+@ rand_u (r *%Rng, hi u64) u64 {
+  ? hi == (~(u64(0))) {
+    ^ rnext(r)
+  }
+  ^ rnext(r) % (hi + 1)
+}
+
+; ---- the compiler command line -----------------------------------------------------------
+
+; the current folder
+@ cwd_str () %Str {
+  $ buf *u8 = alloc(4096)
+  $ r s64 = \79(buf, 4096)
+  ? r < 0 {
+    pe("fuzz: cannot read the current folder\n")
+    ex(1)
+  }
+  ^ %Str{ p: buf, n: ln(buf) }
+}
+
+; is path a folder
+@ isdir (path %Str) b {
+  ?? stat(path) {
+    |Ok(st) {
+      ^ ((st.mode & 61440) == 16384)
+    }
+    |Err(e) {
+      ^ b(0)
+    }
+  }
+  ^ b(0)
+}
+
+; the nearest folder, from dir up, that holds vibec and tests/; empty when there is none
+@ find_root (dir %Str) %Str {
+  $~ d %Str = dir
+  * 1 {
+    ? exists(pjoin(d, "vibec")) && isdir(pjoin(d, "tests")) {
+      ^ d
+    }
+    ? d.n <= 1 {
+      *<
+    }
+    d = dirname(d)
+  }
+  ^ %Str{ p: *u8(0), n: 0 }
+}
+
+; the words of a command line, as shlex reads them: spaces separate, quotes group, a backslash
+; takes the next byte; a path-like word (with a slash, or a file that exists) is made absolute
+@ split_cmd (cwd %Str, text %Str) %Vec<%Str> {
+  $~ words %Vec<%Str> = vnew<%Str>()
+  $~ bf %Buf = bnew()
+  $~ inword b = b(0)
+  $~ quote u8 = 0
+  $~ k s64 = 0
+  * k < text.n {
+    $ ch u8 = text.p[k]
+    ? (quote == 0) && sspace(ch) {
+      ? inword {
+        vpush(&words, bstr(&bf))
+        bf = bnew()
+        inword = b(0)
+      }
+    } : ? (quote == 0) && ((ch == `') || (ch == `")) {
+      quote = ch
+      inword = b(1)
+    } : ? (ch == `\\) && ((k + 1) < text.n) && ((quote == 0) || (quote == `")) {
+      k += 1
+      bpc(&bf, text.p[k])
+      inword = b(1)
+    } : ? (quote != 0) && (ch == quote) {
+      quote = 0
+    } : {
+      bpc(&bf, ch)
+      inword = b(1)
+    }
+    k += 1
+  }
+  ? inword {
+    vpush(&words, bstr(&bf))
+  }
+  $~ res %Vec<%Str> = vnew<%Str>()
+  * i 0 words.n {
+    $ tk %Str = words.p[i]
+    ? (tk.n > 0) && ((sidx(tk, `/) >= 0) || exists(pjoin(cwd, tk))) {
+      vpush(&res, pjoin(cwd, tk))
+    } : {
+      vpush(&res, tk)
+    }
+  }
+  ^ res
+}
+
+; ---- the job runner ---------------------------------------------------------------------
+
+; the exit status as the subprocess module reports it: -N when signal N ended the process
+@ job_rc (r %JobRes) s64 {
+  ? r.sig != 0 {
+    ^ -r.sig
+  }
+  ^ r.code
+}
+
+; Runs each argument list in argvs as a program, at most par at a time, each with its output
+; captured and a timeout of ms (0 for none). Result i is the result of argvs[i]. A program
+; that cannot start has spawn_err set.
+@ run_jobs (argvs %Vec<%Vec<%Str>>, par s64, ms s64) %Vec<%JobRes> {
+  $~ cs %Vec<%Cmd> = vnew<%Cmd>()
+  $~ rs %Vec<%JobRes> = vnew<%JobRes>()
+  $~ z %JobRes
+  * i 0 argvs.n {
+    vpush(&cs, %Cmd{ argv: argvs.p[i].p, nargv: argvs.p[i].n, envs: *%Str(0), nenvs: 0, cwd: %Str{ p: *u8(0), n: 0 }, timeout_ms: ms })
+    vpush(&rs, z)
+  }
+  ? cs.n == 0 {
+    ^ rs
+  }
+  ?? jobs_run(cs.p, cs.n, par, rs.p) {
+    |Ok(k) {
+    }
+    |Err(e) {
+      pe("fuzz: jobs_run failed\n")
+      ex(1)
+    }
+  }
+  ^ rs
+}
+
+; ---- integer types and literals ---------------------------------------------------------
+
+$ SMALL [5]u64 = [0, 1, 2, 3, 7]
+
+; the bit width of an integer type
+@ bits_of (t %Str) s64 {
+  ? seq(t, "s64") || seq(t, "u64") {
+    ^ 64
+  }
+  ? seq(t, "s32") || seq(t, "u32") {
+    ^ 32
+  }
+  ? seq(t, "s16") || seq(t, "u16") {
+    ^ 16
+  }
+  ^ 8
+}
+
+; the largest value of an integer type
+@ hi_of (t %Str) u64 {
+  $ bn s64 = bits_of(t)
+  ? bn == 64 {
+    ? t.p[0] == `s {
+      ^ u64(9223372036854775807)
+    }
+    ^ ~(u64(0))
+  }
+  ? t.p[0] == `s {
+    ^ (u64(1) << u64(bn - 1)) - 1
+  }
+  ^ (u64(1) << u64(bn)) - 1
+}
+
+; the text of an integer literal of type t: 0, 1, 2, 3, 7, the largest value and the one below
+; it, and two random values (the same choice tests/fuzz.py makes, with other random numbers)
+@ ilit (r *%Rng, t %Str) %Str {
+  $ hi u64 = hi_of(t)
+  $ pick s64 = rnd(r, 9)
+  $~ v u64 = 0
+  ? pick < 5 {
+    v = SMALL[pick]
+  } : ? pick == 5 {
+    v = hi
+  } : ? pick == 6 {
+    v = hi - 1
+  } : ? pick == 7 {
+    v = rand_u(r, hi)
+  } : {
+    $~ m u64 = hi
+    ? m > 300 {
+      m = 300
+    }
+    v = rand_u(r, m)
+  }
+  ? seq(t, "s64") {
+    ^ \fmt("{}", v)
+  }
+  ^ \fmt("{}({})", t, v)
+}
+
+; ---- the driver -------------------------------------------------------------------------
+
+%Opts { a s64, b s64, od %Str, wasm b, node b, keep b, compiler %Vec<%Str>, jobs s64, root %Str, modes %Vec<%Str> }
+
+; the one-line form of a program's output, with each newline shown as |
+@ oneline (s %Str) %Str {
+  $~ bf %Buf = bnew()
+  * i 0 s.n {
+    ? s.p[i] == `\n {
+      bpc(&bf, `|)
+    } : {
+      bpc(&bf, s.p[i])
+    }
+  }
+  ^ bstr(&bf)
+}
+
+; the first part of a job's error text, for a report
+@ head_of (r %JobRes) %Str {
+  ? r.spawn_err != 0 {
+    ^ \fmt("cannot start (errno {})", r.spawn_err)
+  }
+  ? r.timed_out {
+    ^ "timed out"
+  }
+  $~ e %Str = r.errs
+  ? e.n > 300 {
+    e = ssub(e, 0, 300)
+  }
+  ^ oneline(e)
+}
+
+; the flags a build mode adds to the compiler command: o1 is the default (optimised), o0 is -O0,
+; c is --backend=c, and w1 and w0 are --target=wasm, optimised and -O0
+@ mode_flags (mode %Str) %Vec<%Str> {
+  $~ f %Vec<%Str> = vnew<%Str>()
+  ? seq(mode, "c") {
+    vpush(&f, "--backend=c")
+  }
+  ? sstarts(mode, "w") {
+    vpush(&f, "--target=wasm")
+  }
+  ? seq(mode, "o0") || seq(mode, "w0") {
+    vpush(&f, "-O0")
+  }
+  ^ f
+}
+
+; the file a build of mode leaves, next to the program pre
+@ build_path (pre %Str, mode %Str) %Str {
+  ? sstarts(mode, "w") {
+    ^ \fmt("{}.{}.wasm", pre, mode)
+  }
+  ^ \fmt("{}.{}", pre, mode)
+}
+
+; remove a passing program and its builds
+@ drop_files (pre %Str, o *%Opts) v {
+  unlink(\fmt("{}.vibe", pre))
+  * m 0 o.modes.n {
+    unlink(build_path(pre, o.modes.p[m]))
+  }
+  ^
+}
+
+%FSeed { seed s64, pre %Str, bmsg %Str, res %Vec<%JobRes> }
+
+; a WebAssembly build is one of the w modes: run in a browser, or by node
+@ is_wasm_mode (mode %Str) b {
+  ^ sstarts(mode, "w")
+}
+
+; the programs for seeds base up to lim: each is written, built in every mode, and run in the
+; modes that are not WebAssembly. Each seed is added to seeds, with a result for every mode; the
+; WebAssembly results and the comparisons come in fuzz_finish.
+@ fuzz_batch (o *%Opts, gen @(s64) %Str, base s64, lim s64, seeds *%Vec<%FSeed>) v {
+  $ nm s64 = lim - base
+  $ nmodes s64 = o.modes.n
+  $~ cargv %Vec<%Vec<%Str>> = vnew<%Vec<%Str>>()
+  $~ pres %Vec<%Str> = vnew<%Str>()
+  * i 0 nm {
+    $ seed s64 = base + i
+    $ pre %Str = \fmt("{}/s{}", o.od, seed)
+    $ text %Str = gen(seed)
+    ?? write_file(\fmt("{}.vibe", pre), text) {
+      |Ok(x) {
+      }
+      |Err(e) {
+        pe("fuzz: cannot write a program\n")
+        ex(1)
+      }
+    }
+    vpush(&pres, pre)
+    * m 0 nmodes {
+      $~ av %Vec<%Str> = vnew<%Str>()
+      * k 0 o.compiler.n {
+        vpush(&av, o.compiler.p[k])
+      }
+      vpush(&av, \fmt("{}.vibe", pre))
+      $ mf %Vec<%Str> = mode_flags(o.modes.p[m])
+      * k 0 mf.n {
+        vpush(&av, mf.p[k])
+      }
+      vpush(&av, "-o")
+      vpush(&av, build_path(pre, o.modes.p[m]))
+      vpush(&cargv, av)
+    }
+  }
+  $ cres %Vec<%JobRes> = run_jobs(cargv, o.jobs, 120000)
+  $~ runv %Vec<%Vec<%Str>> = vnew<%Vec<%Str>>()
+  * i 0 nm {
+    * m 0 nmodes {
+      ? !is_wasm_mode(o.modes.p[m]) {
+        $~ rv %Vec<%Str> = vnew<%Str>()
+        vpush(&rv, build_path(pres.p[i], o.modes.p[m]))
+        vpush(&runv, rv)
+      }
+    }
+  }
+  $ rres %Vec<%JobRes> = run_jobs(runv, o.jobs, 20000)
+  $~ z %JobRes
+  $~ k s64 = 0
+  * i 0 nm {
+    $~ fs %FSeed = %FSeed{ seed: base + i, pre: pres.p[i], bmsg: "", res: vnew<%JobRes>() }
+    * m 0 nmodes {
+      $ cr %JobRes = cres.p[(i * nmodes) + m]
+      ? (fs.bmsg.n == 0) && ((cr.spawn_err != 0) || cr.timed_out || (job_rc(cr) != 0)) {
+        fs.bmsg = \fmt("build {} failed: {}", o.modes.p[m], head_of(cr))
+      }
+      ? is_wasm_mode(o.modes.p[m]) {
+        vpush(&fs.res, z)
+      } : {
+        vpush(&fs.res, rres.p[k])
+        k += 1
+      }
+    }
+    vpush(seeds, fs)
+  }
+  ^
+}
+
+; the one-line JSON answer of wasmrun --batch as a result (a host failure is code 1 with its message in errs)
+@ fz_text (obj *%JV, key %Str) %Str {
+  ? obj == *%JV(0) {
+    ^ ""
+  }
+  $ v *%JV = jget(obj, key)
+  ? v == *%JV(0) {
+    ^ ""
+  }
+  $ x %JV = v'
+  ?? x {
+    |Str(t) {
+      ^ t
+    }
+    |_ {
+    }
+  }
+  ^ ""
+}
+
+@ fz_flag (obj *%JV, key %Str) b {
+  ? obj == *%JV(0) {
+    ^ 0
+  }
+  $ v *%JV = jget(obj, key)
+  ? v == *%JV(0) {
+    ^ 0
+  }
+  $ x %JV = v'
+  ?? x {
+    |Bool(t) {
+      ^ t
+    }
+    |_ {
+    }
+  }
+  ^ 0
+}
+
+@ fz_num (obj *%JV, key %Str) s64 {
+  ? obj == *%JV(0) {
+    ^ 0
+  }
+  $ v *%JV = jget(obj, key)
+  ? v == *%JV(0) {
+    ^ 0
+  }
+  ^ s64(jnum(v))
+}
+
+; the Chrome to run the WebAssembly builds in: $VIBE_CHROME, else common system Chrome/Chromium paths
+@ fz_chrome () %Str {
+  $ p %Str = env("VIBE_CHROME")
+  ? p.n > 0 {
+    ^ p
+  }
+  ? exists("/usr/bin/chromium") {
+    ^ "/usr/bin/chromium"
+  }
+  ? exists("/usr/bin/chromium-browser") {
+    ^ "/usr/bin/chromium-browser"
+  }
+  ? exists("/usr/bin/google-chrome") {
+    ^ "/usr/bin/google-chrome"
+  }
+  ^ ""
+}
+
+; every path run in one browser: tools/wasmrun.vibe is built, then one wasmrun --batch run reads
+; the list of paths. Result i is the result of paths[i].
+@ chrome_runs (o *%Opts, paths %Vec<%Str>) %Vec<%JobRes> {
+  $~ out %Vec<%JobRes> = vnew<%JobRes>()
+  ? paths.n == 0 {
+    ^ out
+  }
+  $ td %Res<%Str, s64> = tmpdir("vibe-fuzz-")
+  $~ dir %Str = ""
+  ?? td {
+    |Ok(x) {
+      dir = x
+    }
+    |Err(e) {
+      pe("fuzz: cannot make a temporary folder\n")
+      ex(1)
+    }
+  }
+  $ wr %Str = fs_cat(dir, "/wasmrun")
+  $ lp %Str = fs_cat(dir, "/list.txt")
+  $~ av %Vec<%Str> = vnew<%Str>()
+  * k 0 o.compiler.n {
+    vpush(&av, o.compiler.p[k])
+  }
+  vpush(&av, fs_cat(o.root, "/tools/wasmrun.vibe"))
+  vpush(&av, "-o")
+  vpush(&av, wr)
+  $ bw %Res<%Run, s64> = run(av.p, av.n, 0)
+  ?? bw {
+    |Ok(r) {
+      ? r.code != 0 {
+        pe("fuzz: cannot build tools/wasmrun.vibe\n")
+        ex(1)
+      }
+    }
+    |Err(e) {
+      pe("fuzz: cannot start the compiler for wasmrun\n")
+      ex(1)
+    }
+  }
+  $~ text %Buf = bnew()
+  * k 0 paths.n {
+    bps(&text, paths.p[k])
+    bpc(&text, 10)
+  }
+  ?? write_file(lp, bstr(&text)) {
+    |Ok(x) {
+    }
+    |Err(e) {
+      pe("fuzz: cannot write the list of wasm builds\n")
+      ex(1)
+    }
+  }
+  $~ sh %Vec<%Str> = vnew<%Str>()
+  vpush(&sh, "/bin/sh")
+  vpush(&sh, "-c")
+  vpush(&sh, "exec \"$0\" --batch --timeout 20000 < \"$1\"")
+  vpush(&sh, wr)
+  vpush(&sh, lp)
+  $~ got %Str = ""
+  $ br %Res<%Run, s64> = run(sh.p, sh.n, 0)
+  ?? br {
+    |Ok(r) {
+      got = r.out
+    }
+    |Err(e) {
+      pe("fuzz: cannot start wasmrun --batch\n")
+      ex(1)
+    }
+  }
+  $ objs %Res<%Vec<*%JV>, %JErr> = jlines(got)
+  $~ lines %Vec<*%JV> = vnew<*%JV>()
+  ?? objs {
+    |Ok(v) {
+      lines = v
+    }
+    |Err(e) {
+      pe("fuzz: wasmrun --batch printed no JSON lines\n")
+      ex(1)
+    }
+  }
+  ? lines.n != paths.n {
+    pe("fuzz: wasmrun --batch gave a different number of results\n")
+    ex(1)
+  }
+  * k 0 paths.n {
+    $ obj *%JV = lines.p[k]
+    vpush(&out, %JobRes{ spawn_err: 0, code: fz_num(obj, "code"), sig: 0, timed_out: fz_flag(obj, "timeout"), out: fz_text(obj, "out"), errs: fz_text(obj, "err"), wall_ns: 0, user_ns: 0, sys_ns: 0, maxrss_kb: 0 })
+  }
+  $ rt %Res<s64, s64> = rmtree(dir)
+  ^ out
+}
+
+; the WebAssembly runs: in one browser (chrome_runs), or node once for each (with --node)
+@ wasm_runs (o *%Opts, paths %Vec<%Str>) %Vec<%JobRes> {
+  ? o.node {
+    $~ argvs %Vec<%Vec<%Str>> = vnew<%Vec<%Str>>()
+    * i 0 paths.n {
+      $~ av %Vec<%Str> = vnew<%Str>()
+      vpush(&av, "node")
+      vpush(&av, fs_cat(o.root, "/tools/wasmrun.mjs"))
+      vpush(&av, paths.p[i])
+      vpush(&argvs, av)
+    }
+    ^ run_jobs(argvs, o.jobs, 20000)
+  }
+  ^ chrome_runs(o, paths)
+}
+
+; the WebAssembly runs of every seed, then the comparison of each seed's modes, in seed order.
+; Returns the number of bad seeds.
+@ fuzz_finish (o *%Opts, seeds *%Vec<%FSeed>) s64 {
+  $~ wpaths %Vec<%Str> = vnew<%Str>()
+  * i 0 seeds.n {
+    $ fs %FSeed = seeds.p[i]
+    * m 0 o.modes.n {
+      ? is_wasm_mode(o.modes.p[m]) {
+        vpush(&wpaths, build_path(fs.pre, o.modes.p[m]))
+      }
+    }
+  }
+  $ wres %Vec<%JobRes> = wasm_runs(o, wpaths)
+
+  $~ bad s64 = 0
+  $~ k s64 = 0
+  * i 0 seeds.n {
+    $ fs %FSeed = seeds.p[i]
+    $~ full %Vec<%JobRes> = vnew<%JobRes>()
+    * m 0 o.modes.n {
+      ? is_wasm_mode(o.modes.p[m]) {
+        vpush(&full, wres.p[k])
+        k += 1
+      } : {
+        vpush(&full, fs.res.p[m])
+      }
+    }
+    $ sd s64 = fs.seed
+    $ pre3 %Str = fs.pre
+    $~ msg %Str = fs.bmsg
+    ? msg.n > 0 {
+      ps("seed ")
+      pn(sd)
+      ps(" EXC ")
+      ps(msg)
+      nl()
+      bad += 1
+    } : {
+      $~ same b = b(1)
+      * m 0 o.modes.n {
+        $ rr %JobRes = full.p[m]
+        ? rr.timed_out || (rr.spawn_err != 0) {
+          same = b(0)
+        }
+      }
+      ? !same {
+        ps("seed ")
+        pn(sd)
+        ps(" EXC a program could not run, or timed out\n")
+        bad += 1
+      } : {
+        $ r0 %JobRes = full.p[0]
+        * m 1 o.modes.n {
+          $ rm %JobRes = full.p[m]
+          ? (job_rc(rm) != job_rc(r0)) || !seq(rm.out, r0.out) {
+            same = b(0)
+          }
+        }
+        ? same {
+          ? !o.keep {
+            drop_files(pre3, o)
+          }
+        } : {
+          ps("seed ")
+          pn(sd)
+          ps(" MISMATCH")
+          nl()
+          * m 0 o.modes.n {
+            $ rq %JobRes = full.p[m]
+            ps("    ")
+            ps(o.modes.p[m])
+            ps(" rc ")
+            pn(job_rc(rq))
+            ps(" out ")
+            ps(oneline(rq.out))
+            nl()
+          }
+          bad += 1
+        }
+      }
+    }
+  }
+  ^ bad
+}
+
+; the whole command: the options, then the batches of seeds A up to B. name is the program's name
+; for the usage line, od0 the default output folder, withc says whether the C backend is one of the
+; builds, and gen makes the program for a seed.
+@ fuzz_cli (name %Str, od0 %Str, gen @(s64) %Str, withc b) s64 {
+  $~ o %Opts
+  $ cwd %Str = cwd_str()
+  o.root = env("VIBE_ROOT")
+  ? o.root.n == 0 {
+    o.root = find_root(cwd)
+  }
+  ? o.root.n == 0 {
+    ps(name)
+    pe(": no folder above this one holds vibec and tests/; run it from the repo or set VIBE_ROOT\n")
+    ^ 1
+  }
+  o.jobs = 4
+  o.od = od0
+  $~ cmd %Str = fs_cat(o.root, "/vibec")
+  $~ pos %Vec<%Str> = vnew<%Str>()
+  $~ i s64 = 1
+  * i < argc() {
+    $ x %Str = arg(i)
+    ? seq(x, "--wasm") {
+      o.wasm = b(1)
+      i += 1
+    } : ? seq(x, "--node") {
+      o.node = b(1)
+      i += 1
+    } : ? seq(x, "--keep") {
+      o.keep = b(1)
+      i += 1
+    } : ? seq(x, "--vibec") && ((i + 1) < argc()) {
+      cmd = arg(i + 1)
+      i += 2
+    } : ? seq(x, "--jobs") && ((i + 1) < argc()) {
+      o.jobs = nat(arg(i + 1))
+      i += 2
+    } : {
+      vpush(&pos, x)
+      i += 1
+    }
+  }
+  ? pos.n < 2 {
+    ps("usage: ")
+    ps(name)
+    ps(" A B [outdir] [--wasm] [--node] [--keep] [--vibec <cmd>] [--jobs N]\n")
+    ^ 2
+  }
+  o.a = nat(pos.p[0])
+  o.b = nat(pos.p[1])
+  ? pos.n > 2 {
+    o.od = pos.p[2]
+  }
+  ? (o.jobs < 1) || (o.jobs > 4) {
+    ps(name)
+    pe(": --jobs is 1 to 4\n")
+    ^ 2
+  }
+  o.compiler = split_cmd(cwd, cmd)
+  ? o.compiler.n == 0 {
+    ps(name)
+    pe(": empty --vibec command\n")
+    ^ 2
+  }
+  o.modes = vnew<%Str>()
+  vpush(&o.modes, "o1")
+  vpush(&o.modes, "o0")
+  ? withc {
+    vpush(&o.modes, "c")
+  }
+  ? o.wasm {
+    vpush(&o.modes, "w1")
+    vpush(&o.modes, "w0")
+  }
+  ? o.wasm && !o.node && !exists(fz_chrome()) {
+    ps(name)
+    pe(": --wasm runs in headless Chrome; set VIBE_CHROME to its path, or pass --node\n")
+    ^ 2
+  }
+  ?? mkdirp(o.od) {
+    |Ok(x) {
+    }
+    |Err(e) {
+      ? e != -17 {
+        ps(name)
+        pe(": cannot make the output folder\n")
+        ^ 1
+      }
+    }
+  }
+  $~ seeds %Vec<%FSeed> = vnew<%FSeed>()
+  $~ base s64 = o.a
+  * base < o.b {
+    $~ lim s64 = base + 4
+    ? lim > o.b {
+      lim = o.b
+    }
+    fuzz_batch(&o, gen, base, lim, &seeds)
+    base = lim
+  }
+  $ bad s64 = fuzz_finish(&o, &seeds)
+  ps("done bad= ")
+  pn(bad)
+  nl()
+  ? bad != 0 {
+    ^ 1
+  }
+  ^ 0
+}

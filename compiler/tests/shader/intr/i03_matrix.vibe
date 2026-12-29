@@ -1,0 +1,9 @@
+@ mats (m mat3, k mat4) f32 {
+  $ t mat3 = \transpose(m)
+  $ d f32 = \determinant(m) + \determinant(k)
+  $ kt mat4 = \transpose(k)
+  ^ d + t[0].x + kt[3].w
+}
+@! () s64 {
+  ^ 0
+}

@@ -1,0 +1,10 @@
+%Pt { p vec3, n f32 }
+@\fragment fs (o f32 \loc(0)) vec4 {
+  $~ s %Pt
+  $~ z vec3
+  s.n = o
+  ^ vec4(s.p + z, s.n)
+}
+@! () s64 {
+  ^ 0
+}

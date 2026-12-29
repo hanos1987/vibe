@@ -1,0 +1,2 @@
+$ s %Str = "\xfe"
+$ u %Str = "\xAB\xcd"

@@ -1,0 +1,36 @@
+Binding 2:1
+  kind: "texture"
+  group: 1
+  bind: 0
+  arg: _
+  name: "hist"
+  ty:
+    TName 2:21
+      name: "tex2d"
+Binding 3:1
+  kind: "texture"
+  group: 1
+  bind: 1
+  arg: _
+  name: "clips"
+  ty:
+    TName 3:22
+      name: "tex2d_array"
+Binding 4:1
+  kind: "texture"
+  group: 1
+  bind: 2
+  arg: _
+  name: "depth"
+  ty:
+    TName 4:22
+      name: "texdepth2d"
+Binding 5:1
+  kind: "sampler"
+  group: 1
+  bind: 3
+  arg: _
+  name: "lin"
+  ty:
+    TName 5:20
+      name: "sampler"

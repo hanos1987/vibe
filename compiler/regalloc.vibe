@@ -1,0 +1,1103 @@
+; regalloc.vibe: register allocation, in VIBE. The port
+; of vibelang/regalloc.py: all_memory (the -O0 map: every vreg in memory, no callee-saved register)
+; and allocate (the -O map: liveness, intervals, weights, call clobbers, callee-saved registers,
+; and the coalescing and ABI hints; linear scan with weighted spills).
+;
+; The mapping from regalloc.py and dump.py to the front end's state (ir.vibe):
+;   f.nvreg          IFn.nvreg; the vregs are the numbers 0 up to nvreg - 1
+;   f.float_vregs    f.vfl.p[IFn.vbase + v] == 1 (a float or a vector)
+;   f.vec_vregs      f.vvt.p[IFn.vbase + v] (the vector type, or -1 for none)
+;   f.params         IFn.pars, a %Vec<%Par>; a parameter's home is a pool index in f.ivs
+;   f.slots          f.slots.p[IFn.sbase + s], a %ISlot
+;   f.ins            fr.ins from IFn.i0 up to i1. allocate copies them to a list L, and every
+;                    index below (intervals, blocks, loops) is an index into L, as in Python
+;   loc[v] = ("m",)  %RLoc{ kind: RL_MEM, reg: -1 }; ("r", reg) is RL_REG, ("x", reg) is RL_XMM,
+;                    and the register numbers are the x86-64 ones (x64.vibe)
+;
+; Order. Python keeps the vregs of the intervals in a dict, which fills in first-seen order (the
+; parameters, then each instruction's uses and then its defs). allocate keeps that order and sorts
+; by (start, end) stably, so a tie keeps its first-seen order. Every choice of a register or a
+; victim takes the first candidate that is best, as in Python.
+;
+; The --dump=ra lines are in ra_dump: the text of dump.py _ra_lines, with opt or without.
+;
+;   all_memory(f %IFn) %RAlloc                       every vreg in memory, no callee-saved register
+;   allocate(fr *%Front, f %IFn, emit b) %RAlloc    the -O map, with code for emission if requested
+;   ra_dump(fr *%Front, f %IFn, opt b, o *%Buf) v    the --dump=ra lines of one function, each after a blank line
+
+<<"front.vibe"
+<<"heap.vibe"
+<<"opt.vibe"
+<<"x64.vibe"
+
+; location kinds (regalloc.py's "r", "x" and "m")
+$$ RL_REG s64 = 1
+$$ RL_XMM s64 = 2
+$$ RL_MEM s64 = 3
+
+; one vreg's location: its kind, and its register number (-1 for memory)
+%RLoc { kind s64, reg s64 }
+
+; The vreg locations, the callee-saved registers used (sorted), and the instructions to emit.
+%RAlloc { loc %Vec<%RLoc>, callee %Vec<s64>, code %Vec<%Ins> }
+
+; regalloc.py's pools and constants. RA_GP_POOL is the order of GP_POOL, RA_SYS_ARGS SYS_ARG_POOL
+; (-1 for its None slot: r10 is never allocated). RA_CALLEE_MASK is rbx, r12 to r15 as bits.
+$ RA_GP_POOL [11]s64 = [RBX, R12, R13, R14, R15, RSI, RDI, R8, R9, RCX, RDX]
+$ RA_SYS_ARGS [6]s64 = [RDI, RSI, RDX, -1, R8, R9]
+$ RA_INT_ARGS [6]s64 = [RDI, RSI, RDX, RCX, R8, R9]
+$$ RA_CALLEE_MASK s64 = 61448
+$$ RA_SMALL_COPY s64 = 64
+$$ RA_ALL s64 = -2                                       ; a call: every register is destroyed
+$$ RA_NONE s64 = -1                                      ; nothing crosses the value
+
+; ---- all_memory (-O0) ---------------------------------------------------------------
+
+; every vreg in memory, no callee-saved register (regalloc.py all_memory)
+@ all_memory (f %IFn) %RAlloc {
+  $~ loc %Vec<%RLoc> = vnew<%RLoc>()
+  $~ v s64 = 0
+  * v < f.nvreg {
+    vpush(&loc, %RLoc{ kind: RL_MEM, reg: -1 })
+    v += 1
+  }
+  ^ %RAlloc{ loc: loc, callee: vnew<s64>(), code: vnew<%Ins>() }
+}
+
+; ---- the state of allocate ----------------------------------------------------------
+
+; an entry of the active list: the last index of its vreg, the vreg, its register and whether it
+; is a float
+%RAct { e s64, v s64, r s64, isf b }
+
+; the state of one allocation (the locals of regalloc.py allocate). seen is 1 for a vreg that has
+; an interval, st and en are its first and last index, touched lists the vregs in the order they
+; were first seen. lk and lr are loc: the kind and the register. ci and cm are the call-like
+; instructions and what each destroys (RA_ALL, or the bits of the registers). usedm is the
+; callee-saved registers used, as bits. lin and lout are the live sets of the blocks, W words
+; each (bit v of block b is at word b * W + v / 64).
+%RAS {
+  fr *%Front, nv s64, W s64, nb s64, seen %Vec<s64>, st %Vec<s64>, en %Vec<s64>,
+  touched %Vec<s64>, lk %Vec<s64>, lr %Vec<s64>, wt %Vec<s64>, same %Vec<s64>, phys %Vec<s64>,
+  fl %Vec<s64>, ci %Vec<s64>, cm %Vec<s64>, active %Vec<%RAct>, free_gp %Vec<s64>,
+  free_xmm %Vec<s64>, gp_candidates %Vec<s64>, usedm s64, lin %Vec<s64>, lout %Vec<s64>
+}
+
+; ---- liveness and intervals ----------------------------------------------------------
+
+@ ra_min (a s64, b s64) s64 {
+  ? a < b {
+    ^ a
+  }
+  ^ b
+}
+
+; a bit of a live set: vreg v in the set at word base
+@ ra_bit (w *%Vec<s64>, base s64, v s64) b {
+  ^ ((w.p[base + (v >> 6)] >> (v & 63)) & 1) == 1
+}
+
+@ ra_setbit (w *%Vec<s64>, base s64, v s64) v {
+  w.p[base + (v >> 6)] = w.p[base + (v >> 6)] | (1 << (v & 63))
+  ^
+}
+
+; the live sets of the blocks: gen (read before it is written in the block) and kill (written),
+; then the least fixpoint of the backward equations, as regalloc.py liveness does: in = gen |
+; (out - kill), out = the union of the successors' in. Results in s.lin and s.lout.
+@ ra_liveness (s *%RAS, c *%Cfg, L *%Vec<%Ins>) v {
+  $ fr *%Front = s.fr
+  $ W s64 = s.W
+  $ nb s64 = c.nb
+  $~ gn %Vec<s64> = ivec(nb * W, 0)
+  $~ kl %Vec<s64> = ivec(nb * W, 0)
+  $~ uv %Vec<s64> = vnew<s64>()
+  $~ dv %Vec<s64> = vnew<s64>()
+  $~ steps %Vec<s64> = vnew<s64>()
+  * b 0 nb {
+    $ bs s64 = c.bs.p[b]
+    $ be s64 = c.be.p[b]
+    * i bs (be + 1) {
+      $ ins %Ins = L.p[i]
+      ; An in-place add reads the old value exactly when the new value is live.
+      ; Its transfer function is the identity, so it adds nothing to gen or kill.
+      ? (ins.k == OP_BINI) && (ivn(fr, ins.o1) == ivn(fr, ins.o3)) && seq(ivt(fr, ins.o2), "+") {
+        vpush(&steps, i)
+        *>
+      }
+      uv.n = 0
+      uses_of(fr, ins, &uv)
+      * q 0 uv.n {
+        ? !ra_bit(&kl, b * W, uv.p[q]) {
+          ra_setbit(&gn, b * W, uv.p[q])
+        }
+      }
+      dv.n = 0
+      defs_of(fr, ins, &dv)
+      * q 0 dv.n {
+        ra_setbit(&kl, b * W, dv.p[q])
+      }
+    }
+  }
+  $~ outw %Vec<s64> = ivec(W, 0)
+  $~ inw %Vec<s64> = ivec(W, 0)
+  $~ changed b = 1
+  * changed {
+    changed = 0
+    * k 0 nb {
+      $ b s64 = (nb - 1) - k
+      * w 0 W {
+        outw.p[w] = 0
+      }
+      * j 0 c.nsc.p[b] {
+        $ sb s64 = c.sc.p[(2 * b) + j]
+        * w 0 W {
+          outw.p[w] = outw.p[w] | s.lin.p[(sb * W) + w]
+        }
+      }
+      * w 0 W {
+        inw.p[w] = gn.p[(b * W) + w] | (outw.p[w] & (~(kl.p[(b * W) + w])))
+      }
+      $~ diff b = 0
+      * w 0 W {
+        ? (outw.p[w] != s.lout.p[(b * W) + w]) || (inw.p[w] != s.lin.p[(b * W) + w]) {
+          diff = 1
+        }
+      }
+      ? diff {
+        * w 0 W {
+          s.lout.p[(b * W) + w] = outw.p[w]
+          s.lin.p[(b * W) + w] = inw.p[w]
+        }
+        changed = 1
+      }
+    }
+  }
+  vfree(&gn)
+  vfree(&kl)
+  vfree(&outw)
+
+  ; Walk backwards only in blocks containing an in-place add. Mark adds whose
+  ; results are dead before building intervals, so they also cost no registers.
+  ? steps.n > 0 {
+    $~ step s64 = steps.n - 1
+    * k 0 nb {
+      $ b s64 = (nb - 1) - k
+      ? (step < 0) || (steps.p[step] < c.bs.p[b]) {
+        *>
+      }
+      * w 0 W {
+        inw.p[w] = s.lout.p[(b * W) + w]
+      }
+      $~ i s64 = c.be.p[b]
+      * (step >= 0) && (steps.p[step] >= c.bs.p[b]) {
+        $ ins %Ins = L.p[i]
+        ? i == steps.p[step] {
+          ? !ra_bit(&inw, 0, ivn(fr, ins.o1)) {
+            L.p[i] = ins_new("", 0, 0, 0, 0, 0)
+          }
+          step -= 1
+        } : {
+          dv.n = 0
+          defs_of(fr, ins, &dv)
+          * q 0 dv.n {
+            $ v s64 = dv.p[q]
+            inw.p[v >> 6] &= ~(1 << (v & 63))
+          }
+          uv.n = 0
+          uses_of(fr, ins, &uv)
+          * q 0 uv.n {
+            ra_setbit(&inw, 0, uv.p[q])
+          }
+        }
+        i -= 1
+      }
+    }
+  }
+  vfree(&uv)
+  vfree(&dv)
+  vfree(&inw)
+  vfree(&steps)
+  ^
+}
+
+; A branch can jump directly to the destination of a one-jump block that
+; only it can enter. Keep its other edge as the next block in the layout.
+@ ra_thread_jumps (fr *%Front, c *%Cfg, L *%Vec<%Ins>, preds *%Vec<s64>) v {
+  * b 0 (c.nb - 2) {
+    $ first s64 = c.bs.p[b + 1]
+    ? (c.nsc.p[b] != 2) || (c.be.p[b + 1] != (first + 1)) || (L.p[first].k != OP_LABEL) || (L.p[first + 1].k != OP_JMP) {
+      *>
+    }
+    $ t s64 = c.sc.p[2 * b]
+    $ f s64 = c.sc.p[(2 * b) + 1]
+    ? !(((t == (b + 1)) && (f == (b + 2))) || ((f == (b + 1)) && (t == (b + 2)))) {
+      *>
+    }
+    ra_predecessors(c, preds)
+    ? preds.p[b + 1] != 1 {
+      *>
+    }
+    $ branch *%Ins = &L.p[c.be.p[b]]
+    $ target s64 = L.p[first + 1].o1
+    ? branch.k == OP_BR {
+      ? t == (b + 1) {
+        branch.o2 = target
+      } : {
+        branch.o3 = target
+      }
+    } : {
+      $~ targets %Vec<s64> = opt_tup_with(fr, branch.o5, s64(f == (b + 1)), target)
+      branch.o5 = klist(fr, targets)
+      vfree(&targets)
+    }
+    L.p[first] = ins_new("", 0, 0, 0, 0, 0)
+    L.p[first + 1] = L.p[first]
+  }
+  ^
+}
+
+@ ra_predecessors (c *%Cfg, preds *%Vec<s64>) v {
+  ? preds.n == 0 {
+    preds[0] = ivec(c.nb, 0)
+    * from 0 c.nb {
+      * j 0 c.nsc.p[from] {
+        preds.p[c.sc.p[(2 * from) + j]] += 1
+      }
+    }
+  }
+  ^
+}
+
+; An adjacent integer multiply can read its second input directly from memory.
+; The value must be born at the load and die at the multiply.
+@ ra_fold_mul (s *%RAS, L *%Vec<%Ins>, i s64, mul %Ins) v {
+  $ fr *%Front = s.fr
+  $ load %Ins = L.p[i - 1]
+  $ v s64 = ivn(fr, load.o1)
+  ? (v == ivn(fr, mul.o4)) && (v != ivn(fr, mul.o3)) && (s.st.p[v] == (i - 1)) && (s.en.p[v] == i) && (ivnum(fr, ivitem(fr, load.o4, 0)) == 8) && (ivnum(fr, ivitem(fr, load.o4, 2)) == 0) && seq(ivt(fr, mul.o2), "*") {
+    L.p[i - 1] = ins_new("", 0, 0, 0, 0, 0)
+    L.p[i] = ins_new("imul_mem", mul.o1, mul.o3, load.o2, load.o3, mul.o5)
+  }
+  ^
+}
+
+; Follow copies backwards to the initial value of a loop counter in its preheader.
+@ ra_starts_at_zero (fr *%Front, L *%Vec<%Ins>, lo s64, hi s64, counter s64) b {
+  $~ v s64 = counter
+  $~ i s64 = hi
+  * i >= lo {
+    $ x %Ins = L.p[i]
+    ? ((OPT_DEF_O1[x.k] == 1) || seq(x.op, "imul_mem")) && (x.o1 != 0) && (ivn(fr, x.o1) == v) {
+      ? x.k == OP_CONST {
+        ^ ivn(fr, x.o2) == 0
+      }
+      ? x.k != OP_MOV {
+        ^ 0
+      }
+      v = ivn(fr, x.o2)
+    }
+    i -= 1
+  }
+  ^ 0
+}
+
+@ ra_step_delta (fr *%Front, steps *%Vec<%Ins>, v s64) s64 {
+  * j 0 steps.n {
+    ? ivn(fr, steps.p[j].o1) == v {
+      ^ ivn(fr, steps.p[j].o4)
+    }
+  }
+  ^ 0
+}
+
+; Make a second copy of the body that uses displacements in place of stepping
+; its addresses. A stepped value may only occur as the base of a memory operand.
+@ ra_unroll_body (fr *%Front, L *%Vec<%Ins>, lo s64, hi s64, steps *%Vec<%Ins>, body *%Vec<%Ins>) b {
+  $~ reads %Vec<s64> = vnew<s64>()
+  $~ writes %Vec<s64> = vnew<s64>()
+  ~ vfree(&reads)
+  ~ vfree(&writes)
+  * i lo hi {
+    $~ x %Ins = L.p[i]
+    ? (x.k == OP_LABEL) || (x.op.n == 0) {
+      *>
+    }
+    ? (x.k == OP_JMP) || (x.k == OP_BR) || (x.k == OP_BRC) || (x.k == OP_FBRC) || (x.k == OP_RET) || (x.k == OP_RAWBYTES) {
+      ^ 0
+    }
+    reads.n = 0
+    writes.n = 0
+    uses_of(fr, x, &reads)
+    defs_of(fr, x, &writes)
+    $~ base s64 = -1
+    $~ disp *s64 = &x.o3
+    ? x.k == OP_LOADD {
+      base = ivn(fr, x.o2)
+    } : ? x.k == OP_STORED {
+      base = ivn(fr, x.o1)
+      disp = &x.o2
+    } : ? seq(x.op, "imul_mem") {
+      base = ivn(fr, x.o3)
+      disp = &x.o4
+      vpush(&reads, ivn(fr, x.o2))
+      vpush(&reads, base)
+      vpush(&writes, ivn(fr, x.o1))
+    }
+    * j 0 writes.n {
+      ? ra_step_delta(fr, steps, writes.p[j]) != 0 {
+        ^ 0
+      }
+    }
+    $~ base_read b = 0
+    * j 0 reads.n {
+      $ v s64 = reads.p[j]
+      $ delta s64 = ra_step_delta(fr, steps, v)
+      ? delta == 0 {
+        *>
+      }
+      ? (v != base) || base_read {
+        ^ 0
+      }
+      $ offset s64 = ivn(fr, disp[0])
+      ? !opt_imm32(offset) || !opt_imm32(offset + delta) {
+        ^ 0
+      }
+      disp[0] = kint(fr, offset + delta)
+      base_read = 1
+    }
+    vpush(body, x)
+  }
+  ^ 1
+}
+
+; Duplicate a short, straight-line loop with an even constant trip count.
+; Its only header entries are from the zero initializer and the unit step.
+@ ra_unroll (fr *%Front, c *%Cfg, L *%Vec<%Ins>, preds *%Vec<s64>) v {
+  $~ out %Vec<%Ins> = vnew<%Ins>()
+  $~ steps %Vec<%Ins> = vnew<%Ins>()
+  $~ body %Vec<%Ins> = vnew<%Ins>()
+  $~ copied s64 = 0
+  * b 1 (c.nb - 2) {
+    $ lo s64 = c.bs.p[b]
+    $ cond s64 = b + 2
+    $ hi s64 = c.bs.p[cond]
+    ? ((hi - lo) > 16) || (c.nsc.p[cond] != 2) || (c.sc.p[2 * cond] != b) {
+      *>
+    }
+    $ cmp %Ins = L.p[c.be.p[cond]]
+    ? (cmp.k != OP_BRC) || (cmp.o3 != 0) || !seq(ivt(fr, cmp.o1), "<") || (c.be.p[cond] != (hi + 1)) {
+      *>
+    }
+    $ bound s64 = ivn(fr, ivitem(fr, cmp.o4, 1))
+    ? (bound < 8) || ((bound & 1) != 0) {
+      *>
+    }
+    $ pre s64 = b - 1
+    ? (c.nsc.p[pre] != 1) || (c.sc.p[2 * pre] != cond) {
+      *>
+    }
+    ? (c.nsc.p[b] != 1) || (c.sc.p[2 * b] != (b + 1)) || (c.nsc.p[b + 1] != 1) || (c.sc.p[2 * (b + 1)] != cond) {
+      *>
+    }
+    ra_predecessors(c, preds)
+    ? (preds.p[b] != 1) || (preds.p[b + 1] != 1) || (preds.p[cond] != 2) {
+      *>
+    }
+    $ counter s64 = ivn(fr, cmp.o2)
+    ? !ra_starts_at_zero(fr, L, c.bs.p[pre], c.be.p[pre], counter) {
+      *>
+    }
+    $ latch s64 = c.bs.p[b + 1]
+    $ first_step s64 = latch + 1
+    steps.n = 0
+    * i first_step hi {
+      $ x %Ins = L.p[i]
+      ? x.op.n == 0 {
+        *>
+      }
+      $ v s64 = ivn(fr, x.o1)
+      $ delta s64 = ivn(fr, x.o4)
+      ? (x.k != OP_BINI) || (ivn(fr, x.o3) != v) || (delta == 0) || !opt_imm32(delta) || !opt_imm32(delta * 2) || !seq(ivt(fr, x.o2), "+") || !opt_plain_int(fr, ivty(fr, x.o5)) || (ra_step_delta(fr, &steps, v) != 0) {
+        steps.n = 0
+        *<
+      }
+      vpush(&steps, x)
+    }
+    ? ra_step_delta(fr, &steps, counter) != 1 {
+      *>
+    }
+    body.n = 0
+    ? !ra_unroll_body(fr, L, lo, latch, &steps, &body) {
+      *>
+    }
+    * i copied latch {
+      vpush(&out, L.p[i])
+    }
+    * i 0 body.n {
+      vpush(&out, body.p[i])
+    }
+    vpush(&out, L.p[latch])
+    * i 0 steps.n {
+      $~ x %Ins = steps.p[i]
+      x.o4 = kint(fr, 2 * ivn(fr, x.o4))
+      vpush(&out, x)
+    }
+    copied = hi
+  }
+  ? copied > 0 {
+    * i copied L.n {
+      vpush(&out, L.p[i])
+    }
+    opt_adopt(L, &out)
+  }
+  vfree(&steps)
+  vfree(&body)
+  ^
+}
+
+; a vreg is seen at index i: its interval starts there, or grows to cover i
+@ ra_touch (s *%RAS, v s64, i s64) v {
+  ? (v < 0) || (v >= s.nv) {
+    x_die("regalloc: a vreg is out of range\n")
+  }
+  ? s.seen.p[v] == 0 {
+    s.seen.p[v] = 1
+    s.st.p[v] = i
+    s.en.p[v] = i
+    vpush(&s.touched, v)
+  } : {
+    ? i < s.st.p[v] {
+      s.st.p[v] = i
+    }
+    ? i > s.en.p[v] {
+      s.en.p[v] = i
+    }
+  }
+  ^
+}
+
+; the last index of v, or -1 when v has no interval (Python's end.get(v, -1))
+@ ra_endof (s *%RAS, v s64) s64 {
+  ? s.seen.p[v] == 1 {
+    ^ s.en.p[v]
+  }
+  ^ -1
+}
+
+; the intervals (regalloc.py intervals): the parameters from before the first instruction, then each
+; instruction's uses and then its defs, then what is live on entry to a block (from its first
+; index) and on exit (to its last)
+@ ra_intervals (s *%RAS, cf %IFn, c *%Cfg, L *%Vec<%Ins>) v {
+  $ fr *%Front = s.fr
+  * k 0 cf.pars.n {
+    ra_touch(s, ivn(fr, cf.pars.p[k].home), -1)
+  }
+  $~ uv %Vec<s64> = vnew<s64>()
+  * i 0 L.n {
+    uv.n = 0
+    uses_of(fr, L.p[i], &uv)
+    * q 0 uv.n {
+      ra_touch(s, uv.p[q], i)
+    }
+    uv.n = 0
+    defs_of(fr, L.p[i], &uv)
+    * q 0 uv.n {
+      ra_touch(s, uv.p[q], i)
+    }
+  }
+  vfree(&uv)
+  $ W s64 = s.W
+  * b 0 c.nb {
+    $ bs s64 = c.bs.p[b]
+    $ be s64 = c.be.p[b]
+    * w 0 W {
+      $ wd s64 = s.lin.p[(b * W) + w]
+      ? wd != 0 {
+        * bt 0 64 {
+          $ v s64 = (w * 64) + bt
+          ? (v < s.nv) && (((wd >> bt) & 1) == 1) {
+            ra_touch(s, v, bs)
+          }
+        }
+      }
+    }
+    * w 0 W {
+      $ wd s64 = s.lout.p[(b * W) + w]
+      ? wd != 0 {
+        * bt 0 64 {
+          $ v s64 = (w * 64) + bt
+          ? (v < s.nv) && (((wd >> bt) & 1) == 1) {
+            ra_touch(s, v, be)
+          }
+        }
+      }
+    }
+  }
+  ^
+}
+
+; ---- weights, calls and hints --------------------------------------------------------
+
+; every use or definition counts 8 times more per enclosing loop (at most 8^5), so a hot loop's
+; operands win a register over a value merely live across the loop (regalloc.py allocate)
+@ ra_weights (s *%RAS, L *%Vec<%Ins>) v {
+  $ fr *%Front = s.fr
+  $~ lp %Vec<s64> = opt_loops(fr, L)
+  $~ depth %Vec<s64> = ivec(L.n, 0)
+  * k 0 (lp.n / 2) {
+    $ lo s64 = lp.p[2 * k]
+    $ hi s64 = lp.p[(2 * k) + 1]
+    * j lo (hi + 1) {
+      depth.p[j] += 1
+    }
+  }
+  $~ uv %Vec<s64> = vnew<s64>()
+  * i 0 L.n {
+    $ d s64 = ra_min(depth.p[i], 5)
+    $~ w s64 = 1
+    * t 0 d {
+      w = w * 8
+    }
+    uv.n = 0
+    uses_of(fr, L.p[i], &uv)
+    defs_of(fr, L.p[i], &uv)
+    * q 0 uv.n {
+      s.wt.p[uv.p[q]] += w
+    }
+  }
+  vfree(&uv)
+  ^
+}
+
+; the bit of register r, or 0 for the None slot of a list (r10 is never allocated)
+@ ra_regbit (r s64) s64 {
+  ? r < 0 {
+    ^ 0
+  }
+  ^ 1 << r
+}
+
+; the call-like instructions, in order, and what each destroys (regalloc.py call_idx)
+@ ra_calls (s *%RAS, L *%Vec<%Ins>) v {
+  $ fr *%Front = s.fr
+  * i 0 L.n {
+    $ x %Ins = L.p[i]
+    $~ m s64 = 0
+    $~ hit b = 1
+    ? (x.k == OP_CALL) || (x.k == OP_CALLI) {
+      m = RA_ALL
+    } : ? (x.k == OP_SYSCALL) {
+      ; SYS_ARG_POOL[:len(args)], then rcx (the instruction itself destroys rcx and r11)
+      $ na s64 = ivlen(fr, x.o3)
+      m = m | (1 << RCX)
+      * k 0 na {
+        ? k < 6 {
+          m = m | ra_regbit(RA_SYS_ARGS[k])
+        }
+      }
+    } : ? (x.k == OP_INTR) && seq(ivt(fr, x.o2), "clone") {
+      m = m | (1 << RDI)
+      m = m | (1 << RSI)
+      m = m | (1 << RDX)
+      m = m | (1 << R8)
+      m = m | (1 << RCX)
+    } : ? (x.k == OP_INTR) && seq(ivt(fr, x.o2), "rdtsc") {
+      m = 1 << RDX
+    } : ? (x.k == OP_BIN) && (seq(ivt(fr, x.o2), "/") || seq(ivt(fr, x.o2), "%")) {
+      m = 1 << RDX
+    } : ? (x.k == OP_BIN) && (seq(ivt(fr, x.o2), "<<") || seq(ivt(fr, x.o2), ">>")) {
+      m = 1 << RCX
+    } : ? (x.k == OP_MEMCPY) && (ivn(fr, x.o3) > RA_SMALL_COPY) {
+      m = m | (1 << RDI)
+      m = m | (1 << RSI)
+      m = m | (1 << RCX)
+    } : ? (x.k == OP_MEMZERO) && (ivn(fr, x.o2) > RA_SMALL_COPY) {
+      m = m | (1 << RDI)
+      m = m | (1 << RCX)
+    } : {
+      hit = 0
+    }
+    ? hit {
+      vpush(&s.ci, i)
+      vpush(&s.cm, m)
+    }
+  }
+  ^
+}
+
+; the registers destroyed while v lives: RA_ALL, the bits of the registers, or RA_NONE
+; (regalloc.py crosses)
+@ ra_crosses (s *%RAS, v s64) s64 {
+  $ a s64 = s.st.p[v]
+  $ e s64 = s.en.p[v]
+  $~ out s64 = RA_NONE
+  * k 0 s.ci.n {
+    $ i s64 = s.ci.p[k]
+    ? (a < i) && (i < e) {
+      $ c s64 = s.cm.p[k]
+      ? c == RA_ALL {
+        ^ RA_ALL
+      }
+      ? out == RA_NONE {
+        out = c
+      } : {
+        out = out | c
+      }
+    }
+  }
+  ^ out
+}
+
+; may a value that crosses x be in register r (regalloc.py ok)
+@ ra_ok (r s64, x s64) b {
+  ? x == RA_NONE {
+    ^ 1 == 1
+  }
+  ? x == RA_ALL {
+    ^ ((RA_CALLEE_MASK >> r) & 1) == 1
+  }
+  ^ ((x >> r) & 1) == 0
+}
+
+; is x in the list w
+@ ra_in (w *%Vec<s64>, x s64) b {
+  * k 0 w.n {
+    ? w.p[k] == x {
+      ^ 1 == 1
+    }
+  }
+  ^ 0 == 1
+}
+
+; remove the first x from the list w (Python's list.remove)
+@ ra_remove (w *%Vec<s64>, x s64) v {
+  * k 0 w.n {
+    ? w.p[k] == x {
+      vdel(w, k)
+      ^
+    }
+  }
+  ^
+}
+
+; a hint: same[d] = src unless d has one already (setdefault)
+@ ra_setdef (s *%RAS, d s64, src s64) v {
+  ? (d >= 0) && (d < s.nv) && (s.same.p[d] == -1) {
+    s.same.p[d] = src
+  }
+  ^
+}
+
+; the vector intrinsics whose first operand is also the destination (regalloc.py build_hints)
+@ ra_vec_op (name %Str) b {
+  ^ seq(name, "vbin") || seq(name, "vmin") || seq(name, "vmax") || seq(name, "vsplat")
+}
+
+; the coalescing and ABI hints (regalloc.py build_hints): same[d] = s asks d and s to share a
+; register; phys[v] = r asks for the ABI register v is passed in. The first hint of a vreg wins.
+@ ra_hints (s *%RAS, cf %IFn, L *%Vec<%Ins>, emit b) v {
+  $ fr *%Front = s.fr
+  $~ ni s64 = 0
+  * k 0 cf.pars.n {
+    $ pa %Par = cf.pars.p[k]
+    $ tk s64 = fr.tys.p[pa.ty].k
+    ? !((tk == TY_FLOAT) || (tk == TY_VEC)) {
+      $ pv s64 = ivn(fr, pa.home)
+      ? (ni < 6) && (s.phys.p[pv] == -1) {
+        s.phys.p[pv] = RA_INT_ARGS[ni]
+      }
+      ni += 1
+    }
+  }
+  * i 0 L.n {
+    $ x %Ins = L.p[i]
+    ? ((x.k == OP_BIN) || (x.k == OP_BINI)) && (x.o1 != 0) {
+      ra_setdef(s, ivn(fr, x.o1), ivn(fr, x.o3))
+      ? emit && (x.k == OP_BIN) && (i > 0) && (L.p[i - 1].k == OP_LOADD) {
+        ra_fold_mul(s, L, i, x)
+      }
+    } : ? (x.k == OP_MOV) {
+      ra_setdef(s, ivn(fr, x.o1), ivn(fr, x.o2))
+    } : ? (x.k == OP_UN) {
+      ra_setdef(s, ivn(fr, x.o1), ivn(fr, x.o3))
+    } : ? (x.k == OP_CVT) {
+      ra_setdef(s, ivn(fr, x.o1), ivn(fr, x.o2))
+    } : ? (x.k == OP_FBIN) || (x.k == OP_FUN) {
+      ra_setdef(s, ivn(fr, x.o1), ivn(fr, x.o3))
+    } : ? (x.k == OP_INTR) && ra_vec_op(ivt(fr, x.o2)) && (ivlen(fr, x.o3) > 0) && (x.o1 != 0) {
+      ; two-operand SSE: computing into the first operand's register saves a copy when it dies here
+      $ c0 s64 = ivn(fr, ivitem(fr, x.o3, 0))
+      ? s.fl.p[c0] == 1 {
+        ra_setdef(s, ivn(fr, x.o1), c0)
+      }
+    } : ? (x.k == OP_CALL) || (x.k == OP_CALLI) {
+      $~ kk s64 = 0
+      * q 0 ivlen(fr, x.o3) {
+        $ v s64 = ivn(fr, ivitem(fr, x.o3, q))
+        $ isf b = ivnum(fr, ivitem(fr, x.o4, q)) == 1
+        ? !isf {
+          ? (kk < 6) && (s.phys.p[v] == -1) {
+            s.phys.p[v] = RA_INT_ARGS[kk]
+          }
+          kk += 1
+        }
+      }
+    }
+  }
+  ^
+}
+
+; ---- the allocation -----------------------------------------------------------------
+
+; the vregs in order of (start, end), stably: a merge sort that takes from the left run unless the
+; right one is strictly before it, so a tie keeps its first-seen order
+@ ra_lt (s *%RAS, a s64, b s64) b {
+  ? s.st.p[a] != s.st.p[b] {
+    ^ s.st.p[a] < s.st.p[b]
+  }
+  ^ s.en.p[a] < s.en.p[b]
+}
+
+@ ra_sort (s *%RAS, ord *%Vec<s64>) v {
+  $ n s64 = ord.n
+  $~ tmp %Vec<s64> = ivec(n, 0)
+  $~ width s64 = 1
+  * width < n {
+    $~ lo s64 = 0
+    * lo < n {
+      $ mid s64 = ra_min(lo + width, n)
+      $ hi s64 = ra_min(lo + (2 * width), n)
+      $~ i s64 = lo
+      $~ j s64 = mid
+      $~ k s64 = lo
+      * k < hi {
+        ? (i < mid) && ((j >= hi) || !ra_lt(s, ord.p[j], ord.p[i])) {
+          tmp.p[k] = ord.p[i]
+          i += 1
+        } : {
+          tmp.p[k] = ord.p[j]
+          j += 1
+        }
+        k += 1
+      }
+      lo += 2 * width
+    }
+    * q 0 n {
+      ord.p[q] = tmp.p[q]
+    }
+    width = 2 * width
+  }
+  vfree(&tmp)
+  ^
+}
+
+; the active entries that end before at leave the list, their registers go back to the free
+; lists in list order (regalloc.py expire)
+@ ra_expire (s *%RAS, at s64) v {
+  $~ keep %Vec<%RAct> = vnew<%RAct>()
+  * k 0 s.active.n {
+    $ a %RAct = s.active.p[k]
+    ? a.e < at {
+      ? a.isf {
+        vpush(&s.free_xmm, a.r)
+      } : {
+        vpush(&s.free_gp, a.r)
+      }
+    } : {
+      vpush(&keep, a)
+    }
+  }
+  vfree(&s.active)
+  s.active = keep
+  ^
+}
+
+; a float value (regalloc.py allocate, the float branch)
+@ ra_float (s *%RAS, v s64, x s64) v {
+  ? x == RA_ALL {
+    s.lk.p[v] = RL_MEM
+    ^
+  }
+  ; the free xmm registers before the hint: the pool a value can take (regalloc.py's pool)
+  $ pool_empty b = s.free_xmm.n == 0
+  $~ hint s64 = -1
+  $ ss s64 = s.same.p[v]
+  ? (ss != -1) && (s.lk.p[ss] == RL_XMM) {
+    $ cand s64 = s.lr.p[ss]
+    ? ra_in(&s.free_xmm, cand) {
+      hint = cand
+    } : ? ra_endof(s, ss) <= s.st.p[v] {
+      ; the source dies exactly here: its register is taken back from the active list
+      $~ k2 s64 = 0
+      $~ found b = 0
+      * (k2 < s.active.n) && !found {
+        ? (s.active.p[k2].v == ss) && (s.active.p[k2].r == cand) {
+          vdel(&s.active, k2)
+          vpush(&s.free_xmm, cand)
+          hint = cand
+          found = 1
+        } : {
+          k2 += 1
+        }
+      }
+    }
+  }
+  ? (hint == -1) && pool_empty {
+    ; nothing free: evict the float a register is worth least to, if that is worth less than v
+    $~ best s64 = -1
+    * k2 0 s.active.n {
+      ? s.active.p[k2].isf {
+        ? (best == -1) || (s.wt.p[s.active.p[k2].v] < s.wt.p[s.active.p[best].v]) {
+          best = k2
+        }
+      }
+    }
+    ? (best != -1) && (s.wt.p[s.active.p[best].v] < s.wt.p[v]) {
+      $ ev %RAct = s.active.p[best]
+      vdel(&s.active, best)
+      s.lk.p[ev.v] = RL_MEM
+      s.lk.p[v] = RL_XMM
+      s.lr.p[v] = ev.r
+      vpush(&s.active, %RAct{ e: s.en.p[v], v: v, r: ev.r, isf: 1 })
+    } : {
+      s.lk.p[v] = RL_MEM
+    }
+    ^
+  }
+  $~ r s64 = hint
+  ? hint == -1 {
+    r = s.free_xmm.p[0]
+  }
+  ra_remove(&s.free_xmm, r)
+  s.lk.p[v] = RL_XMM
+  s.lr.p[v] = r
+  vpush(&s.active, %RAct{ e: s.en.p[v], v: v, r: r, isf: 1 })
+  ^
+}
+
+; a general register value (regalloc.py allocate, the integer branch)
+@ ra_gp (s *%RAS, v s64, x s64) v {
+  $ cands *%Vec<s64> = &s.gp_candidates
+  cands.n = 0
+  * k 0 s.free_gp.n {
+    ? ra_ok(s.free_gp.p[k], x) {
+      vpush(cands, s.free_gp.p[k])
+    }
+  }
+  $~ hint s64 = -1
+  $ ss s64 = s.same.p[v]
+  ? (ss != -1) && (s.lk.p[ss] == RL_REG) {
+    $ cand s64 = s.lr.p[ss]
+    ? ra_in(cands, cand) {
+      hint = cand
+    } : ? (ra_endof(s, ss) <= s.st.p[v]) && ra_ok(cand, x) {
+      ; the source dies exactly here: the sequence reads it before it writes the destination
+      $~ k2 s64 = 0
+      $~ found b = 0
+      * (k2 < s.active.n) && !found {
+        ? (s.active.p[k2].v == ss) && (s.active.p[k2].r == cand) {
+          vdel(&s.active, k2)
+          vpush(&s.free_gp, cand)
+          hint = cand
+          found = 1
+        } : {
+          k2 += 1
+        }
+      }
+    }
+  }
+  ? (hint == -1) && (cands.n == 0) {
+    ; nothing free: evict the active value a register is worth least to, if that is worth less than v
+    $~ best s64 = -1
+    * k2 0 s.active.n {
+      ? (!s.active.p[k2].isf) && ra_ok(s.active.p[k2].r, x) {
+        ? (best == -1) || (s.wt.p[s.active.p[k2].v] < s.wt.p[s.active.p[best].v]) {
+          best = k2
+        }
+      }
+    }
+    ? (best != -1) && (s.wt.p[s.active.p[best].v] < s.wt.p[v]) {
+      $ ev %RAct = s.active.p[best]
+      vdel(&s.active, best)
+      s.lk.p[ev.v] = RL_MEM
+      s.lk.p[v] = RL_REG
+      s.lr.p[v] = ev.r
+      s.usedm = s.usedm | (ra_regbit(ev.r) & RA_CALLEE_MASK)
+      vpush(&s.active, %RAct{ e: s.en.p[v], v: v, r: ev.r, isf: 0 })
+    } : {
+      s.lk.p[v] = RL_MEM
+    }
+    ^
+  }
+  ? hint == -1 {
+    $ p s64 = s.phys.p[v]
+    ? (p != -1) && ra_in(cands, p) {
+      hint = p
+    }
+  }
+  $~ r s64 = hint
+  ? hint == -1 {
+    ; a value that crosses no call prefers a caller-saved register, so the callee-saved ones stay free
+    r = cands.p[0]
+    ? x == RA_NONE {
+      $~ k3 s64 = 0
+      $~ got b = 0
+      * (k3 < cands.n) && !got {
+        ? ((RA_CALLEE_MASK >> cands.p[k3]) & 1) == 0 {
+          r = cands.p[k3]
+          got = 1
+        } : {
+          k3 += 1
+        }
+      }
+    }
+  }
+  ra_remove(&s.free_gp, r)
+  s.lk.p[v] = RL_REG
+  s.lr.p[v] = r
+  s.usedm = s.usedm | (ra_regbit(r) & RA_CALLEE_MASK)
+  vpush(&s.active, %RAct{ e: s.en.p[v], v: v, r: r, isf: 0 })
+  ^
+}
+
+; regalloc.py allocate: the -O map of one function. Its instructions are copied to a list L, the
+; blocks and their liveness are computed, then the vregs take their registers in order of their
+; intervals, and a vreg with no register stays in memory.
+@ allocate (fr *%Front, cf %IFn, emit b) %RAlloc {
+  $~ L %Vec<%Ins> = vnew<%Ins>()
+  $ i0 s64 = cf.i0
+  $ i1 s64 = cf.i1
+  * i i0 i1 {
+    vpush(&L, fr.ins.p[i])
+  }
+  $ nv s64 = cf.nvreg
+  $ W s64 = (nv + 63) >> 6
+  $~ s %RAS = %RAS{ fr: fr, nv: nv, W: W, nb: 0, seen: ivec(nv, 0), st: ivec(nv, 0), en: ivec(nv, 0), touched: vnew<s64>(), lk: ivec(nv, RL_MEM), lr: ivec(nv, -1), wt: ivec(nv, 0), same: ivec(nv, -1), phys: ivec(nv, -1), fl: ivec(nv, 0), ci: vnew<s64>(), cm: vnew<s64>(), active: vnew<%RAct>(), free_gp: vnew<s64>(), free_xmm: vnew<s64>(), gp_candidates: vnew<s64>(), usedm: 0, lin: vnew<s64>(), lout: vnew<s64>() }
+  * v 0 nv {
+    ? fr.vfl.p[cf.vbase + v] == 1 {
+      s.fl.p[v] = 1
+    }
+  }
+  * k 0 11 {
+    vpush(&s.free_gp, RA_GP_POOL[k])
+  }
+  * k 3 14 {
+    vpush(&s.free_xmm, k)
+  }
+  $~ c %Cfg = cfg_build(fr, &L)
+  s.nb = c.nb
+  s.lin = ivec(c.nb * W, 0)
+  s.lout = ivec(c.nb * W, 0)
+  ra_liveness(&s, &c, &L)
+  ra_intervals(&s, cf, &c, &L)
+  ra_weights(&s, &L)
+  ra_hints(&s, cf, &L, emit)
+  ra_calls(&s, &L)
+  $~ ord %Vec<s64> = vnew<s64>()
+  * k 0 s.touched.n {
+    vpush(&ord, s.touched.p[k])
+  }
+  ra_sort(&s, &ord)
+  * oi 0 ord.n {
+    $ v s64 = ord.p[oi]
+    ra_expire(&s, s.st.p[v])
+    $ x s64 = ra_crosses(&s, v)
+    ? s.fl.p[v] == 1 {
+      ra_float(&s, v, x)
+    } : {
+      ra_gp(&s, v, x)
+    }
+  }
+  $~ loc %Vec<%RLoc> = vnew<%RLoc>()
+  * v 0 nv {
+    $ kd s64 = s.lk.p[v]
+    ? kd == RL_MEM {
+      vpush(&loc, %RLoc{ kind: RL_MEM, reg: -1 })
+    } : {
+      vpush(&loc, %RLoc{ kind: kd, reg: s.lr.p[v] })
+    }
+  }
+  $~ callee %Vec<s64> = vnew<s64>()
+  * r 0 16 {
+    ? ((s.usedm >> r) & 1) == 1 {
+      vpush(&callee, r)
+    }
+  }
+  ? emit {
+    $~ preds %Vec<s64> = vnew<s64>()
+    ra_thread_jumps(fr, &c, &L, &preds)
+    ra_unroll(fr, &c, &L, &preds)
+    vfree(&preds)
+  } : {
+    vfree(&L)
+  }
+  ra_free(&s)
+  cfg_free(&c)
+  vfree(&ord)
+  ^ %RAlloc{ loc: loc, callee: callee, code: L }
+}
+
+; frees the scratch of allocate: the vectors of its state and of its cfg. loc and callee are the
+; result and are not among them
+@ ra_free (s *%RAS) v {
+  vfree(&s.seen)
+  vfree(&s.st)
+  vfree(&s.en)
+  vfree(&s.touched)
+  vfree(&s.lk)
+  vfree(&s.lr)
+  vfree(&s.wt)
+  vfree(&s.same)
+  vfree(&s.phys)
+  vfree(&s.fl)
+  vfree(&s.ci)
+  vfree(&s.cm)
+  vfree(&s.active)
+  vfree(&s.free_gp)
+  vfree(&s.free_xmm)
+  vfree(&s.gp_candidates)
+  vfree(&s.lin)
+  vfree(&s.lout)
+}
+
+@ cfg_free (c *%Cfg) v {
+  vfree(&c.bs)
+  vfree(&c.be)
+  vfree(&c.sc)
+  vfree(&c.nsc)
+}
+
+; ---- --dump=ra ----------------------------------------------------------------------
+
+; the --dump=ra lines of one function (dump.py _ra_lines): a blank line, the function's name, one
+; line per vreg in number order, then the callee-saved line when there is one
+@ ra_dump (fr *%Front, f %IFn, opt b, o *%Buf) v {
+  $~ ra %RAlloc = all_memory(f)
+  ? opt {
+    ra = allocate(fr, f, 0)
+  }
+  bpc(o, 0x0a)
+  bps(o, "fn ")
+  bps(o, f.name)
+  bpc(o, 0x0a)
+  * v 0 ra.loc.n {
+    $ l %RLoc = ra.loc.p[v]
+    ? l.kind == RL_REG {
+      bps(o, \fmt("  v{} r {}\n", v, reg_name(l.reg)))
+    } : ? l.kind == RL_XMM {
+      bps(o, \fmt("  v{} x xmm{}\n", v, l.reg))
+    } : {
+      bps(o, \fmt("  v{} m\n", v))
+    }
+  }
+  ? ra.callee.n > 0 {
+    bps(o, "  saved")
+    * k 0 ra.callee.n {
+      bpc(o, 0x20)
+      bps(o, reg_name(ra.callee.p[k]))
+    }
+    bpc(o, 0x0a)
+  }
+  ^
+}

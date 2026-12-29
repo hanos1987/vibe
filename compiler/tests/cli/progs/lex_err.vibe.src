@@ -1,0 +1,6 @@
+<<"std.vibe"
+
+@! () s64 {
+  ps("unterminated
+  ^ 0
+}

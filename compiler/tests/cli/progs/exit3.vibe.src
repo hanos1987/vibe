@@ -1,0 +1,7 @@
+; exits with status 3 after a line of output
+<<"std.vibe"
+
+@! () s64 {
+  ps("exit three\n")
+  ^ 3
+}

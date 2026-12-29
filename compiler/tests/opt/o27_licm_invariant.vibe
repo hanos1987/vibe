@@ -1,0 +1,24 @@
+; edge case: loop-invariant expression with a changing counter
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@ sumv (a s64, b s64, c s64) s64 {
+  $~ t s64 = 0
+  $~ i s64 = 0
+  * (i < 100) {
+    t = (t + ((a * b) + c)) + i
+    i = (i + 1)
+  }
+  ^ t
+}
+
+@! () s64 {
+  chk(sumv(4, 5, 6), 7550)
+  ^ 0
+}

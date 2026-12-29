@@ -1,0 +1,20 @@
+; flags: --emit-wgsl
+
+@\fragment shade (p vec4 \loc(0)) vec4 {
+  $ a mat4 = mat4(p, vec4(0.25), vec4(0.5), vec4(1.0))
+  $ b mat4 = a * 2.0
+  $ c mat4 = (0.125 * b) + (a - b)
+  $ x vec4 = p * c
+  $ y vec4 = (p + x) - ((2.0 * p) / 0.5)
+  $~ u uvec2 = uvec2(p.xy)
+  $ i ivec2 = -ivec2(p.xy)
+  u += uvec2(1)
+  $ j ivec2 = ((i * ivec2(2)) / ivec2(3)) % ivec2(5)
+  $ k ivec2 = ((j & ivec2(7)) | ivec2(2)) ^ ivec2(4)
+  $~ n s32 = 0
+  n <<= s32(33)
+  $ inv s32 = ~n
+  $ normal bvec4 = \eq(y, x)
+  $ all0 b = \all(normal)
+  ^ \select(vec4(vec2(k), f32(inv), f32(u.x)), y * x, all0)
+}

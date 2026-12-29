@@ -1,0 +1,17 @@
+$ limit s64 = 42
+$~ counter s64 = 100
+$~ table [16]s64
+$ days [4]u8 = [1, 28, 31, 30]
+$~ origin %Pt = %Pt{ x: 0, y: 0 }
+%Pt { x s64, y s64 }
+$ msg %Str = "hello"
+@ touch (k s64) v {
+  counter = counter + k
+  table[k] = counter
+}
+@! () s64 {
+  touch(3)
+  touch(limit)
+  origin.x = counter
+  ^ table[3] + s64(days[1]) + origin.x + msg.n + limit
+}

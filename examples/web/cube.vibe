@@ -1,0 +1,180 @@
+; cube.vibe: a spinning cube through WebGPU, with a depth test and input.
+;
+;   vibec examples/web/cube.vibe --target=web -o cube-web
+;   then serve cube-web/ over HTTP and open index.html
+;
+; Each face has its own colour. The frame loop runs every animation frame:
+;   arrows and A/D change the spin speed around Y, W/S around X
+;   while paused, the arrows turn the cube directly
+;   mouse drag (left button) turns the cube by the mouse movement
+;   the wheel zooms the camera
+;   space pauses and resumes (on the press, not while held)
+; The model-view-projection matrix goes to a uniform buffer every frame.
+
+<<"web.vibe"
+<<"gfx.vibe"
+
+; compile the Vibe shader to WGSL with the host
+$ shader_src %Str = \wgsl("../shaders/cube.vibe")
+
+; 24 corners, four per face: x y z, then the face colour
+$ cube_verts [144]f32 = [
+  -0.5, -0.5, 0.5, 1.0, 0.0, 0.0,
+  0.5, -0.5, 0.5, 1.0, 0.0, 0.0,
+  0.5, 0.5, 0.5, 1.0, 0.0, 0.0,
+  -0.5, 0.5, 0.5, 1.0, 0.0, 0.0,
+  0.5, -0.5, -0.5, 0.0, 1.0, 0.0,
+  -0.5, -0.5, -0.5, 0.0, 1.0, 0.0,
+  -0.5, 0.5, -0.5, 0.0, 1.0, 0.0,
+  0.5, 0.5, -0.5, 0.0, 1.0, 0.0,
+  0.5, -0.5, 0.5, 0.0, 0.0, 1.0,
+  0.5, -0.5, -0.5, 0.0, 0.0, 1.0,
+  0.5, 0.5, -0.5, 0.0, 0.0, 1.0,
+  0.5, 0.5, 0.5, 0.0, 0.0, 1.0,
+  -0.5, -0.5, -0.5, 1.0, 1.0, 0.0,
+  -0.5, -0.5, 0.5, 1.0, 1.0, 0.0,
+  -0.5, 0.5, 0.5, 1.0, 1.0, 0.0,
+  -0.5, 0.5, -0.5, 1.0, 1.0, 0.0,
+  -0.5, 0.5, 0.5, 1.0, 0.0, 1.0,
+  0.5, 0.5, 0.5, 1.0, 0.0, 1.0,
+  0.5, 0.5, -0.5, 1.0, 0.0, 1.0,
+  -0.5, 0.5, -0.5, 1.0, 0.0, 1.0,
+  -0.5, -0.5, -0.5, 0.0, 1.0, 1.0,
+  0.5, -0.5, -0.5, 0.0, 1.0, 1.0,
+  0.5, -0.5, 0.5, 0.0, 1.0, 1.0,
+  -0.5, -0.5, 0.5, 0.0, 1.0, 1.0
+]
+
+; two triangles per face
+$ cube_idx [36]u16 = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10, 8, 10, 11, 12, 13, 14, 12, 14, 15, 16, 17, 18, 16, 18, 19, 20, 21, 22, 20, 22, 23]
+
+$~ pipe s32 = 0
+$~ vbuf s32 = 0
+$~ ibuf s32 = 0
+$~ ubo s32 = 0
+$~ bind s32 = 0
+$~ bundle s32 = 0
+
+$~ input [IN_SIZE]u8
+$~ mvp [16]f32
+$~ rx [16]f32
+$~ ry [16]f32
+$~ model [16]f32
+$~ view [16]f32
+$~ proj [16]f32
+$~ vp [16]f32
+
+$~ ang_x f32 = 0.3
+$~ ang_y f32 = 0.0
+$~ spd_x f32 = 0.25
+$~ spd_y f32 = 0.8
+$~ zoom f32 = 4.0
+$~ paused s64 = 0
+$~ space_was s64 = 0
+
+@ clampf (x f32, lo f32, hi f32) f32 {
+  ? x < lo {
+    ^ lo
+  }
+  ? x > hi {
+    ^ hi
+  }
+  ^ x
+}
+
+@ setup () v {
+  gsrc(shader_src)
+  $ sh s32 = gpu_shader()
+  gpu_attr(0, VF_F32X3, 0)
+  gpu_attr(1, VF_F32X3, 12)
+  gpu_vlayout(24, 0)
+  pipe = gpu_pipeline(sh, TOPO_TRI, CULL_BACK, 1)
+  vbuf = gpu_buffer(576, BUF_VERTEX)
+  gput(vbuf, 0, *u8(&cube_verts), 576)
+  ibuf = gpu_buffer(72, BUF_INDEX)
+  gput(ibuf, 0, *u8(&cube_idx), 72)
+  ubo = gpu_buffer(64, BUF_UNIFORM)
+  bind = gpu_bind(pipe, 0, 0, ubo)
+  ; the draw calls are the same every frame, so they are recorded once into a bundle
+  gpu_bundle_begin()
+  gpu_pipe(pipe)
+  gpu_bindg(0, bind)
+  gpu_vbuf(0, vbuf)
+  gpu_ibuf(ibuf)
+  gpu_draw_idx(36, 1)
+  bundle = gpu_bundle_end()
+  ^
+}
+
+@ frame (t f64, dt f64) v {
+  $ step f32 = f32(dt) / 1000.0
+  $ space b = held(input, KEY_SPACE)
+  ? space && (space_was == 0) {
+    paused = 1 - paused
+  }
+  space_was = s64(space)
+
+  $ turn_r b = held(input, KEY_RIGHT) || held(input, KEY_D)
+  $ turn_l b = held(input, KEY_LEFT) || held(input, KEY_A)
+  $ tilt_u b = held(input, KEY_UP) || held(input, KEY_W)
+  $ tilt_d b = held(input, KEY_DOWN) || held(input, KEY_S)
+  ? turn_r {
+    spd_y = clampf(spd_y + (step * 2.0), -4.0, 4.0)
+  }
+  ? turn_l {
+    spd_y = clampf(spd_y - (step * 2.0), -4.0, 4.0)
+  }
+  ? tilt_u {
+    spd_x = clampf(spd_x - (step * 2.0), -4.0, 4.0)
+  }
+  ? tilt_d {
+    spd_x = clampf(spd_x + (step * 2.0), -4.0, 4.0)
+  }
+
+  ? paused != 0 {
+    ? turn_r {
+      ang_y += step * 1.5
+    }
+    ? turn_l {
+      ang_y -= step * 1.5
+    }
+    ? tilt_u {
+      ang_x -= step * 1.5
+    }
+    ? tilt_d {
+      ang_x += step * 1.5
+    }
+  }
+  ? paused == 0 {
+    ang_y += spd_y * step
+    ang_x += spd_x * step
+  }
+
+  $ buttons s32 = inp_s32(input, IN_BUTTONS)
+  ? (buttons & 1) != 0 {
+    ang_y += inp_f32(input, IN_DX) * 0.01
+    ang_x += inp_f32(input, IN_DY) * 0.01
+  }
+  zoom = clampf(zoom + (inp_f32(input, IN_WHEEL) * 0.01), 2.5, 14.0)
+
+  m4_rotate_x(rx, ang_x)
+  m4_rotate_y(ry, ang_y)
+  m4_mul(model, rx, ry)
+  m4_translate(view, 0.0, 0.0, -zoom)
+  m4_perspective(proj, 1.0, 1.3333333, 0.1, 100.0)
+  m4_mul(vp, proj, view)
+  m4_mul(mvp, vp, model)
+  gput(ubo, 0, *u8(&mvp), 64)
+
+  gpu_frame_begin(0.04, 0.08, 0.22)
+  gpu_bundle_run(bundle)
+  gpu_frame_end()
+  ^
+}
+
+@! () s64 {
+  web_input(input)
+  setup()
+  frame_loop(@frame)
+  ^ 0
+}

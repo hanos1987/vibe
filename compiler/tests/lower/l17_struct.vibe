@@ -1,0 +1,23 @@
+%In { u s64, v f64 }
+%Out { a s32, in %In, t s8 }
+@ mk (x s64) %In {
+  ^ %In{ u: x, v: 2.5 }
+}
+@ sum (o %Out) s64 {
+  ^ s64(o.a) + o.in.u + s64(o.t)
+}
+@ bump (o *%Out) v {
+  o.in.u += 1
+  o.t = 3
+}
+@! () s64 {
+  $~ o %Out = %Out{ a: 1, in: mk(2), t: 3 }
+  $ p %Out = o
+  bump(&o)
+  o.in = mk(10)
+  $ q %In = o.in
+  ? q.v > 2.0 {
+    o.a = 9
+  }
+  ^ sum(o) + sum(p) + q.u
+}

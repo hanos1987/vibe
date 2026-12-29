@@ -1,0 +1,9 @@
+; err: e43_local_s64.vibe:4:3: shader 'fs': shader code can't use the type 's64' (no 8, 16 or 64-bit integers)
+; exit: 1
+@\fragment fs (o f32 \loc(0)) vec4 {
+  $ n s64 = 3
+  ^ vec4(o)
+}
+@! () s64 {
+  ^ 0
+}

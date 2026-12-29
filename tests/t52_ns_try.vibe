@@ -1,0 +1,70 @@
+; postfix ! on a %Res or %Opt that comes from a namespaced include
+; out: 5
+; out: 10
+; out: 7
+; out: 31
+; out: 100
+<<"std.vibe"
+<<"lib/ns_try_inner.vibe" n
+
+; a %Res from the namespace, unwrapped in a %Res function of this file
+@ twice () %Res<s64, s64> {
+  $ v s64 = n.h()!
+  ^ %Res|Ok(v * 2)
+}
+
+; the Err from the namespace comes back out unchanged
+@ fail () %Res<s64, s64> {
+  $ v s64 = n.bad()!
+  ^ %Res|Ok(v)
+}
+
+; a %Opt from the namespace, unwrapped in a %Opt function of this file
+@ opt (x s64) %Opt<s64> {
+  $ v s64 = n.ho(x)!
+  ^ %Opt|Some(v)
+}
+
+@! () s64 {
+  ?? n.h() {
+    |Ok(v) {
+      pnl(v)
+    }
+    |Err(e) {
+      pnl(e)
+    }
+  }
+  ?? twice() {
+    |Ok(v) {
+      pnl(v)
+    }
+    |Err(e) {
+      pnl(e)
+    }
+  }
+  ?? fail() {
+    |Ok(v) {
+      pnl(v)
+    }
+    |Err(e) {
+      pnl(e)
+    }
+  }
+  ?? opt(3) {
+    |Some(v) {
+      pnl(v)
+    }
+    |None {
+      pnl(100)
+    }
+  }
+  ?? opt(0) {
+    |Some(v) {
+      pnl(v)
+    }
+    |None {
+      pnl(100)
+    }
+  }
+  ^ 0
+}

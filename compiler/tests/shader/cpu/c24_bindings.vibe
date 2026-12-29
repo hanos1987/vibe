@@ -1,0 +1,27 @@
+; c24_bindings.vibe: uniform and storage bindings on the CPU. Each binding is a
+; zeroed global, so host code can set it and the entry reads it. The host sets cam.k to 3, cam.v to (4, 5)
+; and cells[1] to 6; the entry copies cam.k, cam.v.y, cells[1] and cells[3] (never set, so 0).
+; run:
+; out: a 3 5 6 0
+<<"heap.vibe"
+
+%Cam { k f32, v vec2 }
+\uniform(0, 0) cam %Cam
+\storage(0, 1) cells [4]f32
+%POut { pos vec4 \position, a vec4 \loc(0) }
+
+@\vertex probe (i u32 \vertex_index) %POut {
+  $~ o %POut
+  o.pos = vec4(0.0, 0.0, 0.0, 1.0)
+  o.a = vec4(cam.k, cam.v.y, cells[1], cells[3])
+  ^ o
+}
+
+@! () s64 {
+  cam.k = 3.0
+  cam.v = vec2(4.0, 5.0)
+  cells[1] = 6.0
+  $ o %POut = probe(0)
+  \print("a {} {} {} {}\n", s32(o.a.x), s32(o.a.y), s32(o.a.z), s32(o.a.w))
+  ^ 0
+}

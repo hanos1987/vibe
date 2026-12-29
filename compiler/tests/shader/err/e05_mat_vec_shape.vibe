@@ -1,0 +1,8 @@
+; err: e05_mat_vec_shape.vibe:4:7: operator '*' is not defined on mat3 and vec2
+; exit: 1
+@ f (m mat3, v vec2) vec2 {
+  ^ m * v
+}
+@! () s64 {
+  ^ 0
+}

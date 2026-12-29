@@ -1,0 +1,23 @@
+; Global and local initialisers of bool, pointer, float and s32 types.
+; out: 1 0 1
+; out: 0.500000 -2147483648
+; out: 1 1
+; exit: 0
+<<"std.vibe"
+<<"heap.vibe"
+
+$~ alive b = 1
+$ dead b = 0
+$~ cell *s64 = 0
+$ half f32 = 0.5
+$ low s32 = -2147483648
+
+@! () s64 {
+  $ local b = 1
+  $~ bump b = 0
+  bump = 1
+  \print("{} {} {}\n", alive, dead, local)
+  \print("{} {}\n", half, low)
+  \print("{} {}\n", cell == 0, bump)
+  ^ 0
+}

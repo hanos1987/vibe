@@ -1,0 +1,19 @@
+; edge case: f32 sums round at 32 bits
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  $ a f32 = f32(0.1)
+  $ b f32 = f32(0.2)
+  $ s f32 = (a + b)
+  ? (f64(s) < 0.3) { ^ 1 }
+  ? (f64(s) > 0.31) { ^ 2 }
+  ? (f64(s) == 0.30000000000000004) { ^ 3 }
+  ^ 0
+}

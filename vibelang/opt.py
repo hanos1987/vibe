@@ -6,6 +6,8 @@ to a fixpoint. Every pass preserves observable behaviour, so the test suite
 can be run with and without them as an A/B oracle (`vibec -O0`).
 """
 
+import struct
+
 from .ir import Ins, Func
 
 PURE = {"const", "fconst", "mov", "lea", "leag", "leas", "bin", "un", "cmp",
@@ -337,6 +339,52 @@ def fuse_index(f):
     return changed
 
 
+def _wraps_mod_2_64(ty):
+    """True when a sum of this type wraps modulo 2^32 or 2^64. A narrower type
+    wraps at 2^8 or 2^16, and then the sum cannot move into a displacement."""
+    return ty is None or ty.kind == "ptr" or (ty.kind == "int" and ty.size >= 4)
+
+
+def fold_index_offsets(f):
+    """`a[x + k]` with a scaled index: the k moves into the displacement.
+
+    The index of a loadx or storex that is `x + k`, with k a constant (a `bini`,
+    or a `bin` with a constant operand), reads x instead and adds k * scale to
+    the displacement. The address is the same, and the add goes. The sum must
+    sit in the same straight-line run as the access, and no write to x may come
+    between them."""
+    consts = single_def_consts(f)
+    avail = {}              # index vreg -> (x, k): the vreg is x + k, in elements
+    changed = False
+    for ins in f.ins:
+        if ins.op == "label" or ins.op in ("jmp", "br", "brc", "fbrc", "ret", "trap"):
+            avail = {}
+            continue
+        if ins.op in ("loadx", "storex"):
+            idx, scale, disp = ins.c if ins.op == "loadx" else ins.b
+            if idx in avail and 0 < scale:
+                x, k = avail[idx]
+                nd = disp + k * scale
+                if 0 <= nd < 0x80000000:
+                    if ins.op == "loadx":
+                        ins.c = (x, scale, nd)
+                    else:
+                        ins.b = (x, scale, nd)
+                    changed = True
+        for d in defs_of(ins):
+            avail.pop(d, None)
+            for t in [t for t, (x, _) in avail.items() if x == d]:
+                del avail[t]
+        if ins.op == "bini" and ins.b == "+" and ins.c != ins.a and _wraps_mod_2_64(ins.e):
+            avail[ins.a] = (ins.c, ins.d)
+        elif ins.op == "bin" and ins.b == "+" and _wraps_mod_2_64(ins.e):
+            if ins.d in consts and ins.c != ins.a:
+                avail[ins.a] = (ins.c, _signed(consts[ins.d]))
+            elif ins.c in consts and ins.d != ins.a:
+                avail[ins.a] = (ins.d, _signed(consts[ins.c]))
+    return changed
+
+
 def fuse_branches(f):
     """A comparison immediately feeding the branch that consumes it becomes a
     single conditional jump: no setcc, no movzx, no test, no register."""
@@ -434,7 +482,8 @@ def _cse_key(ins):
     if op == "const":
         return ("const", ins.b)
     if op == "fconst":
-        return ("fconst", ins.b, ins.c)
+        # the bit pattern: 0.0 == -0.0 in Python, but they are two constants
+        return ("fconst", struct.pack("<d", ins.b), ins.c)
     if op in ("leag", "leas", "leaf"):
         return (op, ins.b)
     if op == "lea":
@@ -784,6 +833,137 @@ def strength_reduce(f):
     return changed
 
 
+def reduce_addresses(f):
+    """Indexed accesses in a loop become accesses at a running pointer.
+
+    An access a[x] (loadx or storex) inside a loop, where x is A + v (or just
+    v) and v is a counter that steps by s, is rewritten to a plain access at
+    p + disp. p starts before the loop at a + (A + v) * K and steps by s * K
+    right after the counter's step, K being the scale. Per iteration that is
+    one add, where the index form had an add, a multiply and an add per
+    access; the pointer stays exact because the access and the copies of v
+    it needs come before the counter's step in the loop.
+    """
+    changed = False
+    for _ in range(8):
+        loops = find_loops(f)
+        if not loops:
+            break
+        loops.sort(key=lambda pr: pr[1] - pr[0])
+        whole = def_counts(f)
+        did = False
+        for (j, i) in loops:
+            dcount, dpos = {}, {}
+            for k in range(j, i + 1):
+                for d in defs_of(f.ins[k]):
+                    dcount[d] = dcount.get(d, 0) + 1
+                    dpos[d] = k
+            ivs = {}                # v -> (index of its step, step)
+            for k in range(j, i + 1):
+                x = f.ins[k]
+                if (x.op == "bini" and x.b == "+" and x.a == x.c
+                        and dcount.get(x.a, 0) == 1 and _plain_int(x.e)):
+                    ivs[x.a] = (k, x.d)
+            if not ivs:
+                continue
+
+            def copy_of(v):
+                # u, when v's only def is the copy `v = u` and v is never
+                # written outside this loop
+                if whole.get(v, 0) == 1 and dcount.get(v, 0) == 1 \
+                        and f.ins[dpos[v]].op == "mov":
+                    return f.ins[dpos[v]].b
+                return None
+
+            groups = {}             # (base, A, v, K) -> [index of each access]
+            for k in range(j, i + 1):
+                x = f.ins[k]
+                if x.op == "loadx":
+                    base, (idx, K, disp) = x.b, x.c
+                elif x.op == "storex":
+                    base, (idx, K, disp) = x.a, x.b
+                else:
+                    continue
+                if dcount.get(base, 0) or not isinstance(K, int):
+                    continue
+                if idx in ivs:
+                    if k < ivs[idx][0]:
+                        groups.setdefault((base, None, idx, K), []).append((k, None))
+                    continue
+                if whole.get(idx, 0) != 1 or dcount.get(idx, 0) != 1:
+                    continue
+                dk = dpos[idx]
+                d = f.ins[dk]
+                if d.op != "bin" or d.b != "+" or dk >= k or not _plain_int(d.e):
+                    continue
+                for inv, var in ((d.c, d.d), (d.d, d.c)):
+                    mv = None
+                    if var in ivs:
+                        v = var
+                    elif copy_of(var) in ivs:
+                        v, mv = copy_of(var), dpos[var]
+                    else:
+                        continue
+                    if dcount.get(inv, 0) == 0:
+                        A = inv
+                    elif copy_of(inv) is not None and dcount.get(copy_of(inv), 0) == 0:
+                        A = copy_of(inv)
+                    else:
+                        continue
+                    step = ivs[v][0]
+                    if A == v or max(k, dk, mv or 0) >= step:
+                        continue
+                    groups.setdefault((base, A, v, K), []).append((k, d.e))
+                    break
+            if not groups:
+                continue
+            inside = set(x.a for x in f.ins[j:i + 1] if x.op == "label")
+            p0 = j
+            while p0 > 0 and f.ins[p0 - 1].op == "jmp" and f.ins[p0 - 1].a in inside:
+                p0 -= 1
+            pre, after, repl = [], {}, {}
+            for (base, A, v, K), ks in groups.items():
+                step_at, step = ivs[v]
+                ty = f.ins[step_at].e
+                p = f.vreg()
+                if A is None:
+                    t = v
+                else:
+                    t = f.vreg()
+                    pre.append(Ins("bin", t, "+", A, v, ty))
+                if K != 1:
+                    t2 = f.vreg()
+                    pre.append(Ins("bini", t2, "*", t, K, ty))
+                    t = t2
+                pre.append(Ins("bin", p, "+", base, t, ty))
+                after.setdefault(step_at, []).append(Ins("bini", p, "+", p, step * K, ty))
+                for k, _ in ks:
+                    x = f.ins[k]
+                    disp = x.c[2] if x.op == "loadx" else x.b[2]
+                    if x.op == "loadx":
+                        repl[k] = Ins("loadd", x.a, p, disp, x.d, x.e)
+                    else:
+                        repl[k] = Ins("stored", p, disp, x.c, x.d, x.e)
+            out = []
+            for k, x in enumerate(f.ins):
+                if k == p0:
+                    out.extend(pre)
+                out.append(repl.get(k, x))
+                if k in after:
+                    out.extend(after[k])
+            f.ins = out
+            did = changed = True
+            break
+        if not did:
+            break
+    return changed
+
+
+def _plain_int(ty):
+    """A type whose arithmetic is never narrowed: a pointer or 64-bit integer."""
+    return ty is None or ty.kind == "ptr" or (ty.kind == "int" and ty.size == 8)
+
+
 def clean_labels(f):
     """Drop `jmp L` immediately followed by `label L`."""
     out = []
@@ -933,6 +1113,7 @@ def optimise(prog):
             c |= fold_addresses(f)
             c |= use_immediates(f)
             c |= fuse_index(f)
+            c |= fold_index_offsets(f)
             c |= dce(f)
             c |= cse(f)
             c |= coalesce_movs(f)
@@ -941,6 +1122,7 @@ def optimise(prog):
             c |= clean_labels(f)
             c |= licm(f)
             c |= strength_reduce(f)
+            c |= reduce_addresses(f)
             if not c:
                 break
     return prog

@@ -1,0 +1,33 @@
+fn maths(a: f32, b: vec3<f32>, n: vec2<i32>, u: vec3<u32>) -> vec3<f32> {
+  let x: f32 = ((((abs((-a)) + floor(a)) + fract(a)) + sign(a)) + pow(a, 2.0f));
+  let y: vec3<f32> = (min(b, vec3<f32>(1.0f)) + max(b, vec3<f32>(0.0f)));
+  let z: vec3<f32> = clamp(b, vec3<f32>(0.0f), vec3<f32>(1.0f));
+  let t: vec3<f32> = mix(b, vec3<f32>(2.0f), 0.5f);
+  let s: vec3<f32> = (smoothstep(vec3<f32>(0.0f), vec3<f32>(1.0f), b) + step(vec3<f32>(0.5f), b));
+  let q: vec3<f32> = ((fma(b, b, z) + (atan2(b, y) * exp2(b))) + (sin(t) * cos(s)));
+  let w: vec2<i32> = (abs(n) + min(n, vec2<i32>(3i)));
+  let r: vec3<u32> = max(u, vec3<u32>(1u));
+  return (((((((y + z) + (t + s)) + q) + vec3<f32>(x)) + vec3<f32>(vec2<f32>(w), 0.0f)) + vec3<f32>(r)) + sqrt(b));
+}
+
+fn extra(x: f32, v: vec3<f32>) -> vec3<f32> {
+  let y: f32 = (((asin(x) + acos(x)) + atan(x)) + tan(x));
+  let z: f32 = (((log(x) + log2(x)) + exp(x)) + inverseSqrt(x));
+  let r: f32 = (((ceil(y) + round(y)) + trunc(y)) + saturate(z));
+  let c: vec3<f32> = cross(v, vec3<f32>(x));
+  let n: vec3<f32> = normalize(c);
+  let l: f32 = ((length(c) + distance(v, c)) + dot(c, n));
+  let g: vec3<f32> = ((reflect(v, n) + refract(v, n, x)) + faceForward(n, v, c));
+  let m: mat3x3<f32> = mat3x3<f32>(v, n, c);
+  let f: f32 = ((determinant(m) + r) + l);
+  let k: vec2<i32> = (countOneBits(vec2<i32>(v.xy)) + reverseBits(vec2<i32>(v.xy)));
+  let j: vec2<i32> = (firstLeadingBit(k) + firstTrailingBit(k));
+  let same: bool = (all((v <= n)) && any((v >= c)));
+  return (select(g, n, same) + vec3<f32>(vec2<f32>(j), f));
+}
+
+@fragment
+fn shade(@location(0) v: vec3<f32>) -> @location(0) vec4<f32> {
+  let a: vec3<f32> = maths(v.x, v, vec2<i32>(v.xy), vec3<u32>(v));
+  return vec4<f32>((a + extra(v.x, v)), 1.0f);
+}

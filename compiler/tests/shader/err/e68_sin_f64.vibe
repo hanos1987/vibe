@@ -1,0 +1,10 @@
+; err: e68_sin_f64.vibe:5:13: \sin takes a float or a vector of f32, got f64
+; exit: 1
+@\fragment fs (o f32 \loc(0)) vec4 {
+  $~ d f64 = 0.5
+  $ s f32 = \sin(d)
+  ^ vec4(s)
+}
+@! () s64 {
+  ^ 0
+}

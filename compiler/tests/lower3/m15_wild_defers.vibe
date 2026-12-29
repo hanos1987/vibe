@@ -1,0 +1,32 @@
+<<"std.vibe"
+
+; the |_ arm with a defer and a break in a loop
+%| S {
+  |A(s64)
+  |B
+  |C
+}
+@ f () s64 {
+  $~ acc s64 = 0
+  * i 0 6 {
+    $~ s %S = %S|B
+    ? i == 1 {
+      s = %S|A(i)
+    }
+    ?? s {
+      |A(v) {
+        ~ acc += v
+      }
+      |_ {
+        ~ acc += 2
+        ? i == 4 {
+          *<
+        }
+      }
+    }
+  }
+  ^ acc
+}
+@! () s64 {
+  ^ f()
+}

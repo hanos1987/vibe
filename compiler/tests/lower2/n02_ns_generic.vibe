@@ -1,0 +1,6 @@
+<<"n01_ns_generic_lib.vibe" n
+@! () s64 {
+  $ a s64 = n.gen(3)
+  $ b f64 = n.gen(2.0)
+  ^ a + s64(b)
+}

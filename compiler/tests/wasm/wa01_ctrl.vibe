@@ -1,0 +1,41 @@
+; control flow through the wasm backend: a while loop, nested counted loops, an if and else-if chain,
+; and a call that returns from inside the branches
+; out: 55
+; out: 8
+; out: 2
+; exit: 3
+<<"std.vibe"
+
+@ classify (x s64) s64 {
+  ? x < 0 {
+    ^ -1
+  } : ? x == 0 {
+    ^ 0
+  } : ? x < 10 {
+    ^ 1
+  }
+  ^ 2
+}
+
+@! () s64 {
+  $~ sum s64 = 0
+  $~ i s64 = 1
+  * i <= 10 {
+    sum += i
+    i += 1
+  }
+  pnl(sum)
+  $~ n s64 = 0
+  $~ a s64 = 0
+  * a < 4 {
+    $~ b s64 = 0
+    * b < 2 {
+      n += 1
+      b += 1
+    }
+    a += 1
+  }
+  pnl(n)
+  pnl(classify(100))
+  ^ classify(7) + 2
+}

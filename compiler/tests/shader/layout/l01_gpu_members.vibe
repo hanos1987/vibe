@@ -1,0 +1,12 @@
+; flags: --dump=decls
+%Vec3 { a vec3 }
+%Mat2 { m mat2 }
+%Mat3 { m mat3 }
+%Mat4 { m mat4 }
+%Arr { a [3]vec4 }
+%Arr3 { a [2]vec3 }
+%VF { a vec3, b f32 }
+%FV { a f32, b vec3 }
+@! () s64 {
+  ^ 0
+}

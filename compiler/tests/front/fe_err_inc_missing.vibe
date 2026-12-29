@@ -1,0 +1,5 @@
+<<"fe_no_such_file.vibe"
+
+@! () s64 {
+  ^ 0
+}

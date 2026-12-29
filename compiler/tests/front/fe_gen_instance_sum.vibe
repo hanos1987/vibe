@@ -1,0 +1,9 @@
+%| Opt<T> {
+  |Some(T)
+  |Nothing
+}
+$ o %Opt<%Opt<s8>>
+
+@! () s64 {
+  ^ 0
+}

@@ -1,0 +1,602 @@
+; VIBE collections and text helpers, written in VIBE: a string interner,
+; insertion-ordered and copying string maps, a stable merge sort, %Buf helpers
+; (padded numbers, hex, dump-format escapes), line splitting, and 64 x 64 to
+; 128-bit multiply. Include it yourself: <<"coll.vibe"  (it includes heap.vibe)
+;
+;   %Intern                 string -> dense id, keys copied
+;                           intern_new intern_free intern iname ilookup intern_count
+;   %OMap<V>                string -> V, keys copied, kept in insertion order
+;                           omnew omfree omset omget omhas omref omdel omlen onext okey oval
+;   %SMap<V>                string -> V, keys copied (a wrapper on %OMap)
+;                           smnew smfree smset smget smhas smref smdel smlen
+;   sort<T> sort_s64 sort_str   stable merge sort
+;   bpadn bphex bstr_esc bbytes_esc   %Buf helpers
+;   %Lines lines_of lnext lnl       split a %Str into lines, no copies
+;   %U128 mul128 mulhi_u mulhi_s mul128x   64-bit products
+<<"heap.vibe"
+
+; ---- copies -----------------------------------------------------------------
+
+; a copy of s in new memory; free it with del(r.p)
+@ scopy (s %Str) %Str {
+  $ p *u8 = new(s.n + 1)
+  cp(p, s.p, s.n)
+  p[s.n] = 0
+  ^ %Str{ p: p, n: s.n }
+}
+
+; ---- interner ---------------------------------------------------------------
+;
+; Each distinct string gets the next id: 0, 1, 2 ... in first-seen order. The
+; bytes are copied in, so the caller's string may be a temporary. ix is an
+; open-addressing table of ids (-1 when empty), kept at most 70% full.
+
+%Intern { names %Vec<%Str>, ix *s64, icap s64 }
+
+@ intern_new () %Intern {
+  $~ it %Intern
+  it.names = vnew<%Str>()
+  ^ it
+}
+
+@ intern_free (it *%Intern) v {
+  * i 0 it.names.n {
+    del(it.names.p[i].p)
+  }
+  vfree(&it.names)
+  del(*u8(it.ix))
+  it.ix = *s64(0)
+  it.icap = 0
+}
+
+@ intern_count (it *%Intern) s64 {
+  ^ it.names.n
+}
+
+; id of s, or -1 when s has not been interned
+@ ilookup (it *%Intern, s %Str) s64 {
+  ? it.icap == 0 {
+    ^ -1
+  }
+  $ mask = (it.icap - 1)
+  $~ i = s64(mhash(s) >> 1) & mask
+  * it.ix[i] != -1 {
+    $ id = it.ix[i]
+    ? it.names.p[id] == s {
+      ^ id
+    }
+    i = (i + 1) & mask
+  }
+  ^ -1
+}
+
+; put id into the first free slot on its probe path
+@ iput (it *%Intern, id s64) v {
+  $ mask = (it.icap - 1)
+  $~ i = s64(mhash(it.names.p[id]) >> 1) & mask
+  * it.ix[i] != -1 {
+    i = (i + 1) & mask
+  }
+  it.ix[i] = id
+}
+
+@ intgrow (it *%Intern) v {
+  $~ c = (it.icap * 2)
+  ? c < 16 {
+    c = 16
+  }
+  del(*u8(it.ix))
+  it.ix = *s64(new(c * 8))
+  set(*u8(it.ix), 255, (c * 8))
+  it.icap = c
+  * id 0 it.names.n {
+    iput(it, id)
+  }
+}
+
+; the id of s, interning a copy of it when s is new
+@ intern (it *%Intern, s %Str) s64 {
+  $ at = ilookup(it, s)
+  ? at >= 0 {
+    ^ at
+  }
+  ? ((it.names.n + 1) * 10) > (it.icap * 7) {
+    intgrow(it)
+  }
+  $ id = it.names.n
+  it.names.vpush(scopy(s))
+  iput(it, id)
+  ^ id
+}
+
+; the bytes of an interned string, or "" when id is not one
+@ iname (it *%Intern, id s64) %Str {
+  ? (id < 0) || (id >= it.names.n) {
+    ^ ""
+  }
+  ^ it.names.p[id]
+}
+
+; ---- insertion-ordered map ------------------------------------------------------
+;
+; Entries sit in one array in the order they were first inserted, as in a
+; Python dict. Deleting marks the entry dead; a re-inserted key goes to the
+; end. The index table ix holds entry numbers (-1 when empty) and is twice the
+; entry capacity, so it is never more than half full. When the entry array is
+; full, it is rebuilt without the dead entries, keeping the order.
+;
+; Keys are copied in. A pointer from omref, or a value read by position, is
+; valid until the next omset that adds a key.
+
+%OMap<V> { ks *%Str, vs *V, dead *u8, ix *s64, ecap s64, icap s64, ne s64, n s64 }
+
+@ omnew<V> () %OMap<V> {
+  ^ %OMap{ ks: *%Str(0), vs: *V(0), dead: *u8(0), ix: *s64(0), ecap: 0, icap: 0, ne: 0, n: 0 }
+}
+
+@ omfree<V> (m *%OMap<V>) v {
+  * e 0 m.ne {
+    ? m.dead[e] == 0 {
+      del(m.ks[e].p)
+    }
+  }
+  del(*u8(m.ks))
+  del(*u8(m.vs))
+  del(m.dead)
+  del(*u8(m.ix))
+  m.ks = *%Str(0)
+  m.vs = *V(0)
+  m.dead = *u8(0)
+  m.ix = *s64(0)
+  m.ecap = 0
+  m.icap = 0
+  m.ne = 0
+  m.n = 0
+}
+
+; put entry e into the first free index slot on its probe path
+@ omput<V> (m *%OMap<V>, e s64) v {
+  $ mask = (m.icap - 1)
+  $~ i = s64(mhash(m.ks[e]) >> 1) & mask
+  * m.ix[i] != -1 {
+    i = (i + 1) & mask
+  }
+  m.ix[i] = e
+}
+
+; the entry number of key k, or -1
+@ omfind<V> (m *%OMap<V>, k %Str) s64 {
+  ? m.icap == 0 {
+    ^ -1
+  }
+  $ mask = (m.icap - 1)
+  $~ i = s64(mhash(k) >> 1) & mask
+  * m.ix[i] != -1 {
+    $ e = m.ix[i]
+    ? (m.dead[e] == 0) && (m.ks[e] == k) {
+      ^ e
+    }
+    i = (i + 1) & mask
+  }
+  ^ -1
+}
+
+; move the live entries into fresh arrays, in order, with room to grow
+@ omrebuild<V> (m *%OMap<V>) v {
+  $ oks *%Str = m.ks
+  $ ovs *V = m.vs
+  $ odead *u8 = m.dead
+  $ oix *s64 = m.ix
+  $ oe = m.ne
+  $~ c = (m.n * 2)
+  ? c < 16 {
+    c = 16
+  }
+  m.ks = *%Str(new(c * #%Str))
+  m.vs = *V(new(c * #V))
+  m.dead = new(c)
+  set(m.dead, 0, c)
+  m.ecap = c
+  m.icap = (c * 2)
+  m.ix = *s64(new(m.icap * 8))
+  set(*u8(m.ix), 255, (m.icap * 8))
+  m.ne = 0
+  * e 0 oe {
+    ? odead[e] == 0 {
+      m.ks[m.ne] = oks[e]
+      m.vs[m.ne] = ovs[e]
+      omput(m, m.ne)
+      m.ne += 1
+    }
+  }
+  del(*u8(oks))
+  del(*u8(ovs))
+  del(odead)
+  del(*u8(oix))
+}
+
+; set k to x: an existing key keeps its place, a new key goes to the end
+@ omset<V> (m *%OMap<V>, k %Str, x V) v {
+  $ at = omfind(m, k)
+  ? at >= 0 {
+    m.vs[at] = x
+    ^
+  }
+  ? m.ne == m.ecap {
+    omrebuild(m)
+  }
+  $ e = m.ne
+  m.ks[e] = scopy(k)
+  m.vs[e] = x
+  m.dead[e] = 0
+  m.ne += 1
+  m.n += 1
+  omput(m, e)
+}
+
+; value for k, or dflt when absent
+@ omget<V> (m *%OMap<V>, k %Str, dflt V) V {
+  $ at = omfind(m, k)
+  ? at < 0 {
+    ^ dflt
+  }
+  ^ m.vs[at]
+}
+
+@ omhas<V> (m *%OMap<V>, k %Str) b {
+  ^ omfind(m, k) >= 0
+}
+
+; address of the value for k, or 0
+@ omref<V> (m *%OMap<V>, k %Str) *V {
+  $ at = omfind(m, k)
+  ? at < 0 {
+    ^ *V(0)
+  }
+  ^ &m.vs[at]
+}
+
+; remove k; the entries after it keep their order
+@ omdel<V> (m *%OMap<V>, k %Str) v {
+  $ at = omfind(m, k)
+  ? at >= 0 {
+    del(m.ks[at].p)
+    m.ks[at] = %Str{ p: *u8(0), n: 0 }
+    m.dead[at] = 1
+    m.n -= 1
+  }
+}
+
+@ omlen<V> (m *%OMap<V>) s64 {
+  ^ m.n
+}
+
+; Walk the live entries in order: $~ pos = 0, then e = onext(&m, &pos) while
+; e >= 0. Reads m.ks[e] (or okey) and m.vs[e] (or oval).
+; Returns the next live entry at or after *pos and moves *pos past it, or -1.
+@ onext<V> (m *%OMap<V>, pos *s64) s64 {
+  $~ e = pos'
+  * e < m.ne {
+    ? m.dead[e] == 0 {
+      pos' = (e + 1)
+      ^ e
+    }
+    e += 1
+  }
+  pos' = e
+  ^ -1
+}
+
+@ okey<V> (m *%OMap<V>, e s64) %Str {
+  ^ m.ks[e]
+}
+
+@ oval<V> (m *%OMap<V>, e s64) V {
+  ^ m.vs[e]
+}
+
+; ---- copying string map ---------------------------------------------------------
+;
+; Same calls as %Map<V>, but the key is copied in, so a temporary string is
+; fine. It is a wrapper on %OMap, so it also keeps insertion order.
+
+%SMap<V> { o %OMap<V> }
+
+@ smnew<V> () %SMap<V> {
+  ^ %SMap{ o: omnew<V>() }
+}
+
+@ smfree<V> (m *%SMap<V>) v {
+  omfree(&m.o)
+}
+
+@ smset<V> (m *%SMap<V>, k %Str, x V) v {
+  omset(&m.o, k, x)
+}
+
+@ smget<V> (m *%SMap<V>, k %Str, dflt V) V {
+  ^ omget(&m.o, k, dflt)
+}
+
+@ smhas<V> (m *%SMap<V>, k %Str) b {
+  ^ omhas(&m.o, k)
+}
+
+@ smref<V> (m *%SMap<V>, k %Str) *V {
+  ^ omref(&m.o, k)
+}
+
+@ smdel<V> (m *%SMap<V>, k %Str) v {
+  omdel(&m.o, k)
+}
+
+@ smlen<V> (m *%SMap<V>) s64 {
+  ^ m.o.n
+}
+
+; ---- stable merge sort ----------------------------------------------------------
+;
+; less(ctx, a, b) is true when a must come before b. Equal elements keep their
+; order. Bottom-up: runs of 1, 2, 4 ... elements are merged in pairs, so the
+; time is O(n log n) and the extra space is one buffer of n elements.
+
+@ sort<T> (v *%Vec<T>, less @(*u8, T, T) b, ctx *u8) v {
+  $ n = v.n
+  ? n < 2 {
+    ^
+  }
+  $ tmp *T = *T(new(n * #T))
+  $~ src *T = v.p
+  $~ dst *T = tmp
+  $~ w = 1
+  * w < n {
+    $~ lo = 0
+    * lo < n {
+      $ mid = min((lo + w), n)
+      $ hi = min((lo + (2 * w)), n)
+      $~ i = lo
+      $~ j = mid
+      * k lo hi {
+        ? i >= mid {
+          dst[k] = src[j]
+          j += 1
+        } : ? j >= hi {
+          dst[k] = src[i]
+          i += 1
+        } : ? less(ctx, src[j], src[i]) {
+          dst[k] = src[j]
+          j += 1
+        } : {
+          dst[k] = src[i]
+          i += 1
+        }
+      }
+      lo += (2 * w)
+    }
+    $ t *T = src
+    src = dst
+    dst = t
+    w = (2 * w)
+  }
+  ? src != v.p {
+    * i 0 n {
+      v.p[i] = src[i]
+    }
+  }
+  del(*u8(tmp))
+  ^
+}
+
+@ sort_lt_s64 (c *u8, a s64, b s64) b {
+  ^ a < b
+}
+
+@ sort_s64 (v *%Vec<s64>) v {
+  sort(v, @sort_lt_s64, *u8(0))
+}
+
+; byte order, as in Python's bytes comparison: a prefix sorts first
+@ sort_lt_str (c *u8, a %Str, b %Str) b {
+  $~ i = 0
+  * (i < a.n) && (i < b.n) {
+    ? a.p[i] != b.p[i] {
+      ^ a.p[i] < b.p[i]
+    }
+    i += 1
+  }
+  ^ a.n < b.n
+}
+
+@ sort_str (v *%Vec<%Str>) v {
+  sort(v, @sort_lt_str, *u8(0))
+}
+
+; ---- %Buf helpers ---------------------------------------------------------------
+
+; one hex digit, lowercase, for d in 0..15
+@ hexdig (d u8) u8 {
+  ? d < 10 {
+    ^ d + `0
+  }
+  ^ (d - 10) + `a
+}
+
+; the escape \xHH of byte c
+@ bxesc (b *%Buf, c u8) v {
+  bpc(b, `\\)
+  bpc(b, `x)
+  bpc(b, hexdig(c >> 4))
+  bpc(b, hexdig(c & 15))
+}
+
+; append x in decimal, padded on the left with pad to at least width characters.
+; The sign counts toward width. With pad `0 the sign goes first: -42 in 5 is -0042.
+@ bpadn (b *%Buf, x s64, width s64, pad u8) v {
+  $~ t [24]u8
+  $~ i = 24
+  $~ u u64 = u64(x)
+  $ neg = (x < 0)
+  ? neg {
+    u = (u64(0) - u)
+  }
+  ? u == u64(0) {
+    i -= 1
+    t[i] = `0
+  }
+  * u > u64(0) {
+    i -= 1
+    t[i] = u8(u % u64(10)) + `0
+    u /= u64(10)
+  }
+  $ digits = (24 - i)
+  $~ fill = (width - digits)
+  ? neg {
+    fill -= 1
+  }
+  ? fill < 0 {
+    fill = 0
+  }
+  ? neg && (pad == `0) {
+    bpc(b, `-)
+  }
+  * fill > 0 {
+    bpc(b, pad)
+    fill -= 1
+  }
+  ? neg && (pad != `0) {
+    bpc(b, `-)
+  }
+  bpb(b, &t[i], digits)
+}
+
+; append x as lowercase hex, zero-padded on the left to at least digits digits.
+; A value with more digits than that is written in full; more than 16 is the same as 16.
+@ bphex (b *%Buf, x u64, digits s64) v {
+  $~ t [16]u8
+  $~ u = x
+  * k 0 16 {
+    $ d = u8(u & 15)
+    t[15 - k] = hexdig(d)
+    u >>= 4
+  }
+  $~ start = 0
+  * (start < 15) && (start < (16 - digits)) && (t[start] == `0) {
+    start += 1
+  }
+  bpb(b, &t[start], (16 - start))
+}
+
+; the body of a dump-format "str" (without the quotes): \ and " are escaped,
+; bytes below 0x20 and 0x7f are \xHH, and everything else, UTF-8 included, is raw
+@ bstr_esc (b *%Buf, s %Str) v {
+  * i 0 s.n {
+    $ c = s.p[i]
+    ? (c == `\\) || (c == `") {
+      bpc(b, `\\)
+      bpc(b, c)
+    } : ? (c < 0x20) || (c == 0x7f) {
+      bxesc(b, c)
+    } : {
+      bpc(b, c)
+    }
+  }
+}
+
+; the body of a dump-format "bytes" (without the b" and the quote): 0x20..0x7e
+; is raw except \ and " (escaped), every other byte is \xHH
+@ bbytes_esc (b *%Buf, s %Str) v {
+  * i 0 s.n {
+    $ c = s.p[i]
+    ? (c == `\\) || (c == `") {
+      bpc(b, `\\)
+      bpc(b, c)
+    } : ? (c >= 0x20) && (c <= 0x7e) {
+      bpc(b, c)
+    } : {
+      bxesc(b, c)
+    }
+  }
+}
+
+; ---- line splitting ---------------------------------------------------------------
+;
+; Lines are the bytes between \n characters. Text after the last \n is a line
+; only when it is not empty, so "a\nb\n" has two lines and "" has none.
+; nl says whether the text ended with a \n.
+;
+;   $~ ls = lines_of(text)
+;   $ line %Str
+;   * ls.lnext(&line) {
+;     ...
+;   }
+;   ? ls.lnl() { ... }
+
+%Lines { s %Str, pos s64, nl b }
+
+@ lines_of (s %Str) %Lines {
+  ^ %Lines{ s: s, pos: 0, nl: ((s.n > 0) && (s.p[s.n - 1] == `\n)) }
+}
+
+; the next line into *line, without its \n; 0 when there are no more lines
+@ lnext (l *%Lines, line *%Str) b {
+  ? l.pos >= l.s.n {
+    ^ 0
+  }
+  $ start = l.pos
+  $~ e = start
+  * (e < l.s.n) && (l.s.p[e] != `\n) {
+    e += 1
+  }
+  line' = %Str{ p: (l.s.p + start), n: (e - start) }
+  l.pos = (e + 1)
+  ^ 1
+}
+
+; true when the text ended with a newline
+@ lnl (l *%Lines) b {
+  ^ l.nl
+}
+
+; ---- 64 x 64 to 128 bits ----------------------------------------------------------
+;
+; Done on 32-bit halves, so every partial product fits in a u64 and no machine
+; bytes are needed. Works on every backend.
+
+%U128 { lo u64, hi u64 }
+
+; the high 64 bits of a * b, unsigned
+@ mulhi_u (a u64, b u64) u64 {
+  $ a0 = (a & 4294967295)
+  $ a1 = (a >> 32)
+  $ b0 = (b & 4294967295)
+  $ b1 = (b >> 32)
+  $ p00 = (a0 * b0)
+  $ p01 = (a0 * b1)
+  $ p10 = (a1 * b0)
+  $ p11 = (a1 * b1)
+  $ mid = ((p00 >> 32) + (p01 & 4294967295)) + (p10 & 4294967295)
+  ^ p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
+}
+
+; the high 64 bits of a * b, signed (two's complement, so -1 * 1 has high -1)
+@ mulhi_s (a s64, b s64) s64 {
+  $~ hi = mulhi_u(u64(a), u64(b))
+  ? a < 0 {
+    hi -= u64(b)
+  }
+  ? b < 0 {
+    hi -= u64(a)
+  }
+  ^ s64(hi)
+}
+
+; the full 128-bit unsigned product of a and b
+@ mul128 (a u64, b u64) %U128 {
+  ^ %U128{ lo: (a * b), hi: mulhi_u(a, b) }
+}
+
+; the low 128 bits of x * y
+@ mul128x (x %U128, y %U128) %U128 {
+  $ p = mul128(x.lo, y.lo)
+  ^ %U128{ lo: p.lo, hi: ((p.hi + (x.lo * y.hi)) + (x.hi * y.lo)) }
+}

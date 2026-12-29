@@ -1,0 +1,8 @@
+; err: e58_dup_location.vibe:3:37: location 0 is used twice in the inputs of 'fs'
+; exit: 1
+@\fragment fs (a f32 \loc(0), b f32 \loc(0)) vec4 {
+  ^ vec4(a + b)
+}
+@! () s64 {
+  ^ 0
+}

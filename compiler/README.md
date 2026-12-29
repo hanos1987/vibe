@@ -1,0 +1,60 @@
+# vibec in Vibe
+
+The Vibe compiler, written in Vibe. `vibec.vibe` is the entry point. It pulls in the
+other files with `<<"name.vibe"`.
+
+- `lexer.vibe` the tokens (`--dump=tokens`)
+- `ast.vibe` the syntax tree types
+- `parser.vibe` the parser (`--dump=ast`)
+- `dump_ast.vibe` the text dump of the tree, as `dump.py` prints it
+- `scan.vibe` include lookup and the generic-name scan
+- `--dump=decls` is Vibe only: an internal dump of the front end's declarations that
+  `tools/front_ref.py` checks. cli.py does not have it, and the usage text leaves it out.
+- `--ir` is the same as `--dump=ir` (cli.py used to print object addresses there).
+- `tests/parse/` edge-case programs for the parser; `corpus.txt` lists the programs the
+  Python check runs on (`python3 tools/corpus.py list` regenerates it)
+
+Build one with the current vibec (the entry at the repo root; see Which compiler is vibec):
+
+    ./vibec compiler/vibec.vibe -o out/vibec1
+
+To build it with stage 0, the Python compiler:
+
+    python3 bootstrap/stage0/vibec0 compiler/vibec.vibe -o out/vibec1
+
+## Which compiler is vibec
+
+The vibec entry at the repo root runs the Python compiler (stage 0, copied to
+`bootstrap/stage0/vibec0`) or, after the switch, the native compiler in `bin/vibec`, built
+from this folder by stage 0 and then by itself. The switch and the switch back:
+
+    tools/vibec-switch.sh native   build and install the native compiler, and the launcher
+    tools/vibec-switch.sh python   the Python entry as vibec again
+    tools/vibec-switch.sh status   which compiler vibec runs; bin/vibec's sha256 and size
+
+The launcher is `bootstrap/launcher.py`. It is the vibec file after the switch: it runs
+`bin/vibec` with the same arguments, and it stops with exit 2 when `bin/vibec` is not built.
+The switch script works from any folder, runs each compile under a 4 GB memory cap, and
+installs by rename, so a compiler that is running is never written to. `bin/` is git-ignored.
+
+## Standard library folder
+
+The stdlib is found in this order. The first folder that exists wins:
+
+1. `VIBE_LIB`, if it is set to a folder
+2. `vibelang/stdlib` next to the binary (`<dir of /proc/self/exe>/../vibelang/stdlib`)
+3. `/opt/vibe/vibelang/stdlib`
+4. `/usr/lib/vibe/lib`
+5. `/usr/local/lib/vibe/lib`
+
+If none exists, the last path, `/opt/vibe/vibelang/stdlib`, is used anyway.
+
+Include files are searched in this order: `-I` folders, then the `VIBE_PATH` entries,
+then the stdlib folder above.
+
+## Python compiler issue found by the port (fixed)
+
+The generic-name scan cache in `vibelang/front.py` depended on call order, so a file
+reached after its includes could lose their generic names ("mixed operators" errors).
+Fixed in c9d9437 (test t53). Some `<<"heap.vibe"` lines in these sources were added as a
+workaround before the fix; they are harmless.

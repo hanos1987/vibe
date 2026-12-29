@@ -1,0 +1,6 @@
+; flags: --dump=ast
+; err: e01_bad_stage.vibe:4:3: expected a shader stage: vertex, fragment or compute (at geometry)
+; exit: 1
+@\geometry gs () s64 {
+  ^ 0
+}

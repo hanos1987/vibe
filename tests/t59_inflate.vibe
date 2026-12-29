@@ -1,0 +1,59 @@
+; inflate and zlib_inflate: stored, fixed and dynamic blocks, back-references, raw DEFLATE,
+; and the checks (adler32, header, truncation); adler32 of "Wikipedia" is 0x11e60398
+; out: stored 54 0b628d24a36234ada9a3abef205bad187a1289695835ba89dc43706a9c4fd91b
+; out: fixed 64 aa8e351d38b7fcc3ffa81a97623d09247b654f9a95fa83fdce36c02d02d42e4b
+; out: dyn 7748 6ec9c35d5d689d35100e4284a5dd74f6bda10295289538ea3a6940288e7dcb63
+; out: overlap 1150 382e579d1cfe4bf93f7de3519065817b0267225440d16c1c3d887f8634371cc7
+; out: raw 7748 6ec9c35d5d689d35100e4284a5dd74f6bda10295289538ea3a6940288e7dcb63
+; out: multi 1848 f53df3b2b00726870e4b13060bc92cea9e5b2de7efcc90f85ca76c735ee82255
+; out: err zlib: adler32 mismatch
+; out: err zlib: compression method is not deflate
+; out: err inflate: input ends early
+; out: 300286872
+<<"inflate.vibe"
+<<"sha256.vibe"
+
+$ F_STORED %Str = \embed("zlib/stored.z")
+$ F_FIXED %Str = \embed("zlib/fixed.z")
+$ F_DYN %Str = \embed("zlib/dyn.z")
+$ F_OVERLAP %Str = \embed("zlib/overlap.z")
+$ F_RAW %Str = \embed("zlib/raw.deflate")
+$ F_MULTI %Str = \embed("zlib/multi.z")
+$ F_BAD_ADLER %Str = \embed("zlib/bad_adler.z")
+$ F_BAD_HEADER %Str = \embed("zlib/bad_header.z")
+$ F_TRUNC %Str = \embed("zlib/truncated.z")
+
+@ show (name %Str, r %Res<%Str, %Str>) v {
+  ?? r {
+    |Ok(d) {
+      $ h %Str = sha256_hex(d)
+      ps(name)
+      ps(" ")
+      printi(d.n)
+      ps(" ")
+      ps(h)
+      nl()
+      del(h.p)
+      del(d.p)
+    }
+    |Err(e) {
+      ps("err ")
+      ps(e)
+      nl()
+    }
+  }
+}
+
+@! () s64 {
+  show("stored", zlib_inflate(F_STORED))
+  show("fixed", zlib_inflate(F_FIXED))
+  show("dyn", zlib_inflate(F_DYN))
+  show("overlap", zlib_inflate(F_OVERLAP))
+  show("raw", inflate(F_RAW))
+  show("multi", zlib_inflate(F_MULTI))
+  show("bad", zlib_inflate(F_BAD_ADLER))
+  show("bad", zlib_inflate(F_BAD_HEADER))
+  show("trunc", zlib_inflate(F_TRUNC))
+  pnl(s64(adler32(%Str{ p: "Wikipedia".p, n: 9 })))
+  ^ 0
+}

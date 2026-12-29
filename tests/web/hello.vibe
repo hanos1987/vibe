@@ -1,0 +1,8 @@
+; out: hello from VIBE
+; exit: 0
+
+@! () s64 {
+  $ s %Str = "hello from VIBE\n"
+  \1(1, s.p, s.n)
+  ^ 0
+}

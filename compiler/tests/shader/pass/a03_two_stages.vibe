@@ -1,0 +1,12 @@
+@ tone (c vec3) vec3 {
+  ^ c * 0.5
+}
+@\vertex vs (vid u32 \vertex_index) vec4 \position {
+  ^ vec4(tone(vec3(1.0)), 1.0)
+}
+@\fragment fs (o f32 \loc(0)) vec4 {
+  ^ vec4(tone(vec3(o)), 1.0)
+}
+@! () s64 {
+  ^ 0
+}

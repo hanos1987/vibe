@@ -1,0 +1,23 @@
+; edge case: the same expression in both branches and after them
+; compiled in every mode; exit 0 when every check passes
+@ chk (got s64, want s64) v {
+  ? (got != want) {
+    \1(2, "FAIL\n".p, 5)
+    \60(1)
+  }
+  ^
+}
+
+@! () s64 {
+  $~ a s64 = 3
+  $~ b s64 = 4
+  $~ r s64 = 0
+  ? (a < b) {
+    r = ((a * b) + 1)
+  } : {
+    r = ((a * b) + 2)
+  }
+  r = (r + ((a * b) + 10))
+  chk(r, 13 + 22)
+  ^ 0
+}

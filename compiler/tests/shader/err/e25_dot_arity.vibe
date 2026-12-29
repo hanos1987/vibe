@@ -1,0 +1,8 @@
+; err: e25_dot_arity.vibe:4:5: \dot takes 2 argument(s)
+; exit: 1
+@ f (v vec3) f32 {
+  ^ \dot(v)
+}
+@! () s64 {
+  ^ 0
+}

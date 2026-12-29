@@ -1,0 +1,20 @@
+$~ g s64 = 1
+%P { x s64, y s64 }
+$~ gp %P = %P{ x: 1, y: 2 }
+@! () s64 {
+  $~ v s64 = 3
+  $~ w s64 = 4
+  $~ arr [4]s64
+  $~ q *s64 = &w
+  $~ pp %P = %P{ x: 0, y: 0 }
+  v = 10
+  w = v + 1
+  g = w
+  gp.x = 5
+  gp.y = gp.x + 1
+  arr[2] = 9
+  q' = 42
+  pp = gp
+  gp = pp
+  ^ v + w + g + gp.y + arr[2]
+}

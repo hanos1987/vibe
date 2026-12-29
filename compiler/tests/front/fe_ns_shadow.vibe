@@ -1,0 +1,8 @@
+<<"fe_lib_ns.vibe" g
+@ user () s64 {
+  $ fz s64 = 1
+  ^ fz
+}
+@! () s64 {
+  ^ 0
+}

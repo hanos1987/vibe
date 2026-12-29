@@ -312,7 +312,7 @@ class CGen:
             o.append("  v%d = vibe_sys(%d, %s);" % (i.a, i.b, ", ".join(args)))
         elif op == "cvt":
             self.cvt(i)
-        elif op == "intr" and i.b in ("vload", "vstore", "vsplat", "vzero",
+        elif op == "intr" and i.b in ("vload", "vstore", "vsplat", "vconst", "vzero",
                                       "vbin", "vsum", "vget", "vsqrt",
                                       "vmin", "vmax"):
             self.vec(i)
@@ -372,6 +372,9 @@ class CGen:
             return parts[0]
         if name == "vload":
             e = "((m_%s*)%s)->x" % (t, x[0])
+        elif name == "vconst":
+            # a constant splat: the rodata bytes, read as one vector
+            e = "((m_%s*)g_%s)->x" % (t, mangle(i.d))
         elif name == "vstore":
             o.append("  ((m_%s*)%s)->x = %s;" % (t, x[0], x[1]))
             return

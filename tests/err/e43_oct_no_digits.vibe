@@ -1,0 +1,3 @@
+; err: 0o needs octal digits
+; 8 is not an octal digit, so 0o has no digits after it
+$ a s64 = 0o8

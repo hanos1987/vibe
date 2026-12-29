@@ -1,0 +1,8 @@
+; flags: --emit-wgsl
+; exit: 1
+; err: w13_float_infinity.vibe:6:13: constant WGSL float expression is not finite
+
+@\fragment shade () vec4 {
+  $ x f32 = 1.0 / 0.0
+  ^ vec4(x)
+}

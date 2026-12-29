@@ -1,0 +1,304 @@
+; ast.vibe: the VIBE syntax tree, written in VIBE. It is the
+; port of vibelang/ast_.py: one node kind for every Python class, with the fields in the same
+; order. Nothing is a pointer, so the whole tree is three arrays in one %Ast.
+;
+;   a node    an index into a.nodes. It has a kind (K_...), line and col, and one val index
+;             per field. Its fields are named in KSPEC, in the Python order.
+;   a val     one field value: V_NONE (None), V_BOOL, V_INT (decimal text, any size),
+;             V_FLT (a float), V_STR (a Python str, UTF-8), V_BYTES (a Python bytes value),
+;             V_NODE (a node), V_LIST and V_TUP (a list or tuple of vals, held in a.seqs).
+;             Val 0 is always V_NONE, so a field that is not set is None.
+;   a seq     the items of a list or tuple: a %Vec of val indexes.
+;
+; S4 changes the tree by name: nd_val(a, n, "name") reads a field, nd_put(a, n, "name", v)
+; sets it. A new field value is a new val; a val is never changed in place.
+; Per node, besides the fields: nd.ty (a handle for S4, -1 when unset), nd.file (the _file of
+; the node, when nd.hasfile is 1) and nd.std (the _std flag). The dump never prints them.
+;
+;   <<"coll.vibe"
+;   ast_new() %Ast                      an empty tree (val 0 is V_NONE)
+;   nd_new(a, kind, line, col) s64      a node with every field None
+;   nd_val(a, n, name) s64, nd_put(a, n, name, v)
+;   v_none() s64 and the v_... makers: v_bool v_int v_flt v_str v_bytes v_node v_seq
+;   v_add(a, lst, item)                 append to a list or tuple val
+;   ast_free(a)                         frees the arrays once lowering no longer reads the tree
+;   v_items(a, lst) *%Vec<s64>          the items of a list or tuple val
+;   kword(k, w) %Str                    w = 0 is the class name, 1.. are the field names
+;   kcount(k) s64                       the number of fields of kind k
+
+<<"std.vibe"
+<<"heap.vibe"
+<<"coll.vibe"
+
+$$ V_NONE s64 = 0
+$$ V_BOOL s64 = 1
+$$ V_INT s64 = 2
+$$ V_FLT s64 = 3
+$$ V_STR s64 = 4
+$$ V_BYTES s64 = 5
+$$ V_NODE s64 = 6
+$$ V_LIST s64 = 7
+$$ V_TUP s64 = 8
+
+$$ K_TNAME s64 = 0
+$$ K_TPTR s64 = 1
+$$ K_TARR s64 = 2
+$$ K_TNAMED s64 = 3
+$$ K_TFN s64 = 4
+$$ K_EXTERN s64 = 5
+$$ K_FN s64 = 6
+$$ K_STRUCT s64 = 7
+$$ K_SUM s64 = 8
+$$ K_GLOBAL s64 = 9
+$$ K_INCLUDE s64 = 10
+$$ K_LET s64 = 11
+$$ K_ASSIGN s64 = 12
+$$ K_RETURN s64 = 13
+$$ K_IF s64 = 14
+$$ K_WHILE s64 = 15
+$$ K_FOR s64 = 16
+$$ K_DEFER s64 = 17
+$$ K_BREAK s64 = 18
+$$ K_CONTINUE s64 = 19
+$$ K_MATCH s64 = 20
+$$ K_EXPRSTMT s64 = 21
+$$ K_ASMBYTES s64 = 22
+$$ K_PVAR s64 = 23
+$$ K_PWILD s64 = 24
+$$ K_INTLIT s64 = 25
+$$ K_FLTLIT s64 = 26
+$$ K_STRLIT s64 = 27
+$$ K_IDENT s64 = 28
+$$ K_INTRINSIC s64 = 29
+$$ K_EMBED s64 = 30
+$$ K_BIN s64 = 31
+$$ K_UN s64 = 32
+$$ K_CALL s64 = 33
+$$ K_CALLP s64 = 34
+$$ K_FNREF s64 = 35
+$$ K_SYSCALL s64 = 36
+$$ K_INDEX s64 = 37
+$$ K_FIELD s64 = 38
+$$ K_DEREF s64 = 39
+$$ K_TRY s64 = 40
+$$ K_ADDR s64 = 41
+$$ K_CAST s64 = 42
+$$ K_SIZEOF s64 = 43
+$$ K_STRUCTLIT s64 = 44
+$$ K_ARRLIT s64 = 45
+$$ K_SUMLIT s64 = 46
+; the shader kinds (G1a): entries, bindings, marks, multi-argument casts and intrinsics with a type
+$$ K_ENTRY s64 = 47
+$$ K_BINDING s64 = 48
+$$ K_MARK s64 = 49
+$$ K_CASTN s64 = 50
+$$ K_INTRT s64 = 51
+$$ K_WGSL s64 = 52
+
+; the class name, then the field names in order, one word each (ast_.py's _mk lists)
+$ KSPEC [53]%Str = [
+  "TName name",
+  "TPtr to",
+  "TArr n elem",
+  "TNamed name targs",
+  "TFn params ret",
+  "ExternDecl lib name params ret variadic csym",
+  "FnDecl name params ret body entry pub tparams",
+  "StructDecl name fields tparams",
+  "SumDecl name variants tparams",
+  "GlobalDecl name ty init mut const",
+  "Include path ns",
+  "Let name ty init mut",
+  "Assign target value",
+  "Return value",
+  "If cond then els",
+  "While cond body",
+  "For name lo hi body",
+  "Defer stmt",
+  "Break",
+  "Continue",
+  "Match subject arms",
+  "ExprStmt expr",
+  "AsmBytes values",
+  "PVar variant binds",
+  "PWild",
+  "IntLit v",
+  "FltLit v",
+  "StrLit v",
+  "Ident name",
+  "Intrinsic name args",
+  "Embed path base",
+  "Bin op a b",
+  "Un op a",
+  "Call name args targs",
+  "CallP callee args",
+  "FnRef name",
+  "Syscall num args",
+  "Index base idx",
+  "Field base name",
+  "Deref p",
+  "Try e",
+  "Addr e",
+  "Cast ty e",
+  "SizeOf ty",
+  "StructLit tyname inits targs",
+  "ArrLit items",
+  "SumLit tyname variant args targs",
+  "Entry stage name wsize params ret rmark body",
+  "Binding kind group bind arg name ty",
+  "Mark name args",
+  "CastN ty args",
+  "IntrinsicT name targ args",
+  "Wgsl path base"
+]
+
+%Val { k s64, n s64, f f64, t %Str }
+%Seq { items %Vec<s64> }
+%Nd { kind s64, line s64, col s64, fv %Vec<s64>, ty s64, shconst b, shbinding b, file %Str, hasfile b, std b }
+%Ast { nodes %Vec<%Nd>, vals %Vec<%Val>, seqs %Vec<%Seq> }
+
+@ nul_str () %Str {
+  ^ %Str{ p: *u8(0), n: 0 }
+}
+
+@ ast_new () %Ast {
+  $~ a %Ast = %Ast{ nodes: %Vec<%Nd>{ p: *%Nd(0), n: 0, cap: 0 }, vals: %Vec<%Val>{ p: *%Val(0), n: 0, cap: 0 }, seqs: %Vec<%Seq>{ p: *%Seq(0), n: 0, cap: 0 } }
+  vpush(&a.vals, %Val{ k: V_NONE, n: 0, f: 0.0, t: nul_str() })
+  ^ a
+}
+
+; frees the tree's own arrays once lowering is done. The texts in it are views into the source
+; (or their own blocks), not the arrays, so they stay valid
+@ ast_free (a *%Ast) v {
+  * i 0 a.nodes.n {
+    vfree(&a.nodes.p[i].fv)
+  }
+  vfree(&a.nodes)
+  * i 0 a.seqs.n {
+    vfree(&a.seqs.p[i].items)
+  }
+  vfree(&a.seqs)
+  vfree(&a.vals)
+}
+
+; the number of spaces in the spec of kind k, which is its field count
+@ kcount (k s64) s64 {
+  $ s %Str = KSPEC[k]
+  $~ c s64 = 0
+  * i 0 s.n {
+    ? s.p[i] == 0x20 {
+      c += 1
+    }
+  }
+  ^ c
+}
+
+; word w of the spec of kind k (0 is the class name)
+@ kword (k s64, w s64) %Str {
+  $ s %Str = KSPEC[k]
+  $~ cur s64 = 0
+  $~ st s64 = 0
+  $~ j s64 = 0
+  * j <= s.n {
+    ? (j == s.n) || (s.p[j] == 0x20) {
+      ? cur == w {
+        ^ %Str{ p: s.p + st, n: (j - st) }
+      }
+      cur += 1
+      st = j + 1
+    }
+    j += 1
+  }
+  ^ nul_str()
+}
+
+; the position of field name in kind k, or a stop: the name is a bug in the caller
+@ fidx (k s64, name %Str) s64 {
+  $~ w s64 = 1
+  * w <= kcount(k) {
+    ? seq(kword(k, w), name) {
+      ^ (w - 1)
+    }
+    w += 1
+  }
+  \eprint("vibec: no field {} in {}\n", name, kword(k, 0))
+  ex(3)
+  ^ 0
+}
+
+; a new node of kind k at line and col, with every field None
+@ nd_new (a *%Ast, k s64, line s64, col s64) s64 {
+  $~ fv %Vec<s64> = %Vec<s64>{ p: *s64(0), n: 0, cap: 0 }
+  * i 0 kcount(k) {
+    vpush(&fv, 0)
+  }
+  vpush(&a.nodes, %Nd{ kind: k, line: line, col: col, fv: fv, ty: -1, shconst: 0, shbinding: 0, file: nul_str(), hasfile: 0, std: 0 })
+  ^ (a.nodes.n - 1)
+}
+
+@ nd_val (a *%Ast, n s64, name %Str) s64 {
+  ^ a.nodes.p[n].fv.p[fidx(a.nodes.p[n].kind, name)]
+}
+
+@ nd_put (a *%Ast, n s64, name %Str, v s64) v {
+  a.nodes.p[n].fv.p[fidx(a.nodes.p[n].kind, name)] = v
+  ^
+}
+
+; ---- values -------------------------------------------------------------------
+
+@ v_mk (a *%Ast, k s64, n s64, f f64, t %Str) s64 {
+  vpush(&a.vals, %Val{ k: k, n: n, f: f, t: t })
+  ^ (a.vals.n - 1)
+}
+
+@ v_none () s64 {
+  ^ 0
+}
+
+@ v_bool (a *%Ast, x b) s64 {
+  ? x {
+    ^ v_mk(a, V_BOOL, 1, 0.0, nul_str())
+  }
+  ^ v_mk(a, V_BOOL, 0, 0.0, nul_str())
+}
+
+; decimal text, as the lexer makes it
+@ v_int (a *%Ast, t %Str) s64 {
+  ^ v_mk(a, V_INT, 0, 0.0, t)
+}
+
+@ v_flt (a *%Ast, x f64) s64 {
+  ^ v_mk(a, V_FLT, 0, x, nul_str())
+}
+
+@ v_str (a *%Ast, t %Str) s64 {
+  ^ v_mk(a, V_STR, 0, 0.0, t)
+}
+
+@ v_bytes (a *%Ast, t %Str) s64 {
+  ^ v_mk(a, V_BYTES, 0, 0.0, t)
+}
+
+@ v_node (a *%Ast, n s64) s64 {
+  ^ v_mk(a, V_NODE, n, 0.0, nul_str())
+}
+
+; an empty list (tup 0) or tuple (tup 1)
+@ v_seq (a *%Ast, tup b) s64 {
+  vpush(&a.seqs, %Seq{ items: %Vec<s64>{ p: *s64(0), n: 0, cap: 0 } })
+  $~ k = V_LIST
+  ? tup {
+    k = V_TUP
+  }
+  ^ v_mk(a, k, (a.seqs.n - 1), 0.0, nul_str())
+}
+
+@ v_items (a *%Ast, lst s64) *%Vec<s64> {
+  ^ &a.seqs.p[a.vals.p[lst].n].items
+}
+
+@ v_add (a *%Ast, lst s64, item s64) v {
+  vpush(v_items(a, lst), item)
+  ^
+}

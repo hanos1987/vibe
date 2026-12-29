@@ -1,0 +1,8 @@
+; err: e06_shift_ivec.vibe:4:7: '<<' needs an ivec or uvec on the left, and a uvec of the same length (or a u32) on the right, got ivec2 and ivec2
+; exit: 1
+@ f (h ivec2) ivec2 {
+  ^ h << h
+}
+@! () s64 {
+  ^ 0
+}

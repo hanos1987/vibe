@@ -1,0 +1,18 @@
+<<"std.vibe"
+
+; a struct return with defers pending
+%Pt { x s64, y s64 }
+@ mk (k s64) %Pt {
+  $~ p %Pt = %Pt{ x: k, y: 2 }
+  ~ p.y += 40
+  ? k > 0 {
+    ~ p.x += 1
+    ^ p
+  }
+  ^ p
+}
+@! () s64 {
+  $ a %Pt = mk(1)
+  $ b %Pt = mk(0)
+  ^ a.x + a.y + b.x + b.y
+}

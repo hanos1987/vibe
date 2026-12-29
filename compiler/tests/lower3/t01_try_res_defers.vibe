@@ -1,0 +1,25 @@
+<<"std.vibe"
+
+; `!` returns through the pending defers of the function
+@ pick (n s64) %Res<s64, %Str> {
+  ? n < 0 {
+    ^ %Res|Err("neg")
+  }
+  ^ %Res|Ok(n * 3)
+}
+@ use (n s64) %Res<s64, %Str> {
+  ~ ? n == 9 { ^ %Res|Ok(0) }
+  $~ acc s64 = 1
+  ~ acc = acc + 100
+  $ v s64 = pick(n)!
+  acc += v
+  ^ %Res|Ok(acc)
+}
+@! () s64 {
+  $ r %Res<s64, %Str> = use(2)
+  ?? r {
+    |Ok(v) { ^ v }
+    |Err(e) { ^ 0 }
+  }
+  ^ 0
+}

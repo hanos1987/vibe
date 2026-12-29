@@ -1,0 +1,19 @@
+struct Inputs {
+  @location(0) @interpolate(flat) ref_v: u32,
+}
+
+const TINT: vec3<f32> = vec3<f32>(0.25f, 0.5f, 1.0f);
+
+fn normalize_v(in_color: vec3<f32>) -> vec3<f32> {
+  return in_color;
+}
+
+@fragment
+fn shade(i: Inputs) -> @location(0) vec4<f32> {
+  let ref_v: f32 = f32(i.ref_v);
+  var tint: vec3<f32> = normalize_v(TINT);
+  var color: vec4<f32>;
+  tint = (tint * ref_v);
+  color = vec4<f32>(tint, 1.0f);
+  return color;
+}

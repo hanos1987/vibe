@@ -1,0 +1,10 @@
+%Cnt { n s64 }
+@ bump (c *%Cnt, k s64) v {
+  c'.n += k
+  ^
+}
+@! () s64 {
+  $~ c %Cnt = %Cnt{ n: 1 }
+  c.bump(4)
+  ^ c.n
+}

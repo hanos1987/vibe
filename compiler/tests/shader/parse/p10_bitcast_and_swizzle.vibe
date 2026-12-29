@@ -1,0 +1,9 @@
+; flags: --dump=ast
+@ bits (x u32, v vec4, m mat4, i s32) u32 {
+  $ u u32 = \bitcast<u32>(x)
+  $ c vec3 = v.rgb
+  $ z f32 = v.z
+  $ k vec2 = v.zyx
+  $ col vec4 = m[i]
+  ^ u
+}

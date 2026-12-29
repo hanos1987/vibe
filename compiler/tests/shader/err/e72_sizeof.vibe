@@ -1,0 +1,9 @@
+; err: e72_sizeof.vibe:5:14: shader 'fs': shader code can't use #T (the CPU layout of a type)
+; exit: 1
+%Cam { view mat4 }
+@\fragment fs (o f32 \loc(0)) vec4 {
+  ^ vec4(f32(#Cam))
+}
+@! () s64 {
+  ^ 0
+}

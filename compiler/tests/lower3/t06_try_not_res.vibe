@@ -1,0 +1,10 @@
+<<"std.vibe"
+
+; `!` on a plain number: an error
+@ use (n s64) %Res<s64, s64> {
+  $ v s64 = n!
+  ^ %Res|Ok(v)
+}
+@! () s64 {
+  ^ 0
+}

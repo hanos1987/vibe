@@ -10,12 +10,44 @@
 ; ---- allocator --------------------------------------------------------------
 ;
 ; Every block carries a 16-byte header holding its size class. Freed blocks
-; go on a per-class list and are reused first. Requests of 1 MB and over get
+; go on a per-class list and are reused first. When a class has none, a free
+; block of a bigger class is split for it. Requests of 1 MB and over get
 ; their own mapping, returned to the kernel by del.
 
 $$ HCLASSES s64 = 16
 $~ hfree [16]*u8
 $~ hlock = 0
+
+; smallest class above k that has a free block, or HCLASSES if none
+@ hfind (k s64) s64 {
+  $~ j = k + 1
+  * j < HCLASSES {
+    ? hfree[j] != *u8(0) {
+      ^ j
+    }
+    j += 1
+  }
+  ^ HCLASSES
+}
+
+; split the free block blk of class j for a request of class k (k < j), under hlock.
+; The front block (size 32<<k) is for class k; the rest is cut into pieces of size
+; 32<<k, 32<<(k+1), ..., 32<<(j-1), each pushed on its class. Headers are set.
+@ hsplit (blk *u8, k s64, j s64) v {
+  $~ off s64 = (32 << k)
+  $~ i = k
+  * i < j {
+    $ p *u8 = blk + off
+    $ h *s64 = *s64(p)
+    h[0] = i
+    $ nx *s64 = *s64((p + 16))
+    nx[0] = s64(hfree[i])
+    hfree[i] = p
+    off += (32 << i)
+    i += 1
+  }
+  ^
+}
 
 @ new (n s64) *u8 {
   $ need s64 = (n + 16)
@@ -41,7 +73,15 @@ $~ hlock = 0
     $ nx *s64 = *s64((blk + 16))
     hfree[k] = *u8(nx[0])
   } : {
-    blk = alloc(sz)
+    $~ j s64 = hfind(k)
+    ? j < HCLASSES {
+      blk = hfree[j]
+      $ nx *s64 = *s64((blk + 16))
+      hfree[j] = *u8(nx[0])
+      hsplit(blk, k, j)
+    } : {
+      blk = alloc(sz)
+    }
   }
   unlock(&hlock)
   ? blk == *u8(0) {

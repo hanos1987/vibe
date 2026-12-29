@@ -1,0 +1,395 @@
+; run.vibe: the tests of the shader front end, written in VIBE.
+; It runs the compiler under test on every .vibe file under a folder (default
+; compiler/tests/shader, the subfolders too) and checks each run against the file's header:
+;
+;   ; flags: --dump=decls    the compiler's flags, before the file (--check when there is no flags line)
+;   ; run:                   build the file as a native program and run it, at -O and at -O0, and
+;                            through the C backend (--backend=c) when gcc is on PATH; the C run's
+;                            stdout and exit status must equal the native -O run's. The out, err
+;                            and exit lines are then for the program, not the compiler
+;   ; out: a line           an expected stdout line; they are in order, one line each
+;   ; err: a line           an expected stderr line; also in order
+;   ; exit: 1               the expected exit status (0 when there is no line)
+;
+; A test with a file x.expected beside x.vibe must print the lines of that file on stdout, in
+; place of the ; out: lines. Empty lines are not compared. Compile the runner with the native
+; compiler, then run it from the repo:
+;
+;   ./vibec compiler/tests/shader/run.vibe -o /tmp/shader-run
+;   /tmp/shader-run --vibec <compiler> [--work <dir>] [dir]
+;
+; The binaries of the run tests go to --work (made if needed, and kept), or to a temporary folder
+; that is removed at the end. Prints PASS or FAIL for each test (with the reason when it fails),
+; then a line for the C pass (or that it was skipped), then the count. Exits 1 when a test fails,
+; 2 on bad arguments.
+
+<<"proc.vibe"
+<<"heap.vibe"
+
+; what a test expects, read from its header
+%Want { flags %Vec<%Str>, out %Vec<%Str>, err %Vec<%Str>, code s64, run b }
+
+; the lines of a text, without the empty ones
+@ text_lines (s %Str) %Vec<%Str> {
+  $~ v %Vec<%Str> = vnew<%Str>()
+  $~ rest %Str = s
+  $~ fin b = b(0)
+  * !fin {
+    $ line %Str = strim(stok(&rest, `\n, &fin))
+    ? line.n > 0 {
+      vpush(&v, line)
+    }
+  }
+  ^ v
+}
+
+; the words of a text, split at spaces
+@ words_of (s %Str) %Vec<%Str> {
+  $~ v %Vec<%Str> = vnew<%Str>()
+  $~ st s64 = 0
+  $~ i s64 = 0
+  * i <= s.n {
+    ? (i == s.n) || sspace(s.p[i]) {
+      ? i > st {
+        vpush(&v, ssub(s, st, i))
+      }
+      st = i + 1
+    }
+    i += 1
+  }
+  ^ v
+}
+
+; the text of a file, or exit 2 with the reason
+@ read_text (path %Str) %Str {
+  ?? read_file(path) {
+    |Ok(t) {
+      ^ t
+    }
+    |Err(e) {
+      pe("tests/shader/run.vibe: cannot read ")
+      pe(path)
+      pe("\n")
+      ex(2)
+    }
+  }
+  ^ %Str{ p: *u8(0), n: 0 }
+}
+
+; the expectations in the header comments of a test
+@ expectations (path %Str) %Want {
+  $~ w %Want = %Want{ flags: vnew<%Str>(), out: vnew<%Str>(), err: vnew<%Str>(), code: 0, run: 0 }
+  $ text %Str = read_text(path)
+  $ lines %Vec<%Str> = text_lines(text)
+  * i 0 lines.n {
+    $ tok %Str = lines.p[i]
+    ? (tok.n == 0) || (tok.p[0] != `;) {
+      *<
+    }
+    $ body %Str = strim(ssub(tok, 1, tok.n))
+    ? sstarts(body, "flags:") {
+      w.flags = words_of(strim(ssub(body, 6, body.n)))
+    } : ? sstarts(body, "out:") {
+      vpush(&w.out, strim(ssub(body, 4, body.n)))
+    } : ? sstarts(body, "err:") {
+      vpush(&w.err, strim(ssub(body, 4, body.n)))
+    } : ? sstarts(body, "exit:") {
+      w.code = sint(strim(ssub(body, 5, body.n)))
+    } : ? sstarts(body, "run:") {
+      w.run = 1
+    }
+  }
+  ? (w.flags.n == 0) && (!w.run) {
+    vpush(&w.flags, "--check")
+  }
+  ^ w
+}
+
+; is the path a folder
+@ isdir (path %Str) b {
+  ?? stat(path) {
+    |Ok(st) {
+      ^ ((st.mode & 61440) == 16384)
+    }
+    |Err(e) {
+      ^ b(0)
+    }
+  }
+  ^ b(0)
+}
+
+; every test file under dir, in name order, folder by folder
+@ find_tests (dir %Str, out *%Vec<%Str>) v {
+  ?? ls(dir) {
+    |Ok(es) {
+      * i 0 es.n {
+        $ path %Str = pjoin(dir, es.p[i].name)
+        ? isdir(path) {
+          find_tests(path, out)
+        } : ? sends(es.p[i].name, ".vibe") && !seq(es.p[i].name, "run.vibe") {
+          vpush(out, path)
+        }
+      }
+    }
+    |Err(e) {
+      pe("tests/shader/run.vibe: cannot list ")
+      pe(dir)
+      pe("\n")
+      ex(2)
+    }
+  }
+  ^
+}
+
+; the compiler's run on one test: its flags, then the file. Exits 2 when the compiler cannot start.
+@ run_compiler (compiler %Str, w %Want, path %Str) %Run {
+  $~ argv %Vec<%Str> = vnew<%Str>()
+  vpush(&argv, compiler)
+  * i 0 w.flags.n {
+    vpush(&argv, w.flags.p[i])
+  }
+  vpush(&argv, path)
+  ?? run(argv.p, argv.n, 60000) {
+    |Ok(r) {
+      ^ r
+    }
+    |Err(e) {
+      pe("tests/shader/run.vibe: cannot start ")
+      pe(compiler)
+      pe("\n")
+      ex(2)
+    }
+  }
+  ^ %Run{ code: 0, sig: 0, timed_out: 0, out: %Str{ p: *u8(0), n: 0 }, err: %Str{ p: *u8(0), n: 0 }, wall_ns: 0, user_ns: 0 }
+}
+
+; the text of the lines x, for a failure message
+@ joined (x %Vec<%Str>) %Str {
+  $~ b = bnew()
+  * i 0 x.n {
+    ? i > 0 {
+      bps(&b, " | ")
+    }
+    bps(&b, x.p[i])
+  }
+  ^ bstr(&b)
+}
+
+; does the run r match the test's expectations? why gets the reason when it does not
+@ judge (path %Str, compiler %Str, w %Want, r %Run, why *%Str) b {
+  $ got_out %Vec<%Str> = text_lines(r.out)
+  $ got_err %Vec<%Str> = text_lines(r.err)
+  $~ want_out %Vec<%Str> = w.out
+  $ expfile %Str = fs_cat(path, ".expected")
+  ? exists(expfile) {
+    want_out = text_lines(read_text(expfile))
+  }
+  ? !(seq(joined(got_out), joined(want_out))) {
+    why' = fs_cat(fs_cat("stdout: want ", joined(want_out)), fs_cat(", got ", joined(got_out)))
+    ^ b(0)
+  }
+  ? !(seq(joined(got_err), joined(w.err))) {
+    why' = fs_cat(fs_cat("stderr: want ", joined(w.err)), fs_cat(", got ", joined(got_err)))
+    ^ b(0)
+  }
+  ? r.code != w.code {
+    why' = fs_cat("exit ", fs_cat(\fmt("{}", r.code), fs_cat(", want ", \fmt("{}", w.code))))
+    ^ b(0)
+  }
+  ^ b(1)
+}
+
+; the compiler's run on the flags of one run of a run test (flags, then the source and -o bin): the
+; result. Exits 2 when the compiler cannot start.
+@ run_argv (argv *%Vec<%Str>) %Run {
+  ?? run(argv.p, argv.n, 60000) {
+    |Ok(r) {
+      ^ r
+    }
+    |Err(e) {
+      pe("tests/shader/run.vibe: cannot start ")
+      pe(argv.p[0])
+      pe("\n")
+      ex(2)
+    }
+  }
+  ^ %Run{ code: 0, sig: 0, timed_out: 0, out: %Str{ p: *u8(0), n: 0 }, err: %Str{ p: *u8(0), n: 0 }, wall_ns: 0, user_ns: 0 }
+}
+
+; is gcc on PATH: the C pass of a run test needs it
+@ have_gcc () b {
+  $~ argv %Vec<%Str> = vnew<%Str>()
+  vpush(&argv, "gcc")
+  vpush(&argv, "--version")
+  ?? run(argv.p, argv.n, 60000) {
+    |Ok(r) {
+      ^ r.code == 0
+    }
+    |Err(e) {
+      ^ b(0)
+    }
+  }
+  ^ b(0)
+}
+
+; a run test: built and run at -O and at -O0 (the flags of the header come first), each run judged
+; against the header. With with_c, it is also built through the C backend, and that run's stdout
+; and exit status must equal the native -O run's. why gets the reason when it fails.
+@ run_test (compiler %Str, w %Want, path %Str, work %Str, with_c b, why *%Str) b {
+  $~ modes %Vec<%Str> = vnew<%Str>()
+  vpush(&modes, "")
+  vpush(&modes, "-O0")
+  ? with_c {
+    vpush(&modes, "--backend=c")
+  }
+  $~ nat_out %Str = ""
+  $~ nat_code s64 = 0
+  * m 0 modes.n {
+    $ bin %Str = pjoin(work, fs_cat(base(path), fs_cat("-", \fmt("{}", m))))
+    $~ argv %Vec<%Str> = vnew<%Str>()
+    vpush(&argv, compiler)
+    * i 0 w.flags.n {
+      vpush(&argv, w.flags.p[i])
+    }
+    ? modes.p[m].n > 0 {
+      vpush(&argv, modes.p[m])
+    }
+    vpush(&argv, path)
+    vpush(&argv, "-o")
+    vpush(&argv, bin)
+    $ built %Run = run_argv(&argv)
+    ? built.timed_out || (built.code != 0) {
+      why' = fs_cat(fs_cat("build at ", modes.p[m]), fs_cat(" failed: ", strim(built.err)))
+      ^ b(0)
+    }
+    $~ rargv %Vec<%Str> = vnew<%Str>()
+    vpush(&rargv, bin)
+    $ r %Run = run_argv(&rargv)
+    ? r.timed_out {
+      why' = "the program timed out"
+      ^ b(0)
+    }
+    ? !judge(path, compiler, w, r, why) {
+      ^ b(0)
+    }
+    ? m == 0 {
+      nat_out = r.out
+      nat_code = r.code
+    }
+    ? seq(modes.p[m], "--backend=c") && ((!seq(r.out, nat_out)) || (r.code != nat_code)) {
+      why' = "the C backend's stdout or exit status differs from the native run"
+      ^ b(0)
+    }
+    unlink(bin)
+  }
+  ^ b(1)
+}
+
+@ main_run () s64 {
+  $~ compiler %Str = ""
+  $~ dir %Str = "compiler/tests/shader"
+  $~ work %Str = ""
+  $~ i s64 = 1
+  * i < argc() {
+    $ a %Str = arg(i)
+    ? seq(a, "--vibec") && ((i + 1) < argc()) {
+      compiler = arg(i + 1)
+      i += 2
+    } : ? seq(a, "--work") && ((i + 1) < argc()) {
+      work = arg(i + 1)
+      i += 2
+    } : ? (a.n > 0) && (a.p[0] == 0x2d) {
+      pe("usage: run --vibec <compiler> [dir]\n")
+      ^ 2
+    } : {
+      dir = a
+      i += 1
+    }
+  }
+  ? compiler.n == 0 {
+    pe("usage: run --vibec <compiler> [dir]\n")
+    ^ 2
+  }
+  $~ tests %Vec<%Str> = vnew<%Str>()
+  find_tests(dir, &tests)
+  ; the binaries of the run tests: in --work (made if needed and kept), else in a temporary folder
+  $~ made b = 0
+  ? work.n == 0 {
+    ?? tmpdir("shader-run") {
+      |Ok(d) {
+        work = d
+      }
+      |Err(e) {
+        pe("tests/shader/run.vibe: cannot make a temporary folder\n")
+        ex(2)
+      }
+    }
+    made = 1
+  } : {
+    ?? mkdirp(work) {
+      |Ok(x) {
+      }
+      |Err(e) {
+        pe("tests/shader/run.vibe: cannot make the --work folder\n")
+        ex(2)
+      }
+    }
+  }
+  $~ npass s64 = 0
+  $~ nfail s64 = 0
+  $~ nc s64 = 0
+  $ with_c b = have_gcc()
+  ? !with_c {
+    pe("tests/shader/run.vibe: gcc not found: the C pass is skipped\n")
+  }
+  * k 0 tests.n {
+    $ path %Str = tests.p[k]
+    $ w %Want = expectations(path)
+    ? w.run {
+      $~ rwhy %Str = ""
+      ? run_test(compiler, w, path, work, with_c, &rwhy) {
+        npass += 1
+        ? with_c {
+          nc += 1
+        }
+        pe(fs_cat("PASS ", path))
+        pe("\n")
+        *>
+      }
+      nfail += 1
+      pe(fs_cat(fs_cat("FAIL ", path), fs_cat(": ", rwhy)))
+      pe("\n")
+      *>
+    }
+    $ r %Run = run_compiler(compiler, w, path)
+    $~ why %Str = ""
+    ? r.timed_out {
+      why = "timed out"
+    } : ? judge(path, compiler, w, r, &why) {
+      npass += 1
+      pe(fs_cat("PASS ", path))
+      pe("\n")
+      *>
+    }
+    nfail += 1
+    pe(fs_cat(fs_cat("FAIL ", path), fs_cat(": ", why)))
+    pe("\n")
+  }
+  ? made {
+    rmtree(work)
+  }
+  ? with_c {
+    pe(\fmt("C pass: {} run tests built and run through --backend=c, stdout and exit equal to native\n", nc))
+  } : {
+    pe("C pass: skipped (gcc not found)\n")
+  }
+  pe(\fmt("shader tests: {} passed, {} failed, {} in all\n", npass, nfail, tests.n))
+  ? nfail > 0 {
+    ^ 1
+  }
+  ^ 0
+}
+
+@! () s64 {
+  ^ main_run()
+}

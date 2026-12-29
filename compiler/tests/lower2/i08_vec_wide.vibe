@@ -1,0 +1,9 @@
+@! () s64 {
+  $ a f32x8 = f32x8(2.0)
+  $ b f32x8 = \vsqrt(a)
+  $ s f32 = \vsum(b)
+  $ c s32x8 = s32x8(4)
+  $ d s32x8 = \vmax(c, c)
+  $ e s32 = \vget(d, 7)
+  ^ s64(e) + s64(s)
+}

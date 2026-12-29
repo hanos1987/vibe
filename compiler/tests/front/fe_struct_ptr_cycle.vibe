@@ -1,0 +1,6 @@
+%Node { next *%Node, v s64 }
+$ n %Node
+
+@! () s64 {
+  ^ 0
+}

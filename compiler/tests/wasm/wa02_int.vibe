@@ -1,0 +1,34 @@
+; 64-bit and 32-bit integer operators through the wasm backend: signed division and remainder truncate,
+; >> is arithmetic on signed values, the most negative value wraps, bit operators, and a narrow type
+; out: -3
+; out: -1
+; out: -4
+; out: -9223372036854775808
+; out: 8
+; out: 14
+; out: 6
+; out: 4294967295
+; out: -1
+<<"std.vibe"
+
+@! () s64 {
+  $~ a s64 = -7
+  $~ b s64 = 2
+  pnl(a / b)
+  pnl(a % b)
+  pnl(a >> 1)
+  $~ big s64 = 9223372036854775807
+  pnl(big + 1)
+  $~ x s64 = 12
+  $~ y s64 = 10
+  pnl(x & y)
+  pnl(x | y)
+  pnl(x ^ y)
+  $~ w u32 = 0
+  w = w - 1
+  pnl(s64(w))
+  $~ z s32 = 0
+  z = z - 1
+  pnl(s64(z))
+  ^ 0
+}
