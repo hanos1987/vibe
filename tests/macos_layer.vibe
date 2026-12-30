@@ -190,6 +190,12 @@
 ; out: ok box_fast
 ; out: ok box_fast_stopped_at
 ; out: ok box_group
+; out: ok box_two_at_once
+; out: ok box_nothing_left
+; out: ok box_ctrl_c
+; out: ok box_ctrl_c_output_ends
+; out: ok box_killed
+; out: ok box_killed_output_ends
 ; out: ok threads
 ; out: ok threads_count
 ; out: ok threads_ids
@@ -940,6 +946,112 @@ $~ low [64]u8
   ^ r.code == 7
 }
 
+; as a child: say which process this is, then stay. On a Mac a second process does the same: there
+; the whole group must go when the caller of boxrun does, on Linux only the program itself.
+@ hang () s64 {
+  ? MAC {
+    fork()
+  }
+  $ line %Str = \fmt("{}\n", pid())
+  wr(1, line.p, line.n)
+  nap(20000)
+  ^ 0
+}
+
+$~ codes [2]s64
+
+@ box_hang (n s64) v {
+  $~ av [3]%Str
+  av[0] = exe
+  av[1] = "hang"
+  av[2] = "x"
+  $~ x %Box = box(&av[0], 3)
+  x.mem = 256 * 1048576
+  ?? boxrun(&x) {
+    |Ok(r) {
+      codes[n] = r.code
+    }
+    |Err(e) {
+      codes[n] = e
+    }
+  }
+}
+
+@ box_fill (n s64) v {
+  codes[n] = boxed("fill", "8", 256).code
+}
+
+; two boxruns, the second a little later, because alloc is for one thread at a time
+@ box_two (f @(s64) v) v {
+  $ t1 *%Thread = spawn(f, 0)
+  nap(100)
+  $ t2 *%Thread = spawn(f, 1)
+  join(t1)
+  join(t2)
+}
+
+; this program as a child with two boxruns, ended by sig together with its group while they run:
+; everything they started must be gone soon, and nobody may hold on to its output
+@ box_orphans (name %Str, sig s64) v {
+  $~ p [2]s32
+  \293(&p[0], O_CLOEXEC)
+  $~ av [3]%Str
+  av[0] = exe
+  av[1] = "caller"
+  av[2] = "x"
+  $~ ps3 [4]*u8
+  * i 0 3 {
+    ps3[i] = fs_cstr(av[i])
+  }
+  ps3[3] = *u8(0)
+  $ ep **u8 = pr_envp(%Cmd{ argv: &av[0], nargv: 3, envs: *%Str(0), nenvs: 0, cwd: "", timeout_ms: 0 })
+  $ kid s64 = fork()
+  ? kid == 0 {
+    \109(0, 0)
+    dup2(s64(p[1]), 1)
+    exec(ps3[0], &ps3[0], ep)
+    ex(127)
+  }
+  \3(s64(p[1]))
+  ; a line with a number from each process
+  $~ want s64 = 2
+  ? MAC {
+    want = 4
+  }
+  $~ ids4 [4]s64
+  $~ have s64 = 0
+  $~ num s64 = 0
+  $~ b [1]u8
+  * (have < want) && (\0(s64(p[0]), &b[0], 1) == 1) {
+    ? b[0] == `\n {
+      ids4[have] = num
+      have += 1
+      num = 0
+    } : {
+      num = (num * 10) + s64(b[0] - `0)
+    }
+  }
+  $~ st s32 = 0
+  \62(-kid, sig)
+  \61(kid, &st, 0, 0)
+  $ t s64 = now_ns()
+  $~ left s64 = have
+  * (left > 0) && ((now_ns() - t) < 3000000000) {
+    nap(5)
+    left = 0
+    * i 0 have {
+      ? \62(ids4[i], 0) == 0 {
+        left += 1
+      }
+    }
+  }
+  ck(name, (have == want) && (left == 0) && ((s64(st) & 127) == sig), (have * 100) + left)
+  $~ pf %PollFd = %PollFd{ fd: p[0], ev: s16(1), rev: s16(0) }
+  $ r s64 = \7(&pf, 1, 3000)
+  ck(fs_cat(name, "_output_ends"), (r == 1) && (\0(s64(p[0]), &b[0], 1) == 0), r)
+  \3(s64(p[0]))
+}
+
 @ t_box () v {
   $ r1 %BoxEnd = boxed("fill", "8", 256)
   ck("box_under", (r1.code == 0) && (r1.sig == 0) && (r1.text == 8), (r1.code * 1000) + r1.sig)
@@ -952,6 +1064,15 @@ $~ low [64]u8
   ; the memory is used by a program that the child started
   $ r4 %BoxEnd = boxed("group", "24", 128)
   ck("box_group", over(r4), (r4.code * 1000) + r4.sig)
+  codes[0] = -1
+  codes[1] = -1
+  box_two(@box_fill)
+  ck("box_two_at_once", (codes[0] == 0) && (codes[1] == 0), codes[0] + codes[1])
+  ; no process of all these runs is left, ended or not
+  $~ st s32 = 0
+  eq("box_nothing_left", \61(-1, &st, 1, 0), -10)
+  box_orphans("box_ctrl_c", 2)
+  box_orphans("box_killed", 9)
 }
 
 ; ---- threads ----------------------------------------------------------------------------------------------------
@@ -1166,6 +1287,14 @@ $~ ids [8]s64
   }
   ? (argc() == 3) && (arg(1) == "fill") {
     ^ fill(nat(arg(2)))
+  }
+  ? (argc() == 3) && (arg(1) == "hang") {
+    ^ hang()
+  }
+  ? (argc() == 3) && (arg(1) == "caller") {
+    exe = arg(0)
+    box_two(@box_hang)
+    ^ 0
   }
   ? (argc() == 3) && (arg(1) == "group") {
     $~ av [3]%Str

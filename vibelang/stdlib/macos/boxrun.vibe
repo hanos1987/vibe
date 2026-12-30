@@ -12,7 +12,9 @@
 ; - When the memory cannot be read, everything is stopped and Err holds the negative errno: with
 ;   mem set, nothing runs on without a limit.
 ; - The looks, like the one at secs, wait while this program's own stdout takes no more text.
-; - When this program goes away before the end, what it started runs on, and nobody looks at it.
+; - When this program goes away before the end, whatever way, a second process of it, the guard,
+;   stops everything at once. boxrun starts the guard before the program may begin, and ends it
+;   again. When there can be no guard, the program does not run, and Err holds the errno.
 
 <<"proc.vibe"
 
@@ -30,6 +32,10 @@
 ; the memory of a process, and the processes of a group (libproc.h of xnu's libsyscall)
 @< "System" box_c_usage = proc_pid_rusage (s32, s32, *s64) s32
 @< "System" box_c_group = proc_listpgrppids (s32, *s32, s32) s32
+; the files a process has open (libproc.h too), and what the guard needs to be left alone
+@< "System" box_c_files = proc_pidinfo (s32, s32, u64, *s32, s32) s32
+@< "System" box_c_session = setsid () s32
+@< "System" box_c_signal = signal (s32, s64) s64
 
 $$ BOX_LOOK s64 = 10               ; ms from one look at the memory to the next
 $$ BOX_PIDS s64 = 16384            ; room for the processes of a group
@@ -95,6 +101,58 @@ $$ BOX_ALL s64 = 0x7FFFFFFFFFFFFFFF
   ^ sum
 }
 
+; close both ends of a pipe
+@ box_shut (p *s32) v {
+  fc(s64(p[0]))
+  fc(s64(p[1]))
+}
+
+; in the guard: close every file but a and b, also those that other threads had open. 0, or the
+; negative errno. The list has two numbers for each file, and the first is the file's
+; (PROC_PIDLISTFDS 1, struct proc_fdinfo in bsd/sys/proc_info.h).
+@ box_only (a s64, b s64, room *s32) s64 {
+  * round 0 100 {
+    $ n s64 = s64(box_c_files(s32(pid()), 1, u64(0), room, s32(BOX_PIDS * 4))) / 8
+    ? n <= 0 {
+      ^ min(__m_err(), -1)
+    }
+    $~ others s64 = 0
+    * i 0 n {
+      $ fd s64 = s64(room[2 * i])
+      ? (fd != a) && (fd != b) {
+        fc(fd)
+        others += 1
+      }
+    }
+    ? others == 0 {
+      ^ 0
+    }
+  }
+  ^ -24
+}
+
+; the guard. life is a pipe that only the caller of boxrun can write to, and never does: its end
+; means that the caller is gone. go is the pipe on which kid waits for a byte before it starts.
+; A session of its own and no signals: what ends the caller, as Ctrl-C does, must not end the
+; guard. It allocates nothing, because another thread may have held a lock when it was made.
+@ box_guard (kid s64, life s64, go s64, room *s32) v {
+  box_c_session()
+  * i 1 32 {
+    box_c_signal(s32(i), 1)         ; SIG_IGN
+  }
+  $ e s64 = box_only(life, go, room)
+  ? e < 0 {
+    ex(-e)                          ; go closes without a byte, and kid does not start
+  }
+  $~ b [1]u8
+  wr(go, &b[0], 1)
+  fc(go)
+  * rd(life, &b[0], 1) == EINTR {
+  }
+  \62(-kid, SIGKILL)
+  ex(0)
+}
+
 ; pass on n bytes of text, as far as out_max allows
 @ box_show (x *%Box, end *%BoxEnd, p *u8, n s64) v {
   $ room s64 = min(n, x.out_max - min(end.text, x.out_max))
@@ -137,11 +195,39 @@ $$ BOX_ALL s64 = 0x7FFFFFFFFFFFFFFF
     fc(nul)
     ^ %Res|Err(pr)
   }
+  $~ go [2]s32
+  $ gr s64 = \293(&go[0], O_CLOEXEC)
+  ? gr < 0 {
+    fc(nul)
+    box_shut(&fds[0])
+    ^ %Res|Err(gr)
+  }
+  $~ life [2]s32
+  $ lr s64 = \293(&life[0], O_CLOEXEC)
+  ? lr < 0 {
+    fc(nul)
+    box_shut(&fds[0])
+    box_shut(&go[0])
+    ^ %Res|Err(lr)
+  }
+  $ buf *u8 = alloc(65536)
+  $ pids *s32 = *s32(alloc(BOX_PIDS * 4))
   $ from s64 = s64(fds[0])
   $ start s64 = now_ns()
   $ kid s64 = fork()
   ? kid == 0 {
     \109(0, 0)                      ; a group of its own, so that all of it can be stopped
+    ; wait for the guard: its byte, or the end of the pipe when there is none
+    box_shut(&life[0])
+    fc(s64(go[1]))
+    $~ b [1]u8
+    $~ k s64 = EINTR
+    * k == EINTR {
+      k = rd(s64(go[0]), &b[0], 1)
+    }
+    ? k != 1 {
+      ex(127)
+    }
     ? x.low {
       \141(0, 0, 10)
     }
@@ -158,17 +244,31 @@ $$ BOX_ALL s64 = 0x7FFFFFFFFFFFFFFF
   fc(s64(fds[1]))
   ? kid < 0 {
     fc(from)
+    box_shut(&go[0])
+    box_shut(&life[0])
     ^ %Res|Err(kid)
   }
   ; the group is also made here: a stop could come before the child has got that far
   \109(kid, kid)
-  $ buf *u8 = alloc(65536)
-  $ pids *s32 = *s32(alloc(BOX_PIDS * 4))
+  $~ st s32 = 0
+  $ guard s64 = fork()
+  ? guard == 0 {
+    box_guard(kid, s64(life[0]), s64(go[1]), pids)
+  }
+  box_shut(&go[0])
+  fc(s64(life[0]))
+  ? guard < 0 {
+    \62(kid, SIGKILL)
+    * \61(kid, &st, 0, 0) == EINTR {
+    }
+    fc(from)
+    fc(s64(life[1]))
+    ^ %Res|Err(guard)
+  }
   $~ look s64 = start               ; when to look at the memory again
   $~ bad s64 = 0                    ; the errno when that failed
   $~ open b = 1
   $~ gone b = 0
-  $~ st s32 = 0
   * !gone {
     ; the pipe can close before the program ends, and stay open after it: look at both
     $~ wait s64 = 50
@@ -217,6 +317,16 @@ $$ BOX_ALL s64 = 0x7FFFFFFFFFFFFFFF
   }
   * !gone {
     gone = \61(kid, &st, 0, 0) != EINTR
+  }
+  ; the guard ends before its pipe does, so it kills nothing. One that ended by itself could not
+  ; do its work, and the program never started.
+  $~ gs s32 = 0
+  \62(guard, SIGKILL)
+  * \61(guard, &gs, 0, 0) == EINTR {
+  }
+  fc(s64(life[1]))
+  ? (s64(gs) & 127) == 0 {
+    bad = min(-((s64(gs) >> 8) & 255), -1)
   }
   ; what was written just before the end
   * open {
