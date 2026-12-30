@@ -1,0 +1,34 @@
+# Does macOS run a program file written byte by byte, without Apple's tools?
+name: platforms-mac-probe
+on:
+  push:
+    branches: ["platforms/mac-probe**"]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          set +e
+          for a in x86_64 arm64; do
+            for s in "" --no-sign; do
+              f="p-$a$s"
+              python3 tools/macho_probe.py $a "$f" $s
+              chmod +x "$f"
+              echo "== $f"; file "$f"; "./$f"; echo "exit $?"
+              codesign -dv "$f" 2>&1 | head -6; codesign --verify --strict "$f" 2>&1
+              otool -l "$f" > /dev/null && echo "otool reads it"
+              # what a file downloaded with a web browser goes through
+              cp "$f" "q-$f"; xattr -w com.apple.quarantine "0081;00000000;Safari;" "q-$f"
+              spctl --assess --type execute -vv "q-$f" 2>&1; ( "./q-$f" & p=$!; sleep 5; kill $p 2>/dev/null; wait $p; echo "quarantined: exit $?" )
+            done
+          done
+          log show --last 2m --predicate 'process == "dyld" OR sender == "AppleMobileFileIntegrity"' 2>/dev/null | tail -15
+          exit 0
