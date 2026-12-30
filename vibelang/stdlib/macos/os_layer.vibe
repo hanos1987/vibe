@@ -28,6 +28,7 @@
 @< "System" __m_c_write = write (s32, *u8, u64) s64
 @< "System" __m_c_close = close (s32) s32
 @< "System" __m_c_poll = poll (*u8, u32, s32) s32
+@< "System" __m_c_ioctl = ioctl (s32, u64, ...) s32
 @< "System" __m_c_pagesize = getpagesize () s32
 @< "System" __m_c_mmap = mmap (*u8, u64, s32, s32, s32, s64) *u8
 @< "System" __m_c_munmap = munmap (*u8, u64) s32
@@ -176,14 +177,40 @@ $$ MAC_IO_MAX s64 = 0x7FFFF000
   ^ __m_ret(s64(__m_c_close(s32(fd))))
 }
 
+; struct pollfd
+%MacPoll { fd s32, ev s16, rev s16 }
+
 ; poll. struct pollfd and the bits 1 to 128 (POLLIN to POLLRDBAND) are the same (bsd/sys/poll.h),
-; and a negative file number is passed over, as on Linux
+; and a negative file number is passed over, as on Linux.
+; For a pipe that is empty and has no writer left macOS says POLLIN and POLLHUP, Linux POLLHUP
+; alone: POLLIN goes away then. Sockets keep both, as on Linux.
 @ __sys7 (p s64, n s64, ms s64, a3 s64, a4 s64, a5 s64) s64 {
   $~ wait s64 = -1
   ? ms >= 0 {
     wait = __m_min(ms, 0x7FFFFFFF)
   }
-  ^ __m_ret(s64(__m_c_poll(*u8(p), u32(n), s32(wait))))
+  $ r s64 = __m_ret(s64(__m_c_poll(*u8(p), u32(n), s32(wait))))
+  ? r > 0 {
+    $ f *%MacPoll = *%MacPoll(p)
+    * i 0 n {
+      $ rev s64 = s64(f[i].rev)
+      ; POLLHUP 16, POLLIN 1 and POLLRDNORM 64
+      ? ((rev & 16) != 0) && ((rev & 65) != 0) && __m_pipe_empty(s64(f[i].fd)) {
+        f[i].rev = s16(rev & -66)
+      }
+    }
+  }
+  ^ r
+}
+
+; is fd a pipe with nothing in it? FIONREAD (bsd/sys/filio.h) tells how much there is to read
+@ __m_pipe_empty (fd s64) b {
+  $~ st %MacStat
+  ? __m_c_fstat(s32(fd), &st) != 0 {
+    ^ 0
+  }
+  $~ left s32 = 0
+  ^ ((s64(st.mode) & 0xF000) == 0x1000) && (__m_c_ioctl(s32(fd), u64(0x4004667F), &left) == 0) && (left == 0)
 }
 
 ; ---- memory ------------------------------------------------------------------------------------

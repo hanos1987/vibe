@@ -88,6 +88,8 @@
 ; out: ok dup
 ; out: ok pipe_read
 ; out: ok poll_other_end
+; out: ok poll_hup_left
+; out: ok pipe_left
 ; out: ok poll_hup
 ; out: ok pipe_end
 ; out: ok poll_closed
@@ -190,6 +192,8 @@
 ; out: ok box_fast
 ; out: ok box_fast_stopped_at
 ; out: ok box_group
+; out: ok box_file
+; out: ok box_file_size
 ; out: ok box_two_at_once
 ; out: ok box_nothing_left
 ; out: ok box_ctrl_c
@@ -228,6 +232,7 @@
 ; out: ok peer
 ; out: ok shutdown
 ; out: ok recv_end
+; out: ok poll_socket_end
 ; out: ok send_closed
 ; out: ok connect_refused
 ; out: ok bind
@@ -495,9 +500,14 @@ $~ low [64]u8
   \3(w)
   eq("pipe_read", \0(r, &b[0], 16), 3)
   eq("poll_other_end", \7(&pf[0], 1, 0), 0)
+  ; the writer is gone: first something is left to read (1 and 16), then nothing (16 alone)
+  \1(d, "de".p, 2)
   \3(d)
   \7(&pf[0], 1, 1000)
-  ck("poll_hup", (s64(pf[0].rev) & 16) != 0, s64(pf[0].rev))
+  eq("poll_hup_left", s64(pf[0].rev), 17)
+  eq("pipe_left", \0(r, &b[0], 16), 2)
+  \7(&pf[0], 1, 1000)
+  eq("poll_hup", s64(pf[0].rev), 16)
   eq("pipe_end", \0(r, &b[0], 16), 0)
   \3(r)
   eq("poll_closed", \7(&pf[0], 1, 0), 1)
@@ -917,7 +927,20 @@ $~ low [64]u8
   ^ 0
 }
 
-; this program as the child `what n`, with mb MB of memory; its text is counted and not shown
+; as a child: write 4 MB to the file at path; 9 when a write fails
+@ write_on (path %Str) s64 {
+  $ fd s64 = \2(fs_cstr(path), O_WRONLY | O_CREAT, 420)
+  $ p *u8 = mm(65536)
+  * i 0 64 {
+    ? \1(fd, p, 65536) != 65536 {
+      ^ 9
+    }
+  }
+  ^ 0
+}
+
+; this program as the child `what n`, with mb MB of memory and 1 MB for a file; its text is
+; counted and not shown
 @ boxed (what %Str, n %Str, mb s64) %BoxEnd {
   $~ av [3]%Str
   av[0] = exe
@@ -926,6 +949,7 @@ $~ low [64]u8
   $~ x %Box = box(&av[0], 3)
   x.secs = 30
   x.mem = mb * 1048576
+  x.file_max = 1048576
   x.out_max = 0
   ?? boxrun(&x) {
     |Ok(r) {
@@ -1064,6 +1088,12 @@ $~ codes [2]s64
   ; the memory is used by a program that the child started
   $ r4 %BoxEnd = boxed("group", "24", 128)
   ck("box_group", over(r4), (r4.code * 1000) + r4.sig)
+  ; one that writes past the most a file may have: SIGXFSZ, and the file is full to the limit
+  $ r5 %BoxEnd = boxed("write", fs_cat(dir, "/boxed"), 256)
+  eq("box_file", (r5.code * 1000) + r5.sig, 25)
+  $~ s %RawStat
+  raw_stat(at("boxed"), 0, &s)
+  eq("box_file_size", s.size, 1048576)
   codes[0] = -1
   codes[1] = -1
   box_two(@box_fill)
@@ -1203,6 +1233,10 @@ $~ ids [8]s64
   eq("peer", \52(c, &from, &len), 0)
   eq("shutdown", \48(s, 1), 0)
   eq("recv_end", val(tcp_read(c, &b[0], 64, 1000)), 0)
+  ; a socket at its end stays ready to read
+  $~ pf %PollFd = %PollFd{ fd: s32(c), ev: s16(1), rev: s16(0) }
+  \7(&pf, 1, 1000)
+  ck("poll_socket_end", (s64(pf.rev) & 1) != 0, s64(pf.rev))
   \3(s)
   ; the other side is gone: an error in the end, and never a signal
   $~ e s64 = 0
@@ -1287,6 +1321,9 @@ $~ ids [8]s64
   }
   ? (argc() == 3) && (arg(1) == "fill") {
     ^ fill(nat(arg(2)))
+  }
+  ? (argc() == 3) && (arg(1) == "write") {
+    ^ write_on(arg(2))
   }
   ? (argc() == 3) && (arg(1) == "hang") {
     ^ hang()
