@@ -1,0 +1,75 @@
+# Vibe's Linux build on a Windows computer (through WSL) and on a Mac (through a Linux container).
+name: platforms-wsl
+on:
+  push:
+    branches: ["platforms/wsl**"]
+permissions:
+  contents: read
+jobs:
+  wsl:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: What this computer has
+        shell: powershell
+        run: |
+          $env:WSL_UTF8 = "1"
+          wsl --version
+          wsl --status
+          wsl --list --verbose
+          exit 0
+      - name: Install Ubuntu
+        shell: powershell
+        run: |
+          $env:WSL_UTF8 = "1"
+          wsl --install -d Ubuntu --no-launch
+          Write-Host "install exit code $LASTEXITCODE"
+          wsl --list --verbose
+          wsl -d Ubuntu -u root -- uname -a
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "trying WSL 1"
+            wsl --install -d Ubuntu --no-launch --version 1
+            wsl -d Ubuntu -u root -- uname -a
+          }
+          wsl -d Ubuntu -u root -- sh -c "command -v git python3; cat /etc/os-release | head -2"
+      - name: Hello world, typed the way a person would
+        shell: powershell
+        run: |
+          $env:WSL_UTF8 = "1"
+          @'
+          set -eux
+          cd ~
+          git clone https://github.com/hanos1987/vibe
+          cd vibe
+          ./vibec --version
+          mkdir -p "a folder"
+          printf '<<"std.vibe"\r\n<<"heap.vibe"\r\n\r\n@! () s64 {\r\n  \\print("hello, world\\n")\r\n  ^ 0\r\n}\r\n' > "a folder/hello.vibe"
+          ./vibec "a folder/hello.vibe" -o "a folder/hello"
+          test "$("./a folder/hello")" = "hello, world"
+          mkdir -p "/mnt/c/a folder"
+          cp "a folder/hello.vibe" "/mnt/c/a folder/hello.vibe"
+          ./vibec "/mnt/c/a folder/hello.vibe" -o "/mnt/c/a folder/hello"
+          "/mnt/c/a folder/hello"
+          sha256sum bin/vibec
+          '@.Replace("`r","") | Set-Content -NoNewline -Encoding ascii C:\hello.sh
+          wsl -d Ubuntu -u root -- bash /mnt/c/hello.sh
+          exit $LASTEXITCODE
+      - name: The test suite
+        shell: powershell
+        run: |
+          $env:WSL_UTF8 = "1"
+          wsl -d Ubuntu -u root -- bash -c "cd ~/vibe && python3 tests/run.py > /mnt/c/tests.txt 2>&1; echo exit `$?; grep -v '^ok' /mnt/c/tests.txt | tail -40; tail -3 /mnt/c/tests.txt"
+  mac-probe:
+    # what the Mac computers can run: Rosetta, containers
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - run: |
+          sw_vers; uname -m; sysctl -n machdep.cpu.brand_string; sysctl kern.hv_support || true
+          arch -x86_64 /usr/bin/true && echo "Intel programs run here" || echo "no Rosetta"
+          command -v docker colima lima podman container || echo "no container tool"
+          clang --version | head -2; xcode-select -p; csrutil status || true
