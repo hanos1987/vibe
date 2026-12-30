@@ -13,6 +13,8 @@ other files with `<<"name.vibe"`.
   `vibelang/stdlib/macos`
 - `codegen_os.vibe` the entry stub, the calls of the system's own functions (`@<`) and the link of a
   Windows or macOS program
+- `codegen_arm64.vibe` and `codegen_arm64_ops.vibe` the code of a program for Macs with an Apple chip,
+  from the same IR and registers as the x86-64 code; `arm64.vibe` writes the instructions
 - `pe.vibe` the .exe file writer
 - `macho.vibe` the macOS program writer, with its signature
 - `--dump=decls` is Vibe only: an internal dump of the front end's declarations that
@@ -58,8 +60,8 @@ If none exists, the last path, `/opt/vibe/vibelang/stdlib`, is used anyway.
 
 Include files are searched in this order: `-I` folders, then the `VIBE_PATH` entries,
 then the stdlib folder above. A Windows build looks in `windows/` in that folder first, a
-macOS build in `macos/`, and a wasm build in `wasm/`. `VIBE_PATH` is split at `:`, or at `;`
-when vibec runs on Windows.
+macOS build in `macos/` (for Apple chips in `macos-arm64/` before that), and a wasm build in
+`wasm/`. `VIBE_PATH` is split at `:`, or at `;` when vibec runs on Windows.
 
 ## Python compiler issue found by the port (fixed)
 

@@ -1,7 +1,8 @@
 ; host.vibe: which system this program is built for, and the small rules that differ from one
 ; system to another: Windows. The Linux one is ../host.vibe.
 
-$$ HOST_OS s64 = 1              ; 0 Linux, 1 Windows
+$$ HOST_OS s64 = 1              ; 0 Linux, 1 Windows, 2 macOS
+$$ HOST_CPU s64 = 0             ; 0 x86-64, 1 an Apple chip
 
 ; does the byte c separate the parts of a path
 @ path_sep (c u8) b {

@@ -1,0 +1,110 @@
+; floats: every comparison with NaN, infinity and the two zeros, as a value and as a branch; the
+; sign of zero; f32 rounding; and a multiply and an add that must stay two roundings
+; out: 0: 41/541 14/414 50/250 14/414 41/541 14/414 2/602
+; out: 1: 50/250 41/541 50/250 50/250 50/250 14/414 2/602
+; out: 2: 14/414 14/414 41/541 14/414 14/414 14/414 2/602
+; out: 3: 50/250 14/414 50/250 41/541 50/250 14/414 2/602
+; out: 4: 41/541 14/414 50/250 14/414 41/541 14/414 2/602
+; out: 5: 50/250 50/250 50/250 50/250 50/250 41/541 2/602
+; out: 6: 2/602 2/602 2/602 2/602 2/602 2/602 2/602
+; out: 0
+; out: 0
+; out: 8000000000000000 8000000000000000 0 8000000000000000 622d925a20e
+; out: 4069ffeb60000000 402cd81fe0000000
+; out: c2174876e7ece666
+<<"std.vibe"
+
+$~ fs [7]f64 = [0.0, 1.0, -1.0, 1.0e-310, 0.0, 0.0, 0.0]
+
+@ asval<T> (x T, y T) s64 {
+  ^ s64(x == y) + (2 * s64(x != y)) + (4 * s64(x < y)) + (8 * s64(x <= y)) + (16 * s64(x > y)) + (32 * s64(x >= y))
+}
+
+@ asjump<T> (x T, y T) s64 {
+  $~ n s64 = 0
+  ? x == y {
+    n += 1
+  }
+  ? x != y {
+    n += 2
+  } : {
+    n += 100
+  }
+  ? x < y {
+    n += 4
+  }
+  ? x <= y {
+    n += 8
+  } : {
+    n += 200
+  }
+  ? !(x > y) {
+    n += 400
+  } : {
+    n += 16
+  }
+  ? x >= y {
+    n += 32
+  }
+  ^ n
+}
+
+@ muladd (x f64, y f64, z f64) f64 {
+  ^ (x * y) + z
+}
+
+@ mulsub (x f64, y f64, z f64) f64 {
+  ^ z - (x * y)
+}
+
+@! () s64 {
+  fs[4] = -fs[0]
+  fs[5] = 1.0 / fs[0]
+  fs[6] = fs[0] / fs[0]
+  * i 0 7 {
+    pn(i)
+    ps(":")
+    * k 0 7 {
+      pc(` )
+      pn(asval<f64>(fs[i], fs[k]))
+      pc(`/)
+      pn(asjump<f64>(fs[i], fs[k]))
+      ? asval<f32>(f32(fs[i]), f32(fs[k])) != asval<f64>(f64(f32(fs[i])), f64(f32(fs[k]))) {
+        ps(" f32 differs")
+      }
+    }
+    nl()
+  }
+  ; 1 + 2^-30: the square is 1 + 2^-29 + 2^-60, and the last part is lost in the first rounding
+  $ x f64 = fs[1] + (1.0 / 1073741824.0)
+  px(\bits(muladd(x, x, -1.0 - (1.0 / 536870912.0))))
+  nl()
+  px(\bits(mulsub(x, x, 1.0 + (1.0 / 536870912.0))))
+  nl()
+  ; -(0.0), 0 * -1, -0 + 0, sqrt(-0), a number below the normal ones
+  px(\bits(-fs[0]))
+  pc(` )
+  px(\bits(fs[0] * fs[2]))
+  pc(` )
+  px(\bits(fs[4] + fs[0]))
+  pc(` )
+  px(\bits(\sqrt(fs[4])))
+  pc(` )
+  px(\bits(fs[3] / 3.0))
+  nl()
+  $~ h f32 = f32(fs[1])
+  * i 1 30 {
+    h = (h * 1.1) + (f32(i) / 7.0)
+  }
+  px(\bits(f64(h)))
+  pc(` )
+  px(\bits(f64(\sqrt(h))))
+  nl()
+  ; constants that an instruction can hold and constants that it cannot
+  $~ s f64 = fs[0]
+  s = (s + 1.0) + (0.125 * 31.0)
+  s = (s - 0.1) + (1.0e10 * -2.5)
+  px(\bits(s))
+  nl()
+  ^ 0
+}

@@ -1200,6 +1200,9 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
   ? cg.opt {
     opt_all(cg.fr, 1)
   }
+  ? cg.fr.os == OS_MACOS_ARM64 {
+    ^ ag_run(cg)
+  }
   $ a *%Asm = &cg.asm
   ? cg.fr.os != OS_LINUX {
     os_entry(cg)
@@ -1228,3 +1231,4 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
 
 <<"codegen_ops.vibe"
 <<"codegen_os.vibe"
+<<"codegen_arm64.vibe"

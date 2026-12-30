@@ -1,0 +1,117 @@
+; many arguments of mixed kinds, function pointers, structs by value and as results, and copies and
+; zeroes of every size with what is next to them left alone
+; out: 4064f12492492492
+; out: 12345
+; out: 45123
+; out: 312
+; out: 58
+; out: 42
+; out: 2017198363004470511
+; out: 0
+; out: 0
+; out: 0
+; out: 0
+<<"std.vibe"
+
+%Big { a s64, b [200]u8, c f64, d s32 }
+%Three { a u8, b u8, c u8 }
+
+@ many (a s64, b u8, c f64, d s16, e f32, f s64, g s64, h s64, i s32, j u64, k f64, l f64, m f64, n f64, o f64, p f64, q f64, r f32, s b) f64 {
+  $ x s64 = ((((a * 3) + s64(b)) * 5) + s64(d)) ^ ((f + (g * 7)) + (h * 11))
+  $ y s64 = (s64(i) * 13) + s64(j)
+  $ z f64 = ((c + f64(e)) + (k * 2.0)) + ((l * 3.0) - m) + (((n + o) * p) / q)
+  ^ (f64(x + y) + z) + (f64(r) * (f64(s64(s)) + 1.0))
+}
+
+; the arguments change places: a move of registers in a circle
+@ turn (n s64, a s64, b s64, c s64, d s64, e s64) s64 {
+  ? n == 0 {
+    ^ (a * 10000) + (b * 1000) + (c * 100) + (d * 10) + e
+  }
+  ^ turn(n - 1, b, c, d, e, a)
+}
+
+@ turnf (n s64, a f64, b f64, c f64) f64 {
+  ? n == 0 {
+    ^ (a * 100.0) + (b * 10.0) + c
+  }
+  ^ turnf(n - 1, c, a, b)
+}
+
+@ add2 (a s64, b s64) s64 {
+  ^ a + b
+}
+
+@ sub2 (a s64, b s64) s64 {
+  ^ a - b
+}
+
+@ make (x s64) %Big {
+  $~ r %Big
+  r.a = x
+  * i 0 200 {
+    r.b[i] = u8((x * i) & 255)
+  }
+  r.c = f64(x) / 3.0
+  r.d = s32(-x)
+  ^ r
+}
+
+@ total (r %Big, t %Three) s64 {
+  $~ n s64 = r.a + s64(r.d) + s64(r.c * 3.0)
+  * i 0 200 {
+    n = (n * 3) + s64(r.b[i])
+  }
+  ^ ((n + s64(t.a)) * 5) + s64(t.b) + s64(t.c)
+}
+
+%Box<T> { x T, guard u8 }
+
+@ copy<T> () s64 {
+  $~ from %Box<T>
+  $~ to %Box<T>
+  $ p *u8 = *u8(&from)
+  $ q *u8 = *u8(&to)
+  * i 0 #T {
+    p[i] = u8((i * 7) + 1)
+    q[i] = 0xEE
+  }
+  to.guard = 0x5A
+  to.x = from.x
+  $~ bad s64 = 0
+  * i 0 #T {
+    ? p[i] != q[i] {
+      bad += 1
+    }
+  }
+  $~ none T
+  $ z *u8 = *u8(&none)
+  * i 0 #T {
+    ? z[i] != 0 {
+      bad += 1
+    }
+  }
+  ? to.guard != 0x5A {
+    bad += 1000
+  }
+  ^ bad
+}
+
+@! () s64 {
+  px(\bits(many(1, 2, 3.5, -4, 5.25, 6, 7, 8, -9, 10, 11.5, 12.5, 13.5, 14.5, 15.5, 16.5, 17.5, 18.25, 1)))
+  nl()
+  pnl(turn(0, 1, 2, 3, 4, 5))
+  pnl(turn(3, 1, 2, 3, 4, 5))
+  pnl(s64(turnf(1, 1.0, 2.0, 3.0)))
+  $~ ops [2]@(s64, s64) s64 = [@add2, @sub2]
+  * i 0 2 {
+    pnl(ops[i](50, 8))
+  }
+  $ r %Big = make(77)
+  pnl(total(r, %Three{ a: 1, b: 2, c: 3 }))
+  pnl(copy<[1]u8>() + copy<[2]u8>() + copy<[3]u8>() + copy<[5]u8>() + copy<[7]u8>() + copy<[8]u8>())
+  pnl(copy<[15]u8>() + copy<[16]u8>() + copy<[17]u8>() + copy<[31]u8>() + copy<[33]u8>() + copy<[48]u8>())
+  pnl(copy<[63]u8>() + copy<[64]u8>() + copy<[65]u8>() + copy<[95]u8>() + copy<[96]u8>() + copy<[127]u8>())
+  pnl(copy<[128]u8>() + copy<[1000]u8>() + copy<[4099]u8>())
+  ^ 0
+}
