@@ -1,0 +1,36 @@
+; host.vibe: which system this program is built for, and the small rules that differ from one
+; system to another. A build for another system takes that system's own copy of this file
+; (windows/host.vibe).
+
+$$ HOST_OS s64 = 0              ; 0 Linux, 1 Windows
+
+; does the byte c separate the parts of a path
+@ path_sep (c u8) b {
+  ^ c == `/
+}
+
+; is p a whole path, one that does not start from the current folder
+@ path_abs (p %Str) b {
+  ? p.n == 0 {
+    ^ 0
+  }
+  ^ p.p[0] == `/
+}
+
+; the value of the environment entry name; p is 0 when there is none
+@ env (name %Str) %Str {
+  $~ i = 0
+  * envp(i) != *u8(0) {
+    $ e *u8 = envp(i)
+    $ el s64 = ln(e)
+    ? el > name.n {
+      ? e[name.n] == `= {
+        ? beq(e, name.p, name.n) {
+          ^ %Str{ p: &e[(name.n + 1)], n: ((el - name.n) - 1) }
+        }
+      }
+    }
+    i += 1
+  }
+  ^ %Str{ p: *u8(0), n: 0 }
+}

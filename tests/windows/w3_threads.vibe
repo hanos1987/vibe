@@ -1,0 +1,101 @@
+; eight threads that share a counter under a lock, each kind of lock, and a wait that times out
+; out: sleeping lock 160000
+; out: spin lock 80000
+; out: files from threads 160
+; out: wait timed out -110
+; out: wait not needed -11
+; out: deep stack ok
+; exit: 0
+<<"thread.vibe"
+<<"fs.vibe"
+
+$~ total s64 = 0
+$~ lk %Lock
+$~ spin s64 = 0
+$~ opened s64 = 0
+
+@ add_sleeping (n s64) v {
+  * i 0 n {
+    acquire(&lk)
+    total += 1
+    ? (i % 512) == 0 {
+      nap(1)
+    }
+    release(&lk)
+  }
+}
+
+@ add_spinning (n s64) v {
+  * i 0 n {
+    lock(&spin)
+    total += 1
+    unlock(&spin)
+  }
+}
+
+; open and close files while the others do: every number must be this thread's own
+@ open_many (n s64) v {
+  * i 0 n {
+    $ fd s64 = fo("/dev/null".p, O_RDWR, 0)
+    ? (fd > 2) && (wr(fd, "x".p, 1) == 1) {
+      \xadd(&opened, 1)
+    }
+    fc(fd)
+  }
+}
+
+@ all_eight (f @(s64) v, n s64) v {
+  $~ t [8]*%Thread
+  * i 0 8 {
+    t[i] = spawn(f, n)
+  }
+  * i 0 8 {
+    join(t[i])
+  }
+}
+
+; 600 KB of locals over all the calls
+@ deep (n s64) s64 {
+  $~ room [600]u8
+  room[n % 600] = 1
+  ? n == 0 {
+    ^ s64(room[0])
+  }
+  ^ deep(n - 1) + s64(room[(n + 1) % 600])
+}
+
+@ go_deep (p s64) v {
+  $ out *s64 = *s64(p)
+  out' = deep(1000)
+}
+
+@! () s64 {
+  all_eight(@add_sleeping, 20000)
+  ps("sleeping lock ")
+  pnl(total)
+  total = 0
+  all_eight(@add_spinning, 10000)
+  ps("spin lock ")
+  pnl(total)
+  all_eight(@open_many, 20)
+  ps("files from threads ")
+  pnl(opened)
+  $~ cell s64 = 5
+  $~ t %TSpec = %TSpec{ sec: 0, nsec: 30000000 }
+  $ before s64 = now_ns()
+  ps("wait timed out ")
+  $ r s64 = \202(&cell, 0, 5, &t)
+  ? (now_ns() - before) < 20000000 {
+    ps("too soon ")
+  }
+  pnl(r)
+  ps("wait not needed ")
+  pnl(\202(&cell, 0, 4, 0))
+  $~ d s64 = 0
+  $ th *%Thread = spawn(@go_deep, s64(&d))
+  join(th)
+  ? d == 1 {
+    ps("deep stack ok\n")
+  }
+  ^ 0
+}

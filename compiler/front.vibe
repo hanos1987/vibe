@@ -55,7 +55,7 @@
 %OptScr { dc %Vec<s64>, dv %Vec<s64>, uc %Vec<s64>, uv %Vec<s64>, cv %Vec<s64>, mt %Vec<s64>, has %Vec<s64>, dbase %Vec<s64>, dk %Vec<s64>, shas %Vec<s64>, sbase %Vec<s64>, sk %Vec<s64>, ihas %Vec<s64>, ibase %Vec<s64>, ii %Vec<s64>, ik %Vec<s64>, avx %Vec<s64>, head %Vec<s64> }
 
 ; the state of the front end
-%Front { srcs %SMap<%Str>, ast *%Ast, tys %Vec<%Ty>, prims %SMap<s64>, types %OMap<s64>, ttypes %OMap<%Decl>, tfns %OMap<%Decl>, fns %OMap<s64>, globals %OMap<%Glob>, constants %OMap<%Const>, fconsts %OMap<f64>, startup %Vec<%Reloc>, relocs %Vec<%Reloc>, pglobals %OMap<%PGlob>, externs %OMap<%Ext>, rodata %Vec<%Blob>, strn s64, namespaces %SMap<s64>, seen %SMap<s64>, decls %Vec<%Decl>, tbind %SMap<s64>, file %Str, incs %Vec<%Str>, root %Str, str_t s64, scopes %Vec<%Scope>, json s64, ivs %Vec<%IV>, bigs %Vec<%Big>, strs %Vec<%Str>, litems %Vec<s64>, lstart %Vec<s64>, llen %Vec<s64>, ins %Vec<%Ins>, slots %Vec<%ISlot>, vfl %Vec<s64>, vvt %Vec<s64>, funcs %Vec<%IFn>, ents %Vec<%Binding>, wide b, entry s64, check b, cur_name %Str, cur_ret s64, cur_sret s64, cur_sret_on b, cur_pars %Vec<%Par>, cur_vbase s64, cur_sbase s64, cur_nlab s64, cur_calls b, cur_i0 s64, cur_scope s64, cur_loops %Vec<%Loop>, cur_taken %SMap<s64>, lowering b, dead b, errmsg %Str, errs %Vec<%Str>, pend %Vec<%Pend>, ninst s64, dl %Vec<s64>, dsc %Vec<s64>, dn s64, osc %OptScr, shader b, binds %OMap<s64>, bfmt %OMap<%Str>, shc %OMap<%ShC>, shcpu b, shwgsl b, shrefs %SMap<s64>, shnot %Str, shfn %SMap<s64>, cur_shf b }
+%Front { srcs %SMap<%Str>, ast *%Ast, tys %Vec<%Ty>, prims %SMap<s64>, types %OMap<s64>, ttypes %OMap<%Decl>, tfns %OMap<%Decl>, fns %OMap<s64>, globals %OMap<%Glob>, constants %OMap<%Const>, fconsts %OMap<f64>, startup %Vec<%Reloc>, relocs %Vec<%Reloc>, pglobals %OMap<%PGlob>, externs %OMap<%Ext>, rodata %Vec<%Blob>, strn s64, namespaces %SMap<s64>, seen %SMap<s64>, decls %Vec<%Decl>, tbind %SMap<s64>, file %Str, incs %Vec<%Str>, root %Str, str_t s64, scopes %Vec<%Scope>, json s64, ivs %Vec<%IV>, bigs %Vec<%Big>, strs %Vec<%Str>, litems %Vec<s64>, lstart %Vec<s64>, llen %Vec<s64>, ins %Vec<%Ins>, slots %Vec<%ISlot>, vfl %Vec<s64>, vvt %Vec<s64>, funcs %Vec<%IFn>, ents %Vec<%Binding>, wide b, entry s64, check b, cur_name %Str, cur_ret s64, cur_sret s64, cur_sret_on b, cur_pars %Vec<%Par>, cur_vbase s64, cur_sbase s64, cur_nlab s64, cur_calls b, cur_i0 s64, cur_scope s64, cur_loops %Vec<%Loop>, cur_taken %SMap<s64>, lowering b, dead b, errmsg %Str, errs %Vec<%Str>, pend %Vec<%Pend>, ninst s64, dl %Vec<s64>, dsc %Vec<s64>, dn s64, osc %OptScr, shader b, binds %OMap<s64>, bfmt %OMap<%Str>, shc %OMap<%ShC>, shcpu b, shwgsl b, shrefs %SMap<s64>, shnot %Str, shfn %SMap<s64>, cur_shf b, os s64 }
 
 ; a constant result: ok is 0 for Python's None; isf: a float (fv), else an integer (v)
 %CV { ok b, isf b, v %Big, fv f64 }
@@ -72,7 +72,7 @@
 
 ; the state, with the primitive types made (Front.__init__)
 @ fe_new (ast *%Ast, incs %Vec<%Str>, root %Str, json s64) %Front {
-  $~ f %Front = %Front{ srcs: smnew<%Str>(), ast: ast, tys: ty_pool(), prims: smnew<s64>(), types: omnew<s64>(), ttypes: omnew<%Decl>(), tfns: omnew<%Decl>(), fns: omnew<s64>(), globals: omnew<%Glob>(), constants: omnew<%Const>(), fconsts: omnew<f64>(), startup: vnew<%Reloc>(), relocs: vnew<%Reloc>(), pglobals: omnew<%PGlob>(), externs: omnew<%Ext>(), rodata: vnew<%Blob>(), strn: 0, namespaces: smnew<s64>(), seen: smnew<s64>(), decls: vnew<%Decl>(), tbind: smnew<s64>(), file: "", incs: incs, root: root, str_t: -1, scopes: vnew<%Scope>(), json: json, ivs: vnew<%IV>(), bigs: vnew<%Big>(), strs: vnew<%Str>(), litems: vnew<s64>(), lstart: vnew<s64>(), llen: vnew<s64>(), ins: vnew<%Ins>(), slots: vnew<%ISlot>(), vfl: vnew<s64>(), vvt: vnew<s64>(), funcs: vnew<%IFn>(), ents: vnew<%Binding>(), wide: 0, entry: -1, check: 0, cur_name: "", cur_ret: -1, cur_sret: -1, cur_sret_on: 0, cur_pars: vnew<%Par>(), cur_vbase: 0, cur_sbase: 0, cur_nlab: 0, cur_calls: 0, cur_i0: 0, cur_scope: -1, cur_loops: vnew<%Loop>(), cur_taken: smnew<s64>(), lowering: 0, dead: 0, errmsg: "", errs: vnew<%Str>(), pend: vnew<%Pend>(), ninst: 0, dl: vnew<s64>(), dsc: vnew<s64>(), dn: 1, osc: optscr_new(), shader: 0, binds: omnew<s64>(), bfmt: omnew<%Str>(), shc: omnew<%ShC>(), shcpu: 0, shwgsl: 0, shrefs: smnew<s64>(), shnot: "", shfn: smnew<s64>(), cur_shf: 0 }
+  $~ f %Front = %Front{ srcs: smnew<%Str>(), ast: ast, tys: ty_pool(), prims: smnew<s64>(), types: omnew<s64>(), ttypes: omnew<%Decl>(), tfns: omnew<%Decl>(), fns: omnew<s64>(), globals: omnew<%Glob>(), constants: omnew<%Const>(), fconsts: omnew<f64>(), startup: vnew<%Reloc>(), relocs: vnew<%Reloc>(), pglobals: omnew<%PGlob>(), externs: omnew<%Ext>(), rodata: vnew<%Blob>(), strn: 0, namespaces: smnew<s64>(), seen: smnew<s64>(), decls: vnew<%Decl>(), tbind: smnew<s64>(), file: "", incs: incs, root: root, str_t: -1, scopes: vnew<%Scope>(), json: json, ivs: vnew<%IV>(), bigs: vnew<%Big>(), strs: vnew<%Str>(), litems: vnew<s64>(), lstart: vnew<s64>(), llen: vnew<s64>(), ins: vnew<%Ins>(), slots: vnew<%ISlot>(), vfl: vnew<s64>(), vvt: vnew<s64>(), funcs: vnew<%IFn>(), ents: vnew<%Binding>(), wide: 0, entry: -1, check: 0, cur_name: "", cur_ret: -1, cur_sret: -1, cur_sret_on: 0, cur_pars: vnew<%Par>(), cur_vbase: 0, cur_sbase: 0, cur_nlab: 0, cur_calls: 0, cur_i0: 0, cur_scope: -1, cur_loops: vnew<%Loop>(), cur_taken: smnew<s64>(), lowering: 0, dead: 0, errmsg: "", errs: vnew<%Str>(), pend: vnew<%Pend>(), ninst: 0, dl: vnew<s64>(), dsc: vnew<s64>(), dn: 1, osc: optscr_new(), shader: 0, binds: omnew<s64>(), bfmt: omnew<%Str>(), shc: omnew<%ShC>(), shcpu: 0, shwgsl: 0, shrefs: smnew<s64>(), shnot: "", shfn: smnew<s64>(), cur_shf: 0, os: target_os }
   fe_prims(&f)
   fe_builtins(&f)
   ^ f
@@ -264,6 +264,11 @@
 ; the file an include name finds from folder here, or "" when none (include_path)
 @ include_path (f *%Front, here %Str, inc %Str, found *b) %Str {
   found[0] = 0
+  $ own %Str = sc_os_inc(here, inc)
+  ? own.n > 0 {
+    found[0] = 1
+    ^ own
+  }
   $ c %Str = sc_join(here, inc)
   ? exists(c) {
     found[0] = 1
@@ -1250,6 +1255,7 @@
 ; (Front.collect)
 @ fe_collect (f *%Front) v {
   $ a *%Ast = f.ast
+  fe_os_lib(f)
   f.shader = shader_used(a)
   ; a program's own declaration replaces a library one of the same name: the library's is
   ; renamed to std.name, so nothing in the library can be in a program's way
@@ -1257,7 +1263,7 @@
   * i 0 f.decls.n {
     $ d s64 = f.decls.p[i].node
     ? !a.nodes.p[d].std {
-      smset(&mine, \fmt("{}:{}", a.nodes.p[d].kind, dn(a, d)), 1)
+      smset(&mine, \fmt("{}:{}", decl_space(f, a.nodes.p[d].kind), dn(a, d)), 1)
     }
   }
   ? smlen(&mine) > 0 {
@@ -1267,7 +1273,7 @@
       $ d s64 = f.decls.p[i].node
       ? a.nodes.p[d].std {
         vpush(&libn, d)
-        ? smhas(&mine, \fmt("{}:{}", a.nodes.p[d].kind, dn(a, d))) {
+        ? smhas(&mine, \fmt("{}:{}", decl_space(f, a.nodes.p[d].kind), dn(a, d))) {
           smset(&clash, dn(a, d), 1)
         }
       }

@@ -1,0 +1,391 @@
+; os_proc.vibe: threads, waiting, and child programs for a Windows program. Part of the system
+; layer; os_layer.vibe includes it. proc.vibe in this folder starts the child programs.
+;
+; Windows has no fork: \57 answers -38 (ENOSYS). A program that wants another one uses run,
+; pspawn or run_shared from proc.vibe, and one that wants to work in parallel uses threads.
+
+@< "kernel32" CreateThread (s64, s64, s64, s64, u32, *u32) s64
+@< "kernel32" ResumeThread (s64) u32
+@< "kernel32" ExitThread (u32) v
+@< "kernel32" TlsAlloc () u32
+@< "kernel32" TlsSetValue (u32, s64) s32
+@< "kernel32" TlsGetValue (u32) s64
+@< "kernel32" SwitchToThread () s32
+@< "kernel32" GetCurrentThreadId () u32
+@< "kernel32" GetCurrentProcessId () u32
+@< "kernel32" OpenProcess (u32, s32, u32) s64
+@< "kernel32" TerminateProcess (s64, u32) s32
+@< "kernel32" TerminateJobObject (s64, u32) s32
+@< "kernel32" QueryInformationJobObject (s64, u32, *s64, u32, s64) s32
+@< "kernel32" GetExitCodeProcess (s64, *u32) s32
+@< "kernel32" K32GetProcessMemoryInfo (s64, *s64, u32) s32
+@< "api-ms-win-core-synch-l1-2-0" WaitOnAddress (s64, *u32, s64, u32) s32
+@< "api-ms-win-core-synch-l1-2-0" WakeByAddressSingle (s64) v
+@< "api-ms-win-core-synch-l1-2-0" WakeByAddressAll (s64) v
+
+; ---- threads ---------------------------------------------------------------------------------
+
+; what a new thread is to do. tid is the cell that says it runs: 0 when it has ended.
+%WinThread { f @(s64) v, arg s64, tid *s64 }
+
+$~ __w_tls s64 = 0             ; the slot, plus 1, where a thread keeps its %WinThread
+$~ __w_tls_lock s64 = 0
+$~ __w_threads s64 = 0         ; how many threads made here still run
+
+; \clone: run f(arg) on a new thread. top is not used, because Windows makes the stack: 1 MB
+; ready for use, and room to grow to what the program's header says.
+@ __sys_clone (f @(s64) v, arg s64, top *u8, tid *s64) s64 {
+  __w_lock(&__w_tls_lock)
+  ? __w_tls == 0 {
+    __w_tls = s64(TlsAlloc()) + 1
+  }
+  __w_unlock(&__w_tls_lock)
+  $ t *%WinThread = *%WinThread(__w_new(#%WinThread))
+  ? t == *%WinThread(0) {
+    ^ -12
+  }
+  t.f = f
+  t.arg = arg
+  t.tid = tid
+  $~ id u32 = 0
+  ; 4: it waits until its number is in place
+  $ h s64 = CreateThread(0, 1048576, s64(@__w_thread), s64(t), 4, &id)
+  ? h == 0 {
+    __w_del(*u8(t))
+    ^ -11
+  }
+  \xadd(&__w_threads, 1)
+  \store(tid, s64(id))
+  ResumeThread(h)
+  CloseHandle(h)
+  ^ s64(id)
+}
+
+; where a new thread starts. Windows hands its one argument over in rcx, and rcx is where a Vibe
+; function finds its fourth.
+@ __w_thread (a s64, b s64, c s64, arg s64) v {
+  $ t *%WinThread = *%WinThread(arg)
+  TlsSetValue(u32(__w_tls - 1), arg)
+  t.f(t.arg)
+  __w_thread_end(t)
+}
+
+@ __w_thread_end (t *%WinThread) v {
+  $ tid *s64 = t.tid
+  __w_del(*u8(t))
+  \xadd(&__w_threads, -1)
+  ; as the Linux kernel does when a thread ends: clear its cell and wake who waits for that
+  \store(tid, 0)
+  WakeByAddressAll(s64(tid))
+  ExitThread(0)
+}
+
+; exit: ends this thread, and the program with it when it is the only one
+@ __sys60 (code s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ? __w_tls != 0 {
+    $ me s64 = TlsGetValue(u32(__w_tls - 1))
+    ? me != 0 {
+      __w_thread_end(*%WinThread(me))
+    }
+    * \load(&__w_threads) > 0 {
+      Sleep(1)
+    }
+  }
+  ^ __sys231(code, 0, 0, 0, 0, 0)
+}
+
+; futex: 0 waits while the 32-bit cell at p holds v, for the time t at most; 1 wakes up to v of
+; the threads that wait there
+@ __sys202 (p s64, op s64, v s64, t s64, a4 s64, a5 s64) s64 {
+  $ what s64 = op & 127
+  ? what == 1 {
+    ? v == 1 {
+      WakeByAddressSingle(p)
+    } : {
+      WakeByAddressAll(p)
+    }
+    ^ 0
+  }
+  ? what != 0 {
+    ^ -38
+  }
+  $ cell *u32 = *u32(p)
+  $~ want u32 = u32(v & 0xFFFFFFFF)
+  ? cell' != want {
+    ^ -11
+  }
+  $~ ms u32 = WIN_FOREVER
+  ? t != 0 {
+    $ w *%WinTime = *%WinTime(t)
+    ms = u32(__w_min((w.sec * 1000) + ((w.nsec + 999999) / 1000000), 0x7FFFFFFF))
+  }
+  ? WaitOnAddress(p, &want, 4, ms) == 0 {
+    ^ -110
+  }
+  ^ 0
+}
+
+@ __sys24 (a0 s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  SwitchToThread()
+  ^ 0
+}
+
+; getpid and gettid
+@ __sys39 (a0 s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ s64(GetCurrentProcessId())
+}
+
+@ __sys186 (a0 s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ s64(GetCurrentThreadId())
+}
+
+; ---- child programs ----------------------------------------------------------------------------
+;
+; Windows forgets a program that has ended unless someone holds a handle to it, so the children
+; of this program are kept here from their start until somebody waits for them. job holds a
+; child together with everything it starts, and is 0 when Windows would not make one.
+
+$$ WIN_KIDS s64 = 1024
+%WinKid { pid s64, h s64, job s64 }
+$~ __w_kids [WIN_KIDS]%WinKid
+$~ __w_kids_lock s64 = 0
+
+; how a child ended. rss is its largest use of memory in kilobytes, times are in nanoseconds.
+%WinEnd { pid s64, code s64, sig s64, user_ns s64, sys_ns s64, rss s64 }
+
+; remember a child; 0 when there is no room
+@ __w_kid_add (pid s64, h s64, job s64) b {
+  __w_lock(&__w_kids_lock)
+  $~ ok b = 0
+  * i 0 WIN_KIDS {
+    ? __w_kids[i].pid == 0 {
+      __w_kids[i] = %WinKid{ pid: pid, h: h, job: job }
+      ok = 1
+      *<
+    }
+  }
+  __w_unlock(&__w_kids_lock)
+  ^ ok
+}
+
+; the child pid; its pid field is 0 when it is not one of ours. With take, it is forgotten here.
+@ __w_kid (pid s64, take b) %WinKid {
+  $~ k %WinKid
+  ? pid <= 0 {
+    ^ k
+  }
+  __w_lock(&__w_kids_lock)
+  * i 0 WIN_KIDS {
+    ? __w_kids[i].pid == pid {
+      k = __w_kids[i]
+      ? take {
+        __w_kids[i].pid = 0
+      }
+      *<
+    }
+  }
+  __w_unlock(&__w_kids_lock)
+  ^ k
+}
+
+; the pid of a child that has ended, 0 when none has, -10 when there are no children
+@ __w_kid_done () s64 {
+  __w_lock(&__w_kids_lock)
+  $~ r s64 = -10
+  * i 0 WIN_KIDS {
+    ? __w_kids[i].pid != 0 {
+      r = 0
+      ? WaitForSingleObject(__w_kids[i].h, 0) == 0 {
+        r = __w_kids[i].pid
+        *<
+      }
+    }
+  }
+  __w_unlock(&__w_kids_lock)
+  ^ r
+}
+
+; the signal that a Windows exit code stands for, or 0 for a plain exit
+@ __w_signal (code s64) s64 {
+  ? (code > WIN_KILLED) && (code < (WIN_KILLED + 65)) {
+    ^ code - WIN_KILLED
+  }
+  ? (code == 0xC0000005) || (code == 0xC00000FD) || (code == 0xC0000096) {
+    ^ 11      ; bad address, stack overflow, an instruction that programs may not use
+  }
+  ? code == 0xC000001D {
+    ^ 4       ; not an instruction
+  }
+  ? (code >= 0xC000008C) && (code <= 0xC0000095) {
+    ^ 8       ; divide by zero and other arithmetic
+  }
+  ? (code == 0xC0000006) || (code == 0x80000002) {
+    ^ 7       ; the disk behind a page failed, or an address off its step
+  }
+  ? (code == 0xC0000409) || (code == 0xC0000374) || (code == 0xC0000420) {
+    ^ 6       ; it stopped itself, or its heap was found broken
+  }
+  ? code == 0x80000003 {
+    ^ 5       ; a breakpoint
+  }
+  ? code == 0xC000013A {
+    ^ 2       ; Ctrl-C
+  }
+  ^ 0
+}
+
+; wait for the child pid (-1: any child) unless now is set, and forget it. The result is its
+; pid, 0 when now is set and it still runs, or a negative errno.
+@ __w_reap (pid s64, now b, end *%WinEnd) s64 {
+  $~ who s64 = pid
+  * who < 0 {
+    $ d s64 = __w_kid_done()
+    ? (d < 0) || (now && (d == 0)) {
+      ^ d
+    }
+    ? d == 0 {
+      Sleep(2)
+    } : {
+      who = d
+    }
+  }
+  $~ k %WinKid = __w_kid(who, 0)
+  ? k.pid == 0 {
+    ^ -10
+  }
+  $~ ms u32 = WIN_FOREVER
+  ? now {
+    ms = 0
+  }
+  ? WaitForSingleObject(k.h, ms) != 0 {
+    ^ 0
+  }
+  k = __w_kid(who, 1)
+  ? k.pid == 0 {
+    ^ -10
+  }
+  __w_facts(&k, end)
+  CloseHandle(k.h)
+  ? k.job != 0 {
+    CloseHandle(k.job)
+  }
+  ^ who
+}
+
+; how the child k, which has ended, ended and what it used
+@ __w_facts (k *%WinKid, end *%WinEnd) v {
+  $~ code u32 = 0
+  GetExitCodeProcess(k.h, &code)
+  end.pid = k.pid
+  end.sig = __w_signal(s64(code))
+  end.code = 0
+  ? end.sig == 0 {
+    end.code = s64(code)
+  }
+  $~ x s64 = 0
+  $~ sys s64 = 0
+  $~ user s64 = 0
+  GetProcessTimes(k.h, &x, &x, &sys, &user)
+  ; the job adds up the child and all it started: user time first, then system time
+  $~ sums [6]s64
+  ? k.job != 0 {
+    ? QueryInformationJobObject(k.job, 1, &sums[0], 48, 0) != 0 {
+      ? (sums[0] + sums[1]) > (user + sys) {
+        user = sums[0]
+        sys = sums[1]
+      }
+    }
+  }
+  end.user_ns = user * 100
+  end.sys_ns = sys * 100
+  $~ mem [9]s64
+  end.rss = 0
+  ? K32GetProcessMemoryInfo(k.h, &mem[0], 72) != 0 {
+    end.rss = mem[1] / 1024
+  }
+}
+
+; wait4. The status word holds an exit code of 8 bits, so a larger one that would read as 0 is 1.
+@ __sys61 (pid s64, st s64, flags s64, usage s64, a4 s64, a5 s64) s64 {
+  $~ e %WinEnd
+  $~ who s64 = pid
+  ? pid <= 0 {
+    who = -1
+  }
+  $ r s64 = __w_reap(who, (flags & 1) != 0, &e)
+  ? r <= 0 {
+    ^ r
+  }
+  ? st != 0 {
+    $~ code s64 = e.code & 255
+    ? (code == 0) && (e.code != 0) {
+      code = 1
+    }
+    $ word *s32 = *s32(st)
+    word' = s32((code << 8) | e.sig)
+  }
+  ? usage != 0 {
+    $ u *s64 = *s64(usage)
+    * i 0 18 {
+      u[i] = 0
+    }
+    u[0] = e.user_ns / 1000000000
+    u[1] = (e.user_ns % 1000000000) / 1000
+    u[2] = e.sys_ns / 1000000000
+    u[3] = (e.sys_ns % 1000000000) / 1000
+    u[4] = e.rss
+  }
+  ^ r
+}
+
+; kill. Windows cannot send a signal: every one but 0 (is it there?) ends the program. A negative
+; pid ends a child and everything it started.
+@ __sys62 (pid s64, sig s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ? (sig < 0) || (sig > 64) {
+    ^ -22
+  }
+  ? pid == __sys39(0, 0, 0, 0, 0, 0) {
+    ? sig != 0 {
+      ExitProcess(u32(WIN_KILLED + sig))
+    }
+    ^ 0
+  }
+  $~ who s64 = pid
+  ? pid < 0 {
+    who = -pid
+  }
+  $ k %WinKid = __w_kid(who, 0)
+  ? k.pid != 0 {
+    ? sig != 0 {
+      ? (pid < 0) && (k.job != 0) {
+        TerminateJobObject(k.job, u32(WIN_KILLED + sig))
+      } : {
+        TerminateProcess(k.h, u32(WIN_KILLED + sig))
+      }
+    }
+    ^ 0
+  }
+  ? pid <= 0 {
+    ^ -3
+  }
+  $ h s64 = OpenProcess(1, 0, u32(pid))
+  ? h == 0 {
+    ? GetLastError() == 5 {
+      ^ -1
+    }
+    ^ -3
+  }
+  $~ r s64 = 0
+  ? sig != 0 {
+    ? TerminateProcess(h, u32(WIN_KILLED + sig)) == 0 {
+      r = __w_err()
+    }
+  }
+  CloseHandle(h)
+  ^ r
+}
+
+; setpgid: a child is in a group of its own from the start
+@ __sys109 (pid s64, group s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ 0
+}

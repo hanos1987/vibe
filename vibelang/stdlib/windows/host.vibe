@@ -1,0 +1,63 @@
+; host.vibe: which system this program is built for, and the small rules that differ from one
+; system to another: Windows. The Linux one is ../host.vibe.
+
+$$ HOST_OS s64 = 1              ; 0 Linux, 1 Windows
+
+; does the byte c separate the parts of a path
+@ path_sep (c u8) b {
+  ^ (c == `/) || (c == 0x5C)
+}
+
+; does p start with a drive: a letter and a colon
+@ path_drive (p %Str) b {
+  ? p.n < 2 {
+    ^ 0
+  }
+  $ c u8 = p.p[0] | 32
+  ^ (p.p[1] == `:) && (c >= `a) && (c <= `z)
+}
+
+; is p a whole path, one that does not start from the current folder. One that starts with a
+; drive counts as whole, even C:file, because nothing can be put in front of it.
+@ path_abs (p %Str) b {
+  ? p.n == 0 {
+    ^ 0
+  }
+  ^ path_sep(p.p[0]) || path_drive(p)
+}
+
+; are the n bytes at x and y the same environment name. Windows does not tell Path from PATH.
+@ env_same (x *u8, y *u8, n s64) b {
+  * i 0 n {
+    $~ a u8 = x[i]
+    $~ c u8 = y[i]
+    ? (a >= `a) && (a <= `z) {
+      a -= 32
+    }
+    ? (c >= `a) && (c <= `z) {
+      c -= 32
+    }
+    ? a != c {
+      ^ 0
+    }
+  }
+  ^ 1
+}
+
+; the value of the environment entry name; p is 0 when there is none
+@ env (name %Str) %Str {
+  $~ i = 0
+  * envp(i) != *u8(0) {
+    $ e *u8 = envp(i)
+    $ el s64 = ln(e)
+    ? el > name.n {
+      ? e[name.n] == `= {
+        ? env_same(e, name.p, name.n) {
+          ^ %Str{ p: &e[(name.n + 1)], n: ((el - name.n) - 1) }
+        }
+      }
+    }
+    i += 1
+  }
+  ^ %Str{ p: *u8(0), n: 0 }
+}

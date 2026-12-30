@@ -1,0 +1,720 @@
+; VIBE process library for Windows: run a program, capture its output, enforce a timeout. The
+; functions are those of ../proc.vibe, and a program includes this file by the same name.
+;
+;   pspawn(c)  run c.argv[0] with c.argv, stdout and stderr captured in full,
+;             stdin from NUL. The result is %Res<%Run, s64>; an Err holds
+;             the negative errno (-2 when the program is not found on PATH).
+;   run(argv, n, timeout_ms)  spawn with the current environment and no cwd.
+;   run_shared(path)  run it with this program's own streams, and wait
+;   wait4(pid, flags) wait for a child that pr_launch started
+;
+; What is different from Linux:
+; - A program is looked for with .exe, .com, .bat and .cmd added when its name does not end in
+;   one of them, and the folders in PATH have ; between them.
+; - A timeout ends the program and everything it started (a job object); on Linux it ends the
+;   program alone.
+; - A crash has a number of its own on Windows. sig is the Linux signal nearest to it: 11 for a
+;   bad address or a stack overflow, 4, 8, 6 (see __w_signal in os_proc.vibe).
+; - code can be larger than 255.
+; - A .bat or .cmd file cannot take an argument with a quote, a % or a line end in it: Err(-22).
+;   cmd.exe would read those as commands.
+; - Windows programs read their arguments from one line of text. They are quoted here by the
+;   rules of the Microsoft C library, which nearly all programs follow.
+
+<<"std.vibe"
+<<"fs.vibe"
+<<"os_layer.vibe"
+
+@< "kernel32" CreateProcessW (*u16, *u16, s64, s64, s32, u32, *u16, *u16, *%WinStart, *%WinStarted) s32
+@< "kernel32" InitializeProcThreadAttributeList (*u8, u32, u32, *s64) s32
+@< "kernel32" UpdateProcThreadAttribute (*u8, u32, s64, *s64, s64, s64, s64) s32
+@< "kernel32" DeleteProcThreadAttributeList (*u8) v
+@< "kernel32" CreateJobObjectW (s64, s64) s64
+@< "kernel32" SetInformationJobObject (s64, u32, *%WinLimits, u32) s32
+@< "kernel32" AssignProcessToJobObject (s64, s64) s32
+@< "kernel32" CreateNamedPipeW (*u16, u32, u32, u32, u32, u32, u32, s64) s64
+@< "kernel32" CreateEventW (s64, s32, s32, s64) s64
+@< "kernel32" GetOverlappedResult (s64, *%WinOver, *u32, s32) s32
+@< "kernel32" CancelIoEx (s64, *%WinOver) s32
+@< "kernel32" WaitForMultipleObjects (u32, *s64, s32, u32) u32
+@< "kernel32" GetSystemDirectoryW (*u16, u32) u32
+
+$$ SIGKILL  s64 = 9
+
+; envs == *%Str(0) means "inherit this process's environment"; "KEY=value" entries
+; otherwise. cwd.n == 0 means "keep the current folder".
+%Cmd { argv *%Str, nargv s64, envs *%Str, nenvs s64, cwd %Str, timeout_ms s64 }
+
+; code is the exit status when sig is 0; sig is the signal that ended the child
+; (9 when the timeout killed it). wall_ns and user_ns are nanoseconds of wall
+; time and of the child's user CPU time.
+%Run { code s64, sig s64, timed_out b, out %Str, err %Str, wall_ns s64, user_ns s64 }
+
+; STARTUPINFOEXW, PROCESS_INFORMATION and SECURITY_ATTRIBUTES
+%WinStart { size s64, r0 s64, desktop s64, title s64, spot [7]u32, flags u32, show s64, r1 s64, in s64, out s64, err s64, attrs *u8 }
+%WinStarted { h s64, thread s64, pid u32, tid u32 }
+%WinSec { size s64, who s64, inherit s64 }
+; JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+%WinLimits { one_time s64, all_time s64, flags s64, low s64, high s64, count s64, cores s64, class s64, io [6]s64, one_mem s64, all_mem s64, peak s64, peak_all s64 }
+
+; ---- finding the program ---------------------------------------------------------------------
+
+; is there a file (not a folder) at p
+@ pr_file (p %Str) b {
+  ?? stat(p) {
+    |Ok(s) {
+      ^ (s.mode & S_IFMT) != S_IFDIR
+    }
+    |Err(e) {
+    }
+  }
+  ^ 0
+}
+
+; does s end with one of the endings that Windows can run
+@ pr_runs (s %Str) b {
+  $ w *u16 = __w_wide(fs_cstr(s))
+  $ yes b = __w_runs(w)
+  __w_del(*u8(w))
+  ^ yes
+}
+
+; the program file that p names, with the ending it lacks added; n is 0 when there is none
+@ pr_ending (p %Str) %Str {
+  ? !pr_runs(p) {
+    $ ends [4]%Str = [".exe", ".com", ".bat", ".cmd"]
+    * i 0 4 {
+      $ c %Str = fs_cat(p, ends[i])
+      ? pr_file(c) {
+        ^ c
+      }
+    }
+  }
+  ? pr_file(p) {
+    ^ p
+  }
+  ^ ""
+}
+
+; is a an environment entry for name, in any case
+@ pr_named (a %Str, name %Str) b {
+  ? a.n <= name.n {
+    ^ 0
+  }
+  ^ (a.p[name.n] == `=) && env_same(a.p, name.p, name.n)
+}
+
+; the PATH value to search: from the given entries, or from this process
+@ pr_path (c %Cmd) %Str {
+  ? c.envs == *%Str(0) {
+    ^ env("PATH")
+  }
+  $~ pth %Str = ""
+  * i 0 c.nenvs {
+    ? pr_named(c.envs[i], "PATH") {
+      pth = %Str{ p: &c.envs[i].p[5], n: (c.envs[i].n - 5) }
+    }
+  }
+  ^ pth
+}
+
+; the program to run: argv0 itself when it names a folder, else from the first PATH folder
+; that has it
+@ pr_find (argv0 %Str, pth %Str) %Res<%Str, s64> {
+  $~ placed b = path_abs(argv0)
+  * i 0 argv0.n {
+    ? path_sep(argv0.p[i]) {
+      placed = 1
+    }
+  }
+  ? placed {
+    $ whole %Str = pr_ending(argv0)
+    ? whole.n == 0 {
+      ^ %Res|Err(-2)
+    }
+    ^ %Res|Ok(whole)
+  }
+  $~ start = 0
+  * start <= pth.n {
+    $~ e s64 = start
+    * (e < pth.n) && (pth.p[e] != `;) {
+      e += 1
+    }
+    $~ dir %Str = %Str{ p: &pth.p[start], n: (e - start) }
+    ; a folder may stand in quotes
+    ? dir.n > 2 {
+      ? (dir.p[0] == 0x22) && (dir.p[dir.n - 1] == 0x22) {
+        dir = %Str{ p: &dir.p[1], n: (dir.n - 2) }
+      }
+    }
+    ? dir.n > 0 {
+      $ whole %Str = pr_ending(fs_cat(fs_cat(dir, "/"), argv0))
+      ? whole.n > 0 {
+        ^ %Res|Ok(whole)
+      }
+    }
+    start = e + 1
+  }
+  ^ %Res|Err(-2)
+}
+
+; ---- the command line and the environment -------------------------------------------------------
+
+%WinText { p *u16, n s64 }
+
+@ pr_unit (t *%WinText, c s64) v {
+  t.p[t.n] = u16(c)
+  t.n += 1
+}
+
+@ pr_units (t *%WinText, s %Str) v {
+  t.n += __w_to16(s.p, s.n, t.p + t.n)
+}
+
+; one argument, in quotes when it needs them. Backslashes count double only before a quote.
+@ pr_quote (t *%WinText, s %Str) v {
+  $~ need b = s.n == 0
+  * i 0 s.n {
+    $ c u8 = s.p[i]
+    ? (c == ` ) || (c == `\t) || (c == `\n) || (c == 0x0B) || (c == 0x22) {
+      need = 1
+    }
+  }
+  ? !need {
+    pr_units(t, s)
+    ^
+  }
+  pr_unit(t, 0x22)
+  $~ from = 0
+  $~ bars = 0
+  * i 0 s.n {
+    ? s.p[i] == 0x5C {
+      bars += 1
+      *>
+    }
+    ? s.p[i] == 0x22 {
+      pr_units(t, %Str{ p: &s.p[from], n: (i - from) })
+      * j 0 (bars + 1) {
+        pr_unit(t, 0x5C)
+      }
+      from = i
+    }
+    bars = 0
+  }
+  pr_units(t, %Str{ p: &s.p[from], n: (s.n - from) })
+  * j 0 bars {
+    pr_unit(t, 0x5C)
+  }
+  pr_unit(t, 0x22)
+}
+
+; the command line for the program file exe, as a new string; 0 when a .bat or .cmd file cannot
+; be given these arguments. script says that it is one.
+@ pr_line (c *%Cmd, exe %Str, script b) *u16 {
+  $~ room s64 = (exe.n * 2) + 64
+  * i 0 c.nargv {
+    room += (c.argv[i].n * 2) + 4
+  }
+  $~ t %WinText = %WinText{ p: *u16(__w_new(room * 2)), n: 0 }
+  ? !script {
+    * i 0 c.nargv {
+      ? i > 0 {
+        pr_unit(&t, 0x20)
+      }
+      pr_quote(&t, c.argv[i])
+    }
+    pr_unit(&t, 0)
+    ^ t.p
+  }
+  ; cmd.exe takes off the first quote and the last one, and runs what is between them
+  pr_units(&t, "cmd.exe /d /s /c \"\"")
+  * i 0 exe.n {
+    $~ ch s64 = s64(exe.p[i])
+    ? ch == 0x2F {
+      ch = 0x5C
+    }
+    ? ch < 0x80 {
+      pr_unit(&t, ch)
+    } : {
+      $~ len = 1
+      * ((i + len) < exe.n) && ((exe.p[i + len] & 0xC0) == 0x80) {
+        len += 1
+      }
+      ; only the first byte of a character starts it
+      ? (exe.p[i] & 0xC0) != 0x80 {
+        pr_units(&t, %Str{ p: &exe.p[i], n: len })
+      }
+    }
+  }
+  pr_unit(&t, 0x22)
+  * i 1 (c.nargv) {
+    $ a %Str = c.argv[i]
+    * j 0 a.n {
+      ? (a.p[j] == 0x22) || (a.p[j] == `%) || (a.p[j] == `\n) || (a.p[j] == `\r) {
+        __w_del(*u8(t.p))
+        ^ *u16(0)
+      }
+    }
+    pr_units(&t, " \"")
+    pr_units(&t, a)
+    pr_unit(&t, 0x22)
+  }
+  pr_unit(&t, 0x22)
+  pr_unit(&t, 0)
+  ^ t.p
+}
+
+; the environment block for the entries of c, or 0 for this program's own. Many Windows libraries
+; do not work without SYSTEMROOT, so it is there even when the entries leave it out.
+@ pr_block (c *%Cmd) *u16 {
+  ? c.envs == *%Str(0) {
+    ^ *u16(0)
+  }
+  $ root %Str = env("SYSTEMROOT")
+  $~ has b = root.n == 0
+  $~ room s64 = root.n + 32
+  * i 0 c.nenvs {
+    room += c.envs[i].n + 1
+    ? pr_named(c.envs[i], "SYSTEMROOT") {
+      has = 1
+    }
+  }
+  $~ t %WinText = %WinText{ p: *u16(__w_new(room * 2)), n: 0 }
+  * i 0 c.nenvs {
+    ? c.envs[i].n > 0 {
+      pr_units(&t, c.envs[i])
+      pr_unit(&t, 0)
+    }
+  }
+  ? !has {
+    pr_units(&t, "SYSTEMROOT=")
+    pr_units(&t, root)
+    pr_unit(&t, 0)
+  }
+  pr_unit(&t, 0)
+  ? t.n == 1 {
+    pr_unit(&t, 0)
+  }
+  ^ t.p
+}
+
+; ---- starting ------------------------------------------------------------------------------------
+
+; a copy of the handle h that a child can be given
+@ pr_give (h s64) s64 {
+  $~ copy s64 = 0
+  DuplicateHandle(-1, h, -1, &copy, 0, 1, 2)
+  ^ copy
+}
+
+; a copy for a child of the open file fd of this program, 0 when it is not open
+@ pr_give_fd (fd s64) s64 {
+  $ f *%WinFd = __w_fd(fd)
+  ? f == *%WinFd(0) {
+    ^ 0
+  }
+  ^ pr_give(f.h)
+}
+
+; NUL, for a child
+@ pr_give_nul () s64 {
+  $ h s64 = __w_nul()
+  $ copy s64 = pr_give(h)
+  CloseHandle(h)
+  ^ copy
+}
+
+; Start c.argv[0] with the three handles as its stdin, stdout and stderr; it is given no other
+; handle, and these three are closed here. lim, unless it is 0, are limits for it and
+; all it starts. The result is its pid, a child for wait4 (or \61) and \62, or a negative errno.
+$~ pr_lock s64 = 0
+@ pr_launch (c *%Cmd, in s64, out s64, err s64, lim *%WinLimits) s64 {
+  $~ three [3]s64 = [in, out, err]
+  __w_lock(&pr_lock)
+  $ r s64 = pr_launch_with(c, &three[0], lim)
+  __w_unlock(&pr_lock)
+  * i 0 3 {
+    ? three[i] != 0 {
+      CloseHandle(three[i])
+    }
+  }
+  ^ r
+}
+
+@ pr_launch_with (c *%Cmd, three *s64, lim *%WinLimits) s64 {
+  ? c.nargv < 1 {
+    ^ -22
+  }
+  $~ name %Str = c.argv[0]
+  ? (c.cwd.n > 0) && !path_abs(name) {
+    ; a program named by a folder is looked for from the child's own folder
+    * i 0 c.argv[0].n {
+      ? path_sep(c.argv[0].p[i]) {
+        name = pjoin(c.cwd, c.argv[0])
+      }
+    }
+  }
+  $~ exe %Str = ""
+  ?? pr_find(name, pr_path(c')) {
+    |Ok(p) {
+      exe = p
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+  $ low u8 = exe.p[exe.n - 1] | 32
+  $ script b = pr_runs(exe) && ((low == `t) || (low == `d))
+  $ line *u16 = pr_line(c, exe, script)
+  ? line == *u16(0) {
+    ^ -22
+  }
+  $~ app *u16 = *u16(0)
+  ? script {
+    app = *u16(__w_new(1200))
+    $ k s64 = s64(GetSystemDirectoryW(app, 500))
+    __w_put(app + k, "\\cmd.exe\0")
+  } : {
+    app = __w_path(fs_cstr(exe))
+  }
+  $ block *u16 = pr_block(c)
+  $~ cwd *u16 = *u16(0)
+  ? c.cwd.n > 0 {
+    cwd = __w_path(fs_cstr(c.cwd))
+  }
+  $ r s64 = pr_create(app, line, block, cwd, three, lim)
+  __w_del(*u8(line))
+  __w_del(*u8(app))
+  ? block != *u16(0) {
+    __w_del(*u8(block))
+  }
+  ? cwd != *u16(0) {
+    __w_del(*u8(cwd))
+  }
+  ^ r
+}
+
+@ pr_create (app *u16, line *u16, block *u16, cwd *u16, three *s64, lim *%WinLimits) s64 {
+  ; the list of handles the child gets: without it, it would also get those of a child that
+  ; another thread is starting just now
+  $~ size s64 = 0
+  InitializeProcThreadAttributeList(*u8(0), 1, 0, &size)
+  $ attrs *u8 = __w_new(size)
+  ? InitializeProcThreadAttributeList(attrs, 1, 0, &size) == 0 {
+    __w_del(attrs)
+    ^ __w_err()
+  }
+  $~ give [3]s64
+  $~ n s64 = 0
+  * i 0 3 {
+    ? three[i] != 0 {
+      give[n] = three[i]
+      n += 1
+    }
+  }
+  ? n > 0 {
+    UpdateProcThreadAttribute(attrs, 0, 0x20002, &give[0], n * 8, 0, 0)
+  }
+  $~ st %WinStart
+  st.size = 112
+  st.flags = 0x100                 ; use the three streams below
+  st.in = three[0]
+  st.out = three[1]
+  st.err = three[2]
+  st.attrs = attrs
+  $~ pi %WinStarted
+  ; 0x80000: with attributes, 0x400: the environment is UTF-16, 4: wait to be let go
+  $~ ok b = CreateProcessW(app, line, 0, 0, s32(n > 0), 0x80404, block, cwd, &st, &pi) != 0
+  $~ e s64 = 0
+  ? !ok {
+    e = __w_err()
+  }
+  DeleteProcThreadAttributeList(attrs)
+  __w_del(attrs)
+  ? !ok {
+    ^ e
+  }
+  $~ job s64 = CreateJobObjectW(0, 0)
+  ? job != 0 {
+    ? lim != *%WinLimits(0) {
+      ? SetInformationJobObject(job, 9, lim, u32(#%WinLimits)) == 0 {
+        e = __w_err()
+      }
+    }
+    ? (e == 0) && (AssignProcessToJobObject(job, pi.h) == 0) {
+      ? lim != *%WinLimits(0) {
+        e = __w_err()
+      }
+      CloseHandle(job)
+      job = 0
+    }
+  } : ? lim != *%WinLimits(0) {
+    e = -12
+  }
+  ? (e == 0) && !__w_kid_add(s64(pi.pid), pi.h, job) {
+    e = -11
+  }
+  ? e != 0 {
+    TerminateProcess(pi.h, u32(WIN_KILLED + SIGKILL))
+    CloseHandle(pi.h)
+    CloseHandle(pi.thread)
+    ? job != 0 {
+      CloseHandle(job)
+    }
+    ^ e
+  }
+  ResumeThread(pi.thread)
+  CloseHandle(pi.thread)
+  ^ s64(pi.pid)
+}
+
+; ---- the output of a child -------------------------------------------------------------------------
+;
+; Each stream of the child is a pipe that is read in the background: Windows fills buf and sets
+; the event ev. So one thread can wait for both pipes, the end of the child and a timeout.
+
+%WinPipe { h s64, ev s64, over %WinOver, buf *u8, p *u8, n s64, cap s64 }
+
+$~ pr_seq s64 = 0
+
+; make the pipe; the end for the child, or 0
+@ pipe_open (a *%WinPipe) s64 {
+  a' = %WinPipe{ h: 0, ev: 0, over: %WinOver{ internal: 0, internal_high: 0, off: 0, off_high: 0, event: 0 }, buf: *u8(0), p: *u8(0), n: 0, cap: 0 }
+  $~ t %WinText = %WinText{ p: *u16(__w_new(200)), n: 0 }
+  pr_units(&t, "\\\\.\\pipe\\vibe-")
+  $~ parts [3]s64 = [pid(), now_ns(), \xadd(&pr_seq, 1)]
+  * i 0 3 {
+    $~ v s64 = parts[i]
+    * k 0 16 {
+      pr_unit(&t, 0x41 + (v & 15))
+      v = v >> 4
+    }
+  }
+  pr_unit(&t, 0)
+  ; we read, in the background, and are the first with this name; 8: not from other computers
+  $ h s64 = CreateNamedPipeW(t.p, 0x40080001, 8, 1, 65536, 65536, 0, 0)
+  $~ far s64 = 0
+  ? h != -1 {
+    $~ sec %WinSec = %WinSec{ size: 24, who: 0, inherit: 1 }
+    far = CreateFileW(t.p, 0x40000080, 0, s64(&sec), 3, 0, 0)
+    ? far == -1 {
+      CloseHandle(h)
+      far = 0
+    } : {
+      a.h = h
+      a.ev = CreateEventW(0, 1, 0, 0)
+      a.buf = __w_new(65536)
+    }
+  }
+  __w_del(*u8(t.p))
+  ^ far
+}
+
+@ pipe_close (a *%WinPipe) v {
+  ? a.h != 0 {
+    CloseHandle(a.h)
+    CloseHandle(a.ev)
+    __w_del(a.buf)
+    a.h = 0
+  }
+}
+
+; ask for the next bytes
+@ pipe_ask (a *%WinPipe) v {
+  a.over = %WinOver{ internal: 0, internal_high: 0, off: 0, off_high: 0, event: a.ev }
+  ? ReadFile(a.h, a.buf, 65536, *u32(0), &a.over) == 0 {
+    ; 997: they will come
+    ? GetLastError() != 997 {
+      pipe_close(a)
+    }
+  }
+}
+
+; how many bytes have come into a.buf; -1 when none have yet. At the end the pipe is closed.
+@ pipe_got (a *%WinPipe) s64 {
+  $~ got u32 = 0
+  ? GetOverlappedResult(a.h, &a.over, &got, 0) == 0 {
+    ? GetLastError() != 996 {
+      pipe_close(a)
+    }
+    ^ -1
+  }
+  ^ s64(got)
+}
+
+; keep the n bytes that came
+@ pipe_keep (a *%WinPipe, n s64) v {
+  ? (a.n + n) > a.cap {
+    a.cap = ((a.n + n) * 2) + 4096
+    $ np *u8 = __w_new(a.cap)
+    cp(np, a.p, a.n)
+    ? a.p != *u8(0) {
+      __w_del(a.p)
+    }
+    a.p = np
+  }
+  cp(&a.p[a.n], a.buf, n)
+  a.n += n
+}
+
+; keep what has come, as long as more is there at once
+@ pipe_take (a *%WinPipe, all b) v {
+  $~ n s64 = 0
+  * (a.h != 0) && (n >= 0) {
+    n = pipe_got(a)
+    ? n >= 0 {
+      pipe_keep(a, n)
+      pipe_ask(a)
+      ? !all {
+        ^
+      }
+    }
+  }
+}
+
+; the child has ended: keep what is still in the pipe, then stop. Something the child started
+; may hold the other end open; that is not waited for.
+@ pipe_finish (a *%WinPipe) v {
+  pipe_take(a, 1)
+  ? a.h != 0 {
+    CancelIoEx(a.h, &a.over)
+    $~ got u32 = 0
+    ? GetOverlappedResult(a.h, &a.over, &got, 1) != 0 {
+      pipe_keep(a, s64(got))
+    }
+    pipe_close(a)
+  }
+}
+
+; ---- spawn -----------------------------------------------------------------
+
+; run c to its end. err is a negative errno when it could not start; end says how it ended.
+%WinRan { err s64, end %WinEnd, timed_out b, out %Str, errs %Str, wall_ns s64 }
+
+@ pr_run (c *%Cmd) %WinRan {
+  $~ r %WinRan
+  $ start s64 = now_ns()
+  $~ o %WinPipe
+  $~ e %WinPipe
+  $ of s64 = pipe_open(&o)
+  $ ef s64 = pipe_open(&e)
+  ? (of == 0) || (ef == 0) {
+    r.err = -24
+    pipe_close(&o)
+    pipe_close(&e)
+    ^ r
+  }
+  $ kid s64 = pr_launch(c, pr_give_nul(), of, ef, *%WinLimits(0))
+  ? kid < 0 {
+    r.err = kid
+    pipe_close(&o)
+    pipe_close(&e)
+    ^ r
+  }
+  $ h s64 = __w_kid(kid, 0).h
+  pipe_ask(&o)
+  pipe_ask(&e)
+  * 1 {
+    $~ ms u32 = WIN_FOREVER
+    ? c.timeout_ms > 0 {
+      $ left s64 = c.timeout_ms - ((now_ns() - start) / 1000000)
+      ? left <= 0 {
+        r.timed_out = 1
+        *<
+      }
+      ms = u32(__w_min(left, 0x7FFFFFFF))
+    }
+    $~ hs [3]s64
+    hs[0] = h
+    $~ n s64 = 1
+    ? o.h != 0 {
+      hs[n] = o.ev
+      n += 1
+    }
+    ? e.h != 0 {
+      hs[n] = e.ev
+      n += 1
+    }
+    ? WaitForMultipleObjects(u32(n), &hs[0], 0, ms) == 0 {
+      *<
+    }
+    pipe_take(&o, 0)
+    pipe_take(&e, 0)
+  }
+  ? r.timed_out {
+    \62(-kid, SIGKILL)
+  }
+  __w_reap(kid, 0, &r.end)
+  pipe_finish(&o)
+  pipe_finish(&e)
+  ; it may have ended by itself just before it was stopped
+  ? r.timed_out {
+    r.end.sig = SIGKILL
+    r.end.code = 0
+  }
+  r.out = %Str{ p: o.p, n: o.n }
+  r.errs = %Str{ p: e.p, n: e.n }
+  r.wall_ns = now_ns() - start
+  ^ r
+}
+
+@ pspawn (c %Cmd) %Res<%Run, s64> {
+  $~ cmd %Cmd = c
+  $ r %WinRan = pr_run(&cmd)
+  ? r.err != 0 {
+    ^ %Res|Err(r.err)
+  }
+  ^ %Res|Ok(%Run{ code: r.end.code, sig: r.end.sig, timed_out: r.timed_out, out: r.out, err: r.errs, wall_ns: r.wall_ns, user_ns: r.end.user_ns })
+}
+
+; spawn with the current environment, no cwd, and the given timeout (0 for none)
+@ run (argv *%Str, nargv s64, timeout_ms s64) %Res<%Run, s64> {
+  ^ pspawn(%Cmd{ argv: argv, nargv: nargv, envs: *%Str(0), nenvs: 0, cwd: %Str{ p: *u8(0), n: 0 }, timeout_ms: timeout_ms })
+}
+
+; ---- wait4: status and resource use of one child ---------------------------
+;
+; wait4(pid, flags) waits for the child pid. With flags 0 it waits; with 1 (WNOHANG)
+; it returns at once, and done is 0 when the child has not exited yet.
+; code, sig, user_ns and sys_ns are as in %Run. maxrss_kb is the most memory the child
+; itself had in use, in kilobytes.
+
+%Waited { done b, code s64, sig s64, user_ns s64, sys_ns s64, maxrss_kb s64 }
+
+@ wait4 (pid s64, flags s64) %Res<%Waited, s64> {
+  $~ e %WinEnd
+  $ r s64 = __w_reap(pid, (flags & 1) != 0, &e)
+  ? r < 0 {
+    ^ %Res|Err(r)
+  }
+  ^ %Res|Ok(%Waited{ done: r != 0, code: e.code, sig: e.sig, user_ns: e.user_ns, sys_ns: e.sys_ns, maxrss_kb: e.rss })
+}
+
+; ---- run_shared: the plain way to start a program -----------------------------------------
+;
+; Start the program at path (no PATH search, no arguments) with this process's environment and
+; its stdin, stdout and stderr, and wait for it. The result is its exit status, 128 + the signal
+; number when it crashed, or a negative errno when it could not be started.
+
+@ run_shared (path %Str) s64 {
+  $~ av [1]%Str
+  av[0] = path
+  ? !path_abs(path) {
+    av[0] = fs_cat("./", path)
+  }
+  $~ c %Cmd = %Cmd{ argv: &av[0], nargv: 1, envs: *%Str(0), nenvs: 0, cwd: "", timeout_ms: 0 }
+  $ kid s64 = pr_launch(&c, pr_give_fd(0), pr_give_fd(1), pr_give_fd(2), *%WinLimits(0))
+  ? kid < 0 {
+    ^ kid
+  }
+  $~ st s32 = 0
+  $ r s64 = \61(kid, &st, 0, 0)
+  ? r < 0 {
+    ^ r
+  }
+  $ s s64 = s64(st)
+  ? (s & 127) == 0 {
+    ^ (s >> 8) & 255
+  }
+  ^ 128 + (s & 127)
+}

@@ -336,3 +336,38 @@ $$ SIGKILL  s64 = 9
   $ sys s64 = ((ru.stime.sec * 1000000000) + (ru.stime.usec * 1000))
   ^ %Res|Ok(%Waited{ done: 1, code: code, sig: sig, user_ns: user, sys_ns: sys, maxrss_kb: ru.rest[0] })
 }
+
+; ---- run_shared: the plain way to start a program -----------------------------------------
+;
+; Start the program at path (no PATH search, no arguments) with this process's environment and
+; its stdin, stdout and stderr, and wait for it. The result is its exit status, 128 + the signal
+; number when a signal ended it, or a negative errno when it could not be started.
+
+@ run_shared (path %Str) s64 {
+  $ child s64 = fork()
+  ? child < 0 {
+    ^ child
+  }
+  ? child == 0 {
+    $ base *s64 = *s64(__sp)
+    $ n s64 = base'
+    $ av **u8 = **u8(alloc(16))
+    av[0] = fs_cstr(path)
+    av[1] = *u8(0)
+    exec(av[0], av, **u8(&base[(n + 2)]))
+    ex(127)
+  }
+  $~ st s32 = 0
+  $~ r s64 = \61(child, &st, 0, 0)
+  * r == EINTR {
+    r = \61(child, &st, 0, 0)
+  }
+  ? r < 0 {
+    ^ r
+  }
+  $ s s64 = s64(st)
+  ? (s & 127) == 0 {
+    ^ (s >> 8) & 255
+  }
+  ^ 128 + (s & 127)
+}

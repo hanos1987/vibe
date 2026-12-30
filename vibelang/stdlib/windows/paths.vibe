@@ -1,0 +1,172 @@
+; paths.vibe: taking paths apart and putting them together, for Windows. The functions are those
+; of ../paths.vibe. Both / and \ separate the parts of a path here, and what comes out has /,
+; which Windows understands too. The front of a whole path is one of
+;
+;   /                 the top of the current drive
+;   C:/               the top of a drive (C: alone is the current folder of that drive)
+;   //server/share/   the top of a shared folder; \\?\C:\ has this form too
+
+<<"std.vibe"
+<<"host.vibe"
+
+; how many bytes of p are its front (0 for a path from the current folder), without the
+; separators after it
+@ path_front (p %Str) s64 {
+  ? path_drive(p) {
+    ^ 2
+  }
+  ? p.n == 0 {
+    ^ 0
+  }
+  ? !path_sep(p.p[0]) {
+    ^ 0
+  }
+  ? p.n > 4 {
+    ? path_sep(p.p[1]) && !path_sep(p.p[2]) {
+      ; //server/share, when there is a share
+      $~ i s64 = 2
+      * (i < p.n) && !path_sep(p.p[i]) {
+        i += 1
+      }
+      $ share s64 = i + 1
+      i = share
+      * (i < p.n) && !path_sep(p.p[i]) {
+        i += 1
+      }
+      ? i > share {
+        ^ i
+      }
+    }
+  }
+  ^ 1
+}
+
+; clean the path: drop empty and "." parts, resolve "..", drop trailing slashes, and put / for \.
+; The front is kept; "..", at the start of a relative path, stays; "" gives ".".
+@ norm (p %Str) %Str {
+  $ front s64 = path_front(p)
+  ; C:part starts from the current folder of the drive, and everything else with a front is whole
+  $ loose b = path_drive(p) && ((p.n == 2) || !path_sep(p.p[2]))
+  $ rooted b = (front > 0) && !loose
+  $ segs *%Str = *%Str(alloc(((p.n + 1) * #%Str)))
+  $~ k = 0
+  $~ i s64 = front
+  * i < p.n {
+    ? path_sep(p.p[i]) {
+      i += 1
+      *>
+    }
+    $~ e s64 = i
+    * (e < p.n) && !path_sep(p.p[e]) {
+      e += 1
+    }
+    $ seg %Str = %Str{ p: &p.p[i], n: (e - i) }
+    i = e
+    ? (seg.n == 1) && (seg.p[0] == `.) {
+    } : ? (seg.n == 2) && (seg.p[0] == `.) && (seg.p[1] == `.) {
+      ? (k > 0) && (!((segs[(k - 1)].n == 2) && (segs[(k - 1)].p[0] == `.))) {
+        k -= 1
+      } : ? rooted && (k == 0) {
+      } : {
+        segs[k] = seg
+        k += 1
+      }
+    } : {
+      segs[k] = seg
+      k += 1
+    }
+  }
+  $ out *u8 = alloc((p.n + 3))
+  $~ m = 0
+  * j 0 front {
+    out[m] = p.p[j]
+    ? path_sep(out[m]) {
+      out[m] = `/
+    }
+    m += 1
+  }
+  ? rooted && (out[m - 1] != `/) {
+    out[m] = `/
+    m += 1
+  }
+  * j 0 k {
+    ? j > 0 {
+      out[m] = `/
+      m += 1
+    }
+    cp(&out[m], segs[j].p, segs[j].n)
+    m += segs[j].n
+  }
+  ? m == 0 {
+    out[0] = `.
+    m = 1
+  }
+  out[m] = 0
+  ^ %Str{ p: out, n: m }
+}
+
+; join a and b with one "/" and clean the result. A whole b replaces a.
+@ pjoin (a %Str, b %Str) %Str {
+  ? path_abs(b) || (a.n == 0) {
+    ^ norm(b)
+  }
+  ? (a.n == 2) && path_drive(a) {
+    ^ norm(fs_cat(a, b))
+  }
+  ^ norm(fs_cat(fs_cat(a, "/"), b))
+}
+
+; where the last part of p starts and ends; start is not before the end of the front
+%PathCut { start s64, end s64 }
+@ path_cut (p %Str) %PathCut {
+  $ front s64 = path_front(p)
+  $~ e s64 = p.n
+  * (e > front) && path_sep(p.p[(e - 1)]) {
+    e -= 1
+  }
+  $~ s s64 = e
+  * (s > front) && !path_sep(p.p[(s - 1)]) {
+    s -= 1
+  }
+  ^ %PathCut{ start: s, end: e }
+}
+
+; the front of p with the / that belongs to it
+@ path_top (p %Str) %Str {
+  ? path_front(p) == p.n {
+    ^ p
+  }
+  ^ norm(%Str{ p: p.p, n: (path_front(p) + 1) })
+}
+
+; the last part of a path: "a/b/" gives "b", "/" gives "/", "C:/" gives "C:/", "" gives "."
+@ base (p %Str) %Str {
+  ? p.n == 0 {
+    ^ "."
+  }
+  $ c %PathCut = path_cut(p)
+  ? c.start == c.end {
+    ^ path_top(p)
+  }
+  ^ %Str{ p: &p.p[c.start], n: (c.end - c.start) }
+}
+
+; everything before the last part: "a/b/c" gives "a/b", "a" gives ".", "C:/a" gives "C:/"
+@ dirname (p %Str) %Str {
+  $ front s64 = path_front(p)
+  $ c %PathCut = path_cut(p)
+  $~ d s64 = c.start
+  * (d > front) && path_sep(p.p[(d - 1)]) {
+    d -= 1
+  }
+  ? d > front {
+    ^ %Str{ p: p.p, n: d }
+  }
+  ? front == 0 {
+    ^ "."
+  }
+  ? (front == 2) && path_drive(p) && (c.start == 2) {
+    ^ %Str{ p: p.p, n: 2 }
+  }
+  ^ path_top(p)
+}

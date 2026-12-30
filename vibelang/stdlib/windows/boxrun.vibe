@@ -1,0 +1,158 @@
+; VIBE limited runs for Windows: start a program inside limits on time, memory and processor
+; time, and pass its text on. The functions are those of ../boxrun.vibe, and a program includes
+; this file by the same name; read there how to use it.
+;
+; Windows holds the program and everything it starts in a job object, and that has the limits:
+; - secs: as on Linux.
+; - mem: the memory of the whole job together, counted when a program asks for it, not when it
+;   uses it. Over it, a request for memory fails, as on Linux.
+; - cpu_secs: the processor time of the whole job together, looked at here every 50 ms, so it can
+;   run a little over. The program is stopped then, with sig 24.
+; - low: the "below normal" priority.
+; - file_max: Windows cannot limit the size of a file. The number is not used, so a program that
+;   writes without end is stopped only by secs, or when the disk is full.
+; - When this program goes away, the job goes with it, whatever way it ended.
+
+<<"proc.vibe"
+
+%Box { argv *%Str, nargv s64, secs s64, cpu_secs s64, mem s64, file_max s64, out_max s64, low b }
+%BoxEnd { code s64, sig s64, late b, text s64, cut b, wall_ns s64 }
+
+$$ BOX_ALL s64 = 0x7FFFFFFFFFFFFFFF
+
+@ box (argv *%Str, nargv s64) %Box {
+  ^ %Box{ argv: argv, nargv: nargv, secs: 0, cpu_secs: 0, mem: 0, file_max: 0, out_max: BOX_ALL, low: 0 }
+}
+
+; the limits of the job for x
+@ box_limits (x *%Box) %WinLimits {
+  $~ l %WinLimits
+  l.flags = 0x2000                  ; the job ends when nobody holds it
+  ? x.mem > 0 {
+    l.flags = l.flags | 0x200
+    l.all_mem = x.mem
+  }
+  ? x.low {
+    l.flags = l.flags | 0x20
+    l.class = 0x4000
+  }
+  ^ l
+}
+
+; the processor time that the job of k, and k itself, have used so far, in nanoseconds
+@ box_cpu (k *%WinKid) s64 {
+  $~ x s64 = 0
+  $~ sys s64 = 0
+  $~ user s64 = 0
+  GetProcessTimes(k.h, &x, &x, &sys, &user)
+  $~ sums [6]s64
+  ? k.job != 0 {
+    QueryInformationJobObject(k.job, 1, &sums[0], 48, 0)
+  }
+  ^ max(sys + user, sums[0] + sums[1]) * 100
+}
+
+; pass on the text that came, as far as out_max allows
+@ box_show (x *%Box, end *%BoxEnd, p *u8, n s64) v {
+  $ room s64 = min(n, x.out_max - min(end.text, x.out_max))
+  $~ done s64 = 0
+  * done < room {
+    $ k s64 = wr(1, &p[done], room - done)
+    ? k <= 0 {
+      *<
+    }
+    done += k
+  }
+  end.text += n
+  ? room < n {
+    end.cut = 1
+  }
+}
+
+; pass on what has come, once or as long as more is there at once
+@ box_take (x *%Box, end *%BoxEnd, a *%WinPipe, all b) v {
+  $~ n s64 = 0
+  * (a.h != 0) && (n >= 0) {
+    n = pipe_got(a)
+    ? n >= 0 {
+      box_show(x, end, a.buf, n)
+      pipe_ask(a)
+      ? !all {
+        ^
+      }
+    }
+  }
+}
+
+@ boxrun (x *%Box) %Res<%BoxEnd, s64> {
+  $~ end %BoxEnd
+  $ start s64 = now_ns()
+  $~ a %WinPipe
+  $ out s64 = pipe_open(&a)
+  ? out == 0 {
+    ^ %Res|Err(-24)
+  }
+  $~ c %Cmd = %Cmd{ argv: x.argv, nargv: x.nargv, envs: *%Str(0), nenvs: 0, cwd: "", timeout_ms: 0 }
+  $~ lim %WinLimits = box_limits(x)
+  $ kid s64 = pr_launch(&c, pr_give_nul(), out, pr_give(out), &lim)
+  ? kid < 0 {
+    pipe_close(&a)
+    ^ %Res|Err(kid)
+  }
+  $~ k %WinKid = __w_kid(kid, 0)
+  $~ over b = 0
+  pipe_ask(&a)
+  * 1 {
+    $~ ms s64 = 1000
+    ? x.secs > 0 {
+      $ left s64 = (x.secs * 1000) - ((now_ns() - start) / 1000000)
+      ? left <= 0 {
+        end.late = 1
+        *<
+      }
+      ms = min(ms, left)
+    }
+    ? x.cpu_secs > 0 {
+      ? box_cpu(&k) >= (x.cpu_secs * 1000000000) {
+        over = 1
+        *<
+      }
+      ms = min(ms, 50)
+    }
+    $~ hs [2]s64
+    hs[0] = k.h
+    hs[1] = a.ev
+    $~ n u32 = 1
+    ? a.h != 0 {
+      n = 2
+    }
+    ? WaitForMultipleObjects(n, &hs[0], 0, u32(ms)) == 0 {
+      *<
+    }
+    box_take(x, &end, &a, 0)
+  }
+  ; stop it, and what it left running
+  \62(-kid, SIGKILL)
+  $~ how %WinEnd
+  __w_reap(kid, 0, &how)
+  box_take(x, &end, &a, 1)
+  ? a.h != 0 {
+    CancelIoEx(a.h, &a.over)
+    $~ got u32 = 0
+    ? GetOverlappedResult(a.h, &a.over, &got, 1) != 0 {
+      box_show(x, &end, a.buf, s64(got))
+    }
+    pipe_close(&a)
+  }
+  end.code = how.code
+  end.sig = how.sig
+  ? end.late || over {
+    end.code = 0
+    end.sig = SIGKILL
+    ? over {
+      end.sig = 24
+    }
+  }
+  end.wall_ns = now_ns() - start
+  ^ %Res|Ok(end)
+}

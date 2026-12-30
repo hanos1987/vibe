@@ -1,0 +1,135 @@
+; codegen_os.vibe: the parts of the code generator that a system other than Linux needs, in VIBE:
+; the entry stub, the calls of the system's own functions (@<) and the link. Included at the bottom
+; of codegen.vibe. Everything else is the same code as on Linux.
+;
+;   os_entry(cg)              the entry stub
+;   os_extern(cg, ins) s64    the C function that a call names, or -1
+;   os_call(cg, ins, ext)     a call of the C function ext by the rules of the target
+;   os_link(cg) %Buf          the executable file
+;
+; Windows. The first four arguments go in rcx, rdx, r8 and r9, or in xmm0 to xmm3, by position: a
+; float third argument is in xmm2 and r8 is not used. The rest go on the stack above 32 bytes that
+; belong to the callee. The registers Vibe keeps over a call (rbx, rbp, r12 to r15) are kept by
+; Windows too.
+
+<<"front.vibe"
+<<"pe.vibe"
+<<"heap.vibe"
+
+$ OS_WIN_ARGS [4]s64 = [RCX, RDX, R8, R9]
+
+; the layer's __os_start gives the address of a block laid out as Linux leaves the stack: argc, the
+; arguments, a zero, the environment, a zero. rsp is 8 past a multiple of 16 here.
+@ os_entry (cg *%CG) v {
+  $ a *%Asm = &cg.asm
+  a_alu_ri(a, "-", RSP, 8)
+  a_call(a, "__os_start")
+  a_mov_mr(a, mem_rip("$g___sp"), RAX, 1)
+  a_call(a, "@!")
+  a_mov_rr(a, RDI, RAX, 1)
+  a_call(a, "__sys231")
+  a_ud2(a)
+  ^
+}
+
+; the C function a call names, as its place in the externs, or -1: a Vibe function, or a Linux build
+@ os_extern (cg *%CG, ins %Ins) s64 {
+  ? (cg.fr.os == OS_LINUX) || seq(ins.op, "calli") {
+    ^ -1
+  }
+  ^ omfind(&cg.fr.externs, cg_str(cg, ins.o2))
+}
+
+@ os_call (cg *%CG, ins %Ins, ext %Ext) v {
+  $ a *%Asm = &cg.asm
+  $~ gp %Vec<%PMove> = vnew<%PMove>()
+  $~ xm %Vec<%PMove> = vnew<%PMove>()
+  $ nargs s64 = ivlen(cg.fr, ins.o3)
+  $~ room s64 = 32
+  ? nargs > 4 {
+    room = ((nargs * 8) + 15) & ~15
+  }
+  a_alu_ri(a, "-", RSP, room)
+  * k 0 nargs {
+    $ v s64 = cg_li(cg, ins.o3, k)
+    $ isf b = cg_lb(cg, ins.o4, k)
+    ? cg_is_vec(cg, v) {
+      x_die(\fmt("vibec: {}: a vector cannot be passed to a Windows function\n", ext.csym))
+    }
+    ? (k >= 4) && isf {
+      a_movsd_store_m(a, mem_base(RSP, 8 * k), cg_rdf(cg, v, CG_XT0), 64)
+    } : ? k >= 4 {
+      a_mov_mr(a, mem_base(RSP, 8 * k), cg_rd(cg, v, R10), 1)
+    } : {
+      $ pv %PVal = cg_src_of(cg, v)
+      ? isf {
+        vpush(&xm, %PMove{ d: k, k: pv.k, v: pv.v })
+      } : {
+        vpush(&gp, %PMove{ d: OS_WIN_ARGS[k], k: pv.k, v: pv.v })
+      }
+    }
+  }
+  cg_parallel_move(cg, gp, 0)
+  cg_parallel_move(cg, xm, 1)
+  ? ext.variadic {
+    ; a function with ... may look for a float in either kind of register
+    * k 0 xm.n {
+      a_movq_rx_r(a, OS_WIN_ARGS[xm.p[k].d], xm.p[k].d)
+    }
+  }
+  ; call [rip + the function's entry in the address table]
+  a_b(a, 0xFF)
+  x_modrm_m(a, 2, mem_rip(pe_imp_label(ext.lib, ext.csym)))
+  a_alu_ri(a, "+", RSP, room)
+  ? has_dest(ins) {
+    ? cg_bool(cg, ins.o5) {
+      cg_donef(cg, cg_int(cg, ins.o1), 0)
+    } : {
+      ; the high part of rax means nothing when the result is narrower
+      cg_narrow(cg, RAX, ext.rt)
+      cg_done(cg, cg_int(cg, ins.o1), RAX)
+    }
+  }
+  ^
+}
+
+; the functions the code calls, by their labels, in the order of their first calls
+@ os_wanted (cg *%CG) %Vec<%Str> {
+  $~ want %Vec<%Str> = vnew<%Str>()
+  $~ seen %SMap<s64> = smnew<s64>()
+  * k 0 cg.asm.fixups.n {
+    $ t %Str = cg.asm.fixups.p[k].target
+    ? sstarts(t, "$i_") && !smhas(&seen, t) {
+      smset(&seen, t, 1)
+      vpush(&want, t)
+    }
+  }
+  ^ want
+}
+
+; the address of a label, from the image base
+@ os_symbol (cg *%CG, lay *%PeLayout, name %Str) s64 {
+  ? smhas(&cg.ro_syms, name) {
+    ^ lay.ro + smget(&cg.ro_syms, name, 0)
+  } : ? smhas(&cg.data_syms, name) {
+    ^ lay.data + smget(&cg.data_syms, name, 0)
+  } : ? !omhas(&cg.asm.labels, name) {
+    x_die(\fmt("codegen: unresolved label {}\n", name))
+  }
+  ^ lay.code + omget(&cg.asm.labels, name, 0)
+}
+
+@ os_link (cg *%CG) %Buf {
+  $~ want %Vec<%Str> = os_wanted(cg)
+  $~ first %PeLayout = plan_pe(cg.asm.buf.n, 0, 0, 0)
+  $ imps %PeImps = pe_imports(&cg.ro, &cg.ro_syms, &want, first.ro)
+  ; Windows calls the layer's __os_fault for a crash anywhere in the code
+  $ unwind s64 = pe_unwind(&cg.ro, os_symbol(cg, &first, "__os_fault"))
+  $~ lay %PeLayout = plan_pe(cg.asm.buf.n, cg.ro.n, cg.data.n, cg.bss)
+  * k 0 cg.asm.fixups.n {
+    ; every fixup, a jump or an address, is a distance from the end of its 4 bytes
+    $ fx %Fix = cg.asm.fixups.p[k]
+    elf_put(cg.asm.buf.p + fx.off, os_symbol(cg, &lay, fx.target) - (lay.code + fx.off + 4), 4)
+  }
+  ^ build_pe(bstr(&cg.asm.buf), bstr(&cg.ro), bstr(&cg.data), cg.bss, imps, unwind)
+}

@@ -1,0 +1,112 @@
+; paths.vibe: taking paths apart and putting them together. fs.vibe includes it. A path has /
+; between its parts. A build for another system takes that system's own copy of this file
+; (windows/paths.vibe).
+
+; ---- paths -----------------------------------------------------------------
+
+; clean the path: drop empty and "." parts, resolve "..", drop trailing slashes.
+; A leading "/" is kept; "..", at the start of a relative path, stays; "" gives ".".
+@ norm (p %Str) %Str {
+  $ rooted b = (p.n > 0) && (p.p[0] == `/)
+  $ segs *%Str = *%Str(alloc(((p.n + 1) * #%Str)))
+  $~ k = 0
+  $~ i = 0
+  * i < p.n {
+    ? p.p[i] == `/ {
+      i += 1
+      *>
+    }
+    $~ e s64 = i
+    * (e < p.n) && (p.p[e] != `/) {
+      e += 1
+    }
+    $ seg %Str = %Str{ p: &p.p[i], n: (e - i) }
+    i = e
+    ? (seg.n == 1) && (seg.p[0] == `.) {
+    } : ? (seg.n == 2) && (seg.p[0] == `.) && (seg.p[1] == `.) {
+      ? (k > 0) && (!((segs[(k - 1)].n == 2) && (segs[(k - 1)].p[0] == `.))) {
+        k -= 1
+      } : ? rooted && (k == 0) {
+      } : {
+        segs[k] = seg
+        k += 1
+      }
+    } : {
+      segs[k] = seg
+      k += 1
+    }
+  }
+  $ out *u8 = alloc((p.n + 2))
+  $~ m = 0
+  ? rooted {
+    out[0] = `/
+    m = 1
+  }
+  * j 0 k {
+    ? j > 0 {
+      out[m] = `/
+      m += 1
+    }
+    cp(&out[m], segs[j].p, segs[j].n)
+    m += segs[j].n
+  }
+  ? m == 0 {
+    out[0] = `.
+    m = 1
+  }
+  out[m] = 0
+  ^ %Str{ p: out, n: m }
+}
+
+; join a and b with one "/" and clean the result. An absolute b replaces a.
+@ pjoin (a %Str, b %Str) %Str {
+  ? (b.n > 0) && (b.p[0] == `/) {
+    ^ norm(b)
+  }
+  ? a.n == 0 {
+    ^ norm(b)
+  }
+  ^ norm(fs_cat(fs_cat(a, "/"), b))
+}
+
+; the last part of a path: "a/b/" gives "b", "/" gives "/", "" gives "."
+@ base (p %Str) %Str {
+  ? p.n == 0 {
+    ^ "."
+  }
+  $~ e s64 = p.n
+  * (e > 1) && (p.p[(e - 1)] == `/) {
+    e -= 1
+  }
+  ? (e == 1) && (p.p[0] == `/) {
+    ^ %Str{ p: p.p, n: 1 }
+  }
+  $~ s s64 = e
+  * (s > 0) && (p.p[(s - 1)] != `/) {
+    s -= 1
+  }
+  ^ %Str{ p: &p.p[s], n: (e - s) }
+}
+
+; everything before the last part: "a/b/c" gives "a/b", "a" gives ".", "/a" gives "/"
+@ dirname (p %Str) %Str {
+  $~ e s64 = p.n
+  * (e > 1) && (p.p[(e - 1)] == `/) {
+    e -= 1
+  }
+  $~ s s64 = e
+  * (s > 0) && (p.p[(s - 1)] != `/) {
+    s -= 1
+  }
+  ? s == 0 {
+    ^ "."
+  }
+  $~ d s64 = s
+  * (d > 0) && (p.p[(d - 1)] == `/) {
+    d -= 1
+  }
+  ? d == 0 {
+    ^ "/"
+  }
+  ^ %Str{ p: p.p, n: d }
+}

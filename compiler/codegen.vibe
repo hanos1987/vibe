@@ -1124,6 +1124,9 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
 ; the link: the code with its fixups resolved, the function symbols (the labels that do not start
 ; with a dot, by offset, then _start), and the ELF file
 @ cg_link (cg *%CG) %Buf {
+  ? cg.fr.os != OS_LINUX {
+    ^ os_link(cg)
+  }
   $~ code %Buf = bnew()
   bpb(&code, cg.asm.buf.p, cg.asm.buf.n)
   $ lay %ElfLayout = plan_layout(code.n, cg.ro.n)
@@ -1198,13 +1201,17 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
     opt_all(cg.fr, 1)
   }
   $ a *%Asm = &cg.asm
-  ; the kernel enters here with rsp pointing at argc; record it before anything touches the stack
-  a_mov_mr(a, mem_rip("$g___sp"), RSP, 1)
-  a_call(a, "@!")
-  a_mov_rr(a, RDI, RAX, 1)
-  a_mov_ri(a, RAX, 231)      ; exit_group: end every thread
-  a_syscall(a)
-  a_ud2(a)
+  ? cg.fr.os != OS_LINUX {
+    os_entry(cg)
+  } : {
+    ; the kernel enters here with rsp pointing at argc; record it before anything touches the stack
+    a_mov_mr(a, mem_rip("$g___sp"), RSP, 1)
+    a_call(a, "@!")
+    a_mov_rr(a, RDI, RAX, 1)
+    a_mov_ri(a, RAX, 231)      ; exit_group: end every thread
+    a_syscall(a)
+    a_ud2(a)
+  }
   * k 0 cg.fr.funcs.n {
     cg_gen_func(cg, k)
   }
@@ -1220,3 +1227,4 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
 }
 
 <<"codegen_ops.vibe"
+<<"codegen_os.vibe"

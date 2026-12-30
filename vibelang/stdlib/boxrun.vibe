@@ -1,0 +1,178 @@
+; VIBE limited runs: start a program inside limits on time, memory, processor time and file size,
+; and pass its text on. Include it yourself: <<"boxrun.vibe".
+;
+;   $~ x %Box = box(&argv[0], n)          no limits yet: 0 means none
+;   x.secs = 10                           stop it after 10 seconds
+;   x.mem = 512 * 1048576                 bytes
+;   $ end %BoxEnd = boxrun(&x)!
+;
+; The program's stdout and stderr both come out on this program's stdout as they are written, up
+; to out_max bytes. stdin is /dev/null. When it has ended, or was stopped, everything that it
+; started and left running is stopped too. Err holds the negative errno when it could not start.
+;
+; On Linux each process has the limits for itself: mem is its address space, cpu_secs its processor
+; time over all threads, and file_max the size of a file that it writes. A process that goes over
+; ends with a signal: 24 for processor time, 25 for file size. Over mem, a request for memory
+; fails; what the program does then is up to it. The program must not start a new session
+; (setsid): what it started there would not be stopped.
+; windows/boxrun.vibe says what is different on Windows.
+
+<<"proc.vibe"
+
+; argv[0] is looked for on PATH unless it has a /. secs and cpu_secs are seconds, mem and
+; file_max bytes, out_max the most bytes of text to pass on (more is read and dropped). low runs
+; it at a lower priority, so that the computer stays usable.
+%Box { argv *%Str, nargv s64, secs s64, cpu_secs s64, mem s64, file_max s64, out_max s64, low b }
+
+; code is the exit status when sig is 0. late: it was stopped after secs. text is how many bytes
+; it wrote, shown or not, and cut says that some were not shown.
+%BoxEnd { code s64, sig s64, late b, text s64, cut b, wall_ns s64 }
+
+%BoxLimit { soft s64, hard s64 }
+
+$$ BOX_ALL s64 = 0x7FFFFFFFFFFFFFFF
+
+@ box (argv *%Str, nargv s64) %Box {
+  ^ %Box{ argv: argv, nargv: nargv, secs: 0, cpu_secs: 0, mem: 0, file_max: 0, out_max: BOX_ALL, low: 0 }
+}
+
+; in the child: one limit of the kernel
+@ box_limit (what s64, most s64) v {
+  ? most > 0 {
+    $~ l %BoxLimit = %BoxLimit{ soft: most, hard: most }
+    \160(what, &l)
+  }
+}
+
+; pass on n bytes of text, as far as out_max allows
+@ box_show (x *%Box, end *%BoxEnd, p *u8, n s64) v {
+  $ room s64 = min(n, x.out_max - min(end.text, x.out_max))
+  $~ done s64 = 0
+  * done < room {
+    $ k s64 = wr(1, &p[done], room - done)
+    ? (k <= 0) && (k != EINTR) {
+      *<
+    }
+    done += max(k, 0)
+  }
+  end.text += n
+  ? room < n {
+    end.cut = 1
+  }
+}
+
+@ boxrun (x *%Box) %Res<%BoxEnd, s64> {
+  $~ end %BoxEnd
+  ? x.nargv < 1 {
+    ^ %Res|Err(-22)
+  }
+  $ exe %Str = pr_find(x.argv[0], pr_path(%Cmd{ argv: x.argv, nargv: x.nargv, envs: *%Str(0), nenvs: 0, cwd: "", timeout_ms: 0 }))!
+  $ path *u8 = fs_cstr(exe)
+  $ av **u8 = **u8(alloc((x.nargv + 1) * 8))
+  * i 0 x.nargv {
+    av[i] = fs_cstr(x.argv[i])
+  }
+  av[x.nargv] = *u8(0)
+  $ base *s64 = *s64(__sp)
+  $ nn s64 = base'
+  $ ep **u8 = **u8(&base[(nn + 2)])
+  $ nul s64 = fo("/dev/null".p, O_RDONLY | O_CLOEXEC, 0)
+  ? nul < 0 {
+    ^ %Res|Err(nul)
+  }
+  $~ fds [2]s32
+  $ pr s64 = \293(&fds[0], O_CLOEXEC)
+  ? pr < 0 {
+    fc(nul)
+    ^ %Res|Err(pr)
+  }
+  $ from s64 = s64(fds[0])
+  $ start s64 = now_ns()
+  $ me s64 = pid()
+  $ kid s64 = fork()
+  ? kid == 0 {
+    \109(0, 0)                      ; a group of its own, so that all of it can be stopped
+    \157(1, SIGKILL, 0, 0, 0)       ; stop it when this program goes away
+    ? \110() != me {
+      ex(127)                       ; it went away before that was set
+    }
+    ? x.low {
+      \141(0, 0, 10)
+    }
+    box_limit(9, x.mem)
+    box_limit(0, x.cpu_secs)
+    box_limit(1, x.file_max)
+    $~ none %BoxLimit = %BoxLimit{ soft: 0, hard: 0 }
+    \160(4, &none)                  ; no crash dumps
+    dup2(nul, 0)
+    dup2(s64(fds[1]), 1)
+    dup2(s64(fds[1]), 2)
+    exec(path, av, ep)
+    ex(127)
+  }
+  fc(nul)
+  fc(s64(fds[1]))
+  ? kid < 0 {
+    fc(from)
+    ^ %Res|Err(kid)
+  }
+  ; the group is also made here: a stop could come before the child has got that far
+  \109(kid, kid)
+  $ buf *u8 = alloc(65536)
+  $~ open b = 1
+  $~ gone b = 0
+  $~ st s32 = 0
+  * !gone {
+    ; the pipe can close before the program ends, and stay open after it: look at both
+    $~ wait s64 = 50
+    ? x.secs > 0 {
+      $ left s64 = (x.secs * 1000) - ((now_ns() - start) / 1000000)
+      ? left <= 0 {
+        end.late = 1
+        *<
+      }
+      wait = min(wait, left)
+    }
+    ? open {
+      $~ pf %PollFd = %PollFd{ fd: s32(from), ev: s16(POLLIN), rev: s16(0) }
+      ? \7(&pf, 1, wait) > 0 {
+        $ got s64 = rd(from, buf, 65536)
+        ? got > 0 {
+          box_show(x, &end, buf, got)
+          *>
+        }
+        ? got != EINTR {
+          open = 0
+        }
+      }
+    } : {
+      nap(2)
+    }
+    gone = \61(kid, &st, 1, 0) == kid
+  }
+  \62(-kid, SIGKILL)
+  * !gone {
+    gone = \61(kid, &st, 0, 0) != EINTR
+  }
+  ; what was written just before the end
+  * open {
+    $~ pf %PollFd = %PollFd{ fd: s32(from), ev: s16(POLLIN), rev: s16(0) }
+    $~ got s64 = 0
+    ? \7(&pf, 1, 0) > 0 {
+      got = rd(from, buf, 65536)
+    }
+    ? got > 0 {
+      box_show(x, &end, buf, got)
+    } : {
+      open = 0
+    }
+  }
+  fc(from)
+  $ s s64 = s64(st)
+  end.sig = s & 127
+  ? end.sig == 0 {
+    end.code = (s >> 8) & 255
+  }
+  end.wall_ns = now_ns() - start
+  ^ %Res|Ok(end)
+}

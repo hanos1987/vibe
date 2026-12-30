@@ -1,0 +1,66 @@
+; names and text on Windows: environment names in any case, path rules with drives and shares,
+; and bytes that go out as they are
+; out: PATH ok
+; out: Path ok
+; out: none ok
+; out: temp ok
+; out: norm C:/a/c
+; out: norm C:/
+; out: norm C:/x
+; out: norm //server/share/a
+; out: norm //server/share/
+; out: norm //?/C:/long
+; out: norm C:rel/x
+; out: norm a/c
+; out: join D:/x
+; out: join C:/a/b
+; out: join /top
+; out: base f.txt
+; out: base C:/
+; out: dirname C:/
+; out: dirname C:/a
+; out: dirname //server/share/
+; out: dirname .
+; out: whole 1 1 1 1 0 0
+; out: ěšč 日本 😀
+; exit: 7
+<<"fs.vibe"
+<<"heap.vibe"
+
+@ ok (what %Str, good b) v {
+  ps(what)
+  ? good {
+    ps(" ok\n")
+  } : {
+    ps(" WRONG\n")
+  }
+}
+
+@! () s64 {
+  $ path %Str = env("PATH")
+  ok("PATH", path.n > 0)
+  ok("Path", (env("Path") == path) && (env("pAtH") == path))
+  ok("none", env("no such name").n == 0)
+  $ t %Str = tmp_root()
+  ok("temp", path_abs(t) && (t.p[t.n - 1] == `/) && exists(t) && exists("/tmp"))
+  \print("norm {}\n", norm("C:\\a\\.\\b\\..\\c\\"))
+  \print("norm {}\n", norm("C:\\.."))
+  \print("norm {}\n", norm("C:/../../x"))
+  \print("norm {}\n", norm("\\\\server\\share\\a"))
+  \print("norm {}\n", norm("//server/share/.."))
+  \print("norm {}\n", norm("\\\\?\\C:\\long"))
+  \print("norm {}\n", norm("C:rel\\x"))
+  \print("norm {}\n", norm("a\\b\\..\\c"))
+  \print("join {}\n", pjoin("C:/a", "D:\\x"))
+  \print("join {}\n", pjoin("C:\\a", "b"))
+  \print("join {}\n", pjoin("C:/a", "\\top"))
+  \print("base {}\n", base("C:\\a\\f.txt"))
+  \print("base {}\n", base("C:\\"))
+  \print("dirname {}\n", dirname("C:\\a"))
+  \print("dirname {}\n", norm(dirname("C:\\a\\b\\")))
+  \print("dirname {}\n", dirname("\\\\server\\share\\a"))
+  \print("dirname {}\n", dirname("a"))
+  \print("whole {} {} {} {} {} {}\n", path_abs("/a"), path_abs("\\a"), path_abs("c:\\a"), path_abs("//s/x"), path_abs("a/b"), path_abs(""))
+  ps("ěšč 日本 😀\n")
+  ^ 263
+}

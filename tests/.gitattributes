@@ -1,0 +1,4 @@
+# Data that tests read byte for byte: no change of line endings at checkout.
+embed/* -text
+json/* -text
+zlib/* -text

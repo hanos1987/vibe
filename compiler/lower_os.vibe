@@ -1,0 +1,104 @@
+; lower_os.vibe: the system calls of a program built for a system other than Linux, in VIBE.
+;
+; A Vibe program reaches the system through \N(...), which is a Linux system call, and \clone. On
+; another system the compiler turns \N(a, b) into an ordinary call of the Vibe function
+; __sysN(a, b, 0, 0, 0, 0), and \clone(f, arg, top, tid) into __sys_clone(f, arg, top, tid). Those
+; functions are in the system layer, the library file windows/os_layer.vibe, which calls the
+; system's own libraries. Every build for that system loads it, and a program pays only for the
+; functions it reaches (prune_all).
+;
+;   em_syscall(f, d, num, args)     the system call num with the vregs args, its result in vreg d
+;   em_clone(f, d, args)            the new thread of \clone, its result in vreg d
+;   fe_os_lib(f)                    loads the system layer, once the program's own files are loaded
+;   decl_space(f, kind)             the kind of a declaration, for the names that must not clash
+;   prune_roots(f, stack)           the layer's functions that the entry stub calls or the file names
+
+<<"front.vibe"
+<<"ir.vibe"
+
+@ fe_os_lib (f *%Front) v {
+  ? f.os == OS_LINUX {
+    ^
+  }
+  $~ grp %Vec<%Decl> = vnew<%Decl>()
+  fe_load(f, fs_cat(sc_stdlib(), "/windows/os_layer.vibe"), "", 0, &grp, 0)
+  ^
+}
+
+; the layer names the system's own functions (@<), and a program may use such a name for a
+; function of its own: there, a C function and a Vibe function count as one kind
+@ decl_space (f *%Front, kind s64) s64 {
+  ? (f.os != OS_LINUX) && (kind == K_EXTERN) {
+    ^ K_FN
+  }
+  ^ kind
+}
+
+@ prune_roots (f *%Front, stack *%Vec<%Str>) v {
+  ? f.os != OS_LINUX {
+    vpush(stack, "__os_start")
+    vpush(stack, "__sys231")
+  }
+  ? f.os == OS_WINDOWS {
+    ; the exception table names it (codegen_os.vibe os_link)
+    vpush(stack, "__os_fault")
+  }
+  ^
+}
+
+; a call of the layer's function name with the pool indexes args, all of them whole numbers
+@ em_layer_call (f *%Front, d s64, name %Str, args %Vec<s64>) v {
+  $~ flts %Vec<s64> = vnew<s64>()
+  * k 0 args.n {
+    vpush(&flts, kbool(f, 0))
+  }
+  em(f, "call", kint(f, d), kstr(f, name), klist(f, args), klist(f, flts), kbool(f, 0))
+  vfree(&flts)
+  ^
+}
+
+; one pool index as a list
+@ items1 (x s64) %Vec<s64> {
+  $~ items %Vec<s64> = vnew<s64>()
+  vpush(&items, x)
+  ^ items
+}
+
+@ em_syscall (f *%Front, d s64, num %Big, args %Vec<s64>) v {
+  ? f.os == OS_LINUX {
+    em(f, "syscall", kint(f, d), kbig(f, num), klist(f, args), 0, 0)
+    ^
+  }
+  $ name %Str = \fmt("__sys{}", bg_dec_text(&num))
+  $~ six %Vec<s64> = vnew<s64>()
+  ? !omhas(&f.fns, name) {
+    ; the layer does not have this one: it answers as a kernel without the call does
+    $ n s64 = fv_new(f, 0)
+    em(f, "const", kint(f, n), kbig(f, num), 0, 0, 0)
+    vpush(&six, kint(f, n))
+    em_layer_call(f, d, "__sys_none", six)
+    vfree(&six)
+    ^
+  }
+  * k 0 6 {
+    ? k < args.n {
+      vpush(&six, args.p[k])
+    } : {
+      $ z s64 = fv_new(f, 0)
+      em(f, "const", kint(f, z), kint(f, 0), 0, 0, 0)
+      vpush(&six, kint(f, z))
+    }
+  }
+  em_layer_call(f, d, name, six)
+  vfree(&six)
+  ^
+}
+
+@ em_clone (f *%Front, d s64, args %Vec<s64>) v {
+  ? f.os == OS_LINUX {
+    em(f, "intr", kint(f, d), kstr(f, "clone"), klist(f, args), 0, 0)
+    ^
+  }
+  em_layer_call(f, d, "__sys_clone", args)
+  ^
+}

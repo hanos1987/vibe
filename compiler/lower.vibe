@@ -18,6 +18,7 @@
 
 <<"ir.vibe"
 <<"front.vibe"
+<<"lower_os.vibe"
 <<"lower_intr.vibe"
 <<"lower_fmt.vibe"
 <<"lower_gen.vibe"
@@ -1277,11 +1278,11 @@ $$ IR_DEFER s64 = 1
   $ n s64 = fv_new(f, 0)
   em(f, "const", kint(f, n), kint(f, msg.n), 0, 0, 0)
   $ r1 s64 = fv_new(f, 0)
-  em(f, "syscall", kint(f, r1), kint(f, 1), klist(f, items3(kint(f, fd), kint(f, p), kint(f, n))), 0, 0)
+  em_syscall(f, r1, bg_s64(1), items3(kint(f, fd), kint(f, p), kint(f, n)))
   $ code s64 = fv_new(f, 0)
   em(f, "const", kint(f, code), kint(f, 134), 0, 0, 0)
   $ r2 s64 = fv_new(f, 0)
-  em(f, "syscall", kint(f, r2), kint(f, 60), klist1(f, kint(f, code)), 0, 0)
+  em_syscall(f, r2, bg_s64(60), items1(kint(f, code)))
   em(f, "trap", 0, 0, 0, 0, 0)
   em(f, "label", kstr(f, good), 0, 0, 0, 0)
   f.cur_calls = 1
@@ -2400,7 +2401,7 @@ $$ IR_DEFER s64 = 1
   }
   $ d s64 = fv_new(f, 0)
   $ num %Big = bg_dec(a.vals.p[nd_val(a, e, "num")].t)
-  em(f, "syscall", kint(f, d), kbig(f, num), klist(f, argl), 0, 0)
+  em_syscall(f, d, num, argl)
   vfree(&argl)
   f.cur_calls = 1
   ^ %RV{ v: d, t: tp(f, "s64") }

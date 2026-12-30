@@ -1,0 +1,263 @@
+; pe.vibe: the Windows executable writer, in VIBE. A PE32+ console program for x86-64, with no
+; outside tool: the headers, then .text (code), .rdata (constants and the import tables), .data
+; (globals; the zeroed ones take no room in the file), .pdata (the exception table) and .reloc. The time stamp is 0, so the
+; same input gives the same bytes.
+;
+; The caller resolves every fixup first, with the addresses from plan_pe. All code is relative to
+; rip, so the image base is never written into the code and .reloc has nothing to fix; it is there
+; because Windows only moves an image (ASLR) that has one.
+;
+;   plan_pe(code_len, ro_len, data_len, bss) %PeLayout   the sections' addresses, from the image base
+;   pe_imports(ro *%Buf, syms *%SMap<s64>, want *%Vec<%Str>, rva s64) %PeImps
+;                                       appends the import tables to .rdata; want holds the labels
+;                                       from pe_imp_label, and syms gets the place of each one
+;   pe_unwind(ro *%Buf, handler s64) s64    appends the unwind record to .rdata; its place there
+;   build_pe(code %Str, ro %Str, data %Str, bss s64, imps %PeImps, unwind s64) %Buf   the file
+;
+; The exception table has one entry, for the whole of the code, and its record says only which
+; function handles a crash: Windows cannot walk Vibe's frames, and with no entry it would try to.
+
+<<"coll.vibe"
+<<"elf.vibe"
+<<"heap.vibe"
+
+$$ PE_BASE s64 = 0x140000000
+$$ PE_SECT s64 = 4096                 ; section alignment in memory
+$$ PE_FILE s64 = 512                  ; and in the file
+$$ PE_HDR s64 = 0x80                  ; where the PE header starts, after the DOS part
+$$ PE_OPT s64 = 240                   ; size of the optional header
+$$ PE_STACK s64 = 0x800000            ; the main thread's stack: 8 MB, as on Linux
+$$ PE_PDATA s64 = 12                  ; size of the one entry of the exception table
+$$ PE_RELOC s64 = 12                  ; size of the one empty relocation block
+
+; the DOS program every .exe starts with
+$ PE_DOS [14]u8 = [0x0e, 0x1f, 0xba, 0x0e, 0x00, 0xb4, 0x09, 0xcd, 0x21, 0xb8, 0x01, 0x4c, 0xcd, 0x21]
+
+%PeLayout { code s64, ro s64, data s64, pdata s64, reloc s64, end s64 }
+
+; the import directory and the address table: where each is in .rdata, and its size
+%PeImps { dir s64, dir_len s64, iat s64, iat_len s64 }
+
+; one library and the functions wanted from it
+%PeDll { name %Str, fns %Vec<%Str> }
+
+@ plan_pe (code_len s64, ro_len s64, data_len s64, bss s64) %PeLayout {
+  $ code s64 = PE_SECT
+  $ ro s64 = align_up(code + code_len, PE_SECT)
+  $ data s64 = align_up(ro + ro_len, PE_SECT)
+  $ pdata s64 = align_up(data + data_len + bss, PE_SECT)
+  $ reloc s64 = align_up(pdata + PE_PDATA, PE_SECT)
+  ^ %PeLayout{ code: code, ro: ro, data: data, pdata: pdata, reloc: reloc, end: align_up(reloc + PE_RELOC, PE_SECT) }
+}
+
+; ---- imports -----------------------------------------------------------------------
+
+; the label of the address table entry of a function: "$i_kernel32.dll!WriteFile"
+@ pe_imp_label (lib %Str, fun %Str) %Str {
+  ^ \fmt("$i_{}!{}", pe_dll(lib), fun)
+}
+
+; the file name of a library: its name with .dll, or as it is when it has an ending already. The C
+; library and its maths part ("c" and "m") are one file on Windows.
+@ pe_dll (lib %Str) %Str {
+  ? (lib == "c") || (lib == "m") {
+    ^ "msvcrt.dll"
+  }
+  ? sidx(lib, `.) >= 0 {
+    ^ lib
+  }
+  ^ \fmt("{}.dll", lib)
+}
+
+@ pe_imports (ro *%Buf, syms *%SMap<s64>, want *%Vec<%Str>, rva s64) %PeImps {
+  $~ dlls %Vec<%PeDll> = vnew<%PeDll>()
+  $~ at %SMap<s64> = smnew<s64>()
+  * k 0 want.n {
+    $ w %Str = want.p[k]
+    $ bang s64 = sidx(w, `!)
+    $ dll %Str = ssub(w, 3, bang)
+    ? !smhas(&at, dll) {
+      smset(&at, dll, dlls.n)
+      vpush(&dlls, %PeDll{ name: dll, fns: vnew<%Str>() })
+    }
+    vpush(&dlls.p[smget(&at, dll, 0)].fns, ssub(w, bang + 1, w.n))
+  }
+  ? dlls.n == 0 {
+    ^ %PeImps{ dir: 0, dir_len: 0, iat: 0, iat_len: 0 }
+  }
+  ; the directory, the lookup tables, then the address tables (the same again: Windows writes the
+  ; addresses over them), then the names
+  elf_pad(ro, align_up(ro.n, 16))
+  $ dir s64 = ro.n
+  $ dir_len s64 = (dlls.n + 1) * 20
+  $ ilt s64 = align_up(dir + dir_len, 8)
+  $ tab_len s64 = (want.n + dlls.n) * 8
+  $ iat s64 = ilt + tab_len
+  elf_pad(ro, iat + tab_len)
+  $~ slot s64 = 0
+  * k 0 dlls.n {
+    $ d %PeDll = dlls.p[k]
+    $ name_at s64 = elf_name(ro, d.name)
+    $ ent s64 = dir + (k * 20)
+    elf_put(ro.p + ent, rva + ilt + slot, 4)
+    elf_put(ro.p + (ent + 12), rva + name_at, 4)
+    elf_put(ro.p + (ent + 16), rva + iat + slot, 4)
+    * j 0 d.fns.n {
+      elf_pad(ro, align_up(ro.n, 2))
+      $ hint s64 = ro.n
+      elf_le(ro, 0, 2)
+      elf_name(ro, d.fns.p[j])
+      elf_put(ro.p + (ilt + slot), rva + hint, 8)
+      elf_put(ro.p + (iat + slot), rva + hint, 8)
+      smset(syms, \fmt("$i_{}!{}", d.name, d.fns.p[j]), iat + slot)
+      slot += 8
+    }
+    ; each table ends with a zero entry
+    slot += 8
+  }
+  ^ %PeImps{ dir: dir, dir_len: dir_len, iat: iat, iat_len: tab_len }
+}
+
+; the unwind record: version 1 with a handler and nothing to undo, then the handler's address
+@ pe_unwind (ro *%Buf, handler s64) s64 {
+  elf_pad(ro, align_up(ro.n, 4))
+  $ at s64 = ro.n
+  elf_le(ro, 9, 4)
+  elf_le(ro, handler, 4)
+  ^ at
+}
+
+; ---- the file ----------------------------------------------------------------------
+
+; one section header; the section's place in the file is *raw, which moves past it. A section with
+; no bytes in the file has no place there.
+@ pe_section (b *%Buf, name %Str, rva s64, vsize s64, len s64, flags s64, raw *s64) v {
+  $ size s64 = align_up(len, PE_FILE)
+  $~ at s64 = 0
+  ? size > 0 {
+    at = raw'
+  }
+  $ end s64 = b.n + 8
+  bps(b, name)
+  elf_pad(b, end)
+  elf_le(b, vsize, 4)
+  elf_le(b, rva, 4)
+  elf_le(b, size, 4)
+  elf_le(b, at, 4)
+  elf_pad(b, b.n + 12)
+  elf_le(b, flags, 4)
+  raw' = raw' + size
+  ^
+}
+
+; a section's bytes, filled up to the file alignment
+@ pe_body (b *%Buf, s %Str) v {
+  bpb(b, s.p, s.n)
+  elf_pad(b, align_up(b.n, PE_FILE))
+  ^
+}
+
+@ build_pe (code %Str, ro %Str, data %Str, bss s64, imps %PeImps, unwind s64) %Buf {
+  $ lay %PeLayout = plan_pe(code.n, ro.n, data.n, bss)
+  $~ out %Buf = bnew()
+  $~ nsect s64 = 4
+  ? (data.n + bss) > 0 {
+    nsect += 1
+  }
+  $ hdr s64 = align_up(PE_HDR + 24 + PE_OPT + (nsect * 40), PE_FILE)
+
+  ; the DOS header and its program
+  bps(&out, "MZ")
+  elf_le(&out, 0x90, 2)
+  elf_le(&out, 3, 2)
+  elf_le(&out, 0, 2)
+  elf_le(&out, 4, 2)
+  elf_le(&out, 0, 2)
+  elf_le(&out, 0xffff, 2)
+  elf_le(&out, 0, 2)
+  elf_le(&out, 0xb8, 2)
+  elf_pad(&out, 24)
+  elf_le(&out, 0x40, 2)
+  elf_pad(&out, 60)
+  elf_le(&out, PE_HDR, 4)
+  bpb(&out, &PE_DOS[0], 14)
+  bps(&out, "This program cannot be run in DOS mode.\r\r\n$")
+  elf_pad(&out, PE_HDR)
+
+  ; the file header
+  bps(&out, "PE")
+  elf_le(&out, 0, 2)
+  elf_le(&out, 0x8664, 2)                         ; x86-64
+  elf_le(&out, nsect, 2)
+  elf_le(&out, 0, 4)                              ; time stamp
+  elf_le(&out, 0, 8)                              ; no symbols
+  elf_le(&out, PE_OPT, 2)
+  elf_le(&out, 0x22, 2)                           ; executable, large address aware
+
+  ; the optional header
+  elf_le(&out, 0x20b, 2)                          ; PE32+
+  elf_le(&out, 0, 2)
+  elf_le(&out, align_up(code.n, PE_FILE), 4)
+  elf_le(&out, align_up(ro.n, PE_FILE) + align_up(data.n, PE_FILE) + (2 * PE_FILE), 4)
+  elf_le(&out, bss, 4)
+  elf_le(&out, lay.code, 4)                       ; the entry point: the first byte of the code
+  elf_le(&out, lay.code, 4)
+  elf_le(&out, PE_BASE, 8)
+  elf_le(&out, PE_SECT, 4)
+  elf_le(&out, PE_FILE, 4)
+  elf_le(&out, 6, 4)                              ; Windows 6.0
+  elf_le(&out, 0, 4)
+  elf_le(&out, 6, 4)
+  elf_le(&out, 0, 4)
+  elf_le(&out, lay.end, 4)                        ; image size
+  elf_le(&out, hdr, 4)
+  elf_le(&out, 0, 4)                              ; no checksum
+  elf_le(&out, 3, 2)                              ; a console program
+  elf_le(&out, 0x8160, 2)                         ; may be moved, anywhere; NX; terminal server aware
+  ; the whole stack is committed at the start: a function with big locals does not touch every
+  ; page of its frame in order, which is how Windows grows a stack
+  elf_le(&out, PE_STACK, 8)
+  elf_le(&out, PE_STACK, 8)
+  elf_le(&out, 0x100000, 8)
+  elf_le(&out, 0x1000, 8)
+  elf_le(&out, 0, 4)
+  elf_le(&out, 16, 4)
+  $ dirs s64 = out.n
+  elf_pad(&out, dirs + 128)
+  ? imps.dir_len > 0 {
+    elf_put(out.p + (dirs + 8), lay.ro + imps.dir, 4)
+    elf_put(out.p + (dirs + 12), imps.dir_len, 4)
+    elf_put(out.p + (dirs + 96), lay.ro + imps.iat, 4)
+    elf_put(out.p + (dirs + 100), imps.iat_len, 4)
+  }
+  elf_put(out.p + (dirs + 24), lay.pdata, 4)
+  elf_put(out.p + (dirs + 28), PE_PDATA, 4)
+  elf_put(out.p + (dirs + 40), lay.reloc, 4)
+  elf_put(out.p + (dirs + 44), PE_RELOC, 4)
+
+  ; the sections
+  $~ raw s64 = hdr
+  pe_section(&out, ".text", lay.code, code.n, code.n, 0x60000020, &raw)
+  pe_section(&out, ".rdata", lay.ro, ro.n, ro.n, 0x40000040, &raw)
+  ? (data.n + bss) > 0 {
+    pe_section(&out, ".data", lay.data, data.n + bss, data.n, 0xc0000040, &raw)
+  }
+  pe_section(&out, ".pdata", lay.pdata, PE_PDATA, PE_PDATA, 0x40000040, &raw)
+  pe_section(&out, ".reloc", lay.reloc, PE_RELOC, PE_RELOC, 0x42000040, &raw)
+  elf_pad(&out, hdr)
+
+  pe_body(&out, code)
+  pe_body(&out, ro)
+  pe_body(&out, data)
+  ; the exception table: the first byte of the code, the end of it, and the unwind record
+  elf_le(&out, lay.code, 4)
+  elf_le(&out, lay.code + code.n, 4)
+  elf_le(&out, lay.ro + unwind, 4)
+  elf_pad(&out, align_up(out.n, PE_FILE))
+  ; one relocation block for the first page of the code, with two entries that ask for nothing
+  elf_le(&out, lay.code, 4)
+  elf_le(&out, PE_RELOC, 4)
+  elf_le(&out, 0, 4)
+  elf_pad(&out, align_up(out.n, PE_FILE))
+  ^ out
+}

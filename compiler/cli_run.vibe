@@ -3,6 +3,9 @@
 ; streams, and removed. The result is the program's exit status, as cli.py returns it.
 ; A program ended by a signal gives 128 + the signal number, as cli.py does too.
 
+<<"proc.vibe"
+<<"scan.vibe"
+
 $$ O_EXCL s64 = 128
 
 @ cr_tmpdir () %Str {
@@ -28,6 +31,9 @@ $$ O_EXCL s64 = 128
   * t < 100 {
     fs_seq += 1
     path = cli_join(dir, fs_cat(fs_cat("vibe-", fs_dec(pid())), fs_cat(fs_cat("-", fs_dec(now_ns())), fs_cat("-", fs_dec(fs_seq)))))
+    ? HOST_OS == OS_WINDOWS {
+      path = fs_cat(path, ".exe")
+    }
     fd = \2(fs_cstr(path), ((O_WRONLY | O_CREAT) | O_EXCL) | O_CLOEXEC, 448)
     ? fd >= 0 {
       *<
@@ -54,40 +60,19 @@ $$ O_EXCL s64 = 128
   ^ path
 }
 
-; runs the program at path with the environment of this process; its exit status
-@ cr_exec (path %Str) s64 {
-  $ child s64 = fork()
-  ? child < 0 {
-    \eprint("vibec: cannot start the program\n")
-    ex(1)
-  }
-  ? child == 0 {
-    $ base *s64 = *s64(__sp)
-    $ nn s64 = base'
-    $ av **u8 = **u8(alloc(16))
-    av[0] = fs_cstr(path)
-    av[1] = *u8(0)
-    exec(fs_cstr(path), av, **u8(&base[(nn + 2)]))
-    ex(127)
-  }
-  $~ st s32 = 0
-  \61(child, &st, 0, 0)
-  $ s s64 = s64(st)
-  ? (s & 127) == 0 {
-    ^ (s >> 8) & 255
-  }
-  ^ 128 + (s & 127)
-}
-
 ; --run: the blob is written, run and removed; the exit status is returned
 @ cli_run (blob %Str) s64 {
   $ path %Str = cr_write(blob)
-  $ code s64 = cr_exec(path)
+  $ code s64 = run_shared(path)
   ?? unlink(path) {
     |Ok(n) {
     }
     |Err(e) {
     }
+  }
+  ? code < 0 {
+    \eprint("vibec: cannot start the program\n")
+    ex(1)
   }
   ^ code
 }

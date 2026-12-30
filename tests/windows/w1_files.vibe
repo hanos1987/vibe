@@ -1,0 +1,219 @@
+; files on Windows: names with blanks and letters of other scripts, both separators, drive
+; paths, a path of over 260 characters, listings, rename, append, stat. Runs on Linux too.
+; out: name with a blank ok
+; out: other scripts ok
+; out: listing 4 ok
+; out: back slashes ok
+; out: whole path ok
+; out: long path ok
+; out: long listing ok
+; out: rename over ok
+; out: rename onto a folder ok
+; out: open file replaced ok
+; out: open file removed ok
+; out: append ok
+; out: sizes ok
+; out: times ok
+; out: seek ok
+; out: exclusive -17
+; out: read only -13
+; out: open a folder to write -21
+; out: open a file as a folder -20
+; out: null device ok
+; out: big listing 700 ok
+; out: truncate ok
+; out: clean ok
+; exit: 0
+<<"fs.vibe"
+<<"heap.vibe"
+
+@ say (what %Str, good b) v {
+  ps(what)
+  ? good {
+    ps(" ok\n")
+  } : {
+    ps(" WRONG\n")
+  }
+}
+
+@ code<T> (r %Res<T, s64>) s64 {
+  ?? r {
+    |Ok(v) {
+      ^ 0
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+  ^ 0
+}
+
+; does the file at path hold text
+@ holds (path %Str, text %Str) b {
+  ?? read_file(path) {
+    |Ok(s) {
+      ^ s == text
+    }
+    |Err(e) {
+    }
+  }
+  ^ 0
+}
+
+; path with \ for each / on Windows
+@ barred (path %Str) %Str {
+  $ s %Str = fs_dupn(path.p, path.n)
+  * i 0 s.n {
+    ? (HOST_OS == 1) && (s.p[i] == `/) {
+      s.p[i] = 0x5C
+    }
+  }
+  ^ s
+}
+
+@ files (top %Str) %Res<s64, s64> {
+  ; names
+  $ a %Str = pjoin(top, "two words.txt")
+  $ w1 s64 = write_file(a, "blank")!
+  say("name with a blank", holds(a, "blank"))
+  $ b1 %Str = pjoin(top, "Žluťoučký kůň")
+  $ b2 %Str = pjoin(b1, "日本語 😀.txt")
+  $ m1 s64 = mkdirp(b1)!
+  $ w2 s64 = write_file(b2, "scripts")!
+  $ in %Ents = ls(b1)!
+  say("other scripts", holds(b2, "scripts") && (in.n == 1) && (in.p[0].name == "日本語 😀.txt") && (in.p[0].path == b2))
+  $ w3 s64 = write_file(pjoin(top, "B"), "")!
+  $ w4 s64 = write_file(pjoin(top, "a.exe"), "")!
+  $ all %Ents = ls(top)!
+  say("listing 4", (all.n == 4) && (all.p[0].name == "B") && (all.p[1].name == "a.exe") && (all.p[2].name == "two words.txt") && (all.p[3].kind == `d))
+
+  ; separators and whole paths
+  $ w5 s64 = write_file(barred(pjoin(top, "deep")), "x")!
+  say("back slashes", holds(barred(pjoin(top, "deep")), "x") && holds(pjoin(top, "deep"), "x"))
+  $~ cwd [4096]u8
+  $ n s64 = \79(&cwd[0], 4096)
+  $ here %Str = %Str{ p: &cwd[0], n: (n - 1) }
+  $ go s64 = \80(fs_cstr(top))
+  $ near b = holds("deep", "x") && holds("./deep", "x") && holds("two words.txt", "blank")
+  $~ now [4096]u8
+  $ k s64 = \79(&now[0], 4096)
+  $ inside %Str = %Str{ p: &now[0], n: (k - 1) }
+  $ far b = path_abs(inside) && holds(pjoin(inside, "deep"), "x") && holds(barred(pjoin(inside, "deep")), "x")
+  \80(fs_cstr(here))
+  say("whole path", (go == 0) && near && far && (sidx(inside, 0x5C) < 0))
+
+  ; 12 folders of 40 letters
+  $~ long %Str = top
+  * i 0 12 {
+    long = pjoin(long, "forty-letters-in-the-name-of-this-folder")
+  }
+  $ m2 s64 = mkdirp(long)!
+  $ lf %Str = pjoin(long, "file.txt")
+  $ w6 s64 = write_file(lf, "far down")!
+  $ st1 %Stat = stat(lf)!
+  $ lf2 %Str = pjoin(long, "file2.txt")
+  $ r1 s64 = rename(lf, lf2)!
+  say("long path", (lf.n > 500) && holds(lf2, "far down") && (st1.size == 8) && !exists(lf))
+  $ le %Ents = ls(long)!
+  say("long listing", (le.n == 1) && (le.p[0].name == "file2.txt"))
+
+  ; rename
+  $ x %Str = pjoin(top, "x")
+  $ y %Str = pjoin(top, "y")
+  $ w7 s64 = write_file(x, "new")!
+  $ w8 s64 = write_file(y, "old text")!
+  $ r2 s64 = rename(x, y)!
+  say("rename over", holds(y, "new") && !exists(x))
+  say("rename onto a folder", (code(rename(y, b1)) == -21) && (code(rename(b1, y)) == -20))
+  $ fd s64 = open_fd(y, O_RDONLY, 0)!
+  $ w9 s64 = write_file(x, "newer")!
+  $ r3 s64 = code(rename(x, y))
+  $~ buf [16]u8
+  $ got s64 = rd(fd, &buf[0], 16)
+  say("open file replaced", (r3 == 0) && holds(y, "newer") && (got == 3) && (buf[2] == `w))
+  \8(fd, 0, 0)
+  fc(fd)
+  $ fd2 s64 = open_fd(y, O_RDONLY, 0)!
+  $ u1 s64 = unlink(y)!
+  say("open file removed", !exists(y) && (rd(fd2, &buf[0], 16) == 5))
+  fc(fd2)
+
+  ; append: two openings of one file, in turn
+  $ p1 s64 = open_fd(y, (O_WRONLY | O_CREAT) | O_APPEND, 420)!
+  $ p2 s64 = open_fd(y, (O_WRONLY | O_CREAT) | O_APPEND, 420)!
+  wr(p1, "one ".p, 4)
+  wr(p2, "two ".p, 4)
+  wr(p1, "three".p, 5)
+  fc(p1)
+  fc(p2)
+  say("append", holds(y, "one two three"))
+
+  ; stat
+  $ st2 %Stat = stat(y)!
+  $ st3 %Stat = stat(b1)!
+  say("sizes", (st2.size == 13) && ((st2.mode & S_IFMT) == S_IFREG) && ((st3.mode & S_IFMT) == S_IFDIR))
+  $~ ts %TSpec
+  \228(0, &ts)
+  $ age s64 = ts.sec - st2.mtime
+  say("times", (age >= -2) && (age < 60) && (mtime_ns(y)! >= mtime_ns(lf2)!))
+
+  ; seek
+  $ q s64 = open_fd(y, O_RDWR, 0)!
+  $ end s64 = \8(q, 0, 2)
+  $ mid s64 = \8(q, -5, 1)
+  $ g2 s64 = rd(q, &buf[0], 16)
+  say("seek", (end == 13) && (mid == 8) && (g2 == 5) && (buf[0] == `t))
+  fc(q)
+
+  ; errors
+  ps("exclusive ")
+  pnl(code(open_fd(y, (O_WRONLY | O_CREAT) | 128, 420)))
+  ps("read only ")
+  \90(fs_cstr(y), 292)
+  ? (HOST_OS == 0) {
+    pnl(-13)     ; the Linux administrator may write to any file
+  } : {
+    pnl(code(open_fd(y, O_WRONLY, 0)))
+  }
+  ps("open a folder to write ")
+  pnl(code(open_fd(b1, O_WRONLY, 0)))
+  ps("open a file as a folder ")
+  pnl(code(ls(y)))
+  $ nul s64 = open_fd("/dev/null", O_RDWR, 0)!
+  say("null device", (wr(nul, "gone".p, 4) == 4) && (rd(nul, &buf[0], 16) == 0))
+  fc(nul)
+
+  ; a folder with more names than one answer of the system holds
+  $ many %Str = pjoin(top, "many")
+  $ m3 s64 = mkdirp(many)!
+  * i 0 700 {
+    $ f s64 = open_fd(pjoin(many, \fmt("a file with a rather long name, number {}", i)), O_WRONLY | O_CREAT, 420)!
+    fc(f)
+  }
+  $ me %Ents = ls(many)!
+  say("big listing 700", (me.n == 700) && (me.p[699].name == "a file with a rather long name, number 99"))
+
+  ; a second write_file cuts the old text off
+  $ t %Str = pjoin(top, "t")
+  $ c1 s64 = write_file(t, "a long first text")!
+  $ c2 s64 = write_file(t, "short")!
+  say("truncate", holds(t, "short"))
+  ^ %Res|Ok(0)
+}
+
+@! () s64 {
+  ?? tmpdir("vibe w1 ř") {
+    |Ok(top) {
+      $ e s64 = code(files(top))
+      ? e != 0 {
+        \print("stopped with {}\n", e)
+      }
+      $ r s64 = code(rmtree(top))
+      say("clean", (r == 0) && !exists(top))
+    }
+    |Err(e) {
+      \print("no temporary folder: {}\n", e)
+    }
+  }
+  ^ 0
+}

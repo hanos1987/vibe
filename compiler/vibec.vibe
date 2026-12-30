@@ -2,13 +2,14 @@
 ; Built: --dump=tokens, ast, ir0, ir, ra (and decls, a Vibe-only internal dump
 ; that tools/front_ref.py reads) at -O and -O0; the -O and -O0 builds (-s strips); the C backend
 ; (--backend=c, and by itself for a program with 256-bit vectors or C functions: cback.vibe);
-; --emit-c; --target=wasm and --target=web (cli_web.vibe); --run (cli_run.vibe); --single-file;
+; --emit-c; --target=windows (codegen_os.vibe); --target=wasm and --target=web (cli_web.vibe); --run (cli_run.vibe); --single-file;
 ; --ir, which is --dump=ir (as in cli.py).
 ; The flags, messages and exit codes follow vibelang/cli.py, branch by branch: the parity check is
 ; compiler/tests/cli/run_parity.py.
 
 <<"std.vibe"
 <<"fs.vibe"
+<<"host.vibe"
 <<"lexer.vibe"
 <<"heap.vibe"
 <<"ast.vibe"
@@ -36,6 +37,11 @@
 ; the command line as cli.py reads it. mode: 0 build, 2 --run, 3 --emit-c, 4 --emit-wgsl (the last of these
 ; flags wins, as in cli.py). be: 0 by default, 1 for --backend=c, 2 for --backend=native.
 %Cli { json s64, check b, strip b, o0 b, be s64, mode s64, has_out b, out %Str, target %Str, single b, src %Str, has_src b, incs %Vec<%Str> }
+
+; the usage text, then the systems a program can be built for
+@ cli_help () %Str {
+  ^ fs_cat(cli_usage(), "\nWithout --target, or with --target=native, the program is for the system vibec runs on:\n\n  vibec prog.vibe --target=windows   a Windows program (x86-64): prog.exe\n  vibec prog.vibe --target=linux     a Linux program (x86-64)\n")
+}
 
 ; the file name of a program without its .vibe ending (cli.py's base)
 @ cli_stem (src %Str) %Str {
@@ -111,16 +117,30 @@
     }
     ^ 0
   }
+  ? (f.os != OS_LINUX) && ((c.be == 1) || f.wide) {
+    ? f.wide {
+      \eprint("vibec: 256-bit vectors (f32x8 f64x4 s32x8) are not built for Windows (yet)\n")
+      ex(1)
+    }
+    \eprint("vibec: the C backend does not target Windows (yet)\n")
+    ex(2)
+  }
+  ? (c.mode == 2) && (f.os != HOST_OS) {
+    \eprint("vibec: --run runs programs built for this system only\n")
+    ex(2)
+  }
   ? (c.be == 2) && f.wide {
     \eprint("vibec: 256-bit vectors (f32x8 f64x4 s32x8) need --backend=c\n")
     ex(1)
   }
-  ? (c.be == 2) && (omlen(&f.externs) > 0) {
+  ; C functions go through the C backend on Linux; elsewhere they are the system's own libraries
+  $ needs_c b = (f.os == OS_LINUX) && (omlen(&f.externs) > 0)
+  ? (c.be == 2) && needs_c {
     \eprint("vibec: this program declares C functions (@<); build it with --backend=c\n")
     ex(1)
   }
   $~ bs %Str = ""
-  ? (c.be == 1) || f.wide || (omlen(&f.externs) > 0) {
+  ? (c.be == 1) || f.wide || needs_c {
     bs = cb_compile(&f)
   } : {
     $ bn %Buf = cg_compile(&f, c.strip, !c.o0)
@@ -136,6 +156,9 @@
       out = cli_stem(c.src)
     } : {
       out = fs_cat(bn, ".out")
+    }
+    ? f.os == OS_WINDOWS {
+      out = fs_cat(cli_stem(c.src), ".exe")
     }
   }
   $ wr %Res<s64, s64> = write_file(out, bs)
@@ -218,6 +241,8 @@
   $~ c %Cli = %Cli{ json: 0, check: 0, strip: 0, o0: 0, be: 0, mode: 0, has_out: 0, out: "", target: "native", single: 0, src: "", has_src: 0, incs: vnew<%Str>() }
   $~ has_dump b = 0
   $~ dump %Str = ""
+  ; the system to build for: the one this compiler runs on, unless --target names another
+  $~ os s64 = HOST_OS
   $~ i s64 = 1
   * i < argc() {
     $ a %Str = arg(i)
@@ -225,7 +250,7 @@
       ps("vibec 0.4.0\n")
       ^ 0
     } : ? (a == "-h") || (a == "--help") {
-      ps(cli_usage())
+      ps(cli_help())
       ^ 0
     } : ? a == "-o" {
       i += 1
@@ -287,8 +312,15 @@
       }
       ? (tv == "native") || (tv == "wasm") || (tv == "web") {
         c.target = tv
+        os = HOST_OS
+      } : ? (tv == "linux") || (tv == "windows") {
+        c.target = "native"
+        os = OS_LINUX
+        ? tv == "windows" {
+          os = OS_WINDOWS
+        }
       } : {
-        \eprint("vibec: --target is native, wasm or web\n")
+        \eprint("vibec: --target is native, linux, windows, wasm or web\n")
         ex(2)
       }
     } : ? a == "--single-file" {
@@ -315,8 +347,12 @@
     i += 1
   }
 
+  ? c.target == "native" {
+    target_os = os
+  }
+
   ? c.has_src == 0 {
-    pe(cli_usage())
+    pe(cli_help())
     ex(2)
   }
   ? !exists(c.src) {
@@ -346,6 +382,10 @@
     ^ cli_dump(dump, c.src, sc_search_for(c.incs, c.target), c.json, c.check, c.o0)
   }
   ? c.mode == 3 {
+    ? target_os != OS_LINUX {
+      \eprint("vibec: the C backend does not target Windows (yet)\n")
+      ex(2)
+    }
     $~ eo = bnew()
     cb_emit_run(c.src, sc_search(c.incs), c.json, c.check, &eo)
     out_buf(1, &eo)
@@ -367,7 +407,7 @@
 @ base_name (p %Str) %Str {
   $~ k s64 = p.n
   * k > 0 {
-    ? p.p[k - 1] == 0x2f {
+    ? path_sep(p.p[k - 1]) {
       *<
     }
     k -= 1

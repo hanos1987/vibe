@@ -25,6 +25,11 @@ $$ CG_INT_MIN s64 = -9223372036854775807 - 1
 @ gen_call (cg *%CG, ins %Ins) v {
   $ a *%Asm = &cg.asm
   $ indirect b = seq(ins.op, "calli")
+  $ ext s64 = os_extern(cg, ins)
+  ? ext >= 0 {
+    os_call(cg, ins, oval(&cg.fr.externs, ext))
+    ^
+  }
   $ dest b = has_dest(ins)
   ? indirect {
     ; park the target in rax, which is never allocated and never an argument register

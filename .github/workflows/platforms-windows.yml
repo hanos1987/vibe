@@ -1,0 +1,79 @@
+# Vibe writing Windows programs itself: Linux writes vibec.exe, then a Windows computer runs it,
+# builds it again to the same bytes, and runs the tests. No C compiler is used.
+name: platforms-windows
+on:
+  push:
+    branches: ["platforms/windows**"]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the compiler, then write vibec.exe with it
+        run: |
+          ./vibec --version
+          mkdir -p dist
+          ./vibec compiler/vibec.vibe --target=windows -o dist/vibec.exe
+          ./vibec compiler/vibec.vibe --target=windows -o dist/again.exe
+          cmp dist/vibec.exe dist/again.exe
+          sha256sum bin/vibec dist/vibec.exe
+      - name: The Linux tests
+        run: python3 tests/run.py | grep -v '^PASS'
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with: { name: vibec-exe, path: dist/vibec.exe }
+  windows:
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-2022, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # a folder with a space, and Windows line endings in every source file
+      - run: git config --global core.autocrlf true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: "a folder" }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: vibec-exe, path: "a folder/bin" }
+      - name: It starts, and says hello
+        working-directory: a folder
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\bin\vibec.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "vibec.exe: exit $LASTEXITCODE" }
+          mkdir "my programs" | Out-Null
+          Set-Content "my programs\hello.vibe" "<<`"std.vibe`"`r`n<<`"heap.vibe`"`r`n`r`n@! () s64 {`r`n  \print(`"hello, world\n`")`r`n  ^ 0`r`n}"
+          .\bin\vibec.exe "my programs\hello.vibe" -o "my programs\hello.exe"
+          & ".\my programs\hello.exe"
+          if ($LASTEXITCODE -ne 0) { throw "hello.exe: exit $LASTEXITCODE" }
+          (Get-Item "my programs\hello.exe").Length
+      - name: The compiler builds itself to the same bytes
+        working-directory: a folder
+        run: |
+          Measure-Command { .\bin\vibec.exe compiler\vibec.vibe -o stage2.exe | Out-Default } | Select-Object TotalSeconds
+          .\stage2.exe --version
+          Copy-Item stage2.exe bin\stage2.exe
+          .\bin\stage2.exe compiler\vibec.vibe -o stage3.exe
+          Get-FileHash bin\vibec.exe, stage2.exe, stage3.exe | Format-Table Hash, Path -AutoSize
+          if ((Get-FileHash bin\vibec.exe).Hash -ne (Get-FileHash stage3.exe).Hash) { throw "different bytes" }
+      - name: The tests
+        if: always()
+        working-directory: a folder
+        run: |
+          python tests/run_windows.py --vibec bin\vibec.exe -j 4 | Select-String -NotMatch '^PASS'
+          exit $LASTEXITCODE
+      - name: What Windows Defender says
+        if: always() && matrix.os == 'windows-2025'
+        working-directory: a folder
+        run: |
+          Get-MpComputerStatus | Select-Object AntivirusEnabled, RealTimeProtectionEnabled, AntivirusSignatureLastUpdated | Format-List
+          Get-AuthenticodeSignature bin\vibec.exe | Format-List Status, StatusMessage
+          Get-MpThreatDetection | Format-List
+          exit 0
