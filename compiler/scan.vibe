@@ -21,6 +21,29 @@
 ; the systems a program can be built for
 $$ OS_LINUX s64 = 0
 $$ OS_WINDOWS s64 = 1
+$$ OS_MACOS_X64 s64 = 2           ; macOS on Intel; 3 is kept for the Apple chip
+
+; the folder of a system's own library files, inside the library folder: its layer is there too
+@ os_folder (os s64) %Str {
+  ? os == OS_WINDOWS {
+    ^ "windows"
+  }
+  ? os == OS_MACOS_X64 {
+    ^ "macos"
+  }
+  ^ ""
+}
+
+; the name of a system in a message
+@ os_title (os s64) %Str {
+  ? os == OS_WINDOWS {
+    ^ "Windows"
+  }
+  ? os == OS_MACOS_X64 {
+    ^ "macOS"
+  }
+  ^ "Linux"
+}
 
 ; the system of this build: the command line sets it once, before the program is read. It is
 ; OS_LINUX for a wasm build too.
@@ -152,11 +175,11 @@ $~ os_lib %Str = ""
 }
 
 ; the target system's own copy of the library file inc, for an include in the library folder here:
-; <library>/windows/inc, or "" when there is none. It comes before the file beside the including
+; <library>/windows/inc for Windows, or "" when there is none. It comes before the file beside the including
 ; one, so a library file gets the same host.vibe as the program does.
 @ sc_os_inc (here %Str, inc %Str) %Str {
-  ? (target_os == OS_WINDOWS) && seq(here, os_lib) {
-    $ c %Str = sc_join(sc_join(here, "windows"), inc)
+  ? (target_os != OS_LINUX) && seq(here, os_lib) {
+    $ c %Str = sc_join(sc_join(here, os_folder(target_os)), inc)
     ? exists(c) {
       ^ c
     }
@@ -280,8 +303,8 @@ $~ os_lib %Str = ""
       vpush(&out, overrides)
     }
   }
-  ? target_os == OS_WINDOWS {
-    vpush(&out, pjoin(lib, "windows"))
+  ? target_os != OS_LINUX {
+    vpush(&out, pjoin(lib, os_folder(target_os)))
   }
   vpush(&out, lib)
   ^ out

@@ -1,0 +1,333 @@
+; macho.vibe: the macOS executable writer, in VIBE. A Mach-O 64-bit program linked to libSystem, with
+; no outside tool, signature included. The same input gives the same bytes.
+;
+; The parts, in memory and in the file, each segment on pages of 16 KB:
+;   __TEXT       the headers, __text (code), __const (constants)
+;   __DATA       __data: the address table, one 8-byte entry for each C function, then the globals;
+;                __bss: the zeroed globals, which take no room in the file
+;   __LINKEDIT   what fills the address table, the symbols, the signature
+; Below them __PAGEZERO keeps the first 4 GB of addresses empty.
+;
+; macOS loads a program at an address of its own choice (PIE). All code is relative to rip and the
+; globals hold no addresses when the program starts, so nothing in the file has to be moved. dyld,
+; the system's loader, writes the address of each C function into its entry of the table.
+;
+; The caller resolves every fixup first, with the places from plan_macho.
+;
+;   plan_macho(code_len, ro_len, nfun, data_len, bss) %MachLayout   where each part starts, from the
+;                                       start of the image; nfun is the number of C functions
+;   build_macho(cpu s64, code %Str, ro %Str, data %Str, bss s64, funs %Vec<%Str>, syms %Vec<%ElfSym>,
+;               ident %Str) %Buf        the file: funs holds the names of the C functions in the order
+;                                       of the table, syms the functions of the program (none: a
+;                                       stripped file), and ident is the program's name in the signature
+
+<<"elf.vibe"
+<<"heap.vibe"
+<<"sha256.vibe"
+
+$$ MACH_X64 s64 = 0x01000007          ; the processor types; the 7 and the 12 are the family
+$$ MACH_ARM64 s64 = 0x0100000C
+$$ MACH_BASE s64 = 0x100000000        ; where the image starts when macOS does not move it
+$$ MACH_PAGE s64 = 0x4000             ; pages of 16 KB, as Apple chips have; right for Intel too
+$$ MACH_CODE s64 = 0x1000             ; the code starts here: the headers have the room before it
+$$ MACH_MIN s64 = 0x000B0000          ; the oldest macOS that runs the program: 11.0
+$$ MACH_CMDS s64 = 13                 ; the number of load commands
+$$ SIGN_PAGE s64 = 4096               ; the signature has a hash for each piece of this size
+$$ SIGN_HEAD s64 = 88                 ; the size of the fixed part of its code directory
+
+; where each part starts, from the start of the image; the file has them at the same places, as
+; only __bss takes no room, and that is the end of __DATA. bss is the start of __bss. link is the
+; place of __LINKEDIT in the file, link_mem in memory.
+%MachLayout { code s64, ro s64, seg s64, slots s64, data s64, bss s64, link s64, link_mem s64 }
+
+@ plan_macho (code_len s64, ro_len s64, nfun s64, data_len s64, bss s64) %MachLayout {
+  $ ro s64 = align_up(MACH_CODE + code_len, 16)
+  $ seg s64 = align_up(ro + ro_len, MACH_PAGE)
+  $ data s64 = seg + align_up(nfun * 8, 16)
+  $ zero s64 = align_up(data + data_len, 16)
+  ^ %MachLayout{ code: MACH_CODE, ro: ro, seg: seg, slots: seg, data: data, bss: zero,
+    link: align_up(zero, MACH_PAGE), link_mem: align_up(data + data_len + bss, MACH_PAGE) }
+}
+
+; ---- pieces of the file ------------------------------------------------------------
+
+; append x as 4 or 8 bytes, most significant first: the signature is written that way round
+@ mach_be (b *%Buf, x s64, n s64) v {
+  * k 0 n {
+    bpc(b, u8((x >> (8 * ((n - 1) - k))) & 255))
+  }
+}
+
+; append x in groups of 7 bits, lowest first, the top bit set in every byte but the last (ULEB128)
+@ mach_uleb (b *%Buf, x s64) v {
+  $~ left s64 = x
+  * left > 127 {
+    bpc(b, u8((left & 127) | 128))
+    left = left >> 7
+  }
+  bpc(b, u8(left))
+}
+
+; append a name in 16 bytes, zeros after it
+@ mach_name (b *%Buf, name %Str) v {
+  $ end s64 = b.n + 16
+  bps(b, name)
+  elf_pad(b, end)
+}
+
+; append a segment command: its place in memory from the start of the image, its size there, its
+; place and size in the file, the rights (1 read, 2 write, 4 run) and the number of sections
+@ mach_segment (b *%Buf, name %Str, at s64, size s64, off s64, len s64, prot s64, nsect s64) v {
+  elf_le(b, 0x19, 4)                              ; LC_SEGMENT_64
+  elf_le(b, 72 + (80 * nsect), 4)
+  mach_name(b, name)
+  elf_le(b, MACH_BASE + at, 8)
+  elf_le(b, size, 8)
+  elf_le(b, off, 8)
+  elf_le(b, len, 8)
+  elf_le(b, prot, 4)
+  elf_le(b, prot, 4)
+  elf_le(b, nsect, 4)
+  elf_le(b, 0, 4)
+}
+
+; append a section of the segment before it, aligned to 16 bytes. Kind 1 is zero-filled: such a
+; section has no place in the file.
+@ mach_section (b *%Buf, name %Str, seg %Str, at s64, size s64, kind s64) v {
+  mach_name(b, name)
+  mach_name(b, seg)
+  elf_le(b, MACH_BASE + at, 8)
+  elf_le(b, size, 8)
+  ? (kind & 255) == 1 {
+    elf_le(b, 0, 4)
+  } : {
+    elf_le(b, at, 4)
+  }
+  elf_le(b, 4, 4)
+  elf_le(b, 0, 8)                                 ; no relocations
+  elf_le(b, kind, 4)
+  elf_le(b, 0, 12)
+}
+
+; append a load command that ends with a path at byte 12 or 24 of it, filled up to 8 bytes
+@ mach_path (b *%Buf, kind s64, at s64, path %Str) v {
+  $ start s64 = b.n
+  $ size s64 = align_up(at + path.n + 1, 8)
+  elf_le(b, kind, 4)
+  elf_le(b, size, 4)
+  elf_le(b, at, 4)
+  ? at > 12 {
+    ; a library: time stamp, version, oldest version that will do
+    elf_le(b, 0, 4)
+    elf_le(b, 0x10000, 4)
+    elf_le(b, 0x10000, 4)
+  }
+  bps(b, path)
+  elf_pad(b, start + size)
+}
+
+; the program that fills the address table: for each C function its library (1, libSystem), its
+; name, which has an underscore in front, and its entry, as a place in segment 2 (__DATA)
+@ mach_binds (funs %Vec<%Str>) %Buf {
+  $~ out %Buf = bnew()
+  ? funs.n == 0 {
+    ^ out
+  }
+  bpc(&out, 0x11)
+  * k 0 funs.n {
+    bpc(&out, 0x40)
+    bps(&out, "_")
+    bps(&out, funs.p[k])
+    bpc(&out, 0)
+    bpc(&out, 0x51)                               ; an address
+    bpc(&out, 0x72)
+    mach_uleb(&out, 8 * k)
+    bpc(&out, 0x90)                               ; write it
+  }
+  bpc(&out, 0)
+  elf_pad(&out, align_up(out.n, 8))
+  ^ out
+}
+
+; the ad-hoc signature of the bytes of out: no certificate, only the SHA-256 of every 4096 bytes.
+; Apple chips refuse a program without one. text is the size of __TEXT.
+@ mach_sign (out *%Buf, ident %Str, text s64) v {
+  $ limit s64 = out.n
+  $ n s64 = (limit + (SIGN_PAGE - 1)) / SIGN_PAGE
+  $ hashes s64 = SIGN_HEAD + ident.n + 1
+  $ size s64 = hashes + (32 * n)
+  ; the wrapper, with one part in it, at byte 20
+  mach_be(out, 0xFADE0CC0, 4)
+  mach_be(out, 20 + size, 4)
+  mach_be(out, 1, 4)
+  mach_be(out, 0, 4)
+  mach_be(out, 20, 4)
+  ; the code directory
+  mach_be(out, 0xFADE0C02, 4)
+  mach_be(out, size, 4)
+  mach_be(out, 0x20400, 4)
+  mach_be(out, 0x20002, 4)                        ; ad hoc, made by the linker
+  mach_be(out, hashes, 4)
+  mach_be(out, SIGN_HEAD, 4)
+  mach_be(out, 0, 4)
+  mach_be(out, n, 4)
+  mach_be(out, limit, 4)
+  bpc(out, 32)                                    ; the size of a hash
+  bpc(out, 2)                                     ; SHA-256
+  bpc(out, 0)
+  bpc(out, 12)                                    ; pieces of 1 << 12 bytes
+  mach_be(out, 0, 4)
+  mach_be(out, 0, 8)
+  mach_be(out, 0, 4)
+  mach_be(out, 0, 8)
+  mach_be(out, 0, 8)                              ; __TEXT: its place, its size, and
+  mach_be(out, text, 8)
+  mach_be(out, 1, 8)                              ; that this is a main program
+  elf_name(out, ident)
+  bneed(out, 32 * n)
+  * k 0 n {
+    $ at s64 = k * SIGN_PAGE
+    $~ len s64 = limit - at
+    ? len > SIGN_PAGE {
+      len = SIGN_PAGE
+    }
+    $~ hash [32]u8 = sha256(%Str{ p: out.p + at, n: len })
+    bpb(out, &hash[0], 32)
+  }
+}
+
+; ---- the file ----------------------------------------------------------------------
+
+@ build_macho (cpu s64, code %Str, ro %Str, data %Str, bss s64, funs %Vec<%Str>, syms %Vec<%ElfSym>, ident %Str) %Buf {
+  $ lay %MachLayout = plan_macho(code.n, ro.n, funs.n, data.n, bss)
+  $~ out %Buf = bnew()
+
+  ; what goes into __LINKEDIT, and where: the table's program, the symbols, their names
+  $~ binds %Buf = mach_binds(funs)
+  $~ tab %Buf = bnew()
+  $~ strs %Buf = bnew()
+  bps(&strs, " ")
+  bpc(&strs, 0)
+  * k 0 syms.n {
+    elf_le(&tab, elf_name(&strs, syms.p[k].name), 4)
+    elf_le(&tab, 0x0e, 1)                         ; a private symbol, in a section
+    elf_le(&tab, 1, 1)                            ; the first one, __text
+    elf_le(&tab, 0, 2)
+    elf_le(&tab, MACH_BASE + lay.code + syms.p[k].off, 8)
+  }
+  $ tab_at s64 = lay.link + binds.n
+  $ strs_at s64 = tab_at + tab.n
+  $ sign_at s64 = align_up(strs_at + strs.n, 16)
+  $ pieces s64 = (sign_at + (SIGN_PAGE - 1)) / SIGN_PAGE
+  $ sign_len s64 = 20 + SIGN_HEAD + ident.n + 1 + (32 * pieces)
+  $ link_len s64 = (sign_at + sign_len) - lay.link
+
+  ; the header; the size of the commands is written when they are there
+  elf_le(&out, 0xFEEDFACF, 4)
+  elf_le(&out, cpu, 4)
+  ? cpu == MACH_X64 {
+    elf_le(&out, 3, 4)                            ; every x86-64
+  } : {
+    elf_le(&out, 0, 4)
+  }
+  elf_le(&out, 2, 4)                              ; a program
+  elf_le(&out, MACH_CMDS, 4)
+  elf_le(&out, 0, 4)
+  elf_le(&out, 0x200085, 4)                       ; PIE, linked by dyld, two-level names, none missing
+  elf_le(&out, 0, 4)
+  $ cmds s64 = out.n
+
+  ; the segments
+  elf_le(&out, 0x19, 4)
+  elf_le(&out, 72, 4)
+  mach_name(&out, "__PAGEZERO")
+  elf_le(&out, 0, 8)
+  elf_le(&out, MACH_BASE, 8)
+  elf_pad(&out, out.n + 32)
+  mach_segment(&out, "__TEXT", 0, lay.seg, 0, lay.seg, 5, 2)
+  mach_section(&out, "__text", "__TEXT", lay.code, code.n, 0x80000400)
+  mach_section(&out, "__const", "__TEXT", lay.ro, ro.n, 0)
+  $~ nsect s64 = 1
+  $ zeros s64 = (lay.data + data.n + bss) - lay.bss
+  ? zeros > 0 {
+    nsect = 2
+  }
+  mach_segment(&out, "__DATA", lay.seg, lay.link_mem - lay.seg, lay.seg, lay.link - lay.seg, 3, nsect)
+  mach_section(&out, "__data", "__DATA", lay.seg, lay.bss - lay.seg, 0)
+  ? zeros > 0 {
+    mach_section(&out, "__bss", "__DATA", lay.bss, zeros, 1)
+  }
+  mach_segment(&out, "__LINKEDIT", lay.link_mem, align_up(link_len, MACH_PAGE), lay.link, link_len, 1, 0)
+
+  ; LC_DYLD_INFO_ONLY: only the part that fills the address table
+  elf_le(&out, 0x80000022, 4)
+  elf_le(&out, 48, 4)
+  elf_le(&out, 0, 8)
+  elf_le(&out, lay.link, 4)
+  elf_le(&out, binds.n, 4)
+  elf_pad(&out, out.n + 24)
+  ; LC_SYMTAB, then LC_DYSYMTAB: every symbol is a private one
+  elf_le(&out, 2, 4)
+  elf_le(&out, 24, 4)
+  elf_le(&out, tab_at, 4)
+  elf_le(&out, syms.n, 4)
+  elf_le(&out, strs_at, 4)
+  elf_le(&out, sign_at - strs_at, 4)
+  elf_le(&out, 0xB, 4)
+  elf_le(&out, 80, 4)
+  elf_le(&out, 0, 4)
+  elf_le(&out, syms.n, 4)
+  elf_le(&out, syms.n, 4)
+  elf_le(&out, 0, 4)
+  elf_le(&out, syms.n, 4)
+  elf_pad(&out, out.n + 52)
+  ; LC_LOAD_DYLINKER
+  mach_path(&out, 0xE, 12, "/usr/lib/dyld")
+  ; LC_UUID: made from the content, below
+  elf_le(&out, 0x1B, 4)
+  elf_le(&out, 24, 4)
+  $ uuid s64 = out.n
+  elf_pad(&out, uuid + 16)
+  ; LC_BUILD_VERSION: macOS, the oldest version, the version it was made for, no tools
+  elf_le(&out, 0x32, 4)
+  elf_le(&out, 24, 4)
+  elf_le(&out, 1, 4)
+  elf_le(&out, MACH_MIN, 4)
+  elf_le(&out, MACH_MIN, 4)
+  elf_le(&out, 0, 4)
+  ; LC_MAIN: the entry point is the first byte of the code; the stack has its usual 8 MB
+  elf_le(&out, 0x80000028, 4)
+  elf_le(&out, 24, 4)
+  elf_le(&out, lay.code, 8)
+  elf_le(&out, 0, 8)
+  ; LC_LOAD_DYLIB
+  mach_path(&out, 0xC, 24, "/usr/lib/libSystem.B.dylib")
+  ; LC_CODE_SIGNATURE
+  elf_le(&out, 0x1D, 4)
+  elf_le(&out, 16, 4)
+  elf_le(&out, sign_at, 4)
+  elf_le(&out, sign_len, 4)
+  elf_put(out.p + 20, out.n - cmds, 4)
+
+  elf_pad(&out, lay.code)
+  bps(&out, code)
+  elf_pad(&out, lay.ro)
+  bps(&out, ro)
+  elf_pad(&out, lay.data)
+  bps(&out, data)
+  elf_pad(&out, lay.link)
+  bpb(&out, binds.p, binds.n)
+  bpb(&out, tab.p, tab.n)
+  bpb(&out, strs.p, strs.n)
+  elf_pad(&out, sign_at)
+
+  ; the uuid is the first half of the hash of all of it, marked as a uuid made from a hash
+  $~ hash [32]u8 = sha256(bstr(&out))
+  hash[6] = (hash[6] & 0x0F) | 0x30
+  hash[8] = (hash[8] & 0x3F) | 0x80
+  * k 0 16 {
+    out.p[uuid + k] = hash[k]
+  }
+  mach_sign(&out, ident, lay.seg)
+  ^ out
+}

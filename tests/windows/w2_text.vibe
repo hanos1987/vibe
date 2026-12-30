@@ -1,5 +1,5 @@
-; names and text on Windows: environment names in any case, path rules with drives and shares,
-; and bytes that go out as they are
+; names and text on Windows only: environment names as Windows has them and in capitals, path
+; rules with drives and shares, and bytes that go out as they are
 ; out: PATH ok
 ; out: Path ok
 ; out: none ok

@@ -1,0 +1,397 @@
+; os_files.vibe: files and folders for a macOS program: open, seek, stat, folder listings,
+; making, renaming and removing. Part of the system layer; os_layer.vibe includes it.
+;
+; Most Mac disks ignore case in names: "A" and "a" are one file there. "/tmp" is a link to
+; "/private/tmp", so the current folder reads "/private/tmp" after a change to "/tmp".
+
+@< "System" __m_c_open = open (*u8, s32, ...) s32
+@< "System" __m_c_openat = openat (s32, *u8, s32, ...) s32
+@< "System" __m_c_fcntl = fcntl (s32, s32, ...) s32
+@< "System" __m_c_lseek = lseek (s32, s64, s32) s64
+@< "System" __m_c_fsync = fsync (s32) s32
+@< "System" __m_c_ftruncate = ftruncate (s32, s64) s32
+; the plain names: for Intel the compiler asks for fstat$INODE64 and fstatat$INODE64, whose struct
+; stat is the one below
+@< "System" __m_c_fstat = fstat (s32, *%MacStat) s32
+@< "System" __m_c_fstatat = fstatat (s32, *u8, *%MacStat, s32) s32
+@< "System" __m_c_access = access (*u8, s32) s32
+@< "System" __m_c_dirents = __getdirentries64 (s32, *u8, u64, *s64) s64
+@< "System" __m_c_mkdir = mkdir (*u8, u32) s32
+@< "System" __m_c_rmdir = rmdir (*u8) s32
+@< "System" __m_c_unlink = unlink (*u8) s32
+@< "System" __m_c_rename = rename (*u8, *u8) s32
+@< "System" __m_c_link = link (*u8, *u8) s32
+@< "System" __m_c_symlink = symlink (*u8, *u8) s32
+@< "System" __m_c_readlink = readlink (*u8, *u8, u64) s64
+@< "System" __m_c_chmod = chmod (*u8, u32) s32
+@< "System" __m_c_getcwd = getcwd (*u8, u64) *u8
+@< "System" __m_c_chdir = chdir (*u8) s32
+@< "System" __m_c_dup = dup (s32) s32
+@< "System" __m_c_dup2 = dup2 (s32, s32) s32
+@< "System" __m_c_pipe = pipe (*s32) s32
+@< "System" __m_c_exe = _NSGetExecutablePath (*u8, *u32) s32
+@< "System" __m_c_realpath = realpath (*u8, *u8) *u8
+
+; struct stat with 64-bit file ids, 144 bytes (bsd/sys/stat.h, __DARWIN_STRUCT_STAT64)
+%MacStat {
+  dev s32, mode u16, nlink u16, ino u64, uid u32, gid u32, rdev s32, pad s32,
+  atime s64, atime_ns s64, mtime s64, mtime_ns s64, ctime s64, ctime_ns s64, btime s64, btime_ns s64,
+  size s64, blocks s64, blksize s32, flags u32, gen u32, spare s32, spare2 [2]s64
+}
+
+; the Linux kernel's struct stat on x86-64, which programs read on every processor
+%MacLinuxStat {
+  dev s64, ino s64, nlink s64, mode u32, uid u32, gid u32, pad u32,
+  rdev s64, size s64, blksize s64, blocks s64,
+  atime s64, atime_ns s64, mtime s64, mtime_ns s64, ctime s64, ctime_ns s64, r0 s64, r1 s64, r2 s64
+}
+
+; ---- open -------------------------------------------------------------------------------------
+
+; the flags of open, Linux to macOS (bsd/sys/fcntl.h). The lowest two bits, read and write, are
+; the same. O_NOATIME, O_DIRECT, O_PATH and O_LARGEFILE have no partner and are left out.
+@ __m_open_flags (l s64) s64 {
+  $~ f s64 = l & 3
+  ? (l & 0x40) != 0 {
+    f = f | 0x200                  ; O_CREAT
+  }
+  ? (l & 0x80) != 0 {
+    f = f | 0x800                  ; O_EXCL
+  }
+  ? (l & 0x100) != 0 {
+    f = f | 0x20000                ; O_NOCTTY
+  }
+  ? (l & 0x200) != 0 {
+    f = f | 0x400                  ; O_TRUNC
+  }
+  ? (l & 0x400) != 0 {
+    f = f | 8                      ; O_APPEND
+  }
+  ? (l & 0x800) != 0 {
+    f = f | 4                      ; O_NONBLOCK
+  }
+  ? (l & 0x101000) == 0x101000 {
+    f = f | 0x80                   ; O_SYNC
+  } : ? (l & 0x1000) != 0 {
+    f = f | 0x400000               ; O_DSYNC
+  }
+  ? (l & 0x10000) != 0 {
+    f = f | 0x100000               ; O_DIRECTORY
+  }
+  ? (l & 0x20000) != 0 {
+    f = f | 0x100                  ; O_NOFOLLOW
+  }
+  ? (l & 0x80000) != 0 {
+    f = f | 0x1000000              ; O_CLOEXEC
+  }
+  ^ f
+}
+
+; the folder number that means the current folder: -100 on Linux, -2 here
+@ __m_at (dir s64) s32 {
+  ? dir == -100 {
+    ^ s32(-2)
+  }
+  ^ s32(dir)
+}
+
+@ __sys2 (path s64, flags s64, mode s64, a3 s64, a4 s64, a5 s64) s64 {
+  ? (flags & 0x400000) != 0 {
+    ^ -95                          ; O_TMPFILE: macOS has no files without a name
+  }
+  ^ __m_ret(s64(__m_c_open(*u8(path), s32(__m_open_flags(flags)), mode & 0xFFF)))
+}
+
+@ __sys257 (dir s64, path s64, flags s64, mode s64, a4 s64, a5 s64) s64 {
+  ? (flags & 0x400000) != 0 {
+    ^ -95
+  }
+  ^ __m_ret(s64(__m_c_openat(__m_at(dir), *u8(path), s32(__m_open_flags(flags)), mode & 0xFFF)))
+}
+
+; lseek. From the start, from here and from the end are 0, 1 and 2 on both; the next data (3)
+; and the next hole (4) have each other's number (bsd/sys/_types/_seek_set.h)
+@ __sys8 (fd s64, off s64, whence s64, a3 s64, a4 s64, a5 s64) s64 {
+  $~ w s64 = whence
+  ? (w == 3) || (w == 4) {
+    w = 7 - w
+  }
+  ^ __m_ret(__m_c_lseek(s32(fd), off, s32(w)))
+}
+
+; fsync and fdatasync. The disk itself may still hold the bytes in its own memory for a while.
+@ __sys74 (fd s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(s64(__m_c_fsync(s32(fd))))
+}
+
+@ __sys75 (fd s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __sys74(fd, 0, 0, 0, 0, 0)
+}
+
+; ftruncate
+@ __sys77 (fd s64, n s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(s64(__m_c_ftruncate(s32(fd), n)))
+}
+
+; ---- file numbers and pipes -----------------------------------------------------------------
+
+@ __sys32 (fd s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(s64(__m_c_dup(s32(fd))))
+}
+
+@ __sys33 (fd s64, to s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(s64(__m_c_dup2(s32(fd), s32(to))))
+}
+
+; close fd when the process starts another program: F_SETFD 2, FD_CLOEXEC 1 (bsd/sys/fcntl.h)
+@ __m_cloexec (fd s64) v {
+  __m_c_fcntl(s32(fd), 2, 1)
+}
+
+; make fd return at once instead of waiting, or make it wait: F_GETFL 3, F_SETFL 4, O_NONBLOCK 4
+@ __m_nonblock (fd s64, on b) v {
+  $ now s64 = s64(__m_c_fcntl(s32(fd), 3, 0))
+  $~ want s64 = now & ~4
+  ? on {
+    want = want | 4
+  }
+  ? (now >= 0) && (want != now) {
+    __m_c_fcntl(s32(fd), 4, want)
+  }
+}
+
+@ __sys22 (fds s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(s64(__m_c_pipe(*s32(fds))))
+}
+
+; pipe2: macOS makes the pipe first and sets its flags after. The lock keeps another thread from
+; starting a program in between, which would then hold the pipe open.
+@ __sys293 (fds s64, flags s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ p *s32 = *s32(fds)
+  __m_lock(&__m_fork_lock)
+  $ r s64 = __sys22(fds, 0, 0, 0, 0, 0)
+  ? r == 0 {
+    * i 0 2 {
+      ? (flags & 0x80000) != 0 {
+        __m_cloexec(s64(p[i]))
+      }
+      ? (flags & 0x800) != 0 {
+        __m_nonblock(s64(p[i]), 1)
+      }
+    }
+  }
+  __m_unlock(&__m_fork_lock)
+  ^ r
+}
+
+; ---- stat --------------------------------------------------------------------------------------
+
+; the struct stat of Linux from that of macOS. The bits of mode are the same.
+@ __m_stat (s *%MacStat, o *%MacLinuxStat) v {
+  o.dev = s64(s.dev) & 0xFFFFFFFF
+  o.ino = s64(s.ino)
+  o.nlink = s64(s.nlink)
+  o.mode = u32(s.mode)
+  o.uid = s.uid
+  o.gid = s.gid
+  o.pad = 0
+  o.rdev = s64(s.rdev) & 0xFFFFFFFF
+  o.size = s.size
+  o.blksize = s64(s.blksize)
+  o.blocks = s.blocks
+  o.atime = s.atime
+  o.atime_ns = s.atime_ns
+  o.mtime = s.mtime
+  o.mtime_ns = s.mtime_ns
+  o.ctime = s.ctime
+  o.ctime_ns = s.ctime_ns
+  o.r0 = 0
+  o.r1 = 0
+  o.r2 = 0
+}
+
+; fstat
+@ __sys5 (fd s64, out s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $~ s %MacStat
+  ? __m_c_fstat(s32(fd), &s) < 0 {
+    ^ __m_err()
+  }
+  __m_stat(&s, *%MacLinuxStat(out))
+  ^ 0
+}
+
+; newfstatat. In flags 0x100 (AT_SYMLINK_NOFOLLOW, 0x20 here) asks for a link itself, and 0x1000
+; with an empty path for the open file dir
+@ __sys262 (dir s64, path s64, out s64, flags s64, a4 s64, a5 s64) s64 {
+  $ p *u8 = *u8(path)
+  ? (flags & 0x1000) != 0 {
+    ? p[0] == 0 {
+      ^ __sys5(dir, out, 0, 0, 0, 0)
+    }
+  }
+  $~ how s32 = 0
+  ? (flags & 0x100) != 0 {
+    how = 0x20
+  }
+  $~ s %MacStat
+  ? __m_c_fstatat(__m_at(dir), p, &s, how) < 0 {
+    ^ __m_err()
+  }
+  __m_stat(&s, *%MacLinuxStat(out))
+  ^ 0
+}
+
+; stat and lstat
+@ __sys4 (path s64, out s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __sys262(-100, path, out, 0, 0, 0)
+}
+
+@ __sys6 (path s64, out s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __sys262(-100, path, out, 0x100, 0, 0)
+}
+
+; access: 1 run, 2 write, 4 read, 0 only whether it is there, on both
+@ __sys21 (path s64, want s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(s64(__m_c_access(*u8(path), s32(want))))
+}
+
+; ---- folder listings ------------------------------------------------------------------------------
+
+; the n bytes of macOS entries at p become Linux ones, in place; the result is their length.
+;   macOS (bsd/sys/dirent.h): file id 8, place 8, length of the entry 2, of the name 2, kind 1, name
+;   Linux:                    file id 8, place 8, length of the entry 2, kind 1, name
+; An entry only gets shorter, so what is written never passes what is still to be read. The
+; kinds have the same numbers. An entry with file id 0 is a removed one.
+@ __m_dirents (p *u8, n s64) s64 {
+  $~ from s64 = 0
+  $~ to s64 = 0
+  * (from + 21) <= n {
+    $ e *u8 = p + from
+    $ id *s64 = *s64(e)
+    $ lens *u16 = *u16(e + 16)
+    $ ino s64 = id[0]
+    $ place s64 = id[1]
+    $ step s64 = s64(lens[0])
+    $ nm s64 = s64(lens[1])
+    $ kind u8 = e[20]
+    ? step == 0 {
+      *<
+    }
+    ? ino != 0 {
+      $ o *u8 = p + to
+      * i 0 nm {
+        o[19 + i] = e[21 + i]
+      }
+      $ len s64 = (nm + 27) & -8
+      $ rest s64 = nm + 19
+      * i rest len {
+        o[i] = 0
+      }
+      $ oid *s64 = *s64(o)
+      $ olen *u16 = *u16(o + 16)
+      oid[0] = ino
+      oid[1] = place
+      olen[0] = u16(len)
+      o[18] = kind
+      to += len
+    }
+    from += step
+  }
+  ^ to
+}
+
+; getdents64: as many entries as fit in the n bytes at out, 0 at the end
+@ __sys217 (fd s64, out s64, n s64, a3 s64, a4 s64, a5 s64) s64 {
+  * 1 {
+    $~ place s64 = 0
+    $ got s64 = __m_ret(__m_c_dirents(s32(fd), *u8(out), u64(n), &place))
+    ? got <= 0 {
+      ^ got
+    }
+    $ k s64 = __m_dirents(*u8(out), got)
+    ? k > 0 {
+      ^ k
+    }
+  }
+}
+
+; ---- making, renaming, removing --------------------------------------------------------------------
+
+; mkdir. For "/" macOS says EISDIR where Linux says EEXIST
+@ __sys83 (path s64, mode s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ r s64 = __m_ret(s64(__m_c_mkdir(*u8(path), u32(mode & 0xFFF))))
+  ? r == -21 {
+    ^ -17
+  }
+  ^ r
+}
+
+@ __sys84 (path s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(s64(__m_c_rmdir(*u8(path))))
+}
+
+; unlink. For a folder macOS says EPERM where Linux says EISDIR
+@ __sys87 (path s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ r s64 = __m_ret(s64(__m_c_unlink(*u8(path))))
+  ? r == -1 {
+    $~ s %MacLinuxStat
+    ? __sys6(path, s64(&s), 0, 0, 0, 0) == 0 {
+      ? (s.mode & 0xF000) == 0x4000 {
+        ^ -21
+      }
+    }
+  }
+  ^ r
+}
+
+@ __sys82 (from s64, to s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(s64(__m_c_rename(*u8(from), *u8(to))))
+}
+
+; link and symlink
+@ __sys86 (from s64, to s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(s64(__m_c_link(*u8(from), *u8(to))))
+}
+
+@ __sys88 (target s64, link s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(s64(__m_c_symlink(*u8(target), *u8(link))))
+}
+
+; readlink. "/proc/self/exe" is this program's own file, which macOS tells in another way
+; (dyld include/mach-o/dyld.h); that path may go through links, and realpath follows them
+@ __sys89 (path s64, buf s64, n s64, a3 s64, a4 s64, a5 s64) s64 {
+  ? !__m_same(*u8(path), "/proc/self/exe") {
+    ^ __m_ret(__m_c_readlink(*u8(path), *u8(buf), u64(n)))
+  }
+  $~ near [4096]u8
+  $~ real [1025]u8                 ; PATH_MAX is 1024 (bsd/sys/syslimits.h)
+  $~ size u32 = 4096
+  ? __m_c_exe(&near[0], &size) != 0 {
+    ^ -36
+  }
+  ? __m_c_realpath(&near[0], &real[0]) == *u8(0) {
+    ^ __m_err()
+  }
+  $ len s64 = __m_min(__m_len(&real[0]), n)
+  __m_copy(*u8(buf), &real[0], len)
+  ^ len
+}
+
+@ __sys90 (path s64, mode s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(s64(__m_c_chmod(*u8(path), u32(mode & 0xFFF))))
+}
+
+; getcwd: the length counts the 0 at the end, as on Linux
+@ __sys79 (buf s64, n s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ? n <= 0 {
+    ^ -34
+  }
+  ? __m_c_getcwd(*u8(buf), u64(n)) == *u8(0) {
+    ^ __m_err()
+  }
+  ^ __m_len(*u8(buf)) + 1
+}
+
+@ __sys80 (path s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(s64(__m_c_chdir(*u8(path))))
+}

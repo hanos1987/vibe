@@ -1,0 +1,1132 @@
+; macos_layer.vibe: the calls that vibelang/stdlib/macos answers on a Mac, one check a line: files,
+; folders, pipes, memory, clocks, child programs, jobs, threads and sockets. Each prints "ok NAME",
+; or "FAIL NAME got X" with what came instead. What is expected is what Linux does, so the test
+; runs on Linux too and must print the same there. It takes a few seconds, needs no network but
+; 127.0.0.1, and works in a temporary folder that it removes. The program exits 1 when a check failed.
+; out: ok arguments
+; out: ok environment
+; out: ok open_create
+; out: ok open_excl
+; out: ok write
+; out: ok seek_start
+; out: ok read
+; out: ok read_bytes
+; out: ok read_end
+; out: ok seek_here
+; out: ok seek_end
+; out: ok seek_bad
+; out: ok read_over_2gb
+; out: ok fstat
+; out: ok fstat_size
+; out: ok fstat_mode
+; out: ok ftruncate
+; out: ok ftruncate_size
+; out: ok fsync
+; out: ok close
+; out: ok close_twice
+; out: ok append
+; out: ok truncate
+; out: ok mtime
+; out: ok nlink
+; out: ok ino
+; out: ok blksize
+; out: ok open_missing
+; out: ok open_folder_flag
+; out: ok open_folder_write
+; out: ok read_folder
+; out: ok openat
+; out: ok dev_null_write
+; out: ok dev_null_read
+; out: ok chmod
+; out: ok chmod_mode
+; out: ok access
+; out: ok access_run
+; out: ok access_missing
+; out: ok link
+; out: ok link_count
+; out: ok symlink
+; out: ok lstat
+; out: ok stat_follows
+; out: ok readlink
+; out: ok readlink_text
+; out: ok readlink_file
+; out: ok open_nofollow
+; out: ok rename
+; out: ok rename_missing
+; out: ok mkdir
+; out: ok mkdir_exists
+; out: ok mkdir_root
+; out: ok rmdir_full
+; out: ok rmdir_file
+; out: ok unlink_folder
+; out: ok unlink
+; out: ok rmdir
+; out: ok unlink_missing
+; out: ok name_too_long
+; out: ok list_count
+; out: ok list_folder
+; out: ok list_file
+; out: ok list_link
+; out: ok list_names
+; out: ok list_small_steps
+; out: ok rmtree
+; out: ok getcwd
+; out: ok chdir
+; out: ok getcwd_there
+; out: ok relative
+; out: ok getcwd_small
+; out: ok chdir_missing
+; out: ok exe_path
+; out: ok exe_there
+; out: ok exe_cut
+; out: ok pipe
+; out: ok poll_time
+; out: ok poll_waited
+; out: ok poll_skips
+; out: ok poll_ready
+; out: ok poll_in
+; out: ok dup
+; out: ok pipe_read
+; out: ok poll_other_end
+; out: ok poll_hup
+; out: ok pipe_end
+; out: ok poll_closed
+; out: ok poll_nval
+; out: ok pipe2
+; out: ok pipe2_nonblock
+; out: ok dup2
+; out: ok cloexec
+; out: ok mmap
+; out: ok mmap_zero
+; out: ok mmap_empty
+; out: ok mmap_huge
+; out: ok mprotect
+; out: ok mprotect_small
+; out: ok mprotect_stops
+; out: ok mprotect_spares
+; out: ok mprotect_back
+; out: ok mprotect_works
+; out: ok munmap_part
+; out: ok munmap_part_gone
+; out: ok munmap_part_spares
+; out: ok munmap
+; out: ok munmap_head
+; out: ok munmap_head_spares
+; out: ok munmap_tail_gone
+; out: ok mmap_many
+; out: ok mmap_file
+; out: ok mmap_file_text
+; out: ok munmap_file
+; out: ok mmap_no_access
+; out: ok munmap_no_access
+; out: ok munmap_once
+; out: ok munmap_again
+; out: ok clock_real
+; out: ok clock_year
+; out: ok clock_nsec
+; out: ok sleep
+; out: ok clock_cpu
+; out: ok clock_cpu_small
+; out: ok clock_thread
+; out: ok clock_bad
+; out: ok clock_forward
+; out: ok random
+; out: ok random_bytes
+; out: ok getpid
+; out: ok fork
+; out: ok wait_running
+; out: ok wait
+; out: ok wait_code
+; out: ok wait_nobody
+; out: ok signal_kill
+; out: ok signal_term
+; out: ok signal_bus
+; out: ok signal_usr1
+; out: ok signal_usr2
+; out: ok signal_sys
+; out: ok signal_bad
+; out: ok signal_none
+; out: ok signal_nobody
+; out: ok stop
+; out: ok stop_status
+; out: ok continue
+; out: ok continue_status
+; out: ok kill_group
+; out: ok kill_group_all
+; out: ok setpgid_nobody
+; out: ok setpriority
+; out: ok prctl
+; out: ok limit_file_size
+; out: ok limit_cpu
+; out: ok limit_files
+; out: ok limit_memory_taken
+; out: ok limit_bad
+; out: ok pidfd_open
+; out: ok no_such_call
+; out: ok run_code
+; out: ok run_out
+; out: ok run_err
+; out: ok run_env
+; out: ok run_signal
+; out: ok run_timeout
+; out: ok run_timeout_wall
+; out: ok run_left_behind
+; out: ok run_closed_output
+; out: ok run_much_out
+; out: ok run_much_err
+; out: ok run_user_time
+; out: ok run_missing
+; out: ok run_cwd_env
+; out: ok run_shared
+; out: ok usage_time
+; out: ok usage_memory
+; out: ok jobs
+; out: ok jobs_good
+; out: ok jobs_missing
+; out: ok jobs_timeout
+; out: ok jobs_wall
+; out: ok threads
+; out: ok threads_count
+; out: ok threads_ids
+; out: ok thread_stack
+; out: ok thread_exit
+; out: ok futex_time
+; out: ok futex_waited
+; out: ok futex_changed
+; out: ok futex_wake_none
+; out: ok futex_woken
+; out: ok listen
+; out: ok port
+; out: ok bind_taken
+; out: ok connect
+; out: ok accept
+; out: ok accept_family
+; out: ok accept_from
+; out: ok accept_length
+; out: ok recv_empty
+; out: ok recv_time
+; out: ok send
+; out: ok recv
+; out: ok recv_text
+; out: ok recv_peek
+; out: ok recv_back
+; out: ok nodelay
+; out: ok keepalive
+; out: ok socket_type
+; out: ok option_bad
+; out: ok peer
+; out: ok shutdown
+; out: ok recv_end
+; out: ok send_closed
+; out: ok connect_refused
+; out: ok bind
+; out: ok listen_raw
+; out: ok accept_nobody
+; out: ok accept_plain
+; out: ok accept_waits
+; out: ok bind_ipv6
+; out: ok ipv6_family
+; out: ok bind_unix
+; out: ok listen_unix
+; out: ok connect_unix
+; out: ok remove_all
+; out: all good
+; exit: 0
+<<"proc.vibe"
+<<"jobs.vibe"
+<<"net.vibe"
+<<"thread.vibe"
+<<"heap.vibe"
+<<"host.vibe"
+
+$$ MAC b = HOST_OS == 2
+
+$~ bad s64 = 0
+
+; one check: its line, and with the wrong answer what came instead
+@ ck (name %Str, good b, got s64) v {
+  ? good {
+    ps("ok ")
+    ps(name)
+  } : {
+    bad += 1
+    ps("FAIL ")
+    ps(name)
+    ps(" got ")
+    pn(got)
+  }
+  nl()
+}
+
+@ eq (name %Str, got s64, want s64) v {
+  ck(name, got == want, got)
+}
+
+; the value of a result, or its errno
+@ val (r %Res<s64, s64>) s64 {
+  ?? r {
+    |Ok(x) {
+      ^ x
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+  ^ 0
+}
+
+; ---- files ---------------------------------------------------------------------------------------
+
+$~ dir %Str = ""
+$~ exe %Str = ""                 ; this program's own file
+
+@ at (name %Str) *u8 {
+  ^ fs_cstr(fs_cat(fs_cat(dir, "/"), name))
+}
+
+@ raw_stat (path *u8, flags s64, s *%RawStat) s64 {
+  ^ \262(AT_FDCWD, path, s, flags)
+}
+
+; a global, because 4 GB after a local one can lie past the end of all addresses
+$~ low [64]u8
+
+@ t_open () v {
+  $ f *u8 = at("a.txt")
+  $ fd s64 = \2(f, O_RDWR | O_CREAT | 128, 384)
+  ck("open_create", fd >= 0, fd)
+  eq("open_excl", \2(f, O_RDWR | O_CREAT | 128, 384), EEXIST)
+  eq("write", \1(fd, "hello world".p, 11), 11)
+  eq("seek_start", \8(fd, 6, 0), 6)
+  $~ b [64]u8
+  eq("read", \0(fd, &b[0], 64), 5)
+  ck("read_bytes", beq(&b[0], "world".p, 5), s64(b[0]))
+  eq("read_end", \0(fd, &b[0], 64), 0)
+  eq("seek_here", \8(fd, -4, 1), 7)
+  eq("seek_end", \8(fd, 0, 2), 11)
+  eq("seek_bad", \8(fd, -1, 0), -22)
+  \8(fd, 0, 0)
+  eq("read_over_2gb", \0(fd, &low[0], 1 << 32), 11)
+  $~ s %RawStat
+  eq("fstat", \5(fd, &s), 0)
+  eq("fstat_size", s.size, 11)
+  eq("fstat_mode", s64(s.mode), 0x8180)
+  eq("ftruncate", \77(fd, 5), 0)
+  \5(fd, &s)
+  eq("ftruncate_size", s.size, 5)
+  eq("fsync", \74(fd), 0)
+  eq("close", \3(fd), 0)
+  eq("close_twice", \3(fd), -9)
+  $ ap s64 = \2(f, O_WRONLY | O_APPEND, 0)
+  \1(ap, "++".p, 2)
+  \3(ap)
+
+  raw_stat(f, 0, &s)
+  eq("append", s.size, 7)
+  \3(\2(f, O_WRONLY | O_TRUNC, 0))
+  raw_stat(f, 0, &s)
+  eq("truncate", s.size, 0)
+  $~ now %TSpec
+  \228(0, &now)
+  ck("mtime", (s.mtime <= now.sec) && (s.mtime > (now.sec - 60)) && (s.mtime_ns >= 0) && (s.mtime_ns < 1000000000), s.mtime)
+  eq("nlink", s.nlink, 1)
+  ck("ino", s.ino != 0, s.ino)
+  ck("blksize", (s.blksize >= 512) && (s.blksize <= 16777216), s.blksize)
+  eq("open_missing", \2(at("none"), 0, 0), -2)
+  eq("open_folder_flag", \2(f, O_DIRECTORY, 0), -20)
+  eq("open_folder_write", \2(fs_cstr(dir), O_WRONLY, 0), -21)
+  $ d s64 = \2(fs_cstr(dir), 0, 0)
+  eq("read_folder", \0(d, &b[0], 64), -21)
+  $ rel s64 = \257(d, "a.txt".p, 0, 0)
+  ck("openat", rel >= 0, rel)
+  \3(rel)
+  \3(d)
+  $ nul s64 = \2("/dev/null".p, O_RDWR, 0)
+  eq("dev_null_write", \1(nul, "x".p, 1), 1)
+  eq("dev_null_read", \0(nul, &b[0], 1), 0)
+  \3(nul)
+}
+
+@ t_names () v {
+  $ f *u8 = at("a.txt")
+  $~ s %RawStat
+  $~ b [4096]u8
+  eq("chmod", \90(f, 292), 0)
+  raw_stat(f, 0, &s)
+  eq("chmod_mode", s64(s.mode), 0x8124)
+  \90(f, 420)
+  eq("access", \21(f, 6), 0)
+  eq("access_run", \21(f, 1), -13)
+  eq("access_missing", \21(at("none"), 0), -2)
+  eq("link", \86(f, at("b.txt")), 0)
+  raw_stat(f, 0, &s)
+  eq("link_count", s.nlink, 2)
+  eq("symlink", \88("a.txt".p, at("l")), 0)
+  raw_stat(at("l"), 256, &s)
+  eq("lstat", s64(s.mode) & S_IFMT, S_IFLNK)
+  raw_stat(at("l"), 0, &s)
+  eq("stat_follows", s64(s.mode) & S_IFMT, S_IFREG)
+  eq("readlink", \89(at("l"), &b[0], 4096), 5)
+  ck("readlink_text", beq(&b[0], "a.txt".p, 5), s64(b[0]))
+  eq("readlink_file", \89(f, &b[0], 4096), -22)
+  eq("open_nofollow", \2(at("l"), 0x20000, 0), -40)
+  eq("rename", \82(at("b.txt"), at("c.txt")), 0)
+  eq("rename_missing", \82(at("b.txt"), at("d.txt")), -2)
+  eq("mkdir", \83(at("sub"), 493), 0)
+  eq("mkdir_exists", \83(at("sub"), 493), EEXIST)
+  eq("mkdir_root", \83("/".p, 493), EEXIST)
+  \3(\2(at("sub/x"), O_WRONLY | O_CREAT, 420))
+  eq("rmdir_full", \84(at("sub")), -39)
+  eq("rmdir_file", \84(f), -20)
+  eq("unlink_folder", \87(at("sub")), -21)
+  eq("unlink", \87(at("sub/x")), 0)
+  eq("rmdir", \84(at("sub")), 0)
+  eq("unlink_missing", \87(at("sub/x")), -2)
+  $~ long [300]u8
+  set(&long[0], `n, 299)
+  eq("name_too_long", \2(&long[0], 0, 0), -36)
+}
+
+; a folder with 300 files, some with long names: more than one call can hold
+@ t_list () v {
+  $ sub %Str = fs_cat(dir, "/many")
+  \83(fs_cstr(sub), 493)
+  * i 0 300 {
+    $~ name %Str = fs_cat("/many/f", fs_dec(i + 100))
+    ? (i % 3) == 0 {
+      name = fs_cat(name, "-a-rather-long-name-to-make-the-entry-longer-than-the-others-are-0123456789")
+    }
+    \3(\2(fs_cstr(fs_cat(dir, name)), O_WRONLY | O_CREAT, 420))
+  }
+  \83(at("many/dir"), 493)
+  \88("f100".p, at("many/link"))
+  ?? ls(sub) {
+    |Ok(e) {
+      eq("list_count", e.n, 302)
+      ? e.n == 302 {
+        eq("list_folder", s64(e.p[0].kind), s64(`d))
+        eq("list_file", s64(e.p[1].kind), s64(`f))
+        eq("list_link", s64(e.p[301].kind), s64(`l))
+        $~ good s64 = 0
+        * i 0 300 {
+          $ n %Str = e.p[i + 1].name
+          ? (sint(ssub(n, 1, 4)) == (i + 100)) && ((n.n == 4) == ((i % 3) != 0)) && (ln(n.p) == n.n) {
+            good += 1
+          }
+        }
+        eq("list_names", good, 300)
+      }
+    }
+    |Err(e) {
+      eq("list_count", e, 302)
+    }
+  }
+  $~ words [32]s64               ; the entries start on 8 bytes
+  $ b *u8 = *u8(&words[0])
+  $ fd s64 = \2(fs_cstr(sub), O_DIRECTORY, 0)
+  $~ total s64 = 0
+  $~ k s64 = 1
+  * k > 0 {
+    k = \217(fd, b, 256)
+    $~ o s64 = 0
+    * o < k {
+      total += 1
+      o += s64(*u16(&b[o + 16])')
+    }
+  }
+  \3(fd)
+  eq("list_small_steps", total, 304)
+  eq("rmtree", val(rmtree(sub)), 0)
+}
+
+@ t_folder () v {
+  $~ b [4096]u8
+  $ n0 s64 = \79(&b[0], 4096)
+  ck("getcwd", (n0 > 1) && (b[0] == `/) && (b[n0 - 1] == 0), n0)
+  $ old *u8 = fs_cstr(fs_dupn(&b[0], n0 - 1))
+  eq("chdir", \80(fs_cstr(dir)), 0)
+  $ n s64 = \79(&b[0], 4096)
+  ; on a Mac /tmp is a link, so the end is what counts
+  ck("getcwd_there", sends(%Str{ p: &b[0], n: n - 1 }, dir), n)
+  eq("relative", \21("a.txt".p, 0), 0)
+  eq("getcwd_small", \79(&b[0], 3), -34)
+  eq("chdir_missing", \80("none".p), -2)
+  \80(old)
+  $ e s64 = \89("/proc/self/exe".p, &b[0], 4096)
+  ck("exe_path", (e > 1) && (b[0] == `/), e)
+  ? e > 0 {
+    exe = fs_dupn(&b[0], e)
+    eq("exe_there", \21(exe.p, 1), 0)
+  }
+  eq("exe_cut", \89("/proc/self/exe".p, &b[0], 5), 5)
+}
+
+@ t_pipes () v {
+  $~ p [2]s32
+  $~ b [16]u8
+  eq("pipe", \22(&p[0]), 0)
+  $ r s64 = s64(p[0])
+  $ w s64 = s64(p[1])
+  $~ pf [2]%PollFd
+  pf[0] = %PollFd{ fd: p[0], ev: s16(1), rev: s16(0) }
+  pf[1] = %PollFd{ fd: s32(-1), ev: s16(1), rev: s16(7) }
+  $ t s64 = now_ns()
+  eq("poll_time", \7(&pf[0], 2, 30), 0)
+  $ took s64 = (now_ns() - t) / 1000000
+  ck("poll_waited", (took >= 29) && (took < 2000), took)
+  eq("poll_skips", s64(pf[1].rev), 0)
+  \1(w, "abc".p, 3)
+  eq("poll_ready", \7(&pf[0], 2, -1), 1)
+  eq("poll_in", s64(pf[0].rev), 1)
+  $ d s64 = \32(w)
+  ck("dup", d > w, d)
+  \3(w)
+  eq("pipe_read", \0(r, &b[0], 16), 3)
+  eq("poll_other_end", \7(&pf[0], 1, 0), 0)
+  \3(d)
+  \7(&pf[0], 1, 1000)
+  ck("poll_hup", (s64(pf[0].rev) & 16) != 0, s64(pf[0].rev))
+  eq("pipe_end", \0(r, &b[0], 16), 0)
+  \3(r)
+  eq("poll_closed", \7(&pf[0], 1, 0), 1)
+  eq("poll_nval", s64(pf[0].rev), 32)
+
+  eq("pipe2", \293(&p[0], O_CLOEXEC | 2048), 0)
+  eq("pipe2_nonblock", \0(s64(p[0]), &b[0], 16), -11)
+  eq("dup2", \33(s64(p[1]), 60), 60)
+  ; the same program, started as a child, looks which of the three it has (see main)
+  $~ av [5]%Str
+  av[0] = exe
+  av[1] = "holds"
+  av[2] = "60"
+  av[3] = \fmt("{}", p[0])
+  av[4] = \fmt("{}", p[1])
+  ?? run(&av[0], 5, 5000) {
+    |Ok(x) {
+      eq("cloexec", x.code, 1)
+    }
+    |Err(e) {
+      eq("cloexec", e, 1)
+    }
+  }
+  \3(60)
+  \3(s64(p[0]))
+  \3(s64(p[1]))
+}
+
+; ---- memory and time ---------------------------------------------------------------------------------
+
+; the signal that ends a child which reads, or writes, the byte at p; 0 when nothing does
+@ touch (p *u8, write b) s64 {
+  $ kid s64 = fork()
+  ? kid == 0 {
+    ? write {
+      \store(*s64(p), 1)
+    } : ? \load(*s64(p)) == 1 {
+      ex(0)
+    }
+    ex(0)
+  }
+  $~ st s32 = 0
+  \61(kid, &st, 0, 0)
+  ; a Mac says SIGBUS (7) for a page that may not be used, and SIGSEGV for one that is not there
+  ? (s64(st) & 127) == 7 {
+    ^ 11
+  }
+  ^ s64(st) & 127
+}
+
+@ t_memory () v {
+  $ p s64 = \9(0, 1 << 20, 3, 34, -1, 0)
+  ck("mmap", p > 0, p)
+  $ m *u8 = *u8(p)
+  $~ sum s64 = 0
+  * i 0 (1 << 20) {
+    sum += s64(m[i])
+  }
+  eq("mmap_zero", sum, 0)
+  m[0] = 1
+  m[(1 << 20) - 1] = 2
+  eq("mmap_empty", \9(0, 0, 3, 34, -1, 0), -22)
+  eq("mmap_huge", \9(0, 1 << 62, 3, 34, -1, 0), -12)
+  eq("mprotect", \10(m + 65536, 65536, 0), 0)
+  eq("mprotect_small", \10(m + 4096, 4096, 0), 0)
+  eq("mprotect_stops", touch(m + 65536, 0), 11)
+  eq("mprotect_spares", touch(m, 1), 0)
+  eq("mprotect_back", \10(m + 65536, 65536, 3), 0)
+  eq("mprotect_works", touch(m + 65536, 1), 0)
+  eq("munmap_part", \11(m + 131072, 65536), 0)
+  eq("munmap_part_gone", touch(m + 131072, 0), 11)
+  eq("munmap_part_spares", touch(m + 196608, 0), 0)
+  eq("munmap", \11(m, 1 << 20), 0)
+  ; 5 pages of 4096 bytes: with larger pages the last one is shared with nobody, and must go too
+  $ q *u8 = mm(20480)
+  set(q, 7, 20480)
+  eq("munmap_head", \11(q, 4096), 0)
+  eq("munmap_head_spares", touch(q + 4096, 0), 0)
+  \11(q + 4096, 16384)
+  eq("munmap_tail_gone", touch(q + 20472, 0), 11)
+  $~ fails s64 = 0
+  * i 0 2000 {
+    $ z *u8 = mm(20480)
+    ? z == *u8(0) {
+      fails += 1
+    } : {
+      z[20479] = 1
+      mu(z, 20480)
+    }
+  }
+  eq("mmap_many", fails, 0)
+  $ fd s64 = \2(at("map"), O_RDWR | O_CREAT, 420)
+  \1(fd, "mapped file".p, 11)
+  $ f s64 = \9(0, 11, 1, 2, fd, 0)
+  ck("mmap_file", f > 0, f)
+  ? f > 0 {
+    ck("mmap_file_text", beq(*u8(f), "mapped file".p, 11), 0)
+    eq("munmap_file", \11(f, 11), 0)
+  }
+  $ closed s64 = \9(0, 4096, 0, 34, -1, 0)
+  ck("mmap_no_access", closed > 0, closed)
+  eq("munmap_no_access", \11(closed, 4096), 0)
+  $ twice s64 = \9(0, 4096, 3, 34, -1, 0)
+  eq("munmap_once", \11(twice, 4096), 0)
+  eq("munmap_again", \11(twice, 4096), 0)
+  \3(fd)
+}
+
+@ t_time () v {
+  $~ a %TSpec
+  $~ c %TSpec
+  eq("clock_real", \228(0, &a), 0)
+  ck("clock_year", (a.sec > 1735689600) && (a.sec < 4102444800), a.sec)
+  ck("clock_nsec", (a.nsec >= 0) && (a.nsec < 1000000000), a.nsec)
+  $ t s64 = now_ns()
+  nap(20)
+  $ took s64 = (now_ns() - t) / 1000
+  ck("sleep", (took >= 20000) && (took < 2000000), took)
+  eq("clock_cpu", \228(2, &c), 0)
+  ck("clock_cpu_small", (c.sec >= 0) && (c.sec < 60), c.sec)
+  eq("clock_thread", \228(3, &c), 0)
+  eq("clock_bad", \228(99, &c), -22)
+  $~ steps s64 = 0
+  $~ last s64 = now_ns()
+  * i 0 1000 {
+    $ n s64 = now_ns()
+    ? n < last {
+      steps += 1
+    }
+    last = n
+  }
+  eq("clock_forward", steps, 0)
+  $~ r [32]u8
+  eq("random", \318(&r[0], 32, 0), 32)
+  $~ x s64 = 0
+  * i 0 32 {
+    x = x | s64(r[i])
+  }
+  ck("random_bytes", x != 0, x)
+}
+
+; ---- processes --------------------------------------------------------------------------------------------
+
+; a child that ends itself with signal n: the raw status
+@ self_kill (n s64) s64 {
+  $ kid s64 = fork()
+  ? kid == 0 {
+    \62(pid(), n)
+    nap(3000)
+    ex(0)
+  }
+  $~ st s32 = 0
+  \61(kid, &st, 0, 0)
+  ^ s64(st)
+}
+
+; a child under a limit: 0 writes on and on to a file, 1 counts for ever, 2 opens files
+@ limited (what s64, most s64, work s64) s64 {
+  $ kid s64 = fork()
+  ? kid == 0 {
+    $~ l [2]s64
+    l[0] = most
+    l[1] = most + 2
+    ? \160(what, &l[0]) != 0 {
+      ex(99)
+    }
+    \160(4, &l[0])
+    $~ n s64 = 0
+    ? work == 0 {
+      $ fd s64 = \2(at("big"), O_WRONLY | O_CREAT, 420)
+      * n < 100 {
+        \1(fd, mm(65536), 65536)
+        n += 1
+      }
+    } : ? work == 1 {
+      $ t s64 = now_ns()
+      * (now_ns() - t) < 8000000000 {
+        n += 1
+      }
+    } : {
+      * n < 100 {
+        ? \2("/dev/null".p, 0, 0) == -24 {
+          ex(42)
+        }
+        n += 1
+      }
+    }
+    ex(0)
+  }
+  $~ st s32 = 0
+  \61(kid, &st, 0, 0)
+  ? (s64(st) & 127) == 0 {
+    ^ (s64(st) >> 8) & 255
+  }
+  ^ 1000 + (s64(st) & 127)
+}
+
+@ t_process () v {
+  $~ st s32 = 0
+  ck("getpid", pid() > 0, pid())
+  $ me s64 = pid()
+  $ kid s64 = fork()
+  ? kid == 0 {
+    ? \110() != me {
+      ex(1)
+    }
+    nap(50)
+    ex(263)                        ; the low 8 bits: 7
+  }
+  ck("fork", kid > 0, kid)
+  eq("wait_running", \61(kid, &st, 1, 0), 0)
+  eq("wait", \61(kid, &st, 0, 0), kid)
+  eq("wait_code", s64(st), 7 << 8)
+  eq("wait_nobody", \61(-1, &st, 0, 0), -10)
+  ; signals whose numbers differ on a Mac, and some that do not
+  eq("signal_kill", self_kill(9) & 127, 9)
+  eq("signal_term", self_kill(15) & 127, 15)
+  eq("signal_bus", self_kill(7) & 127, 7)
+  eq("signal_usr1", self_kill(10) & 127, 10)
+  eq("signal_usr2", self_kill(12) & 127, 12)
+  eq("signal_sys", self_kill(31) & 127, 31)
+  eq("signal_bad", \62(me, 99), -22)
+  eq("signal_none", \62(me, 0), 0)
+  eq("signal_nobody", \62(99999999, 0), -3)
+
+  $ k2 s64 = fork()
+  ? k2 == 0 {
+    * 1 {
+      nap(1000)
+    }
+  }
+  \62(k2, 19)
+  eq("stop", \61(k2, &st, 2, 0), k2)
+  eq("stop_status", s64(st), 0x137F)
+  \62(k2, 18)
+  eq("continue", \61(k2, &st, 8, 0), k2)
+  eq("continue_status", s64(st), 0xFFFF)
+  \62(k2, 9)
+  \61(k2, &st, 0, 0)
+
+  ; a group: the child starts another one, and one kill ends both
+  $~ p [2]s32
+  \293(&p[0], O_CLOEXEC)
+  $ k3 s64 = fork()
+  ? k3 == 0 {
+    \109(0, 0)
+    fork()
+    \1(s64(p[1]), "x".p, 1)
+    * 1 {
+      nap(1000)
+    }
+  }
+  \3(s64(p[1]))
+  $~ b [4]u8
+  \0(s64(p[0]), &b[0], 1)
+  \0(s64(p[0]), &b[0], 1)
+  eq("kill_group", \62(-k3, 9), 0)
+  eq("kill_group_all", \0(s64(p[0]), &b[0], 1), 0)
+  \3(s64(p[0]))
+  \61(k3, &st, 0, 0)
+  eq("setpgid_nobody", \109(99999999, 0), -3)
+
+  $ k4 s64 = fork()
+  ? k4 == 0 {
+    ex(\141(0, 0, 19) & 255)     ; the lowest: going back up is for the administrator
+  }
+  \61(k4, &st, 0, 0)
+  eq("setpriority", s64(st), 0)
+  ? MAC {
+    eq("prctl", \157(1, 9, 0, 0, 0), -22)
+  } : {
+    ck("prctl", 1, 0)
+  }
+  eq("limit_file_size", limited(1, 100000, 0), 1025)
+  eq("limit_cpu", limited(0, 1, 1), 1024)
+  eq("limit_files", limited(7, 20, 2), 42)
+  eq("limit_memory_taken", limited(9, 1 << 40, 2), 0)
+  eq("limit_bad", \160(77, &b[0]), -22)
+  eq("pidfd_open", \434(99999999, 0), nopid())
+  eq("no_such_call", \9999(0), -38)
+}
+
+; macOS has no pidfd_open at all; Linux looks for the process
+@ nopid () s64 {
+  ? MAC {
+    ^ -38
+  }
+  ^ -3
+}
+
+; ---- child programs ------------------------------------------------------------------------------------------
+
+@ sh (text %Str, ms s64) %Run {
+  $~ av [3]%Str = ["/bin/sh", "-c", ""]
+  av[2] = text
+  ?? run(&av[0], 3, ms) {
+    |Ok(r) {
+      ^ r
+    }
+    |Err(e) {
+      ^ %Run{ code: e, sig: 0, timed_out: 0, out: "", err: "", wall_ns: 0, user_ns: 0 }
+    }
+  }
+  ^ %Run{ code: -1, sig: 0, timed_out: 0, out: "", err: "", wall_ns: 0, user_ns: 0 }
+}
+
+@ t_run () v {
+  $ r1 %Run = sh("echo out; echo err >&2; exit 3", 0)
+  eq("run_code", r1.code, 3)
+  ck("run_out", r1.out == "out\n", r1.out.n)
+  ck("run_err", r1.err == "err\n", r1.err.n)
+  $ r2 %Run = sh("printf %s \"$PATH\"", 0)
+  ck("run_env", r2.out == env("PATH"), r2.out.n)
+  $ r3 %Run = sh("kill -USR1 $$", 0)
+  eq("run_signal", r3.sig, 10)
+  $ r4 %Run = sh("sleep 5", 200)
+  ck("run_timeout", r4.timed_out && (r4.sig == 9), r4.sig)
+  ck("run_timeout_wall", (r4.wall_ns >= 200000000) && (r4.wall_ns < 3000000000), r4.wall_ns)
+  $ r5 %Run = sh("sleep 4 & echo left", 0)
+  ck("run_left_behind", (r5.out == "left\n") && (r5.wall_ns < 3000000000), r5.wall_ns)
+  $ r6 %Run = sh("exec >&- 2>&-; sleep 0.3; exit 9", 5000)
+  eq("run_closed_output", r6.code, 9)
+  $ r7 %Run = sh("i=0; while [ $i -lt 8000 ]; do echo 0123456789012345678901234567890123456789; echo 01234567890123456789 >&2; i=$((i+1)); done", 10000)
+  eq("run_much_out", r7.out.n, 328000)
+  eq("run_much_err", r7.err.n, 168000)
+  ck("run_user_time", (r7.user_ns > 0) && (r7.user_ns < 10000000000), r7.user_ns)
+  $~ none [1]%Str = ["no-such-program-here"]
+  ?? run(&none[0], 1, 0) {
+    |Ok(r) {
+      eq("run_missing", r.code, -2)
+    }
+    |Err(e) {
+      eq("run_missing", e, -2)
+    }
+  }
+  $~ av [3]%Str = ["sh", "-c", "pwd; echo $ONE"]
+  $~ ev [2]%Str = ["PATH=/usr/bin:/bin", "ONE=two"]
+  ?? pspawn(%Cmd{ argv: &av[0], nargv: 3, envs: &ev[0], nenvs: 2, cwd: dir, timeout_ms: 0 }) {
+    |Ok(r) {
+      ck("run_cwd_env", sends(r.out, fs_cat(dir, "\ntwo\n")), r.out.n)
+    }
+    |Err(e) {
+      eq("run_cwd_env", e, 0)
+    }
+  }
+  ?? write_file(fs_cat(dir, "/script"), "#!/bin/sh\nexit 5\n") {
+    |Ok(n) {
+    }
+    |Err(e) {
+    }
+  }
+  \90(at("script"), 493)
+  eq("run_shared", run_shared(fs_cat(dir, "/script")), 5)
+
+  $ kid s64 = fork()
+  ? kid == 0 {
+    $ m *u8 = mm(32 << 20)
+    set(m, 1, 32 << 20)
+    $ t s64 = now_ns()
+    * (now_ns() - t) < 100000000 {
+    }
+    ex(0)
+  }
+  ?? wait4(kid, 0) {
+    |Ok(w) {
+      ck("usage_time", ((w.user_ns + w.sys_ns) > 20000000) && ((w.user_ns + w.sys_ns) < 5000000000), w.user_ns + w.sys_ns)
+      ck("usage_memory", (w.maxrss_kb >= 32768) && (w.maxrss_kb < 2000000), w.maxrss_kb)
+    }
+    |Err(e) {
+      eq("usage_time", e, 0)
+    }
+  }
+}
+
+@ t_jobs () v {
+  $~ args [24]%Str
+  $~ jobs [8]%Cmd
+  $~ res [8]%JobRes
+  * i 0 8 {
+    args[3 * i] = "/bin/sh"
+    args[(3 * i) + 1] = "-c"
+    args[(3 * i) + 2] = \fmt("sleep 0.0{}; echo job {}; exit {}", 8 - i, i, i)
+    jobs[i] = %Cmd{ argv: &args[3 * i], nargv: 3, envs: *%Str(0), nenvs: 0, cwd: "", timeout_ms: 5000 }
+  }
+  args[6] = "no-such-program-here"
+  args[14] = "sleep 5"
+  jobs[4].timeout_ms = 100
+  $ t s64 = now_ns()
+  eq("jobs", val(jobs_run(&jobs[0], 8, 3, &res[0])), 0)
+  $~ good s64 = 0
+  * i 0 8 {
+    ? (i != 2) && (i != 4) {
+      ? (res[i].code == i) && (res[i].out == \fmt("job {}\n", i)) && (res[i].spawn_err == 0) {
+        good += 1
+      }
+    }
+  }
+  eq("jobs_good", good, 6)
+  eq("jobs_missing", res[2].spawn_err, -2)
+  ck("jobs_timeout", res[4].timed_out && (res[4].sig == 9), res[4].sig)
+  ck("jobs_wall", (now_ns() - t) < 4000000000, now_ns() - t)
+}
+
+; ---- threads ----------------------------------------------------------------------------------------------------
+
+$~ count s64 = 0
+$~ gate %Lock
+$~ cell *s64
+$~ ids [8]s64
+
+@ adder (n s64) v {
+  ids[n] = \186()
+  * i 0 20000 {
+    acquire(&gate)
+    count += 1
+    release(&gate)
+  }
+}
+
+; most of the 1 MB stack in use
+@ deep (n s64) v {
+  $~ room [900000]u8
+  set(&room[0], u8(n), 900000)
+  $~ x s64 = 0
+  * i 0 900 {
+    x += s64(room[i * 1000])
+  }
+  \xadd(&count, x)
+}
+
+@ waker (x s64) v {
+  nap(50)
+  \store(cell, 1)
+  \202(cell, 1, 1, 0)
+}
+
+@ quitter (x s64) v {
+  \xadd(&count, 1)
+  \60(3)
+  \xadd(&count, 100)
+}
+
+@ t_threads () v {
+  $~ t [8]*%Thread
+  $~ made s64 = 0
+  * i 0 8 {
+    t[i] = spawn(@adder, i)
+    ? t[i] != *%Thread(0) {
+      made += 1
+    }
+  }
+  eq("threads", made, 8)
+  * i 0 8 {
+    ? t[i] != *%Thread(0) {
+      join(t[i])
+    }
+  }
+  eq("threads_count", count, 160000)
+  $~ same s64 = 0
+  * i 0 8 {
+    * j 0 i {
+      ? ids[i] == ids[j] {
+        same += 1
+      }
+    }
+  }
+  eq("threads_ids", same, 0)
+  count = 0
+  join(spawn(@deep, 3))
+  eq("thread_stack", count, 2700)
+  count = 0
+  * i 0 200 {
+    join(spawn(@quitter, 0))
+  }
+  eq("thread_exit", count, 200)
+
+  cell = *s64(mm(4096))
+  $~ ts %TSpec = %TSpec{ sec: 0, nsec: 30000000 }
+  $ was s64 = now_ns()
+  eq("futex_time", \202(cell, 0, 0, &ts), -110)
+  $ took s64 = (now_ns() - was) / 1000000
+  ck("futex_waited", (took >= 29) && (took < 2000), took)
+  eq("futex_changed", \202(cell, 0, 5, 0), -11)
+  eq("futex_wake_none", \202(cell, 1, 1, 0), 0)
+  $ w *%Thread = spawn(@waker, 0)
+  $ from s64 = now_ns()
+  * \load(cell) == 0 {
+    \202(cell, 0, 0, 0)
+  }
+  ck("futex_woken", (now_ns() - from) < 2000000000, now_ns() - from)
+  join(w)
+}
+
+; ---- sockets ------------------------------------------------------------------------------------------------------
+
+@ t_net () v {
+  $ l s64 = val(tcp_listen("127.0.0.1", 0))
+  ck("listen", l >= 0, l)
+  $ port s64 = val(tcp_port(l))
+  ck("port", (port > 0) && (port < 65536), port)
+  eq("bind_taken", val(tcp_listen("127.0.0.1", port)), -98)
+  $ c s64 = val(tcp_dial("127.0.0.1", port, 2000))
+  ck("connect", c >= 0, c)
+  $~ from %SockAddr
+  $~ len u32 = 16
+  $ s s64 = \288(l, &from, &len, 0)
+  ck("accept", s >= 0, s)
+  eq("accept_family", s64(from.fam), 2)
+  eq("accept_from", s64(from.addr), s64(ip4(127, 0, 0, 1)))
+  eq("accept_length", s64(len), 16)
+  $~ b [64]u8
+  eq("recv_empty", \0(c, &b[0], 64), -11)
+  eq("recv_time", val(tcp_read(c, &b[0], 64, 30)), -110)
+  eq("send", val(tcp_send(c, "ping".p, 4, 1000)), 4)
+  eq("recv", \0(s, &b[0], 64), 4)
+  ck("recv_text", beq(&b[0], "ping".p, 4), s64(b[0]))
+  \1(s, "pong".p, 4)
+  net_wait(c, 1, 2000)
+  eq("recv_peek", \45(c, &b[0], 64, 0x42, 0, 0), 4)
+  eq("recv_back", val(tcp_read(c, &b[0], 64, 1000)), 4)
+  $~ one s32 = 1
+  eq("nodelay", \54(c, 6, 1, &one, 4), 0)
+  eq("keepalive", \54(c, 1, 9, &one, 4), 0)
+  $~ got s32 = 0
+  len = 4
+  \55(c, 1, 3, &got, &len)
+  eq("socket_type", s64(got), 1)
+  eq("option_bad", \54(c, 1, 9999, &one, 4), -92)
+  eq("peer", \52(c, &from, &len), 0)
+  eq("shutdown", \48(s, 1), 0)
+  eq("recv_end", val(tcp_read(c, &b[0], 64, 1000)), 0)
+  \3(s)
+  ; the other side is gone: an error in the end, and never a signal
+  $~ e s64 = 0
+  $~ tries s64 = 0
+  * (e >= 0) && (tries < 100) {
+    e = val(tcp_send(c, "x".p, 1, 100))
+    tries += 1
+    nap(1)
+  }
+  ck("send_closed", (e == -32) || (e == -104), e)
+  \3(c)
+  \3(l)
+  eq("connect_refused", val(tcp_dial("127.0.0.1", port, 2000)), -111)
+
+  ; the one that listens does not wait; the one it accepts does, as on Linux
+  $ l2 s64 = \41(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)
+  $ sa %SockAddr = sa4(ip4(127, 0, 0, 1), 0)
+  eq("bind", \49(l2, &sa, 16), 0)
+  eq("listen_raw", \50(l2, 4), 0)
+  eq("accept_nobody", \43(l2, 0, 0), -11)
+  $ c2 s64 = val(tcp_dial("127.0.0.1", sock_port(l2), 2000))
+  net_wait(l2, 1, 2000)
+  $ s2 s64 = \43(l2, 0, 0)
+  ck("accept_plain", s2 >= 0, s2)
+  $ kid s64 = fork()
+  ? kid == 0 {
+    nap(50)
+    \1(c2, "late".p, 4)
+    ex(0)
+  }
+  eq("accept_waits", \0(s2, &b[0], 64), 4)
+  $~ st s32 = 0
+  \61(kid, &st, 0, 0)
+  \3(s2)
+  \3(c2)
+  \3(l2)
+
+  $ s6 s64 = \41(10, SOCK_STREAM, 0)
+  ? s6 >= 0 {
+    $~ words [4]s64
+    $ a6 *u8 = *u8(&words[0])
+    a6[0] = 10
+    a6[23] = 1                     ; ::1
+    $~ r s64 = \49(s6, a6, 28)
+    ? r == -99 {
+      r = 0                        ; this computer has no IPv6 address
+    }
+    eq("bind_ipv6", r, 0)
+    len = 28
+    \51(s6, a6, &len)
+    eq("ipv6_family", s64(a6[0]) | (s64(a6[1]) << 8), 10)
+    \3(s6)
+  } : {
+    eq("bind_ipv6", s6, -97)
+    ck("ipv6_family", 1, 0)
+  }
+  $ un s64 = \41(1, SOCK_STREAM, 0)
+  $~ path [14]s64
+  $ ua *u8 = *u8(&path[0])
+  ua[0] = 1
+  $ up %Str = fs_cat(dir, "/sock")
+  cp(&ua[2], up.p, up.n)
+  eq("bind_unix", \49(un, ua, up.n + 3), 0)
+  eq("listen_unix", \50(un, 1), 0)
+  $ uc s64 = \41(1, SOCK_STREAM, 0)
+  eq("connect_unix", \42(uc, ua, up.n + 3), 0)
+  \3(uc)
+  \3(un)
+}
+
+@! () s64 {
+  ? (argc() == 5) && (arg(1) == "holds") {
+    ; the child of t_pipes: a bit for each of its three file numbers that is open here
+    $~ s %RawStat
+    $~ open s64 = 0
+    * i 0 3 {
+      ? \5(nat(arg(i + 2)), &s) == 0 {
+        open += 1 << i
+      }
+    }
+    ^ open
+  }
+  ck("arguments", (argc() >= 1) && (arg(0).n > 0), argc())
+  ck("environment", env("PATH").n > 0, env("PATH").n)
+  ?? tmpdir("vibe-layer") {
+    |Ok(d) {
+      dir = d
+    }
+    |Err(e) {
+      eq("tmpdir", e, 0)
+      ^ 1
+    }
+  }
+  t_open()
+  t_names()
+  t_list()
+  t_folder()
+  t_pipes()
+  t_memory()
+  t_time()
+  t_process()
+  t_run()
+  t_jobs()
+  t_threads()
+  t_net()
+  eq("remove_all", val(rmtree(dir)), 0)
+  ? bad > 0 {
+    \print("{} checks failed\n", bad)
+    ^ 1
+  }
+  ps("all good\n")
+  ^ 0
+}

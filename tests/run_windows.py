@@ -11,8 +11,12 @@ and compares its text and exit status with the comments at the top of the test, 
 does. Each tests/err/*.vibe must fail to compile with the message it names. A few programs are
 built once more from a copy with Windows line endings (crlf/NAME).
 
-On Windows the programs run as they are; anywhere else through wine. The compiler may be a
-Linux program or an .exe. The tests named in tests/windows_unsupported.txt are reported as SKIP
+It also checks that stdlib/windows/fs.vibe still has the same text as stdlib/fs.vibe, except
+for the parts that are different on purpose.
+
+On Windows the programs run as they are; anywhere else through wine, with VIBE_TEST_WINE=1 set,
+so that a test can leave out what Wine does not do. The compiler may be a Linux program or an
+.exe. The tests named in tests/windows_unsupported.txt are reported as SKIP
 with their reason; each line there is `name  reason`, and lines starting with # are comments.
 """
 
@@ -65,9 +69,10 @@ def unsupported():
 
 def call(cmd):
     """Run cmd; its exit status (None when it took too long) and what it wrote."""
+    env = dict(os.environ)
     if cmd[0].lower().endswith(".exe") and not WINDOWS:
         cmd = ["wine"] + cmd
-    env = dict(os.environ)
+        env["VIBE_TEST_WINE"] = "1"
     env.setdefault("VIBE_LIB", os.path.join(ROOT, "vibelang", "stdlib"))
     p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, env=env, start_new_session=not WINDOWS)
@@ -126,6 +131,29 @@ def run_err(vibec, src, exe):
     return None
 
 
+def shared_part(path):
+    """The text of an fs.vibe that both systems share: no header, no tmpdir, no paths."""
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    text = text[text.index("\n$$ "):text.index("\n; ---- paths")]
+    out = []
+    for piece in text.split("\n\n"):
+        if "\n@ tmp_root " not in "\n" + piece and "\n@ tmpdir " not in "\n" + piece:
+            out.append(piece.strip("\n"))
+    return out
+
+
+def run_same(vibec, src, exe):
+    shared = os.path.join(os.path.dirname(os.path.dirname(src)), "fs.vibe")
+    a, b = shared_part(shared), shared_part(src)
+    for x, y in zip(a, b):
+        if x != y:
+            return "not the same as ../fs.vibe\n  there: %r\n  here:  %r" % (x, y)
+    if len(a) != len(b):
+        return "%d parts, and ../fs.vibe has %d" % (len(b), len(a))
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser(description="VIBE tests for --target=windows")
     ap.add_argument("names", nargs="*")
@@ -143,7 +171,7 @@ def main():
     jobs, skipped = [], []
 
     def add(name, how, src):
-        base = os.path.basename(src)[:-5]
+        base = name[:-5] if how is run_same else os.path.basename(src)[:-5]
         if a.names and base not in a.names and name not in a.names:
             return
         if base in skip:
@@ -163,6 +191,7 @@ def main():
     for src in good:
         if os.path.basename(src)[:-5] in CRLF:
             add("crlf/" + os.path.basename(src), run_crlf, src)
+    add("windows/fs.vibe", run_same, os.path.join(ROOT, "vibelang", "stdlib", "windows", "fs.vibe"))
     for src in files("err"):
         add("err/" + os.path.basename(src), run_err, src)
 

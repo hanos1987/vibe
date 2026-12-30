@@ -3,8 +3,8 @@
 ; A Vibe program reaches the system through \N(...), which is a Linux system call, and \clone. On
 ; another system the compiler turns \N(a, b) into an ordinary call of the Vibe function
 ; __sysN(a, b, 0, 0, 0, 0), and \clone(f, arg, top, tid) into __sys_clone(f, arg, top, tid). Those
-; functions are in the system layer, the library file windows/os_layer.vibe, which calls the
-; system's own libraries. Every build for that system loads it, and a program pays only for the
+; functions are in the system layer, the library file windows/os_layer.vibe or
+; macos/os_layer.vibe, which calls the system's own libraries. Every build for that system loads it, and a program pays only for the
 ; functions it reaches (prune_all).
 ;
 ;   em_syscall(f, d, num, args)     the system call num with the vregs args, its result in vreg d
@@ -21,7 +21,7 @@
     ^
   }
   $~ grp %Vec<%Decl> = vnew<%Decl>()
-  fe_load(f, fs_cat(sc_stdlib(), "/windows/os_layer.vibe"), "", 0, &grp, 0)
+  fe_load(f, \fmt("{}/{}/os_layer.vibe", sc_stdlib(), os_folder(f.os)), "", 0, &grp, 0)
   ^
 }
 

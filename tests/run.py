@@ -78,6 +78,8 @@ def run_ok(path, extra, target, compiler):
     run_cmd = ["node", WASMRUN, tmp] if target == "wasm" else [tmp]
     try:
         r = subprocess.run(run_cmd, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired as e:
+        return False, "still running after 60 s, stopped\n  stdout so far: %r" % (e.stdout,)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)

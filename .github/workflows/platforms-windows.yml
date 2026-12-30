@@ -20,10 +20,18 @@ jobs:
           ./vibec compiler/vibec.vibe --target=windows -o dist/again.exe
           cmp dist/vibec.exe dist/again.exe
           sha256sum bin/vibec dist/vibec.exe
-      - name: The Linux tests
-        run: python3 tests/run.py | grep -v '^PASS'
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with: { name: vibec-exe, path: dist/vibec.exe }
+  linux-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          python3 tests/run.py > log.txt; r=$?
+          grep -v '^PASS' log.txt
+          exit $r
+        shell: bash {0}
   windows:
     needs: linux
     strategy:
