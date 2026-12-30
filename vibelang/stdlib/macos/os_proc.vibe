@@ -3,7 +3,8 @@
 ;
 ; What macOS does not have: pidfd_open (434), so proc.vibe and jobs.vibe have versions of their
 ; own in this folder; prctl (157), so a child does not end by itself when its parent goes; and
-; a limit on memory: it takes the number (RLIMIT_AS) and does nothing with it.
+; a useful limit on memory: RLIMIT_AS counts the libraries that all programs share, many GB, and
+; a limit below that is refused. boxrun.vibe has a version here that looks at the memory itself.
 
 @< "System" __m_c_getpid = getpid () s32
 @< "System" __m_c_getppid = getppid () s32
@@ -191,7 +192,7 @@ $~ __m_fork_lock s64 = 0
     ^ 6                            ; RLIMIT_MEMLOCK
   }
   ? l == 9 {
-    ^ 5                            ; RLIMIT_AS: accepted and not enforced
+    ^ 5                            ; RLIMIT_AS: -22 when it is below what is mapped now
   }
   ^ -1
 }

@@ -15,7 +15,7 @@
 ; ends with a signal: 24 for processor time, 25 for file size. Over mem, a request for memory
 ; fails; what the program does then is up to it. The program must not start a new session
 ; (setsid): what it started there would not be stopped.
-; windows/boxrun.vibe says what is different on Windows.
+; windows/boxrun.vibe and macos/boxrun.vibe say what is different there.
 
 <<"proc.vibe"
 

@@ -185,6 +185,11 @@
 ; out: ok jobs_missing
 ; out: ok jobs_timeout
 ; out: ok jobs_wall
+; out: ok box_under
+; out: ok box_over
+; out: ok box_fast
+; out: ok box_fast_stopped_at
+; out: ok box_group
 ; out: ok threads
 ; out: ok threads_count
 ; out: ok threads_ids
@@ -234,6 +239,7 @@
 ; exit: 0
 <<"proc.vibe"
 <<"jobs.vibe"
+<<"boxrun.vibe"
 <<"net.vibe"
 <<"thread.vibe"
 <<"heap.vibe"
@@ -889,6 +895,65 @@ $~ low [64]u8
   ck("jobs_wall", (now_ns() - t) < 4000000000, now_ns() - t)
 }
 
+; ---- limited runs --------------------------------------------------------------------------------------------
+
+; as a child: use n pieces of 8 MB, with a point of text for each, then stay a moment
+@ fill (n s64) s64 {
+  * i 0 n {
+    $ p *u8 = mm(8388608)
+    ? p == *u8(0) {
+      ^ 7
+    }
+    set(p, 1, 8388608)
+    ps(".")
+  }
+  nap(300)
+  ^ 0
+}
+
+; this program as the child `what n`, with mb MB of memory; its text is counted and not shown
+@ boxed (what %Str, n %Str, mb s64) %BoxEnd {
+  $~ av [3]%Str
+  av[0] = exe
+  av[1] = what
+  av[2] = n
+  $~ x %Box = box(&av[0], 3)
+  x.secs = 30
+  x.mem = mb * 1048576
+  x.out_max = 0
+  ?? boxrun(&x) {
+    |Ok(r) {
+      ^ r
+    }
+    |Err(e) {
+      ^ %BoxEnd{ code: e, sig: 0, late: 0, text: 0, cut: 0, wall_ns: 0 }
+    }
+  }
+  ^ %BoxEnd{ code: -1, sig: 0, late: 0, text: 0, cut: 0, wall_ns: 0 }
+}
+
+; was it stopped for its memory? Linux refuses the memory, and the child ends with 7
+@ over (r %BoxEnd) b {
+  ? MAC {
+    ^ (r.sig == 9) && !r.late
+  }
+  ^ r.code == 7
+}
+
+@ t_box () v {
+  $ r1 %BoxEnd = boxed("fill", "8", 256)
+  ck("box_under", (r1.code == 0) && (r1.sig == 0) && (r1.text == 8), (r1.code * 1000) + r1.sig)
+  $ r2 %BoxEnd = boxed("fill", "24", 128)
+  ck("box_over", over(r2), (r2.code * 1000) + r2.sig)
+  ; one that would go on to 3 GB: how many MB did it get?
+  $ r3 %BoxEnd = boxed("fill", "384", 256)
+  ck("box_fast", over(r3), (r3.code * 1000) + r3.sig)
+  ck("box_fast_stopped_at", r3.text < 128, r3.text * 8)
+  ; the memory is used by a program that the child started
+  $ r4 %BoxEnd = boxed("group", "24", 128)
+  ck("box_group", over(r4), (r4.code * 1000) + r4.sig)
+}
+
 ; ---- threads ----------------------------------------------------------------------------------------------------
 
 $~ count s64 = 0
@@ -1099,6 +1164,23 @@ $~ ids [8]s64
     }
     ^ open
   }
+  ? (argc() == 3) && (arg(1) == "fill") {
+    ^ fill(nat(arg(2)))
+  }
+  ? (argc() == 3) && (arg(1) == "group") {
+    $~ av [3]%Str
+    av[0] = arg(0)
+    av[1] = "fill"
+    av[2] = arg(2)
+    ?? run(&av[0], 3, 0) {
+      |Ok(r) {
+        ^ r.code
+      }
+      |Err(e) {
+        ^ 1
+      }
+    }
+  }
   ck("arguments", (argc() >= 1) && (arg(0).n > 0), argc())
   ck("environment", env("PATH").n > 0, env("PATH").n)
   ?? tmpdir("vibe-layer") {
@@ -1120,6 +1202,7 @@ $~ ids [8]s64
   t_process()
   t_run()
   t_jobs()
+  t_box()
   t_threads()
   t_net()
   eq("remove_all", val(rmtree(dir)), 0)
