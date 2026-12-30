@@ -54,22 +54,24 @@ jobs:
           '@.Replace("`r","") | Set-Content -NoNewline -Encoding ascii C:\hello.sh
           wsl -d Ubuntu -u root -- bash /mnt/c/hello.sh
           exit $LASTEXITCODE
-      - name: The test suite
+      - name: The test suite, its folders side by side
         shell: powershell
         run: |
           $env:WSL_UTF8 = "1"
-          wsl -d Ubuntu -u root -- bash -c "cd ~/vibe && python3 tests/run.py > /mnt/c/tests.txt 2>&1; echo exit `$?; grep -v '^ok' /mnt/c/tests.txt | tail -40; tail -3 /mnt/c/tests.txt"
-  mac-probe:
-    # what the Mac computers can run: Rosetta, containers
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, macos-15-intel, macos-26]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
-    steps:
-      - run: |
-          sw_vers; uname -m; sysctl -n machdep.cpu.brand_string; sysctl kern.hv_support || true
-          arch -x86_64 /usr/bin/true && echo "Intel programs run here" || echo "no Rosetta"
-          command -v docker colima lima podman container || echo "no container tool"
-          clang --version | head -2; xcode-select -p; csrutil status || true
+          @'
+          cd ~/vibe
+          mkdir -p ~/logs
+          python3 tests/run.py > ~/logs/main.txt 2>&1 &
+          for d in lib json float; do
+            python3 tests/run.py --dir "tests/$d" > ~/logs/$d.txt 2>&1 &
+          done
+          wait
+          bad=0
+          for f in ~/logs/*.txt; do
+            echo "== $f"; grep -v '^PASS' "$f" | tail -60
+            grep -q ' 0 failed' "$f" || bad=1
+          done
+          exit $bad
+          '@.Replace("`r","") | Set-Content -NoNewline -Encoding ascii C:\suite.sh
+          wsl -d Ubuntu -u root -- bash /mnt/c/suite.sh
+          exit $LASTEXITCODE
