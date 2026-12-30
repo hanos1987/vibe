@@ -265,7 +265,7 @@
   * i < argc() {
     $ a %Str = arg(i)
     ? (a == "--version") || (a == "-V") {
-      ps("vibec 0.5.0\n")
+      ps("vibec 0.6.0\n")
       ^ 0
     } : ? (a == "-h") || (a == "--help") {
       ps(cli_help())

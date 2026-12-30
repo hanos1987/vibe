@@ -36,7 +36,7 @@ from .parser import ParseError
 from .lexer import LexError
 from .codegen import compile_program
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 USAGE = __doc__
 
