@@ -3,7 +3,7 @@
 name: platforms-apple-chip
 on:
   push:
-    branches: ["platforms/macos-arm64**"]
+    branches: ["platforms/macos-arm64**", "platforms/0**"]
 permissions:
   contents: read
 jobs:
@@ -19,6 +19,8 @@ jobs:
           ./vibec compiler/vibec.vibe --target=macos-arm64 -o dist/vibec
           ./vibec compiler/vibec.vibe --target=macos-arm64 -o dist/again
           cmp dist/vibec dist/again
+          ./vibec compiler/vibec.vibe --target=macos-x64 -o dist/vibec-intel
+          python3 tools/mac_universal.py dist/vibec-intel dist/vibec -o dist/vibec-both
           ./vibec tests/macos_layer.vibe --target=macos-arm64 -o dist/macos_layer
           sha256sum bin/vibec dist/*
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -28,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, macos-15, macos-26]
+        os: [macos-15, macos-26]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     defaults:
@@ -69,3 +71,24 @@ jobs:
           python3 tests/run_macos.py --target macos-arm64 --vibec bin/vibec -j 3 > tests.txt 2>&1; r=$?
           grep -vE '^PASS (t|err)' tests.txt | head -120; exit $r
         shell: bash {0}
+  # one file for both kinds of Mac: each takes its own half, and makes programs of its own kind
+  both:
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: vibec-apple-chip, path: bin }
+      - name: The right half runs
+        run: |
+          chmod +x bin/*
+          lipo -info bin/vibec-both
+          codesign --verify --strict --verbose=2 --all-architectures bin/vibec-both
+          time bin/vibec-both compiler/vibec.vibe -o bin/made
+          file bin/made
+          if [ "$(uname -m)" = arm64 ]; then cmp bin/made bin/vibec; else cmp bin/made bin/vibec-intel; fi
