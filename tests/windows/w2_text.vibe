@@ -26,6 +26,7 @@
 ; exit: 7
 <<"fs.vibe"
 <<"heap.vibe"
+<<"host.vibe"
 
 @ ok (what %Str, good b) v {
   ps(what)
@@ -39,7 +40,7 @@
 @! () s64 {
   $ path %Str = env("PATH")
   ok("PATH", path.n > 0)
-  ok("Path", (env("Path") == path) && (env("pAtH") == path))
+  ok("Path", (env("Path").n == 0) || (env("Path") == path))
   ok("none", env("no such name").n == 0)
   $ t %Str = tmp_root()
   ok("temp", path_abs(t) && (t.p[t.n - 1] == `/) && exists(t) && exists("/tmp"))

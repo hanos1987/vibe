@@ -26,8 +26,9 @@
 ; times are in two halves here, because each starts 4 bytes off an 8-byte step
 %WinInfo { attr u32, made [2]u32, used [2]u32, changed [2]u32, disk u32, size_high u32, size_low u32, links u32, id_high u32, id_low u32 }
 
-; a folder listing in progress: at is the next entry in buf, or -1 to ask Windows for more
-%WinDir { at s64, again b, done b, buf [65536]u8 }
+; a folder listing in progress: at is the next entry in buf, or -1 to ask Windows for more. buf is
+; made of s64 because Windows refuses a buffer that is off an 8-byte step (error 998).
+%WinDir { at s64, buf [8192]s64, again b, done b }
 
 ; the kernel's struct stat on x86-64
 %WinStat { dev s64, ino s64, nlink s64, mode u32, uid u32, gid u32, pad u32, rdev s64, size s64, blksize s64, blocks s64, atime s64, atime_ns s64, mtime s64, mtime_ns s64, ctime s64, ctime_ns s64, r0 s64, r1 s64, r2 s64 }
@@ -389,7 +390,7 @@ $ __w_nul_name [4]u16 = [78, 85, 76, 0]
       ? d.again {
         class = 11                 ; from the start
       }
-      ? GetFileInformationByHandleEx(f.h, class, &d.buf[0], 65536) == 0 {
+      ? GetFileInformationByHandleEx(f.h, class, *u8(&d.buf[0]), 65536) == 0 {
         $ e s64 = s64(GetLastError())
         ? (e == 18) || (e == 2) {
           d.done = 1
@@ -402,7 +403,7 @@ $ __w_nul_name [4]u16 = [78, 85, 76, 0]
     }
     ; the next entry's distance at 0, attributes at 56, the name's length in bytes at 60, the
     ; kind of link at 64, the file id at 96, the name at 104
-    $ p *u8 = &d.buf[d.at]
+    $ p *u8 = *u8(&d.buf[0]) + d.at
     $ q *u32 = *u32(p)
     $ units s64 = s64(q[15]) / 2
     ; 3 bytes a unit at most, 19 in front, a 0, and up to 7 to end on a step of 8

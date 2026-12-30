@@ -1,12 +1,12 @@
 ; VIBE system library: process arguments, memory, parsing, files, sockets.
 ; Included automatically by std.vibe. Unused functions are not emitted.
-<<"host.vibe"
+
 <<"std.vibe"
 
 ; ---- process arguments and environment -------------------------------------
 ;
 ; __sp is the stack pointer the kernel handed the process: argc sits there,
-; then argv, a null, then envp. env(name), the value of one entry, is in host.vibe.
+; then argv, a null, then envp.
 
 @ argc () s64 {
   $ p *s64 = *s64(__sp)
@@ -30,6 +30,23 @@
   $ p *s64 = *s64(__sp)
   $ n s64 = p'
   ^ *u8(p[((n + 2) + i)])
+}
+
+@ env (name %Str) %Str {
+  $~ i = 0
+  * envp(i) != *u8(0) {
+    $ e *u8 = envp(i)
+    $ el s64 = ln(e)
+    ? el > name.n {
+      ? e[name.n] == `= {
+        ? beq(e, name.p, name.n) {
+          ^ %Str{ p: &e[(name.n + 1)], n: ((el - name.n) - 1) }
+        }
+      }
+    }
+    i += 1
+  }
+  ^ %Str{ p: *u8(0), n: 0 }
 }
 
 ; ---- arena allocator -------------------------------------------------------

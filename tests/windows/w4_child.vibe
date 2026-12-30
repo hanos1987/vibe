@@ -23,6 +23,7 @@
 <<"proc.vibe"
 <<"jobs.vibe"
 <<"heap.vibe"
+<<"host.vibe"
 
 $ ODD [13]%Str = ["plain", "", "two words", "a \"quote\"", "\"", "back\\slash", "end\\", "two words\\", "\\\\\"x\\\\\"", "tab\there", "%PATH% & | < > ^ !", "ěšč 日本 😀", "a\\\\b c\\\\\\"]
 

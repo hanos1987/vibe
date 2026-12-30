@@ -67,7 +67,7 @@ jobs:
         if: always()
         working-directory: a folder
         run: |
-          python tests/run_windows.py --vibec bin\vibec.exe -j 4 | Select-String -NotMatch '^PASS'
+          python tests/run_windows.py --vibec bin\vibec.exe -j 4 | Select-String -NotMatch '^PASS (t|err|crlf/t)'
           exit $LASTEXITCODE
       - name: What Windows Defender says
         if: always() && matrix.os == 'windows-2025'

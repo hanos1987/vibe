@@ -26,6 +26,7 @@
 ; exit: 0
 <<"fs.vibe"
 <<"heap.vibe"
+<<"host.vibe"
 
 @ say (what %Str, good b) v {
   ps(what)

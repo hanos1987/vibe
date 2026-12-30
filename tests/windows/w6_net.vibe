@@ -1,0 +1,208 @@
+; sockets and poll: net.vibe and http.vibe with servers on threads, a refused connection,
+; timeouts, 3 MB through one connection, and poll on pipes and sockets. Runs on Linux too.
+; out: accept timeout -110
+; out: echo hello
+; out: read timeout -110
+; out: end 0
+; out: big 3000000 ok
+; out: refused -111 soon
+; out: http 200 hello world
+; out: http 404 no
+; out: poll on a pipe 0 1 16
+; out: poll on both 1 1 0
+; out: poll timeout ok
+; out: not a socket -88 -9
+; out: servers done 0
+; exit: 0
+<<"net.vibe"
+<<"http.vibe"
+<<"thread.vibe"
+<<"heap.vibe"
+
+$$ BIG s64 = 3000000
+
+; what a server on a thread needs, and the first error it met
+%Srv { lfd s64, port s64, err s64 }
+
+@ code<T> (r %Res<T, s64>) s64 {
+  ?? r {
+    |Ok(v) {
+      ^ 0
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+  ^ 0
+}
+
+@ listen_on () %Res<%Srv, s64> {
+  $ lfd s64 = tcp_listen("127.0.0.1", 0)!
+  $ port s64 = tcp_port(lfd)!
+  ^ %Res|Ok(%Srv{ lfd: lfd, port: port, err: 0 })
+}
+
+; ---- the servers ---------------------------------------------------------------------------
+
+; send back five letters, then the big text, then stop sending
+@ echo (s *%Srv) %Res<s64, s64> {
+  $~ c %Conn = conn_accept(s.lfd, 10000)!
+  ~ conn_close(&c)
+  $~ b [8]u8
+  $ n s64 = conn_read(&c, &b[0], 5)!
+  $ w s64 = conn_send(&c, &b[0], n)!
+  ; the client waits here longer than it wants to, then asks for the big text
+  $ line %Str = conn_line(&c)!
+  $ p *u8 = alloc(BIG)
+  * i 0 BIG {
+    p[i] = u8((i * 7) + (i >> 8))
+  }
+  $ all s64 = conn_send(&c, p, BIG)!
+  \48(c.fd, 1)
+  ; until the client goes away
+  $ last s64 = conn_read(&c, &b[0], 1)!
+  ^ %Res|Ok(last)
+}
+
+@ echo_on (arg s64) v {
+  $ s *%Srv = *%Srv(arg)
+  s.err = code(echo(s))
+}
+
+@ answer (s *%Srv) %Res<s64, s64> {
+  * i 0 2 {
+    $~ c %Conn = conn_accept(s.lfd, 10000)!
+    $ q %Req = http_req(&c)!
+    ? q.path == "/hello" {
+      $ a s64 = http_reply(&c, 200, "OK", "", "hello world")!
+    } : {
+      $ a s64 = http_reply(&c, 404, "Not Found", "", "no")!
+    }
+    conn_close(&c)
+  }
+  ^ %Res|Ok(0)
+}
+
+@ answer_on (arg s64) v {
+  $ s *%Srv = *%Srv(arg)
+  s.err = code(answer(s))
+}
+
+; ---- the clients ---------------------------------------------------------------------------
+
+@ talk (port s64) %Res<s64, s64> {
+  $~ c %Conn = conn_dial("127.0.0.1", port, 10000)!
+  ~ conn_close(&c)
+  $ w s64 = conn_send(&c, "hello".p, 5)!
+  $~ b [8]u8
+  $~ n s64 = 0
+  * n < 5 {
+    $ k s64 = conn_read(&c, &b[n], 5 - n)!
+    n += k
+  }
+  \print("echo {}\n", %Str{ p: &b[0], n: 5 })
+  c.ms = 100
+  \print("read timeout {}\n", code(conn_read(&c, &b[0], 1)))
+  c.ms = 10000
+  $ w2 s64 = conn_send(&c, "big\n".p, 4)!
+  $ p *u8 = alloc(65536)
+  $~ got s64 = 0
+  $~ same b = 1
+  $~ k s64 = 1
+  * k > 0 {
+    k = conn_read(&c, p, 65536)!
+    * i 0 k {
+      ? p[i] != u8(((got + i) * 7) + ((got + i) >> 8)) {
+        same = 0
+      }
+    }
+    got += k
+  }
+  \print("end {}\n", k)
+  \print("big {} ", got)
+  ? same {
+    ps("ok\n")
+  } : {
+    ps("WRONG\n")
+  }
+  ^ %Res|Ok(got)
+}
+
+@ all () %Res<s64, s64> {
+  $~ s1 %Srv = listen_on()!
+  \print("accept timeout {}\n", code(tcp_accept(s1.lfd, 50)))
+  $ t1 *%Thread = spawn(@echo_on, s64(&s1))
+  $ r1 s64 = talk(s1.port)!
+  join(t1)
+  fc(s1.lfd)
+
+  ; nobody listens on that port any more
+  $ t0 s64 = now_ns()
+  $ no s64 = code(tcp_dial("127.0.0.1", s1.port, 10000))
+  \print("refused {} ", no)
+  ? (now_ns() - t0) < 1500000000 {
+    ps("soon\n")
+  } : {
+    ps("late\n")
+  }
+
+  $~ s2 %Srv = listen_on()!
+  $ t2 *%Thread = spawn(@answer_on, s64(&s2))
+  $ h1 %Http = http_get("127.0.0.1", s2.port, "/hello", 10000)!
+  \print("http {} {}\n", h1.status, h1.body)
+  $ h2 %Http = http_get("127.0.0.1", s2.port, "/other", 10000)!
+  \print("http {} {}\n", h2.status, h2.body)
+  join(t2)
+  fc(s2.lfd)
+
+  ; a pipe: nothing in it, something in it, closed
+  $~ fds [2]s32
+  ? \22(&fds[0]) < 0 {
+    ^ %Res|Err(-1)
+  }
+  $ from s64 = s64(fds[0])
+  $ to s64 = s64(fds[1])
+  $~ pf [2]%NetPoll
+  pf[0] = %NetPoll{ fd: fds[0], ev: s16(1), rev: s16(0) }
+  $ e1 s64 = \7(&pf[0], 1, 20)
+  wr(to, "x".p, 1)
+  $ e2 s64 = \7(&pf[0], 1, 5000)
+
+  ; the pipe is ready and the listening socket is not
+  $ lfd s64 = tcp_listen("127.0.0.1", 0)!
+  pf[1] = %NetPoll{ fd: s32(lfd), ev: s16(1), rev: s16(0) }
+  $ both s64 = \7(&pf[0], 2, 5000)
+  $ r_pipe s64 = s64(pf[0].rev)
+  $ r_sock s64 = s64(pf[1].rev)
+
+  $~ b [8]u8
+  rd(from, &b[0], 8)
+  ; neither is ready: the time runs out, not much too early or late
+  $ t3 s64 = now_ns()
+  $ none s64 = \7(&pf[0], 2, 100)
+  $ took s64 = now_ns() - t3
+  fc(to)
+  $ e3 s64 = \7(&pf[0], 1, 5000)
+  \print("poll on a pipe {} {} {}\n", e1, e2 & 1, s64(pf[0].rev) * e3)
+  \print("poll on both {} {} {}\n", both, r_pipe, r_sock)
+  ? (none == 0) && (took >= 95000000) && (took < 2000000000) {
+    ps("poll timeout ok\n")
+  } : {
+    ps("poll timeout WRONG\n")
+  }
+  $ notsock s64 = \50(from, 1)
+  fc(from)
+  \print("not a socket {} {}\n", notsock, \50(from, 1))
+  fc(lfd)
+  \print("servers done {}\n", s1.err + s2.err)
+  ^ %Res|Ok(0)
+}
+
+@! () s64 {
+  $ e s64 = code(all())
+  ? e != 0 {
+    \print("stopped with {}\n", e)
+    ^ 1
+  }
+  ^ 0
+}

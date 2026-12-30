@@ -1,0 +1,173 @@
+; boxrun.vibe with this program as its own child: the text of both outputs, the most text, the
+; time, the processor time, the memory, a crash, and a program left running. Runs on Linux too.
+; out: to one to two
+; out: exit 9 0 0
+; out: 0123456789
+; out: cut 1 text 200000
+; out: endless 1 9 soon
+; out: missing -2
+; out: crash 11
+; out: processor time 24 0 soon
+; out: memory ok
+; out: without a limit 0
+; out: left behind gone ok
+; exit: 0
+<<"boxrun.vibe"
+<<"heap.vibe"
+<<"host.vibe"
+<<"thread.vibe"
+
+$~ zero s64 = 0
+$~ me %Str = ""
+
+@ say (what %Str, good b) v {
+  ps(what)
+  ? good {
+    ps(" ok\n")
+  } : {
+    ps(" WRONG\n")
+  }
+}
+
+@ soon (ns s64, most s64) v {
+  ? ns < (most * 1000000000) {
+    ps("soon\n")
+  } : {
+    ps("late\n")
+  }
+}
+
+; starts a child that would write the file arg(2) after a second, and does not wait for it
+@ leave_on (arg s64) v {
+  $~ av [3]%Str = [me, "late", arg(2)]
+  ?? run(&av[0], 3, 0) {
+    |Ok(r) { }
+    |Err(e) { }
+  }
+}
+
+; what this program does as a child
+@ child (what %Str) s64 {
+  ? what == "text" {
+    ps("to one ")
+    pe("to two\n")
+    ^ 9
+  } : ? what == "much" {
+    * i 0 20000 {
+      ps("0123456789")
+    }
+    ^ 0
+  } : ? what == "sleep" {
+    nap(20000)
+  } : ? what == "crash" {
+    $ p *s64 = *s64(zero + 8)
+    p' = 1
+  } : ? what == "spin" {
+    $~ x s64 = 1
+    * now_ns() != 0 {
+      x = (x * 31) + 7
+    }
+    ^ x & 1
+  } : ? what == "memory" {
+    ; 100 pieces of 8 MB, all of them kept and used
+    * i 0 100 {
+      $ p *u8 = mm(8388608)
+      ? p == *u8(0) {
+        ^ 7
+      }
+      p[i] = 1
+    }
+    ^ 0
+  } : ? what == "leave" {
+    $ t *%Thread = spawn(@leave_on, 0)
+    nap(400)
+    ^ 0
+  } : ? what == "late" {
+    nap(1000)
+    ?? write_file(arg(2), "x") {
+      |Ok(r) { }
+      |Err(e) { }
+    }
+  }
+  ^ 0
+}
+
+@ parent () %Res<s64, s64> {
+  $~ av [3]%Str = [me, "text", ""]
+  $~ x %Box = box(&av[0], 3)
+  $ r1 %BoxEnd = boxrun(&x)!
+  \print("exit {} {} {}\n", r1.code, r1.sig, s64(r1.late))
+
+  av[1] = "much"
+  x.out_max = 10
+  $ r2 %BoxEnd = boxrun(&x)!
+  \print("\ncut {} text {}\n", s64(r2.cut), r2.text)
+  x.out_max = BOX_ALL
+
+  av[1] = "sleep"
+  x.secs = 1
+  $ r3 %BoxEnd = boxrun(&x)!
+  \print("endless {} {} ", s64(r3.late), r3.sig)
+  soon(r3.wall_ns, 6)
+  x.secs = 0
+
+  av[0] = "no-such-program-of-vibe"
+  ?? boxrun(&x) {
+    |Ok(r) {
+      ps("missing WRONG\n")
+    }
+    |Err(e) {
+      \print("missing {}\n", e)
+    }
+  }
+  av[0] = me
+
+  av[1] = "crash"
+  $ r4 %BoxEnd = boxrun(&x)!
+  \print("crash {}\n", r4.sig)
+
+  av[1] = "spin"
+  x.cpu_secs = 1
+  x.secs = 20
+  $ r5 %BoxEnd = boxrun(&x)!
+  \print("processor time {} {} ", r5.sig, s64(r5.late))
+  soon(r5.wall_ns, 15)
+  x.cpu_secs = 0
+
+  av[1] = "memory"
+  x.mem = 200 * 1048576
+  $ r6 %BoxEnd = boxrun(&x)!
+  ; Wine takes the memory limit of a job and does not keep to it
+  say("memory", (r6.code == 7) || ((env("VIBE_TEST_WINE").n > 0) && (r6.code == 0)))
+  x.mem = 0
+  $ r7 %BoxEnd = boxrun(&x)!
+  \print("without a limit {}\n", r7.code)
+
+  $ dir %Str = tmpdir("vibe w5")!
+  ~ rmtree(dir)
+  av[1] = "leave"
+  av[2] = pjoin(dir, "late")
+  $ r8 %BoxEnd = boxrun(&x)!
+  nap(1200)
+  say("left behind gone", !exists(av[2]))
+  ^ %Res|Ok(0)
+}
+
+@! () s64 {
+  $~ buf [4096]u8
+  $ n s64 = \89("/proc/self/exe".p, &buf[0], 4095)
+  me = %Str{ p: &buf[0], n: n }
+  buf[n] = 0
+  ? argc() > 1 {
+    ^ child(arg(1))
+  }
+  ?? parent() {
+    |Ok(v) {
+      ^ 0
+    }
+    |Err(e) {
+      \print("stopped with {}\n", e)
+    }
+  }
+  ^ 1
+}

@@ -23,6 +23,7 @@
 
 <<"std.vibe"
 <<"fs.vibe"
+<<"host.vibe"
 <<"os_layer.vibe"
 
 @< "kernel32" CreateProcessW (*u16, *u16, s64, s64, s32, u32, *u16, *u16, *%WinStart, *%WinStarted) s32
@@ -96,12 +97,30 @@ $$ SIGKILL  s64 = 9
   ^ ""
 }
 
+; are the n bytes at x and y the same environment name. Windows does not tell Path from PATH.
+@ pr_same (x *u8, y *u8, n s64) b {
+  * i 0 n {
+    $~ a u8 = x[i]
+    $~ c u8 = y[i]
+    ? (a >= `a) && (a <= `z) {
+      a -= 32
+    }
+    ? (c >= `a) && (c <= `z) {
+      c -= 32
+    }
+    ? a != c {
+      ^ 0
+    }
+  }
+  ^ 1
+}
+
 ; is a an environment entry for name, in any case
 @ pr_named (a %Str, name %Str) b {
   ? a.n <= name.n {
     ^ 0
   }
-  ^ (a.p[name.n] == `=) && env_same(a.p, name.p, name.n)
+  ^ (a.p[name.n] == `=) && pr_same(a.p, name.p, name.n)
 }
 
 ; the PATH value to search: from the given entries, or from this process

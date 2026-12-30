@@ -6,3 +6,4 @@ t51_spawn  runs /bin/sh and other Linux programs; tests/windows/w4 does the same
 t70_net  starts its servers with fork, and Windows has no fork; tests/windows/w6 uses threads
 t71_http  starts its server with fork, and Windows has no fork; tests/windows/w6 uses threads
 t73_jobs  runs /bin/sh and starts a child with fork; tests/windows/w4 covers jobs.vibe
+t38_simd_wide  256-bit vectors (AVX2) are built only through the C backend, which makes Linux programs

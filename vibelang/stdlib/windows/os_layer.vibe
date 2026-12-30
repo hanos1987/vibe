@@ -9,6 +9,7 @@
 ;   os_layer.vibe   start-up, errors, text, paths, file numbers, read and write, memory, time
 ;   os_files.vibe   open, stat, folders, rename, remove
 ;   os_proc.vibe    threads, waiting (futex), child programs
+;   os_net.vibe     sockets and poll
 ;
 ; Text is UTF-8 on the Vibe side and UTF-16 on the Windows side. Paths may use / or \, and what
 ; comes back (the current folder, this program's path) uses /. "/tmp" is the user's temp
@@ -16,6 +17,7 @@
 
 <<"os_files.vibe"
 <<"os_proc.vibe"
+<<"os_net.vibe"
 
 @< "kernel32" GetLastError () u32
 @< "kernel32" SetErrorMode (u32) u32
@@ -82,9 +84,9 @@ $$ WIN_KILLED s64 = 0xE0564200
     count += 1
   }
   ; every argument but the first takes two units or more of the line
-  $ slots s64 = (nline / 2) + count + 6
+  $ slots s64 = (nline / 2) + (count * 2) + 6
   $ block *s64 = *s64(__w_new(slots * 8))
-  $~ text *u8 = __w_new(((nline + nenv) * 4) + 16)
+  $~ text *u8 = __w_new(((nline + nenv) * 8) + 16)
   $~ argc s64 = 0
   $ one *u16 = *u16(__w_new((nline + 1) * 2))
   $~ at s64 = 0
@@ -112,6 +114,13 @@ $$ WIN_KILLED s64 = 0xE0564200
       k += 1
       $ len s64 = __w_to8(envs + e, n, text)
       text[len] = 0
+      ; Windows does not tell Path from PATH, and a Vibe program looks for one of them. A name
+      ; with small letters is here twice: as Windows has it, and in capitals.
+      ? __w_capitals(text, text + len + 1) {
+        text += len + 1
+        block[k] = s64(text)
+        k += 1
+      }
       text += len + 1
     }
     e += n + 1
@@ -119,6 +128,25 @@ $$ WIN_KILLED s64 = 0xE0564200
   block[k] = 0
   FreeEnvironmentStringsW(envs)
   ^ s64(block)
+}
+
+; copy the environment entry s to out with its name in capitals; 0, and nothing useful at out, when
+; the name has no small letters a to z
+@ __w_capitals (s *u8, out *u8) b {
+  $~ name b = 1
+  $~ small b = 0
+  $ n s64 = __w_len8(s)
+  * i 0 (n + 1) {
+    out[i] = s[i]
+    ? s[i] == 0x3D {
+      name = 0
+    }
+    ? name && (s[i] >= 0x61) && (s[i] <= 0x7A) {
+      out[i] = s[i] - 32
+      small = 1
+    }
+  }
+  ^ small
 }
 
 ; the next argument of the command line from at on, by the rules of the Microsoft C library:
@@ -204,7 +232,9 @@ $$ WIN_KILLED s64 = 0xE0564200
 
 ; ---- errors ------------------------------------------------------------------------------
 
-; the negative Linux errno for the error of the Windows call that just failed
+; the negative Linux errno for the error of the Windows call that just failed. A Windows error
+; that is not in the table comes out as -(100000 + its number), such as -100317, so that a message
+; with it says which one it was.
 @ __w_err () s64 {
   ^ __w_errno(s64(GetLastError()))
 }
@@ -264,7 +294,13 @@ $$ WIN_KILLED s64 = 0xE0564200
   ? e == 50 {
     ^ -95     ; this disk or device cannot do it
   }
-  ^ -5
+  ? e == 998 {
+    ^ -14     ; an address that is not the program's, or a buffer off its 8-byte step
+  }
+  ? (e == 21) || (e == 23) || ((e >= 25) && (e <= 31)) || (e == 483) || (e == 1117) {
+    ^ -5      ; the disk or device failed
+  }
+  ^ -(100000 + e)
 }
 
 ; ---- memory for the layer itself, and a small lock -----------------------------------------

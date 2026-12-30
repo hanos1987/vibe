@@ -25,39 +25,3 @@ $$ HOST_OS s64 = 1              ; 0 Linux, 1 Windows
   }
   ^ path_sep(p.p[0]) || path_drive(p)
 }
-
-; are the n bytes at x and y the same environment name. Windows does not tell Path from PATH.
-@ env_same (x *u8, y *u8, n s64) b {
-  * i 0 n {
-    $~ a u8 = x[i]
-    $~ c u8 = y[i]
-    ? (a >= `a) && (a <= `z) {
-      a -= 32
-    }
-    ? (c >= `a) && (c <= `z) {
-      c -= 32
-    }
-    ? a != c {
-      ^ 0
-    }
-  }
-  ^ 1
-}
-
-; the value of the environment entry name; p is 0 when there is none
-@ env (name %Str) %Str {
-  $~ i = 0
-  * envp(i) != *u8(0) {
-    $ e *u8 = envp(i)
-    $ el s64 = ln(e)
-    ? el > name.n {
-      ? e[name.n] == `= {
-        ? env_same(e, name.p, name.n) {
-          ^ %Str{ p: &e[(name.n + 1)], n: ((el - name.n) - 1) }
-        }
-      }
-    }
-    i += 1
-  }
-  ^ %Str{ p: *u8(0), n: 0 }
-}
