@@ -1,0 +1,4 @@
+# Tests that cannot run on --target=macos-x64. Each line: name  reason
+# tests/run_macos.py reports them as SKIP with the reason.
+t38_simd_wide  256-bit vectors (AVX2) are built only through the C backend, which makes Linux programs
+w2_text  names, drives and shares as Windows has them; it is for Windows only

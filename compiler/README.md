@@ -9,9 +9,12 @@ other files with `<<"name.vibe"`.
 - `dump_ast.vibe` the text dump of the tree, as `dump.py` prints it
 - `scan.vibe` include lookup and the generic-name scan
 - `lower_os.vibe` the system calls of a program for a system other than Linux: each `\N(...)`
-  becomes a call of `__sysN`, a function of `vibelang/stdlib/windows/os_layer.vibe`
-- `codegen_os.vibe` the entry stub, the calls of Windows functions (`@<`) and the link of an .exe
+  becomes a call of `__sysN`, a function of `os_layer.vibe` in `vibelang/stdlib/windows` or
+  `vibelang/stdlib/macos`
+- `codegen_os.vibe` the entry stub, the calls of the system's own functions (`@<`) and the link of a
+  Windows or macOS program
 - `pe.vibe` the .exe file writer
+- `macho.vibe` the macOS program writer, with its signature
 - `--dump=decls` is Vibe only: an internal dump of the front end's declarations that
   `tools/front_ref.py` checks. cli.py does not have it, and the usage text leaves it out.
 - `--ir` is the same as `--dump=ir` (cli.py used to print object addresses there).
@@ -54,8 +57,9 @@ The stdlib is found in this order. The first folder that exists wins:
 If none exists, the last path, `/opt/vibe/vibelang/stdlib`, is used anyway.
 
 Include files are searched in this order: `-I` folders, then the `VIBE_PATH` entries,
-then the stdlib folder above. A Windows build looks in `windows/` in that folder first, as a
-wasm build does in `wasm/`. `VIBE_PATH` is split at `:`, or at `;` when vibec runs on Windows.
+then the stdlib folder above. A Windows build looks in `windows/` in that folder first, a
+macOS build in `macos/`, and a wasm build in `wasm/`. `VIBE_PATH` is split at `:`, or at `;`
+when vibec runs on Windows.
 
 ## Python compiler issue found by the port (fixed)
 
