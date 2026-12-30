@@ -1,0 +1,59 @@
+; shifts: only the low 6 bits of a count matter, in every width, for a variable count and a constant
+; out: 4a16b6d76644d4dc
+; out: a7b4c2da0ba0be97
+; out: 82f459fa4cd4c4ee
+; out: 8633dcb306e19202
+; out: 6dbab3c59eed1942
+; out: 6cfa22ce4e155f57
+; out: 39a3f5aeb0d8107a
+; out: e1e247ae7f131d07
+; out: 2
+; out: 8000000000000000
+; out: 0
+; out: ffffffffffffffff
+<<"std.vibe"
+
+$~ vals [8]s64 = [1, -1, 4660, -81985529216486896, 9223372036854775807, -2147483648, 128, 32768]
+$~ counts [12]s64 = [0, 1, 7, 8, 31, 32, 33, 63, 64, 65, 127, -1]
+
+@ mix (h u64, x u64) u64 {
+  ^ ((h ^ x) * 1099511628211) + (h >> 29)
+}
+
+@ all<T> () v {
+  $~ h u64 = 9
+  * i 0 8 {
+    $ x T = T(vals[i])
+    * k 0 12 {
+      $ c T = T(counts[k])
+      h = mix(h, u64(x << c))
+      h = mix(h, u64(x >> c))
+    }
+    h = mix(h, u64(x << T(1)))
+    h = mix(h, u64(x >> T(1)))
+    h = mix(h, u64(x << T(7)))
+    h = mix(h, u64(x >> T(7)))
+  }
+  px(h)
+  nl()
+}
+
+@! () s64 {
+  all<s64>()
+  all<u64>()
+  all<s32>()
+  all<u32>()
+  all<s16>()
+  all<u16>()
+  all<s8>()
+  all<u8>()
+  px(u64(vals[0] << counts[9]))
+  nl()
+  px(u64(vals[1] << counts[11]))
+  nl()
+  px(u64(u32(vals[0]) << u32(counts[5])))
+  nl()
+  px(u64(vals[3] >> 63))
+  nl()
+  ^ 0
+}

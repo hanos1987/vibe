@@ -583,6 +583,10 @@ $$ IR_DEFER s64 = 1
     ^
   }
   ? kd == K_ASMBYTES {
+    ? f.os == OS_MACOS_ARM64 {
+      front_at(f, s, "\\\\[...] holds x86-64 machine code, which an Apple chip cannot run")
+      ^
+    }
     $ vals %Vec<s64> = items_of(a, nd_val(a, s, "values"))
     $~ bb = bnew()
     * k 0 vals.n {

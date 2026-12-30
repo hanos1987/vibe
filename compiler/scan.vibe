@@ -21,14 +21,24 @@
 ; the systems a program can be built for
 $$ OS_LINUX s64 = 0
 $$ OS_WINDOWS s64 = 1
-$$ OS_MACOS_X64 s64 = 2           ; macOS on Intel; 3 is kept for the Apple chip
+$$ OS_MACOS_X64 s64 = 2           ; macOS on Intel
+$$ OS_MACOS_ARM64 s64 = 3         ; macOS on Apple chips
 
-; the folder of a system's own library files, inside the library folder: its layer is there too
+; the system this compiler runs on. HOST_OS (host.vibe) is 2 on every Mac; HOST_CPU tells them apart.
+@ os_here () s64 {
+  ? (HOST_OS == OS_MACOS_X64) && (HOST_CPU == 1) {
+    ^ OS_MACOS_ARM64
+  }
+  ^ HOST_OS
+}
+
+; the folder of a system's own library files, inside the library folder: its layer is there too.
+; Both kinds of Mac share theirs; what differs on Apple chips is in macos-arm64, searched first.
 @ os_folder (os s64) %Str {
   ? os == OS_WINDOWS {
     ^ "windows"
   }
-  ? os == OS_MACOS_X64 {
+  ? (os == OS_MACOS_X64) || (os == OS_MACOS_ARM64) {
     ^ "macos"
   }
   ^ ""
@@ -39,7 +49,7 @@ $$ OS_MACOS_X64 s64 = 2           ; macOS on Intel; 3 is kept for the Apple chip
   ? os == OS_WINDOWS {
     ^ "Windows"
   }
-  ? os == OS_MACOS_X64 {
+  ? (os == OS_MACOS_X64) || (os == OS_MACOS_ARM64) {
     ^ "macOS"
   }
   ^ "Linux"
@@ -176,8 +186,15 @@ $~ os_lib %Str = ""
 
 ; the target system's own copy of the library file inc, for an include in the library folder here:
 ; <library>/windows/inc for Windows, or "" when there is none. It comes before the file beside the including
-; one, so a library file gets the same host.vibe as the program does.
+; one, so a library file gets the same host.vibe as the program does. For Apple chips
+; <library>/macos-arm64/inc comes first, for the files of <library>/macos too.
 @ sc_os_inc (here %Str, inc %Str) %Str {
+  ? (target_os == OS_MACOS_ARM64) && (seq(here, os_lib) || seq(here, sc_join(os_lib, os_folder(target_os)))) {
+    $ own %Str = sc_join(sc_join(os_lib, "macos-arm64"), inc)
+    ? exists(own) {
+      ^ own
+    }
+  }
   ? (target_os != OS_LINUX) && seq(here, os_lib) {
     $ c %Str = sc_join(sc_join(here, os_folder(target_os)), inc)
     ? exists(c) {
@@ -302,6 +319,9 @@ $~ os_lib %Str = ""
     ? sc_isdir(overrides) {
       vpush(&out, overrides)
     }
+  }
+  ? target_os == OS_MACOS_ARM64 {
+    vpush(&out, pjoin(lib, "macos-arm64"))
   }
   ? target_os != OS_LINUX {
     vpush(&out, pjoin(lib, os_folder(target_os)))

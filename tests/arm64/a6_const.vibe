@@ -1,0 +1,142 @@
+; constants of every size and shape, alone and as the operand of an instruction
+; out: acb4fcf42d731937
+; out: b83d91114604a34b 3a47ef6b0fe764d1 a5b
+; out: d8ee67cb8c72c7df fc576f4c713661b b5a
+; out: b8618b5af5481c44 3a655d7f8f9e3f84 573
+; out: 3965fedc605a7f81 18b8774ddfb17d4 358
+; out: be32ce5ca56f535c 18387cf30d9586f0 7c3
+; out: 9f55221c6a3ba2e1 d2fb82107e925a37 35e
+<<"std.vibe"
+
+$~ vals [6]s64 = [0, 1, -1, 305419896, -81985529216486896, 4095]
+
+@ mix (h u64, x u64) u64 {
+  ^ ((h ^ x) * 1099511628211) + (h >> 29)
+}
+
+@ loads () u64 {
+  $~ h u64 = 3
+  h = mix(h, 0)
+  h = mix(h, 65535)
+  h = mix(h, 65536)
+  h = mix(h, 0xFFFFFFFF)
+  h = mix(h, 0xFFFFFFFE)
+  h = mix(h, 0x80000000)
+  h = mix(h, 0x7FFFFFFFFFFFFFFF)
+  h = mix(h, 0x8000000000000000)
+  h = mix(h, 0xFFFFFFFFFFFFFFFF)
+  h = mix(h, 0xFFFFFFFFFFFF0000)
+  h = mix(h, 0xFFFF1234FFFF5678)
+  h = mix(h, 0x5555555555555555)
+  h = mix(h, 0xF0F0F0F0F0F0F0F0)
+  h = mix(h, 0x0123456789ABCDEF)
+  h = mix(h, 0x0000FFFF0000FFFF)
+  h = mix(h, 0x00FF00FF00FF00FE)
+  ^ h
+}
+
+@ ops (x s64) u64 {
+  $~ h u64 = 7
+  h = mix(h, u64(x + 1))
+  h = mix(h, u64(x + 4095))
+  h = mix(h, u64(x + 4096))
+  h = mix(h, u64(x + 4097))
+  h = mix(h, u64(x + 16773120))
+  h = mix(h, u64(x + 16777216))
+  h = mix(h, u64(x + 2147483647))
+  h = mix(h, u64(x - 4095))
+  h = mix(h, u64(x - 4097))
+  h = mix(h, u64(x - 16777217))
+  h = mix(h, u64(x - 2147483648))
+  h = mix(h, u64(x - 5000000000))
+  h = mix(h, u64(x & 255))
+  h = mix(h, u64(x & 5))
+  h = mix(h, u64(x & -256))
+  h = mix(h, u64(x & 0x7FFFFFFF))
+  h = mix(h, u64(x & 0x0F0F0F0F0F0F0F0F))
+  h = mix(h, u64(x | 0x10))
+  h = mix(h, u64(x | 0x123456))
+  h = mix(h, u64(x ^ -1))
+  h = mix(h, u64(x ^ 0x5555))
+  h = mix(h, u64(x * 3))
+  h = mix(h, u64(x * 8))
+  h = mix(h, u64(x * 24))
+  h = mix(h, u64(x * 65))
+  h = mix(h, u64(x * -1))
+  h = mix(h, u64(x * 1000003))
+  ^ h
+}
+
+@ ops32 (x u32) u64 {
+  $~ h u64 = 7
+  h = mix(h, u64(x + 0xFFFFFFFF))
+  h = mix(h, u64(x + 0x80000000))
+  h = mix(h, u64(x - 1))
+  h = mix(h, u64(x - 0x12345678))
+  h = mix(h, u64(x & 0xF0F0F0F0))
+  h = mix(h, u64(x & 0xFFFF0001))
+  h = mix(h, u64(x | 0x80000001))
+  h = mix(h, u64(x ^ 0xFFFFFFFF))
+  h = mix(h, u64(x ^ 0x12345))
+  h = mix(h, u64(x * 3))
+  h = mix(h, u64(x * 0x9E3779B1))
+  h = mix(h, u64(x * x))
+  h = mix(h, u64(-x))
+  h = mix(h, u64(~x))
+  ^ h
+}
+
+@ compares (x s64) u64 {
+  $~ n u64 = 0
+  ? x < 1 {
+    n |= 1
+  }
+  ? x < 4096 {
+    n |= 2
+  }
+  ? x == 4095 {
+    n |= 4
+  }
+  ? x > -1 {
+    n |= 8
+  }
+  ? x >= -4096 {
+    n |= 16
+  }
+  ? x == -1 {
+    n |= 32
+  }
+  ? x < 305419897 {
+    n |= 64
+  }
+  ? x == -81985529216486896 {
+    n |= 128
+  }
+  ? x != 0 {
+    n |= 256
+  }
+  ? u64(x) < 0xFFFFFFFFFFFFFFFF {
+    n |= 512
+  }
+  ? u64(x) > 0x7FFFFFFFFFFFFFFF {
+    n |= 1024
+  }
+  ? u64(x) <= 1 {
+    n |= 2048
+  }
+  ^ n
+}
+
+@! () s64 {
+  px(loads())
+  nl()
+  * i 0 6 {
+    px(ops(vals[i]))
+    pc(` )
+    px(ops32(u32(vals[i])))
+    pc(` )
+    px(compares(vals[i]))
+    nl()
+  }
+  ^ 0
+}

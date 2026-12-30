@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
-"""VIBE test runner for --target=macos-x64.
+"""VIBE test runner for --target=macos-x64 and --target=macos-arm64.
 
   python3 tests/run_macos.py                         with bin/vibec, on a Mac
+  python3 tests/run_macos.py --target macos-arm64    programs for Apple chips
   python3 tests/run_macos.py --vibec <file> -j 4     another compiler, 4 tests at a time
   python3 tests/run_macos.py t11_sys w3_threads      only these tests
   python3 tests/run_macos.py --keep <folder>         put the built programs in <folder>
   python3 tests/run_macos.py --with <program>        start every built program through <program>
 
-It builds every tests/t*.vibe, tests/macos_layer.vibe and tests/windows/*.vibe with
---target=macos-x64, runs the program, and compares its text and exit status with the comments at
-the top of the test, as tests/run.py does. Each tests/err/*.vibe must fail to compile with the
-message it names.
+It builds every tests/t*.vibe, tests/macos_layer.vibe, tests/arm64/*.vibe and tests/windows/*.vibe
+for the target, macos-x64 when none is named, runs the program, and compares its text and exit
+status with the comments at the top of the test, as tests/run.py does. Each tests/err/*.vibe must
+fail to compile with the message it names.
 
-The programs are for Intel Macs; a Mac with an Apple chip runs them through Rosetta. The compiler
-may be the Mac one or, with --with, one for the system the tests run on. The tests named in
+A Mac with an Apple chip runs the programs for Intel Macs through Rosetta. The compiler may be
+the Mac one or, with --with, one for the system the tests run on. The tests named in
 tests/macos_unsupported.txt are reported as SKIP with their reason; each line there is
-`name  reason`, and lines starting with # are comments.
+`name  reason`, or `name@macos-arm64  reason` for one target only, and lines starting with # are
+comments.
 
 The built programs stay where they were made, and the last lines say where.
 """
@@ -52,13 +54,15 @@ def expectations(path):
     return out, code, err
 
 
-def unsupported():
+def unsupported(target):
     out = {}
     with open(os.path.join(HERE, "macos_unsupported.txt"), encoding="utf-8") as fh:
         for line in fh:
             if line.strip() and not line.lstrip().startswith("#"):
                 parts = line.split(None, 1)
-                out[parts[0]] = parts[1].strip() if len(parts) > 1 else "no reason given"
+                name, _, only = parts[0].partition("@")
+                if only in ("", target):
+                    out[name] = parts[1].strip() if len(parts) > 1 else "no reason given"
     return out
 
 
@@ -78,13 +82,13 @@ def call(cmd):
     return code, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
 
 
-def build(vibec, src, exe):
-    return call([vibec, src, "-o", exe, "--target=macos-x64"])
+def build(vibec, src, exe, target):
+    return call([vibec, src, "-o", exe, "--target=" + target])
 
 
-def run_ok(vibec, src, exe, first):
+def run_ok(vibec, src, exe, first, target):
     want, want_code, _ = expectations(src)
-    code, _, err = build(vibec, src, exe)
+    code, _, err = build(vibec, src, exe, target)
     if code != 0:
         return "compile failed:\n" + err.strip()
     code, out, err = call(first + [exe])
@@ -104,9 +108,9 @@ def run_ok(vibec, src, exe, first):
     return None
 
 
-def run_err(vibec, src, exe, first):
+def run_err(vibec, src, exe, first, target):
     _, _, want = expectations(src)
-    code, _, err = build(vibec, src, exe)
+    code, _, err = build(vibec, src, exe, target)
     if code == 0:
         return "expected a compile error, but it compiled"
     if want and want.lower() not in err.lower():
@@ -115,10 +119,11 @@ def run_err(vibec, src, exe, first):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="VIBE tests for --target=macos-x64")
+    ap = argparse.ArgumentParser(description="VIBE tests for macOS programs")
     ap.add_argument("names", nargs="*")
     ap.add_argument("--vibec", default=os.path.join(ROOT, "bin", "vibec"))
     ap.add_argument("-j", type=int, default=2)
+    ap.add_argument("--target", default="macos-x64", choices=["macos-x64", "macos-arm64"])
     ap.add_argument("--keep")
     ap.add_argument("--with", dest="first")
     a = ap.parse_args()
@@ -129,7 +134,7 @@ def main():
         sys.exit("tests/run_macos.py: the programs run on a Mac only")
     first = [os.path.abspath(a.first)] if a.first else []
 
-    skip = unsupported()
+    skip = unsupported(a.target)
     jobs, skipped = [], []
 
     def add(name, how, src):
@@ -147,7 +152,7 @@ def main():
         return [os.path.join(full, f) for f in sorted(os.listdir(full))
                 if f.endswith(".vibe") and f.startswith(start)]
 
-    for src in files("", "t") + files("", "macos_") + files("windows", "w"):
+    for src in files("", "t") + files("", "macos_") + files("arm64") + files("windows", "w"):
         add(os.path.basename(src), run_ok, src)
     for src in files("err"):
         add("err/" + os.path.basename(src), run_err, src)
@@ -158,7 +163,7 @@ def main():
     def one(job):
         name, how, src = job
         try:
-            return name, how(vibec, src, os.path.join(work, name.replace("/", "_")[:-5]), first)
+            return name, how(vibec, src, os.path.join(work, name.replace("/", "_")[:-5]), first, a.target)
         except Exception as e:  # a broken test must not hide the others
             return name, "%s: %s" % (type(e).__name__, e)
 
@@ -168,8 +173,8 @@ def main():
             print(("PASS " + name) if why is None else
                   ("FAIL " + name + "\n    " + why.replace("\n", "\n    ")), flush=True)
             failed += why is not None
-    print("\n%d passed, %d failed, %d skipped --target=macos-x64" %
-          (len(jobs) - failed, failed, len(skipped)))
+    print("\n%d passed, %d failed, %d skipped --target=%s" %
+          (len(jobs) - failed, failed, len(skipped), a.target))
     print("compiler: " + vibec)
     print("programs: " + work)
     return 1 if failed or not jobs else 0

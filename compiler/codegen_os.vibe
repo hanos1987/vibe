@@ -7,7 +7,8 @@
 ;   os_call(cg, ins, ext)     a call of the C function ext by the rules of the target
 ;   os_link(cg) %Buf          the executable file
 ;
-; macOS has a part of its own at the end. Windows. The first four arguments go in rcx, rdx, r8 and r9, or in xmm0 to xmm3, by position: a
+; macOS has a part of its own at the end; a program for Apple chips takes only the last pieces of it
+; (codegen_arm64.vibe). Windows. The first four arguments go in rcx, rdx, r8 and r9, or in xmm0 to xmm3, by position: a
 ; float third argument is in xmm2 and r8 is not used. The rest go on the stack above 32 bytes that
 ; belong to the callee. The registers Vibe keeps over a call (rbx, rbp, r12 to r15) are kept by
 ; Windows too.
@@ -155,12 +156,12 @@ $ OS_WIN_ARGS [4]s64 = [RCX, RDX, R8, R9]
 $ MAC_INODE64 [8]%Str = ["stat", "lstat", "fstat", "fstatat", "opendir", "fdopendir", "readdir", "readdir_r"]
 
 ; the label of the address table entry of a C function: "$i_" and its name in the library
-@ mac_label (ext %Ext) %Str {
+@ mac_label (os s64, ext %Ext) %Str {
   ? !((ext.lib == "System") || (ext.lib == "c") || (ext.lib == "m")) {
     x_die(\fmt("vibec: {}: there is no library \"{}\" for a macOS program; it has \"System\", which \"c\" and \"m\" mean too\n", ext.csym, ext.lib))
   }
   * k 0 8 {
-    ? ext.csym == MAC_INODE64[k] {
+    ? (os == OS_MACOS_X64) && (ext.csym == MAC_INODE64[k]) {
       ^ \fmt("$i_{}$INODE64", ext.csym)
     }
   }
@@ -210,7 +211,7 @@ $ MAC_INODE64 [8]%Str = ["stat", "lstat", "fstat", "fstatat", "opendir", "fdopen
   }
   ; call [rip + the function's entry in the address table]
   a_b(a, 0xFF)
-  x_modrm_m(a, 2, mem_rip(mac_label(ext)))
+  x_modrm_m(a, 2, mem_rip(mac_label(cg.fr.os, ext)))
   ? room != 0 {
     a_alu_ri(a, "+", RSP, room)
   }

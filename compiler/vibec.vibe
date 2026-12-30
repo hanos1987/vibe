@@ -2,7 +2,8 @@
 ; Built: --dump=tokens, ast, ir0, ir, ra (and decls, a Vibe-only internal dump
 ; that tools/front_ref.py reads) at -O and -O0; the -O and -O0 builds (-s strips); the C backend
 ; (--backend=c, and by itself for a program with 256-bit vectors or C functions: cback.vibe);
-; --emit-c; --target=windows and --target=macos-x64 (codegen_os.vibe); --target=wasm and --target=web (cli_web.vibe); --run (cli_run.vibe); --single-file;
+; --emit-c; --target=windows and --target=macos-x64 (codegen_os.vibe); --target=macos-arm64
+; (codegen_arm64.vibe); --target=wasm and --target=web (cli_web.vibe); --run (cli_run.vibe); --single-file;
 ; --ir, which is --dump=ir (as in cli.py).
 ; The flags, messages and exit codes follow vibelang/cli.py, branch by branch: the parity check is
 ; compiler/tests/cli/run_parity.py.
@@ -40,7 +41,7 @@
 
 ; the usage text, then the systems a program can be built for
 @ cli_help () %Str {
-  ^ fs_cat(cli_usage(), "\nWithout --target, or with --target=native, the program is for the system vibec runs on:\n\n  vibec prog.vibe --target=windows   a Windows program (x86-64): prog.exe\n  vibec prog.vibe --target=macos-x64 a Mac program (Intel; Apple chips run it through Rosetta)\n  vibec prog.vibe --target=linux     a Linux program (x86-64)\n")
+  ^ fs_cat(cli_usage(), "\nWithout --target, or with --target=native, the program is for the system vibec runs on:\n\n  vibec prog.vibe --target=windows   a Windows program (x86-64): prog.exe\n  vibec prog.vibe --target=macos-x64 a Mac program (Intel; Apple chips run it through Rosetta)\n  vibec prog.vibe --target=macos-arm64 a Mac program for Apple chips\n  vibec prog.vibe --target=linux     a Linux program (x86-64)\n")
 }
 
 ; the file name of a program without its .vibe ending (cli.py's base)
@@ -139,7 +140,7 @@
     \eprint("vibec: the C backend does not target {} (yet)\n", os_title(f.os))
     ex(2)
   }
-  ? (c.mode == 2) && (f.os != HOST_OS) {
+  ? (c.mode == 2) && (f.os != os_here()) {
     \eprint("vibec: --run runs programs built for this system only\n")
     ex(2)
   }
@@ -175,7 +176,7 @@
       out = fs_cat(cli_stem(c.src), ".exe")
     }
   }
-  ? HOST_OS == OS_MACOS_X64 {
+  ? os_folder(HOST_OS) == "macos" {
     cli_make_way(out)
   }
   $ wr %Res<s64, s64> = write_file(out, bs)
@@ -259,7 +260,7 @@
   $~ has_dump b = 0
   $~ dump %Str = ""
   ; the system to build for: the one this compiler runs on, unless --target names another
-  $~ os s64 = HOST_OS
+  $~ os s64 = os_here()
   $~ i s64 = 1
   * i < argc() {
     $ a %Str = arg(i)
@@ -329,17 +330,19 @@
       }
       ? (tv == "native") || (tv == "wasm") || (tv == "web") {
         c.target = tv
-        os = HOST_OS
-      } : ? (tv == "linux") || (tv == "windows") || (tv == "macos-x64") {
+        os = os_here()
+      } : ? (tv == "linux") || (tv == "windows") || (tv == "macos-x64") || (tv == "macos-arm64") {
         c.target = "native"
         os = OS_LINUX
         ? tv == "windows" {
           os = OS_WINDOWS
         } : ? tv == "macos-x64" {
           os = OS_MACOS_X64
+        } : ? tv == "macos-arm64" {
+          os = OS_MACOS_ARM64
         }
       } : {
-        \eprint("vibec: --target is native, linux, windows, macos-x64, wasm or web\n")
+        \eprint("vibec: --target is native, linux, windows, macos-x64, macos-arm64, wasm or web\n")
         ex(2)
       }
     } : ? a == "--single-file" {

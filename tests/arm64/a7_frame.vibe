@@ -1,0 +1,100 @@
+; frames of 5 KB, 40 KB and 3 MB, with values on both sides of the big arrays, and fields far from
+; the start of a struct
+; out: -2231243293983430346
+; out: -8970950060338614026
+; out: 3781924272084036232
+; out: b0a090807060504 b0a0908 302
+<<"std.vibe"
+
+%Wide { first s64, pad [40000]u8, b1 u8, b2 s16, b4 s32, b8 s64, f f32, d f64, gap [3000000]u8, last s64 }
+
+$~ seed s64 = 12345
+
+@ next () s64 {
+  seed = (seed * 1103515245) + 12345
+  ^ (seed >> 16) & 0x7FFFFFFF
+}
+
+@ sum (p *u8, n s64) s64 {
+  $~ t s64 = 0
+  * i 0 n {
+    t = (t * 31) + s64(p[i])
+  }
+  ^ t
+}
+
+@ five (x s64) s64 {
+  $~ near s64 = x + 1
+  $~ buf [5000]u8
+  $~ after [3]s64
+  after[1] = near * 2
+  * i 0 5000 {
+    buf[i] = u8(next() & 255)
+  }
+  buf[0] = 1
+  buf[4999] = 2
+  near += after[1]
+  ^ ((sum(&buf[0], 5000) + near) + after[0]) + after[2]
+}
+
+; more values live over the calls than there are registers for
+@ forty (x s64, y f64) s64 {
+  $~ v0 s64 = x + 1
+  $~ v1 s64 = x + 2
+  $~ v2 s64 = x * 3
+  $~ v3 s64 = x ^ 4
+  $~ v4 s64 = x - 5
+  $~ v5 s64 = x | 6
+  $~ v6 s64 = x * 7
+  $~ g f64 = y * 1.5
+  $~ buf [10000]s32
+  $~ vec f32x4 = f32x4(f32(y))
+  * i 0 10000 {
+    buf[i] = s32(next())
+    v0 += v1
+    v2 ^= v3 + s64(i)
+    v4 += v5 & v6
+    g = g + f64(i)
+  }
+  vec += f32x4(1.0)
+  next()
+  ^ (((sum(*u8(&buf[0]), 40000) + v0) ^ v2) + v4) + (s64(g) + s64(\vsum(vec)))
+}
+
+@ fields (w *%Wide) s64 {
+  w.first = 1
+  w.b1 = 200
+  w.b2 = -3
+  w.b4 = -70000
+  w.b8 = 1 << 40
+  w.f = 1.25
+  w.d = -2.5
+  w.last = 77
+  $ i s64 = next() % 100
+  w.pad[i] = 9
+  w.gap[i + 2000000] = 8
+  ^ (s64(w.b1) + s64(w.b2) + s64(w.b4) + w.b8 + w.last + s64(w.f * 4.0) + s64(w.d * 2.0)) + s64(w.gap[i + 2000000])
+}
+
+@ huge () s64 {
+  $~ before s64 = next()
+  $~ w %Wide
+  $ r s64 = fields(&w)
+  w.first += before
+  ^ (r ^ w.first) + sum(&w.pad[0], 40000)
+}
+
+@! () s64 {
+  pnl(five(3))
+  pnl(forty(5, 2.5))
+  pnl(huge())
+  $ odd [16]u8 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+  $ p *u8 = &odd[0]
+  px(u64(*s64(p + 3)'))
+  pc(` )
+  px(u64(*u32(p + 7)'))
+  pc(` )
+  px(u64(*u16(p + 1)'))
+  nl()
+  ^ 0
+}

@@ -1,0 +1,130 @@
+; vectors: minimum and maximum give the second operand for a NaN and for equal zeros, the order of
+; a sum, lanes, whole number lanes, constants
+; out: v 8000000000000000 nan 4000000000000000 c014000000000000
+; out: v 0 3ff0000000000000 nan c014000000000000
+; out: v 8000000000000000 nan 4000000000000000 4014000000000000
+; out: v 0 3ff0000000000000 nan 4014000000000000
+; out: v 8000000000000000 nan
+; out: v 0 4008000000000000
+; out: v 8000000000000000 nan
+; out: v 0 4008000000000000
+; out: s 8000000000000000 0 4008000000000000 nan
+; out: sum 4000000000000000 0 4010000000000000
+; out: -2147483648 2147483647 2 131072 131073
+; out: 2147483646 -2147483647 -16 0 -17
+; out: 2147483647 -2147483648 -63 0 -64
+; out: 1 -2147483648 9 65536 -2147418102
+; out: 2147483647 -1 -7 65536 -2147418121
+; out: 2147483646 2147483647 -16 0 -19
+; out: 1 -2147483648 -7 65536 -2147418118
+; out: 2147483647 -1 9 65536 -2147418105
+; out: 12 12 12 12 48
+; out: v 4014000000000000 4014000000000000 4014000000000000 4014000000000000
+; out: v 3ff2828280000000 3ff2828280000000 3ff2828280000000 3ff2828280000000
+; out: v 40094c5840000000 40094c5840000000 40094c5840000000 40094c5840000000
+; out: v 3fe279a74590331c 3fe279a74590331c
+<<"std.vibe"
+
+$~ a [4]f32 = [0.0, 1.0, 0.0, 5.0]
+$~ c [4]f32 = [0.0, 0.0, 2.0, -5.0]
+$~ e [2]f64 = [0.0, 3.0]
+$~ g [2]f64 = [0.0, 0.0]
+$~ m [4]s32 = [2147483647, -2147483648, -7, 65536]
+$~ n [4]s32 = [1, -1, 9, 65536]
+$~ big [4]f32 = [1.0e30, -1.0e30, 1.0, 1.0]
+
+; a lane as text, with a space before it: any NaN is the same
+@ lane (x f64) v {
+  ? x != x {
+    ps(" nan")
+  } : {
+    pc(` )
+    px(\bits(x))
+  }
+}
+
+@ out4 (x f32x4) v {
+  ps("v")
+  lane(f64(\vget(x, 0)))
+  lane(f64(\vget(x, 1)))
+  lane(f64(\vget(x, 2)))
+  lane(f64(\vget(x, 3)))
+  nl()
+}
+
+@ out2 (x f64x2) v {
+  ps("v")
+  lane(\vget(x, 0))
+  lane(\vget(x, 1))
+  nl()
+}
+
+@ outd (x s32x4) v {
+  pn(s64(\vget(x, 0)))
+  pc(` )
+  pn(s64(\vget(x, 1)))
+  pc(` )
+  pn(s64(\vget(x, 2)))
+  pc(` )
+  pn(s64(\vget(x, 3)))
+  pc(` )
+  pnl(s64(\vsum(x)))
+}
+
+; many vectors live over a call, and as arguments and results
+@ keep (x f32x4, y f32x4, z f32x4) f32x4 {
+  $ p f32x4 = x * y
+  $ q f32x4 = x - z
+  out4(p)
+  ^ (p + q) / (y + z)
+}
+
+@! () s64 {
+  $ zero f32 = a[0]
+  a[2] = zero / zero
+  c[0] = -zero
+  c[1] = zero / zero
+  $ x f32x4 = *f32x4(&a[0])'
+  $ y f32x4 = *f32x4(&c[0])'
+  out4(\vmin(x, y))
+  out4(\vmin(y, x))
+  out4(\vmax(x, y))
+  out4(\vmax(y, x))
+  g[0] = -e[0]
+  g[1] = e[0] / e[0]
+  $ u f64x2 = *f64x2(&e[0])'
+  $ w f64x2 = *f64x2(&g[0])'
+  out2(\vmin(u, w))
+  out2(\vmin(w, u))
+  out2(\vmax(u, w))
+  out2(\vmax(w, u))
+  ps("s")
+  lane(\vmin(e[0], g[0]))
+  lane(\vmax(g[0], e[0]))
+  lane(\vmin(g[1], e[1]))
+  lane(\vmin(e[1], g[1]))
+  nl()
+  ; (1e30 - 1e30) + (1 + 1) is 2; another order gives something else
+  ps("sum")
+  lane(f64(\vsum(*f32x4(&big[0])')))
+  big[1] = 1.0
+  big[2] = -1.0e30
+  lane(f64(\vsum(*f32x4(&big[0])')))
+  lane(\vsum(u + f64x2(0.5)))
+  nl()
+  $ p s32x4 = *s32x4(&m[0])'
+  $ q s32x4 = *s32x4(&n[0])'
+  outd(p + q)
+  outd(p - q)
+  outd(p * q)
+  outd(p & q)
+  outd(p | q)
+  outd(p ^ q)
+  outd(\vmin(p, q))
+  outd(\vmax(p, q))
+  outd(s32x4(n[2]) + s32x4(3))
+  out4(keep(f32x4(a[1]), f32x4(a[3]), f32x4(0.1)))
+  out4(\vsqrt(f32x4(a[3]) * f32x4(2.0)))
+  out2(\vsqrt(f64x2(e[1])) / f64x2(3.0))
+  ^ 0
+}
