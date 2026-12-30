@@ -83,10 +83,8 @@
 
 ; the folder of the runtime files: vibelang/web next to this binary's checkout, else /opt/vibe
 @ cw_webdir () %Str {
-  $ buf *u8 = alloc(4096)
-  $ n s64 = \89(fs_cstr("/proc/self/exe"), buf, 4096)
-  ? n > 0 {
-    $ exe %Str = %Str{ p: buf, n: n }
+  $ exe %Str = sc_self()
+  ? exe.n > 0 {
     $ cand %Str = norm(pjoin(dirname(exe), "../vibelang/web"))
     ? sc_isdir(cand) {
       ^ cand

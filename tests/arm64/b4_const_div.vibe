@@ -1,0 +1,266 @@
+; division by constants, which is done by a multiplication: for numbers round every power of two and
+; round multiples of the divisors, the quotient and the rest are compared with those of the
+; divide instruction, whose divisors come from memory
+; out: -1977958655624268583
+; out: -3403452977618132988
+; out: 5751439205166682357
+; out: -2486293166516913389
+; out: 9028631882512587211
+; out: 1055664738487221620
+; out: -394282167439455025
+; out: -6525910690502942452
+; out: 0 wrong
+<<"std.vibe"
+<<"heap.vibe"
+
+$~ wrong s64 = 0
+
+$~ by_s64 [20]s64 = [3, 5, 6, 7, 9, 10, 12, 25, 100, 641, 1000, 3600, 65537, 1000000, 86400000, 2147483647, -3, -7, -10, -1000]
+
+@ one_s64 (h s64, x s64, k s64, q s64, r s64) s64 {
+  ? (q != (x / by_s64[k])) || (r != (x % by_s64[k])) {
+    wrong += 1
+    \print("s64 {} by {}: {} rest {}\n", x, by_s64[k], q, r)
+  }
+  ^ (h * 31) + (q ^ r)
+}
+
+@ all_s64 (x s64) s64 {
+  $~ h s64 = 0
+  h = one_s64(h, x, 0, x / 3, x % 3)
+  h = one_s64(h, x, 1, x / 5, x % 5)
+  h = one_s64(h, x, 2, x / 6, x % 6)
+  h = one_s64(h, x, 3, x / 7, x % 7)
+  h = one_s64(h, x, 4, x / 9, x % 9)
+  h = one_s64(h, x, 5, x / 10, x % 10)
+  h = one_s64(h, x, 6, x / 12, x % 12)
+  h = one_s64(h, x, 7, x / 25, x % 25)
+  h = one_s64(h, x, 8, x / 100, x % 100)
+  h = one_s64(h, x, 9, x / 641, x % 641)
+  h = one_s64(h, x, 10, x / 1000, x % 1000)
+  h = one_s64(h, x, 11, x / 3600, x % 3600)
+  h = one_s64(h, x, 12, x / 65537, x % 65537)
+  h = one_s64(h, x, 13, x / 1000000, x % 1000000)
+  h = one_s64(h, x, 14, x / 86400000, x % 86400000)
+  h = one_s64(h, x, 15, x / 2147483647, x % 2147483647)
+  h = one_s64(h, x, 16, x / -3, x % -3)
+  h = one_s64(h, x, 17, x / -7, x % -7)
+  h = one_s64(h, x, 18, x / -10, x % -10)
+  h = one_s64(h, x, 19, x / -1000, x % -1000)
+  ^ h
+}
+
+$~ by_u64 [18]u64 = [3, 5, 6, 7, 9, 10, 12, 14, 25, 28, 100, 641, 1000, 3600, 65537, 1000000, 86400000, 2147483647]
+
+@ one_u64 (h u64, x u64, k s64, q u64, r u64) u64 {
+  ? (q != (x / by_u64[k])) || (r != (x % by_u64[k])) {
+    wrong += 1
+    \print("u64 {} by {}: {} rest {}\n", x, by_u64[k], q, r)
+  }
+  ^ (h * 31) + (q ^ r)
+}
+
+@ all_u64 (x u64) u64 {
+  $~ h u64 = 0
+  h = one_u64(h, x, 0, x / 3, x % 3)
+  h = one_u64(h, x, 1, x / 5, x % 5)
+  h = one_u64(h, x, 2, x / 6, x % 6)
+  h = one_u64(h, x, 3, x / 7, x % 7)
+  h = one_u64(h, x, 4, x / 9, x % 9)
+  h = one_u64(h, x, 5, x / 10, x % 10)
+  h = one_u64(h, x, 6, x / 12, x % 12)
+  h = one_u64(h, x, 7, x / 14, x % 14)
+  h = one_u64(h, x, 8, x / 25, x % 25)
+  h = one_u64(h, x, 9, x / 28, x % 28)
+  h = one_u64(h, x, 10, x / 100, x % 100)
+  h = one_u64(h, x, 11, x / 641, x % 641)
+  h = one_u64(h, x, 12, x / 1000, x % 1000)
+  h = one_u64(h, x, 13, x / 3600, x % 3600)
+  h = one_u64(h, x, 14, x / 65537, x % 65537)
+  h = one_u64(h, x, 15, x / 1000000, x % 1000000)
+  h = one_u64(h, x, 16, x / 86400000, x % 86400000)
+  h = one_u64(h, x, 17, x / 2147483647, x % 2147483647)
+  ^ h
+}
+
+$~ by_s32 [14]s32 = [3, 5, 7, 10, 60, 100, 125, 1000, 46341, 1000003, 2147483647, -3, -10, -125]
+
+@ one_s32 (h s32, x s32, k s64, q s32, r s32) s32 {
+  ? (q != (x / by_s32[k])) || (r != (x % by_s32[k])) {
+    wrong += 1
+    \print("s32 {} by {}: {} rest {}\n", x, by_s32[k], q, r)
+  }
+  ^ (h * 31) + (q ^ r)
+}
+
+@ all_s32 (x s32) s32 {
+  $~ h s32 = 0
+  h = one_s32(h, x, 0, x / 3, x % 3)
+  h = one_s32(h, x, 1, x / 5, x % 5)
+  h = one_s32(h, x, 2, x / 7, x % 7)
+  h = one_s32(h, x, 3, x / 10, x % 10)
+  h = one_s32(h, x, 4, x / 60, x % 60)
+  h = one_s32(h, x, 5, x / 100, x % 100)
+  h = one_s32(h, x, 6, x / 125, x % 125)
+  h = one_s32(h, x, 7, x / 1000, x % 1000)
+  h = one_s32(h, x, 8, x / 46341, x % 46341)
+  h = one_s32(h, x, 9, x / 1000003, x % 1000003)
+  h = one_s32(h, x, 10, x / 2147483647, x % 2147483647)
+  h = one_s32(h, x, 11, x / -3, x % -3)
+  h = one_s32(h, x, 12, x / -10, x % -10)
+  h = one_s32(h, x, 13, x / -125, x % -125)
+  ^ h
+}
+
+$~ by_u32 [12]u32 = [3, 5, 7, 10, 14, 60, 100, 641, 1000, 65537, 1000003, 2147483647]
+
+@ one_u32 (h u32, x u32, k s64, q u32, r u32) u32 {
+  ? (q != (x / by_u32[k])) || (r != (x % by_u32[k])) {
+    wrong += 1
+    \print("u32 {} by {}: {} rest {}\n", x, by_u32[k], q, r)
+  }
+  ^ (h * 31) + (q ^ r)
+}
+
+@ all_u32 (x u32) u32 {
+  $~ h u32 = 0
+  h = one_u32(h, x, 0, x / 3, x % 3)
+  h = one_u32(h, x, 1, x / 5, x % 5)
+  h = one_u32(h, x, 2, x / 7, x % 7)
+  h = one_u32(h, x, 3, x / 10, x % 10)
+  h = one_u32(h, x, 4, x / 14, x % 14)
+  h = one_u32(h, x, 5, x / 60, x % 60)
+  h = one_u32(h, x, 6, x / 100, x % 100)
+  h = one_u32(h, x, 7, x / 641, x % 641)
+  h = one_u32(h, x, 8, x / 1000, x % 1000)
+  h = one_u32(h, x, 9, x / 65537, x % 65537)
+  h = one_u32(h, x, 10, x / 1000003, x % 1000003)
+  h = one_u32(h, x, 11, x / 2147483647, x % 2147483647)
+  ^ h
+}
+
+$~ by_s16 [8]s16 = [3, 7, 10, 100, 641, 32767, -3, -100]
+
+@ one_s16 (h s16, x s16, k s64, q s16, r s16) s16 {
+  ? (q != (x / by_s16[k])) || (r != (x % by_s16[k])) {
+    wrong += 1
+    \print("s16 {} by {}: {} rest {}\n", x, by_s16[k], q, r)
+  }
+  ^ (h * 31) + (q ^ r)
+}
+
+@ all_s16 (x s16) s16 {
+  $~ h s16 = 0
+  h = one_s16(h, x, 0, x / 3, x % 3)
+  h = one_s16(h, x, 1, x / 7, x % 7)
+  h = one_s16(h, x, 2, x / 10, x % 10)
+  h = one_s16(h, x, 3, x / 100, x % 100)
+  h = one_s16(h, x, 4, x / 641, x % 641)
+  h = one_s16(h, x, 5, x / 32767, x % 32767)
+  h = one_s16(h, x, 6, x / -3, x % -3)
+  h = one_s16(h, x, 7, x / -100, x % -100)
+  ^ h
+}
+
+$~ by_u16 [6]u16 = [3, 7, 10, 100, 641, 65535]
+
+@ one_u16 (h u16, x u16, k s64, q u16, r u16) u16 {
+  ? (q != (x / by_u16[k])) || (r != (x % by_u16[k])) {
+    wrong += 1
+    \print("u16 {} by {}: {} rest {}\n", x, by_u16[k], q, r)
+  }
+  ^ (h * 31) + (q ^ r)
+}
+
+@ all_u16 (x u16) u16 {
+  $~ h u16 = 0
+  h = one_u16(h, x, 0, x / 3, x % 3)
+  h = one_u16(h, x, 1, x / 7, x % 7)
+  h = one_u16(h, x, 2, x / 10, x % 10)
+  h = one_u16(h, x, 3, x / 100, x % 100)
+  h = one_u16(h, x, 4, x / 641, x % 641)
+  h = one_u16(h, x, 5, x / 65535, x % 65535)
+  ^ h
+}
+
+$~ by_s8 [8]s8 = [3, 5, 7, 10, 100, 127, -3, -10]
+
+@ one_s8 (h s8, x s8, k s64, q s8, r s8) s8 {
+  ? (q != (x / by_s8[k])) || (r != (x % by_s8[k])) {
+    wrong += 1
+    \print("s8 {} by {}: {} rest {}\n", x, by_s8[k], q, r)
+  }
+  ^ (h * 31) + (q ^ r)
+}
+
+@ all_s8 (x s8) s8 {
+  $~ h s8 = 0
+  h = one_s8(h, x, 0, x / 3, x % 3)
+  h = one_s8(h, x, 1, x / 5, x % 5)
+  h = one_s8(h, x, 2, x / 7, x % 7)
+  h = one_s8(h, x, 3, x / 10, x % 10)
+  h = one_s8(h, x, 4, x / 100, x % 100)
+  h = one_s8(h, x, 5, x / 127, x % 127)
+  h = one_s8(h, x, 6, x / -3, x % -3)
+  h = one_s8(h, x, 7, x / -10, x % -10)
+  ^ h
+}
+
+$~ by_u8 [6]u8 = [3, 5, 7, 10, 100, 255]
+
+@ one_u8 (h u8, x u8, k s64, q u8, r u8) u8 {
+  ? (q != (x / by_u8[k])) || (r != (x % by_u8[k])) {
+    wrong += 1
+    \print("u8 {} by {}: {} rest {}\n", x, by_u8[k], q, r)
+  }
+  ^ (h * 31) + (q ^ r)
+}
+
+@ all_u8 (x u8) u8 {
+  $~ h u8 = 0
+  h = one_u8(h, x, 0, x / 3, x % 3)
+  h = one_u8(h, x, 1, x / 5, x % 5)
+  h = one_u8(h, x, 2, x / 7, x % 7)
+  h = one_u8(h, x, 3, x / 10, x % 10)
+  h = one_u8(h, x, 4, x / 100, x % 100)
+  h = one_u8(h, x, 5, x / 255, x % 255)
+  ^ h
+}
+
+@! () s64 {
+  $~ n [8]u64
+  * bit 0 64 {
+    * near 0 7 {
+      $ x s64 = s64((u64(1) << u64(bit)) + u64(near - 3))
+      n[0] = (n[0] * 31) + u64(all_s64(x)) + u64(all_s64(-x))
+      n[1] = (n[1] * 31) + u64(s64(all_u64(u64(x)))) + u64(s64(all_u64(u64(-x))))
+      n[2] = (n[2] * 31) + u64(s64(all_s32(s32(x)))) + u64(s64(all_s32(s32(-x))))
+      n[3] = (n[3] * 31) + u64(s64(all_u32(u32(x)))) + u64(s64(all_u32(u32(-x))))
+      n[4] = (n[4] * 31) + u64(s64(all_s16(s16(x)))) + u64(s64(all_s16(s16(-x))))
+      n[5] = (n[5] * 31) + u64(s64(all_u16(u16(x)))) + u64(s64(all_u16(u16(-x))))
+      n[6] = (n[6] * 31) + u64(s64(all_s8(s8(x)))) + u64(s64(all_s8(s8(-x))))
+      n[7] = (n[7] * 31) + u64(s64(all_u8(u8(x)))) + u64(s64(all_u8(u8(-x))))
+    }
+  }
+  ; numbers right below, at and above a multiple of a divisor
+  * k 0 14 {
+    * m 1 60 {
+      * near 0 3 {
+        $ of s64 = (((m * m) * (m * 7919)) * by_s64[k]) + (near - 1)
+        n[0] = (n[0] * 31) + u64(all_s64(of))
+        n[1] = (n[1] * 31) + u64(s64(all_u64(u64(of))))
+        n[2] = (n[2] * 31) + u64(s64(all_s32(s32(of))))
+        n[3] = (n[3] * 31) + u64(s64(all_u32(u32(of))))
+        n[4] = (n[4] * 31) + u64(s64(all_s16(s16(of))))
+        n[5] = (n[5] * 31) + u64(s64(all_u16(u16(of))))
+        n[6] = (n[6] * 31) + u64(s64(all_s8(s8(of))))
+        n[7] = (n[7] * 31) + u64(s64(all_u8(u8(of))))
+      }
+    }
+  }
+  * i 0 8 {
+    pnl(s64(n[i]))
+  }
+  \print("{} wrong\n", wrong)
+  ^ 0
+}

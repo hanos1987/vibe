@@ -1,0 +1,25 @@
+; memory that the system can't give: new answers nothing, alloc too, and a list ends the program
+; with "out of memory" and exit code 1. t187_no_memory does it by filling a small address space,
+; which needs fork and a limit that Windows and macOS don't have; here the sizes themselves are
+; too large
+; out: new 1 1
+; out: alloc 1 1
+; out: list
+; exit: 1
+<<"heap.vibe"
+
+@! () s64 {
+  ps("new ")
+  pn(s64(new(9223372036854775807) == *u8(0)))
+  ps(" ")
+  pnl(s64(new(1 << 62) == *u8(0)))
+  ps("alloc ")
+  pn(s64(alloc(1 << 60) == *u8(0)))
+  ps(" ")
+  pnl(s64(alloc(-32) == *u8(0)))
+  ps("list\n")
+  $~ v %Vec<s64> = vnew<s64>()
+  vreserve(&v, 1 << 50)
+  ps("the program went on\n")
+  ^ 0
+}

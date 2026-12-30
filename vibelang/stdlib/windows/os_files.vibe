@@ -1,0 +1,764 @@
+; os_files.vibe: files and folders for a Windows program: open, seek, stat, folder listings,
+; making, renaming and removing. Part of the system layer; os_layer.vibe includes it.
+;
+; Every file is opened so that others may read, write, rename and remove it meanwhile, as on
+; Linux. Windows keeps no owner, group or permission bits like those of Linux: stat makes up
+; 0755 or 0644, and only the "nobody may write" bit can be set (it is the read-only mark).
+
+@< "kernel32" CreateFileW (*u16, u32, u32, s64, u32, u32, s64) s64
+@< "kernel32" SetFilePointerEx (s64, s64, *s64, u32) s32
+@< "kernel32" SetEndOfFile (s64) s32
+@< "kernel32" FlushFileBuffers (s64) s32
+@< "kernel32" GetFileInformationByHandle (s64, *%WinInfo) s32
+@< "kernel32" GetFileInformationByHandleEx (s64, u32, *u8, u32) s32
+@< "kernel32" SetFileInformationByHandle (s64, u32, *u8, u32) s32
+@< "kernel32" GetFileAttributesW (*u16) u32
+@< "kernel32" SetFileAttributesW (*u16, u32) s32
+@< "kernel32" CreateDirectoryW (*u16, s64) s32
+@< "kernel32" RemoveDirectoryW (*u16) s32
+@< "kernel32" DeleteFileW (*u16) s32
+@< "kernel32" MoveFileExW (*u16, *u16, u32) s32
+@< "kernel32" CreateHardLinkW (*u16, *u16, s64) s32
+@< "kernel32" CreateSymbolicLinkW (*u16, *u16, u32) u8
+@< "kernel32" GetCurrentDirectoryW (u32, *u16) u32
+@< "kernel32" SetCurrentDirectoryW (*u16) s32
+
+; times are in two halves here, because each starts 4 bytes off an 8-byte step
+%WinInfo { attr u32, made [2]u32, used [2]u32, changed [2]u32, disk u32, size_high u32, size_low u32, links u32, id_high u32, id_low u32 }
+
+; a folder listing in progress: at is the next entry in buf, or -1 to ask Windows for more. buf is
+; made of s64 because Windows refuses a buffer that is off an 8-byte step (error 998).
+%WinDir { at s64, buf [8192]s64, again b, done b }
+
+; the kernel's struct stat on x86-64
+%WinStat { dev s64, ino s64, nlink s64, mode u32, uid u32, gid u32, pad u32, rdev s64, size s64, blksize s64, blocks s64, atime s64, atime_ns s64, mtime s64, mtime_ns s64, ctime s64, ctime_ns s64, r0 s64, r1 s64, r2 s64 }
+
+$$ WIN_NO_ATTR u32 = 0xFFFFFFFF
+$$ WA_READONLY u32 = 1
+$$ WA_DIR u32 = 16
+$$ WA_LINK u32 = 1024           ; a link, or another file that a driver explains
+$$ WIN_SHARE u32 = 7            ; others may read, write, rename and remove
+
+; NUL, for the standard streams of a program that was started without them
+@ __w_nul () s64 {
+  ^ CreateFileW(*u16(&__w_nul_name[0]), 0xC0000000, WIN_SHARE, 0, 3, 0, 0)
+}
+$ __w_nul_name [4]u16 = [78, 85, 76, 0]
+
+; is the error e one that goes away when another program (a virus scanner, a search index)
+; lets go of the file? Waits a little then; tries counts the waits.
+@ __w_busy (e u32, tries s64) b {
+  ? (e != 32) || (tries >= 20) {
+    ^ 0
+  }
+  Sleep(5)
+  ^ 1
+}
+
+; open, with the Linux flags
+@ __sys2 (path s64, flags s64, mode s64, a3 s64, a4 s64, a5 s64) s64 {
+  ? __w_starts(*u8(path), "/dev/urandom") || __w_starts(*u8(path), "/dev/random") {
+    ^ __w_fd_new(WF_RANDOM, 0)
+  }
+  $ w *u16 = __w_path(*u8(path))
+  ? w == *u16(0) {
+    ^ -2
+  }
+  ~ __w_del(*u8(w))
+  $ way s64 = flags & 3
+  $~ access u32 = 0x80000000       ; read
+  ? way == 1 {
+    access = 0x40000000            ; write
+  } : ? way == 2 {
+    access = 0xC0000000
+  }
+  $ creat b = (flags & 64) != 0
+  $ excl b = (flags & 128) != 0
+  $~ how u32 = 3                   ; only a file that exists
+  ? creat && excl {
+    how = 1                        ; only a new file
+  } : ? creat {
+    how = 4                        ; either
+  }
+  ; 0x02000000 lets a folder be opened too
+  $~ attr u32 = 0x02000000 | 0x80
+  ? creat && ((mode & 128) == 0) {
+    attr = 0x02000000 | WA_READONLY
+  }
+  $~ h s64 = -1
+  $~ tries s64 = 0
+  * 1 {
+    h = CreateFileW(w, access, WIN_SHARE, 0, how, attr, 0)
+    ? h != -1 {
+      *<
+    }
+    $ e u32 = GetLastError()
+    ? !__w_busy(e, tries) {
+      ^ __w_errno(s64(e))
+    }
+    tries += 1
+  }
+  $~ kind s64 = __w_kind(h)
+  ? kind == WF_FILE {
+    $~ info %WinInfo
+    ? (GetFileInformationByHandle(h, &info) != 0) && ((info.attr & WA_DIR) != 0) {
+      kind = WF_DIR
+    }
+  }
+  $~ e s64 = 0
+  ? (kind == WF_DIR) && ((way != 0) || creat) {
+    e = -21
+  } : ? (kind != WF_DIR) && ((flags & 65536) != 0) {
+    e = -20
+  } : ? ((flags & 512) != 0) && (way != 0) && (kind == WF_FILE) {
+    ? SetEndOfFile(h) == 0 {
+      e = __w_err()
+    }
+  }
+  ? e != 0 {
+    CloseHandle(h)
+    ^ e
+  }
+  $ fd s64 = __w_fd_new(kind, h)
+  ? (fd >= 0) && ((flags & 1024) != 0) && (kind == WF_FILE) {
+    __w_fds[fd].append = 1
+  }
+  ^ fd
+}
+
+; openat, for paths from the current folder and whole paths
+@ __sys257 (dir s64, path s64, flags s64, mode s64, a4 s64, a5 s64) s64 {
+  ? dir != -100 {
+    ^ -38
+  }
+  ^ __sys2(path, flags, mode, 0, 0, 0)
+}
+
+; lseek
+@ __sys8 (fd s64, off s64, whence s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ f *%WinFd = __w_fd(fd)
+  ? f == *%WinFd(0) {
+    ^ -9
+  }
+  ? f.kind == WF_DIR {
+    ; back to the start of the listing is the one seek a folder has
+    ? (off != 0) || (whence != 0) {
+      ^ -22
+    }
+    ? f.dir != *%WinDir(0) {
+      f.dir.at = -1
+      f.dir.again = 1
+      f.dir.done = 0
+    }
+    ^ 0
+  }
+  ? f.kind == WF_DEVICE {
+    ^ 0
+  }
+  ? f.kind != WF_FILE {
+    ^ -29
+  }
+  ? (whence < 0) || (whence > 2) {
+    ^ -22
+  }
+  $~ at s64 = 0
+  ? SetFilePointerEx(f.h, off, &at, u32(whence)) == 0 {
+    ^ __w_err()
+  }
+  ^ at
+}
+
+; fsync, and fdatasync
+@ __sys74 (fd s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ f *%WinFd = __w_fd(fd)
+  ? f == *%WinFd(0) {
+    ^ -9
+  }
+  ? f.kind != WF_FILE {
+    ^ -22
+  }
+  ; a file opened only for reading has nothing to save, and Windows refuses
+  ? (FlushFileBuffers(f.h) == 0) && (GetLastError() != 5) {
+    ^ __w_err()
+  }
+  ^ 0
+}
+
+@ __sys75 (fd s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __sys74(fd, 0, 0, 0, 0, 0)
+}
+
+; ftruncate
+@ __sys77 (fd s64, n s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ f *%WinFd = __w_fd(fd)
+  ? f == *%WinFd(0) {
+    ^ -9
+  }
+  ? (f.kind != WF_FILE) || (n < 0) {
+    ^ -22
+  }
+  $~ size s64 = n
+  ? SetFileInformationByHandle(f.h, 6, *u8(&size), 8) == 0 {
+    ^ __w_err()
+  }
+  ^ 0
+}
+
+; ---- stat ------------------------------------------------------------------------------------
+
+; is the file behind h a link? Its attributes are attr; other files can have WA_LINK too, such
+; as those of a cloud drive, and they are plain files here.
+@ __w_is_link (h s64, attr u32) b {
+  ? (attr & WA_LINK) == 0 {
+    ^ 0
+  }
+  $~ tag [2]u32
+  ? GetFileInformationByHandleEx(h, 9, *u8(&tag[0]), 8) == 0 {
+    ^ 0
+  }
+  ^ __w_link_tag(tag[1])
+}
+
+; a symbolic link, or a folder joined to another place
+@ __w_link_tag (tag u32) b {
+  ^ (tag == 0xA000000C) || (tag == 0xA0000003)
+}
+
+@ __w_join (high u32, low u32) s64 {
+  ^ (s64(high) << 32) | s64(low)
+}
+
+; does the wide path w end like a program: .exe .com .bat .cmd
+@ __w_runs (w *u16) b {
+  $ n s64 = __w_len16(w)
+  ? n < 4 {
+    ^ 0
+  }
+  ? w[n - 4] != 0x2E {
+    ^ 0
+  }
+  $~ v s64 = 0
+  * i 1 4 {
+    v = (v << 8) | s64(w[(n - 4) + i]) | 32
+  }
+  ^ (v == 0x657865) || (v == 0x636F6D) || (v == 0x626174) || (v == 0x636D64)
+}
+
+; fill out from the open file h, whose path is w (0 when it is not known)
+@ __w_stat (h s64, w *u16, out *%WinStat) s64 {
+  $~ s %WinStat
+  s.nlink = 1
+  s.blksize = 4096
+  ? GetFileType(h) != 1 {
+    s.mode = 0x21B6                ; a device, 0666
+    out' = s
+    ^ 0
+  }
+  $~ i %WinInfo
+  ? GetFileInformationByHandle(h, &i) == 0 {
+    ^ __w_err()
+  }
+  s.dev = s64(i.disk)
+  s.ino = __w_join(i.id_high, i.id_low)
+  s.nlink = s64(i.links)
+  s.size = __w_join(i.size_high, i.size_low)
+  s.blocks = (s.size + 511) / 512
+  s.mode = 0x81A4                  ; a file, 0644
+  ? __w_is_link(h, i.attr) {
+    s.mode = 0xA1FF
+  } : ? (i.attr & WA_DIR) != 0 {
+    s.mode = 0x41ED                ; a folder, 0755
+    s.size = 0
+  } : {
+    ? w != *u16(0) {
+      ? __w_runs(w) {
+        s.mode = s.mode | 73       ; 0111, a program
+      }
+    }
+    ? (i.attr & WA_READONLY) != 0 {
+      s.mode = s.mode & 0xFFFFFF6D ; less 0222
+    }
+  }
+  $~ t %WinTime
+  __w_ticks(&t, __w_join(i.used[1], i.used[0]) - WIN_1970)
+  s.atime = t.sec
+  s.atime_ns = t.nsec
+  __w_ticks(&t, __w_join(i.changed[1], i.changed[0]) - WIN_1970)
+  s.mtime = t.sec
+  s.mtime_ns = t.nsec
+  s.ctime = t.sec
+  s.ctime_ns = t.nsec
+  out' = s
+  ^ 0
+}
+
+; newfstatat, for paths from the current folder and whole paths. 256 in flags: a link itself
+@ __sys262 (dir s64, path s64, out s64, flags s64, a4 s64, a5 s64) s64 {
+  ? dir != -100 {
+    ^ -38
+  }
+  $ w *u16 = __w_path(*u8(path))
+  ? w == *u16(0) {
+    ^ -2
+  }
+  ~ __w_del(*u8(w))
+  $~ how u32 = 0x02000000
+  ? (flags & 256) != 0 {
+    how = 0x02200000
+  }
+  ; 0x80 asks for the facts about the file only, which no other program can keep to itself
+  $ h s64 = CreateFileW(w, 0x80, WIN_SHARE, 0, 3, how, 0)
+  ? h == -1 {
+    ^ __w_err()
+  }
+  $ r s64 = __w_stat(h, w, *%WinStat(out))
+  CloseHandle(h)
+  ^ r
+}
+
+; stat, fstat and lstat
+@ __sys4 (path s64, out s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __sys262(-100, path, out, 0, 0, 0)
+}
+
+@ __sys6 (path s64, out s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __sys262(-100, path, out, 256, 0, 0)
+}
+
+@ __sys5 (fd s64, out s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ f *%WinFd = __w_fd(fd)
+  ? f == *%WinFd(0) {
+    ^ -9
+  }
+  ? (f.kind == WF_FILE) || (f.kind == WF_DIR) || (f.kind == WF_DEVICE) {
+    ^ __w_stat(f.h, *u16(0), *%WinStat(out))
+  }
+  $~ s %WinStat
+  s.nlink = 1
+  s.blksize = 4096
+  s.mode = 0x2190                  ; the console, 0620
+  ? f.kind == WF_PIPE {
+    s.mode = 0x1180
+  } : ? f.kind == WF_SOCKET {
+    s.mode = 0xC1FF
+  }
+  $ p *%WinStat = *%WinStat(out)
+  p' = s
+  ^ 0
+}
+
+; access: every file can be read and run as far as can be told here; 2 asks to write
+@ __sys21 (path s64, want s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $~ s %WinStat
+  $ r s64 = __sys262(-100, path, s64(&s), 0, 0, 0)
+  ? r < 0 {
+    ^ r
+  }
+  ? ((want & 2) != 0) && ((s.mode & 128) == 0) {
+    ^ -13
+  }
+  ^ 0
+}
+
+; ---- folder listings ---------------------------------------------------------------------------
+
+; getdents64: as many entries as fit in the n bytes at out, 0 at the end. An entry is a file id
+; (8 bytes), a place (8), the length of the entry (2), its kind (1) and the name with a 0
+@ __sys217 (fd s64, out s64, n s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ f *%WinFd = __w_fd(fd)
+  ? f == *%WinFd(0) {
+    ^ -9
+  }
+  ? f.kind != WF_DIR {
+    ^ -20
+  }
+  ? f.dir == *%WinDir(0) {
+    f.dir = *%WinDir(__w_new(#%WinDir))
+    ? f.dir == *%WinDir(0) {
+      ^ -12
+    }
+    f.dir.at = -1
+    f.dir.again = 1
+    f.dir.done = 0
+  }
+  $ d *%WinDir = f.dir
+  $ o *u8 = *u8(out)
+  $~ k s64 = 0
+  * !d.done {
+    ? d.at < 0 {
+      $~ class u32 = 10
+      ? d.again {
+        class = 11                 ; from the start
+      }
+      ? GetFileInformationByHandleEx(f.h, class, *u8(&d.buf[0]), 65536) == 0 {
+        $ e s64 = s64(GetLastError())
+        ? (e == 18) || (e == 2) {
+          d.done = 1
+          *<
+        }
+        ^ __w_errno(e)
+      }
+      d.again = 0
+      d.at = 0
+    }
+    ; the next entry's distance at 0, attributes at 56, the name's length in bytes at 60, the
+    ; kind of link at 64, the file id at 96, the name at 104
+    $ p *u8 = *u8(&d.buf[0]) + d.at
+    $ q *u32 = *u32(p)
+    $ units s64 = s64(q[15]) / 2
+    ; 3 bytes a unit at most, 19 in front, a 0, and up to 7 to end on a step of 8
+    ? (k + (units * 3) + 27) > n {
+      ? k == 0 {
+        ^ -22
+      }
+      ^ k
+    }
+    $ nm s64 = __w_to8(*u16(p + 104), units, o + k + 19)
+    $ len s64 = (nm + 27) & -8
+    $ id *s64 = *s64(o + k)
+    $ ids *s64 = *s64(p + 96)
+    id[0] = ids[0]
+    id[1] = 0
+    o[k + 16] = u8(len & 255)
+    o[k + 17] = u8(len >> 8)
+    o[k + 18] = 8
+    ? (q[14] & WA_DIR) != 0 {
+      o[k + 18] = 4
+    }
+    ? (q[14] & WA_LINK) != 0 {
+      ? __w_link_tag(q[16]) {
+        o[k + 18] = 10
+      } : ? q[16] == 0 {
+        o[k + 18] = 0              ; it did not say what kind: the program can ask stat
+      }
+    }
+    * i 0 (len - (19 + nm)) {
+      o[k + 19 + nm + i] = 0
+    }
+    k += len
+    ? q[0] == 0 {
+      d.at = -1
+    } : {
+      d.at += s64(q[0])
+    }
+  }
+  ^ k
+}
+
+; ---- making, renaming, removing -----------------------------------------------------------------
+
+; the attributes of the wide path w, WIN_NO_ATTR when there is nothing there
+@ __w_attr (w *u16) u32 {
+  ^ GetFileAttributesW(w)
+}
+
+; mkdir
+@ __sys83 (path s64, mode s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ w *u16 = __w_path(*u8(path))
+  ? w == *u16(0) {
+    ^ -2
+  }
+  ~ __w_del(*u8(w))
+  ? CreateDirectoryW(w, 0) != 0 {
+    ^ 0
+  }
+  $ e s64 = __w_err()
+  ; for the root of a drive Windows says "access denied", not "exists"; and a server alone
+  ; (\\name) is no folder it knows, but the shares below it are
+  ? (e != -17) && ((__w_attr(w) != WIN_NO_ATTR) || __w_server(w)) {
+    ^ -17
+  }
+  ^ e
+}
+
+; is w a server, or a server and a share: \\name or \\name\share
+@ __w_server (w *u16) b {
+  ? (w[0] != 0x5C) || (w[1] != 0x5C) || (w[2] == 0x3F) || (w[2] == 0x2E) {
+    ^ 0
+  }
+  $~ bars s64 = 0
+  * i 2 (__w_len16(w) - 1) {
+    ? w[i] == 0x5C {
+      bars += 1
+    }
+  }
+  ^ bars <= 1
+}
+
+; rmdir
+@ __sys84 (path s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ w *u16 = __w_path(*u8(path))
+  ? w == *u16(0) {
+    ^ -2
+  }
+  ~ __w_del(*u8(w))
+  $~ tries s64 = 0
+  * RemoveDirectoryW(w) == 0 {
+    $ e u32 = GetLastError()
+    ? !__w_busy(e, tries) {
+      ^ __w_errno(s64(e))
+    }
+    tries += 1
+  }
+  ^ 0
+}
+
+; remove the file w at once, even while it is open somewhere: its name is gone, and its bytes go
+; when the last one closes it. 0 when this disk cannot do that.
+@ __w_remove_now (w *u16) b {
+  ; 0x10000 is the right to delete, 0x02200000 is for a link itself
+  $ h s64 = CreateFileW(w, 0x10000, WIN_SHARE, 0, 3, 0x02200000, 0)
+  ? h == -1 {
+    ^ 0
+  }
+  $~ how u32 = 0x13                ; delete, as Linux does, read-only files too
+  $ ok b = SetFileInformationByHandle(h, 21, *u8(&how), 4) != 0
+  CloseHandle(h)
+  ^ ok
+}
+
+; unlink
+@ __sys87 (path s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ w *u16 = __w_path(*u8(path))
+  ? w == *u16(0) {
+    ^ -2
+  }
+  ~ __w_del(*u8(w))
+  $ attr u32 = __w_attr(w)
+  ? attr == WIN_NO_ATTR {
+    ^ __w_err()
+  }
+  ? (attr & WA_DIR) != 0 {
+    ? (attr & WA_LINK) != 0 {
+      ; a link to a folder
+      ? RemoveDirectoryW(w) != 0 {
+        ^ 0
+      }
+      ^ __w_err()
+    }
+    ^ -21
+  }
+  ? __w_remove_now(w) {
+    ^ 0
+  }
+  ? (attr & WA_READONLY) != 0 {
+    SetFileAttributesW(w, attr & ~WA_READONLY)
+  }
+  $~ tries s64 = 0
+  * DeleteFileW(w) == 0 {
+    $ e u32 = GetLastError()
+    ? !__w_busy(e, tries) {
+      ^ __w_errno(s64(e))
+    }
+    tries += 1
+  }
+  ^ 0
+}
+
+; rename a to b in one step, over an open b too. 0 when this disk cannot do that.
+@ __w_rename_now (a *u16, b *u16) b {
+  $ h s64 = CreateFileW(a, 0x10000, WIN_SHARE, 0, 3, 0x02200000, 0)
+  ? h == -1 {
+    ^ 0
+  }
+  ; FILE_RENAME_INFO: flags at 0, a folder at 8, the name's length in bytes at 16, the name at 20
+  $ n s64 = __w_len16(b)
+  $ info *u8 = __w_new((n * 2) + 24)
+  $ q *u32 = *u32(info)
+  $ r *s64 = *s64(info)
+  r[0] = 0x43                      ; replace, as Linux does, read-only files too
+  r[1] = 0
+  q[4] = u32(n * 2)
+  $ name *u16 = *u16(info + 20)
+  * i 0 (n + 1) {
+    name[i] = b[i]
+  }
+  $ ok b = SetFileInformationByHandle(h, 22, info, u32((n * 2) + 24)) != 0
+  __w_del(info)
+  CloseHandle(h)
+  ^ ok
+}
+
+; rename
+@ __sys82 (from s64, to s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ a *u16 = __w_path(*u8(from))
+  $ b *u16 = __w_path(*u8(to))
+  $~ e s64 = -2
+  ? (a != *u16(0)) && (b != *u16(0)) {
+    e = __w_rename(a, b)
+  }
+  __w_del(*u8(a))
+  __w_del(*u8(b))
+  ^ e
+}
+
+@ __w_rename (a *u16, b *u16) s64 {
+  $ aa u32 = __w_attr(a)
+  ? aa == WIN_NO_ATTR {
+    ^ __w_err()
+  }
+  $ ba u32 = __w_attr(b)
+  ? ba != WIN_NO_ATTR {
+    $ adir b = (aa & WA_DIR) != 0
+    $ bdir b = (ba & WA_DIR) != 0
+    ? adir && !bdir {
+      ^ -20
+    }
+    ? !adir && bdir {
+      ^ -21
+    }
+  }
+  ? __w_rename_now(a, b) {
+    ^ 0
+  }
+  ? (ba != WIN_NO_ATTR) && ((ba & WA_DIR) != 0) {
+    ; an empty folder may be replaced by a folder; take it away first
+    ? RemoveDirectoryW(b) == 0 {
+      ^ __w_err()
+    }
+  }
+  ; 3: replace, and copy when b is on another disk
+  $~ tries s64 = 0
+  * MoveFileExW(a, b, 3) == 0 {
+    $ e u32 = GetLastError()
+    ? !__w_busy(e, tries) {
+      ^ __w_errno(s64(e))
+    }
+    tries += 1
+  }
+  ^ 0
+}
+
+; link: a second name for a file
+@ __sys86 (from s64, to s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ a *u16 = __w_path(*u8(from))
+  $ b *u16 = __w_path(*u8(to))
+  $~ e s64 = -2
+  ? (a != *u16(0)) && (b != *u16(0)) {
+    e = 0
+    ? CreateHardLinkW(b, a, 0) == 0 {
+      e = __w_err()
+    }
+  }
+  __w_del(*u8(a))
+  __w_del(*u8(b))
+  ^ e
+}
+
+; symlink. Windows allows it to administrators, and to everyone in developer mode; -1 otherwise.
+@ __sys88 (target s64, link s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ w *u16 = __w_path(*u8(link))
+  ? w == *u16(0) {
+    ^ -2
+  }
+  ~ __w_del(*u8(w))
+  ; the target stays as it is written: it is read from the folder of the link
+  $ t *u16 = __w_wide(*u8(target))
+  ~ __w_del(*u8(t))
+  * i 0 (__w_len16(t)) {
+    ? t[i] == 0x2F {
+      t[i] = 0x5C
+    }
+  }
+  ; Windows wants to know whether it is a link to a folder
+  $~ last s64 = __w_len8(*u8(link))
+  $ lp *u8 = *u8(link)
+  * (last > 0) && (lp[last - 1] != 0x2F) && (lp[last - 1] != 0x5C) {
+    last -= 1
+  }
+  $ tp *u8 = *u8(target)
+  $ rooted b = (tp[0] == 0x2F) || (tp[0] == 0x5C) || ((tp[0] != 0) && (tp[1] == 0x3A))
+  ? rooted {
+    last = 0
+  }
+  $ nt s64 = __w_len8(tp)
+  $ full *u8 = __w_new(last + nt + 1)
+  __w_copy(full, lp, last)
+  __w_copy(full + last, tp, nt + 1)
+  $ fw *u16 = __w_path(full)
+  __w_del(full)
+  $~ how u32 = 2
+  ? fw != *u16(0) {
+    $ attr u32 = __w_attr(fw)
+    ? (attr != WIN_NO_ATTR) && ((attr & WA_DIR) != 0) {
+      how = 3
+    }
+    __w_del(*u8(fw))
+  }
+  ? CreateSymbolicLinkW(w, t, how) == 0 {
+    ^ __w_err()
+  }
+  ^ 0
+}
+
+; readlink, for the path of this program only
+@ __sys89 (path s64, buf s64, n s64, a3 s64, a4 s64, a5 s64) s64 {
+  ? (__w_len8(*u8(path)) != 14) || !__w_starts(*u8(path), "/proc/self/exe") {
+    ^ -22
+  }
+  $ w *u16 = *u16(__w_new(65536))
+  $ k s64 = __w_exe(w)
+  $ text *u8 = __w_new((k * 3) + 1)
+  $ m s64 = __w_min(__w_back(w, k, text), n)
+  __w_copy(*u8(buf), text, m)
+  __w_del(text)
+  __w_del(*u8(w))
+  ^ m
+}
+
+; chmod: only "may the owner write" has a meaning here
+@ __sys90 (path s64, mode s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ w *u16 = __w_path(*u8(path))
+  ? w == *u16(0) {
+    ^ -2
+  }
+  ~ __w_del(*u8(w))
+  $ attr u32 = __w_attr(w)
+  ? attr == WIN_NO_ATTR {
+    ^ __w_err()
+  }
+  $~ want u32 = attr & ~WA_READONLY
+  ? ((mode & 128) == 0) && ((attr & WA_DIR) == 0) {
+    want = attr | WA_READONLY
+  }
+  ? want != attr {
+    ? SetFileAttributesW(w, want) == 0 {
+      ^ __w_err()
+    }
+  }
+  ^ 0
+}
+
+; ---- the current folder ---------------------------------------------------------------------------
+
+; getcwd: the length with its 0
+@ __sys79 (buf s64, n s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ need s64 = s64(GetCurrentDirectoryW(0, *u16(0))) + 1
+  $ w *u16 = *u16(__w_new(need * 2))
+  $ k s64 = s64(GetCurrentDirectoryW(u32(need), w))
+  $ text *u8 = __w_new((k * 3) + 1)
+  $ m s64 = __w_back(w, k, text)
+  text[m] = 0
+  $~ r s64 = -34
+  ? (m + 1) <= n {
+    __w_copy(*u8(buf), text, m + 1)
+    r = m + 1
+  }
+  __w_del(text)
+  __w_del(*u8(w))
+  ^ r
+}
+
+; chdir. Windows wants the current folder to be shorter than 260.
+@ __sys80 (path s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ w *u16 = __w_path(*u8(path))
+  ? w == *u16(0) {
+    ^ -2
+  }
+  $~ r s64 = 0
+  ? SetCurrentDirectoryW(w) == 0 {
+    r = __w_err()
+  }
+  __w_del(*u8(w))
+  ^ r
+}

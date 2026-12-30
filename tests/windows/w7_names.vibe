@@ -1,0 +1,47 @@
+; a program's own names win over the names of system functions that the library uses: global and
+; local function pointers and functions called like functions of Windows and macOS
+; out: sleep 7
+; out: write 8
+; out: close 9
+; out: local 10
+; out: files ok
+; exit: 0
+<<"std.vibe"
+<<"heap.vibe"
+<<"fs.vibe"
+
+@ plus (a s64, b s64) s64 {
+  ^ a + b
+}
+
+$~ Sleep @(s64, s64) s64 = @plus
+$~ write @(s64, s64) s64 = @plus
+
+@ close (a s64) s64 {
+  ^ a + 1
+}
+
+; the library still reaches the system's own functions
+@ files () %Res<s64,s64> {
+  $ dir %Str = tmpdir("vibe-w7")!
+  ~ rmtree(dir)
+  $ n s64 = write_file(fs_cat(dir, "/a"), "text\n")!
+  ? read_file(fs_cat(dir, "/a"))! == "text\n" {
+    ^ %Res<s64,s64>|Ok(0)
+  }
+  ^ %Res<s64,s64>|Err(1)
+}
+
+@! () s64 {
+  nap(1)
+  \print("sleep {}\n", Sleep(3, 4))
+  \print("write {}\n", write(3, 5))
+  \print("close {}\n", close(8))
+  $ read @(s64, s64) s64 = @plus
+  \print("local {}\n", read(3, 7))
+  ?? files() {
+    |Ok(z) { ps("files ok\n") }
+    |Err(e) { \print("files failed {}\n", e) }
+  }
+  ^ 0
+}

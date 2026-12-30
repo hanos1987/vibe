@@ -1,0 +1,103 @@
+; more vectors than registers: each one past the eighth takes sixteen bytes of the stack, between
+; floats and whole numbers that take eight; called by name, by address, and by itself
+; out: 5811.437500 5811.437500
+; out: -278.500000 10719.562500
+; out: 15627.687500 15627.687500
+; out: -2212.500000 20535.812500
+; out: 3656689.000000 -8.000000
+; out: 3656895.000000 6.000000
+; out: 3657101.000000 20.000000
+; out: 443.500000
+; out: 744.000000
+; out: 1066.500000
+; out: 1800.500000
+; out: 3085.500000
+; out: 5552.500000
+; out: 9450.500000
+<<"std.vibe"
+<<"heap.vibe"
+
+@ d2 (x f64, y f64) f64x2 {
+  $~ m [2]f64
+  m[0] = x
+  m[1] = y
+  ^ *f64x2(&m[0])'
+}
+
+@ f4 (x f32) f32x4 {
+  $~ m [4]f32
+  * i 0 4 {
+    m[i] = x + (f32(i) * 0.25)
+  }
+  ^ *f32x4(&m[0])'
+}
+
+@ s4 (x s32) s32x4 {
+  $~ m [4]s32
+  * i 0 4 {
+    m[i] = x + s32(i)
+  }
+  ^ *s32x4(&m[0])'
+}
+
+@ sum_d (v f64x2) f64 {
+  ^ \vget(v, 0) + (2.0 * \vget(v, 1))
+}
+
+@ sum_f (v f32x4) f64 {
+  ^ f64(\vget(v, 0) + (2.0 * \vget(v, 1)) + (4.0 * \vget(v, 2)) + (8.0 * \vget(v, 3)))
+}
+
+@ sum_s (v s32x4) s64 {
+  ^ s64(\vget(v, 0)) + (3 * s64(\vget(v, 1))) + (5 * s64(\vget(v, 2))) + (7 * s64(\vget(v, 3)))
+}
+
+; twelve vectors with an odd number of eight-byte ones between those on the stack
+@ twelve (a f64x2, b f32x4, c s32x4, d f64x2, e f32x4, f s32x4, g f64x2, h f32x4, i s32x4, x f64, j f64x2, y f32, k f32x4, z f64, l s32x4) f64 {
+  $~ r f64 = sum_d(a) + (sum_f(b) * 3.0) + (f64(sum_s(c)) * 5.0) + (sum_d(d) * 7.0)
+  r = (r * 1.5) + sum_f(e) + (f64(sum_s(f)) * 3.0) + (sum_d(g) * 5.0) + (sum_f(h) * 7.0)
+  r = (r * 1.5) + f64(sum_s(i)) + (x * 3.0) + (sum_d(j) * 5.0) + (f64(y) * 7.0)
+  ^ (r * 1.5) + sum_f(k) + (z * 3.0) + (f64(sum_s(l)) * 5.0)
+}
+
+@ twelve_back (a f64x2, b f32x4, c s32x4, d f64x2, e f32x4, f s32x4, g f64x2, h f32x4, i s32x4, x f64, j f64x2, y f32, k f32x4, z f64, l s32x4) f64 {
+  $~ r f64 = f64(sum_s(l)) + (sum_f(k) * 3.0) + (sum_d(j) * 5.0) + (x * 6.0) + (sum_f(h) * 8.0)
+  r -= (z * 2.0) + (f64(y) * 4.0) + (f64(sum_s(i)) * 7.0) + (sum_d(g) * 9.0)
+  ^ r + f64(sum_s(f) - sum_s(c)) + (sum_f(e) - sum_f(b)) + (sum_d(d) - sum_d(a))
+}
+
+; whole numbers and vectors run out of registers at different places
+@ both (p s64, a f64x2, q s64, b f64x2, s s64, c f64x2, t s64, d f64x2, u s64, e f64x2, w s64, f f64x2, m s8, g f64x2, n u8, h f64x2, o s16, i f64x2, k u16, j f64x2, l s32, v f32x4) f64x2 {
+  $ whole f64 = f64((((((p * 3) + q) * 3) + s) * 3) + t) + f64((((((u * 5) + w) * 5) + s64(m)) * 5) + s64(n)) + f64((((s64(o) * 7) + s64(k)) * 7) + s64(l))
+  $ low f64x2 = (a - b) + (c * d) + (e - f) + (g * h)
+  ^ low + (i * d2(whole, 2.0)) + (j * d2(sum_f(v), -1.0))
+}
+
+; the vectors change places on the way to itself, so that each is read before its place is written
+@ turn (n s64, a f64x2, b f64x2, c f64x2, d f64x2, e f64x2, f f64x2, g f64x2, h f64x2, i f64x2, j f64x2, k f32x4) f64 {
+  ? n > 0 {
+    ^ turn(n - 1, j, a, b, c, d, e, f, g, h, i, k + f4(1.0)) + turn(n - 2, i, j, h, g, a, b, c, d, f, e, k)
+  }
+  $ r f64 = sum_d(a) + (sum_d(b) * 2.0) + (sum_d(c) * 3.0) + (sum_d(d) * 4.0) + (sum_d(e) * 5.0)
+  ^ r + (sum_d(f) * 6.0) + (sum_d(g) * 7.0) + (sum_d(h) * 8.0) + (sum_d(i) * 9.0) + (sum_d(j) * 10.0) + sum_f(k)
+}
+
+@! () s64 {
+  $~ way [2]@(f64x2, f32x4, s32x4, f64x2, f32x4, s32x4, f64x2, f32x4, s32x4, f64, f64x2, f32, f32x4, f64, s32x4) f64 = [@twelve, @twelve_back]
+  * n 0 4 {
+    $ x f64 = f64(n)
+    $ s s32 = s32(n * 10)
+    $ r f64 = way[n & 1](d2(x, 1.0), f4(2.0), s4(s), d2(3.0, x), f4(4.0), s4(s + 5), d2(6.0, x), f4(7.0), s4(s + 8), 9.0, d2(10.0, x), 11.0, f4(12.0), 13.0, s4(s + 14))
+    $ q f64 = twelve(d2(x, 1.0), f4(2.0), s4(s), d2(3.0, x), f4(4.0), s4(s + 5), d2(6.0, x), f4(7.0), s4(s + 8), 9.0, d2(10.0, x), 11.0, f4(12.0), 13.0, s4(s + 14))
+    \print("{} {}\n", r, q)
+  }
+  * n 0 3 {
+    $ x f64 = f64(n) + 0.5
+    $ v f64x2 = both(1, d2(x, 1.0), 2, d2(2.0, x), 3, d2(3.0, x), 4, d2(x, 4.0), 5, d2(5.0, x), 6, d2(x, 6.0), -7, d2(7.0, x), 200, d2(x, 8.0), -300, d2(9.0, x), 60000, d2(x, 10.0), -11, f4(12.5))
+    \print("{} {}\n", \vget(v, 0), \vget(v, 1))
+  }
+  * n 0 7 {
+    \print("{}\n", turn(n, d2(1.0, 0.5), d2(2.0, 0.5), d2(3.0, 0.5), d2(4.0, 0.5), d2(5.0, 0.5), d2(6.0, 0.5), d2(7.0, 0.5), d2(8.0, 0.5), d2(9.0, 0.5), d2(10.0, 0.25), f4(0.0)))
+  }
+  ^ 0
+}

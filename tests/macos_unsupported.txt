@@ -1,0 +1,8 @@
+# Tests that cannot run on macOS. Each line: name  reason, or name@macos-arm64  reason for that target only
+# tests/run_macos.py reports them as SKIP with the reason.
+t38_simd_wide  256-bit vectors (AVX2) are built only through the C backend, which makes Linux programs
+w2_text  names, drives and shares as Windows has them; it is for Windows only
+t119_syscall_args  makes its file with memfd_create, which only Linux has; tests/macos_layer covers files
+t128_vector_sign_wide  256-bit vectors (AVX2) are built only through the C backend, which makes Linux programs
+w4_child@macos-arm64  its child ends itself with the x86 bytes of an illegal instruction; tests/arm64/a9_stops has the crashes of Apple chips
+t187_no_memory  uses fork and an address space limit, which macOS does not have; tests/windows/w8 asks for too much at once

@@ -53,6 +53,7 @@
   $~ seen %SMap<s64> = smnew<s64>()
   $~ stack %Vec<%Str> = vnew<%Str>()
   vpush(&stack, "@!")
+  prune_roots(f, &stack)
   * stack.n > 0 {
     $ n %Str = vpop(&stack)
     ? !smhas(&seen, n) && smhas(&byname, n) {

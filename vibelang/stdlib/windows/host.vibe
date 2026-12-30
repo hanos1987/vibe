@@ -1,0 +1,28 @@
+; host.vibe: which system this program is built for, and the small rules that differ from one
+; system to another: Windows. The Linux one is ../host.vibe.
+
+$$ HOST_OS s64 = 1              ; 0 Linux, 1 Windows, 2 macOS
+$$ HOST_CPU s64 = 0             ; 0 x86-64, 1 an Apple chip
+
+; does the byte c separate the parts of a path
+@ path_sep (c u8) b {
+  ^ (c == `/) || (c == 0x5C)
+}
+
+; does p start with a drive: a letter and a colon
+@ path_drive (p %Str) b {
+  ? p.n < 2 {
+    ^ 0
+  }
+  $ c u8 = p.p[0] | 32
+  ^ (p.p[1] == `:) && (c >= `a) && (c <= `z)
+}
+
+; is p a whole path, one that does not start from the current folder. One that starts with a
+; drive counts as whole, even C:file, because nothing can be put in front of it.
+@ path_abs (p %Str) b {
+  ? p.n == 0 {
+    ^ 0
+  }
+  ^ path_sep(p.p[0]) || path_drive(p)
+}

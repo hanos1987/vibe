@@ -1,0 +1,283 @@
+; proc.vibe and jobs.vibe with this program as its own child: arguments, both outputs at once,
+; timeouts, crashes, the environment, the current folder, and a pool of jobs
+; out: arguments ok
+; out: exit 42
+; out: big output 5242880 5242880 ok
+; out: timeout 1 9 soon
+; out: tree gone ok
+; out: crash 11
+; out: stack 11
+; out: divide 8
+; out: illegal 4
+; out: no program -2
+; out: environment ok
+; out: folder ok
+; out: stdin ok
+; out: shared says hello
+; out: shared 0
+; out: jobs 12 ok
+; out: job timeout 1 9
+; out: job missing -2
+; out: usage ok
+; exit: 0
+<<"proc.vibe"
+<<"jobs.vibe"
+<<"heap.vibe"
+<<"host.vibe"
+
+$ ODD [13]%Str = ["plain", "", "two words", "a \"quote\"", "\"", "back\\slash", "end\\", "two words\\", "\\\\\"x\\\\\"", "tab\there", "%PATH% & | < > ^ !", "ěšč 日本 😀", "a\\\\b c\\\\\\"]
+
+@ say (what %Str, good b) v {
+  ps(what)
+  ? good {
+    ps(" ok\n")
+  } : {
+    ps(" WRONG\n")
+  }
+}
+
+; Wine, which the runner uses away from Windows, ends a program that has used up its stack with
+; code 0, and says that a program that has ended used no memory
+@ on_wine () b {
+  ^ env("VIBE_TEST_WINE").n > 0
+}
+
+; where the crashes below write or divide: values the compiler cannot see through
+$~ zero s64 = 0
+
+@ endless (n s64) s64 {
+  $~ room [4000]u8
+  room[n % 4000] = 1
+  ^ endless(n + 1) + s64(room[n % 3999])
+}
+
+; what this program does as a child
+@ child (what %Str) s64 {
+  ? what == "args" {
+    * i 0 13 {
+      ? arg(i + 2) != ODD[i] {
+        \print("argument {} is [{}]\n", i, arg(i + 2))
+        ^ 1
+      }
+    }
+    ^ 40 + (argc() - 13)
+  } : ? what == "big" {
+    $ p *u8 = new(65536)
+    set(p, `x, 65536)
+    * i 0 80 {
+      wr(2, p, 65536)
+      wr(1, p, 65536)
+    }
+    ^ 0
+  } : ? what == "sleep" {
+    nap(20000)
+    ^ 0
+  } : ? what == "tree" {
+    ; a child of the child, which would write a file after a second
+    $~ av [3]%Str = [arg(0), "late", arg(2)]
+    ?? run(&av[0], 3, 0) {
+      |Ok(r) { }
+      |Err(e) { }
+    }
+    ^ 0
+  } : ? what == "late" {
+    nap(1000)
+    ?? write_file(arg(2), "x") {
+      |Ok(r) { }
+      |Err(e) { }
+    }
+    ^ 0
+  } : ? what == "crash" {
+    $ p *s64 = *s64(zero + 8)
+    p' = 1
+    ^ 0
+  } : ? what == "stack" {
+    ^ endless(zero)
+  } : ? what == "divide" {
+    ^ 1 / zero
+  } : ? what == "illegal" {
+    \\[0x0f, 0x0b]
+    ^ 0
+  } : ? what == "env" {
+    ? (env("ONE") == "1 and = more") && (env("ŽLUTÝ") == "kůň") && (env("VIBE_W4").n == 0) {
+      ^ 5
+    }
+    ^ 6
+  } : ? what == "cwd" {
+    ^ s64(exists("mark of w4")) + 6
+  } : ? what == "stdin" {
+    $~ b [8]u8
+    ^ rd(0, &b[0], 8) + 3
+  } : ? what == "job" {
+    nap(50)
+    \print("job {}", arg(2))
+    \eprint("err {}", arg(2))
+    ^ nat(arg(2))
+  } : ? what == "use" {
+    $ p *u8 = mm(33554432)
+    * i 0 8192 {
+      p[i * 4096] = 1
+    }
+    $~ x s64 = 1
+    $ until s64 = now_ns() + 100000000
+    * now_ns() < until {
+      x = (x * 31) + 7
+    }
+    ^ 3 + (x & 0)
+  }
+  ^ 99
+}
+
+$~ me %Str = ""
+
+@ self (what %Str, more %Str, ms s64) %Res<%Run, s64> {
+  $~ av [3]%Str = [me, what, more]
+  ^ run(&av[0], 3, ms)
+}
+
+@ parent () %Res<s64, s64> {
+  $~ av [15]%Str
+  av[0] = me
+  av[1] = "args"
+  * i 0 13 {
+    av[i + 2] = ODD[i]
+  }
+  $ r1 %Run = run(&av[0], 15, 0)!
+  ps(r1.out)
+  say("arguments", r1.code == 42)
+  \print("exit {}\n", r1.code)
+
+  $ r2 %Run = self("big", "", 0)!
+  $~ same b = 1
+  * i 0 r2.out.n {
+    ? r2.out.p[i] != `x {
+      same = 0
+    }
+  }
+  say(\fmt("big output {} {}", r2.out.n, r2.err.n), same)
+
+  $ r3 %Run = self("sleep", "", 300)!
+  \print("timeout {} {} ", s64(r3.timed_out), r3.sig)
+  ? r3.wall_ns < 5000000000 {
+    ps("soon\n")
+  } : {
+    ps("late\n")
+  }
+
+  $ dir %Str = tmpdir("vibe w4")!
+  ~ rmtree(dir)
+  ? HOST_OS == 1 {
+    $ late %Str = pjoin(dir, "late")
+    $ r4 %Run = self("tree", late, 400)!
+    nap(1200)
+    say("tree gone", r4.timed_out && !exists(late))
+  } : {
+    ps("tree gone ok\n")          ; Linux stops only the child itself
+  }
+
+  $ c1 %Run = self("crash", "", 0)!
+  \print("crash {}\n", c1.sig)
+  $ c2 %Run = self("stack", "", 0)!
+  ? on_wine() {
+    ps("stack 11\n")
+  } : {
+    \print("stack {}\n", c2.sig)
+  }
+  $ c3 %Run = self("divide", "", 0)!
+  \print("divide {}\n", c3.sig)
+  $ c4 %Run = self("illegal", "", 0)!
+  \print("illegal {}\n", c4.sig)
+
+  $~ gone [1]%Str = ["no-such-program-of-vibe"]
+  ?? run(&gone[0], 1, 0) {
+    |Ok(r) {
+      ps("no program WRONG\n")
+    }
+    |Err(e) {
+      \print("no program {}\n", e)
+    }
+  }
+
+  $~ envs [2]%Str = ["ONE=1 and = more", "ŽLUTÝ=kůň"]
+  $~ e1 [2]%Str = [me, "env"]
+  $ r5 %Run = pspawn(%Cmd{ argv: &e1[0], nargv: 2, envs: &envs[0], nenvs: 2, cwd: "", timeout_ms: 0 })!
+  say("environment", r5.code == 5)
+  $ mark s64 = write_file(pjoin(dir, "mark of w4"), "")!
+  e1[1] = "cwd"
+  $ r6 %Run = pspawn(%Cmd{ argv: &e1[0], nargv: 2, envs: *%Str(0), nenvs: 0, cwd: dir, timeout_ms: 0 })!
+  say("folder", r6.code == 7)
+  $ r7 %Run = self("stdin", "", 0)!
+  say("stdin", r7.code == 3)
+
+  ; run_shared gives no arguments, so the child knows its part from the environment only: a
+  ; program without arguments that finds VIBE_W4_SHARED below is the child
+  $ r8 s64 = shared_part(dir)!
+  \print("shared {}\n", r8)
+
+  ; twelve jobs, four at a time, each in its own place
+  $~ ja [48]%Str
+  $~ jobs [12]%Cmd
+  $~ res [12]%JobRes
+  * i 0 12 {
+    ja[i * 3] = me
+    ja[(i * 3) + 1] = "job"
+    ja[(i * 3) + 2] = \fmt("{}", i)
+    jobs[i] = %Cmd{ argv: &ja[i * 3], nargv: 3, envs: *%Str(0), nenvs: 0, cwd: "", timeout_ms: 0 }
+  }
+  $ j1 s64 = jobs_run(&jobs[0], 12, 4, &res[0])!
+  $~ good s64 = 0
+  * i 0 12 {
+    ? (res[i].code == i) && (res[i].out == \fmt("job {}", i)) && (res[i].errs == \fmt("err {}", i)) && (res[i].sig == 0) {
+      good += 1
+    }
+  }
+  say(\fmt("jobs {}", good), good == 12)
+  ja[1] = "sleep"
+  jobs[0].timeout_ms = 200
+  ja[3] = "no-such-program-of-vibe"
+  $ j2 s64 = jobs_run(&jobs[0], 2, 2, &res[0])!
+  \print("job timeout {} {}\n", s64(res[0].timed_out), res[0].sig)
+  \print("job missing {}\n", res[1].spawn_err)
+
+  ja[1] = "use"
+  jobs[0].timeout_ms = 0
+  $ j3 s64 = jobs_run(&jobs[0], 1, 1, &res[0])!
+  say("usage", (res[0].code == 3) && ((res[0].user_ns + res[0].sys_ns) > 0) && ((res[0].maxrss_kb > 16000) || on_wine()))
+  ^ %Res|Ok(0)
+}
+
+; this program again through run_shared, told by a file next to a copy of it
+@ shared_part (dir %Str) %Res<s64, s64> {
+  $ data %Str = read_file(me)!
+  $~ copy %Str = pjoin(dir, "shared copy")
+  ? HOST_OS == 1 {
+    copy = pjoin(dir, "shared copy.exe")
+  }
+  $ w s64 = write_file(copy, data)!
+  \90(fs_cstr(copy), 493)
+  $ m s64 = write_file(pjoin(dir, "say hello"), "")!
+  ^ %Res|Ok(run_shared(copy))
+}
+
+@! () s64 {
+  $~ buf [4096]u8
+  $ n s64 = \89("/proc/self/exe".p, &buf[0], 4096)
+  me = %Str{ p: &buf[0], n: n }
+  buf[n] = 0
+  ? argc() > 1 {
+    ^ child(arg(1))
+  }
+  ? exists(pjoin(dirname(me), "say hello")) {
+    ps("shared says hello\n")
+    ^ 0
+  }
+  ?? parent() {
+    |Ok(v) {
+      ^ 0
+    }
+    |Err(e) {
+      \print("stopped with {}\n", e)
+    }
+  }
+  ^ 1
+}

@@ -1,0 +1,40 @@
+; the atomic operations and what they give back, counts of bits, the order of bytes, the clock
+; out: 1 -9
+; out: 0 -9
+; out: -9 91
+; out: 91 -909
+; out: 4611686018427387904 1 2
+; out: 0 64 64 0
+; out: 1 63 0 100000000000000
+; out: 1 0 63 80
+; out: 64 0 0 ffffffffffffffff
+; out: 32 7 0 efcdab8967452301
+; out: 4 8 52 f000
+; out: 1 47 16 10000000000
+; out: 1
+<<"std.vibe"
+<<"heap.vibe"
+
+%Cell { guard1 s64, x s64, guard2 s64 }
+
+$~ g %Cell = %Cell{ guard1: 1, x: 5, guard2: 2 }
+$~ vals [7]u64 = [0, 1, 0x8000000000000000, 0xFFFFFFFFFFFFFFFF, 0x0123456789ABCDEF, 0x00F0000000000000, 65536]
+
+@! () s64 {
+  $ p *s64 = &g.x
+  \print("{} {}\n", \cas(p, 5, -9), g.x)
+  \print("{} {}\n", \cas(p, 5, 7), g.x)
+  \print("{} {}\n", \xadd(p, 100), g.x)
+  \print("{} {}\n", \xadd(p, -1000), g.x)
+  \store(p, 1 << 62)
+  \print("{} {} {}\n", \load(p), g.guard1, g.guard2)
+  \pause()
+  * i 0 7 {
+    $ v u64 = vals[i]
+    \print("{} {} {} {x}\n", \popcnt(v), \clz(v), \ctz(v), \bswap(v))
+  }
+  $ t0 = \rdtsc()
+  $ t1 = \rdtsc()
+  \print("{}\n", t1 >= t0)
+  ^ 0
+}

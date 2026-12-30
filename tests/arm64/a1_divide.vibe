@@ -1,0 +1,90 @@
+; whole number division: every width, signs, the rest, and divisors that are constants
+; out: f6faa6ab2bcb60df
+; out: 8f852765b33797f7
+; out: 34333181b28a9af5
+; out: 446127245e6f4f5b
+; out: 5315fb1a6635fd41
+; out: edf10f38b93115e0
+; out: 6dbf251abf17c5f
+; out: e1bc0c5f5a6327d4
+; out: 35405b077be003b2
+; out: -2147483648
+; out: -3
+; out: -1
+<<"std.vibe"
+
+$~ vals [18]s64 = [0, 1, -1, 2, -2, 3, 7, -7, 10, 127, -128, 255, 32767, -32768, 65535, 2147483647, -2147483648, 4294967295]
+$~ far [6]s64 = [9223372036854775807, -9223372036854775807, 4611686018427387904, -4611686018427387904, 1000000007, -1000000007]
+
+@ val (i s64) s64 {
+  ? i < 18 {
+    ^ vals[i]
+  }
+  ^ far[i - 18]
+}
+
+@ mix (h u64, x u64) u64 {
+  ^ ((h ^ x) * 1099511628211) + (h >> 29)
+}
+
+; every pair of the 24 values as T: a hash of the results and of the rests
+@ pairs<T> () u64 {
+  $~ h u64 = 14695981039346656037
+  * i 0 24 {
+    $ x T = T(val(i))
+    * k 0 24 {
+      $ y T = T(val(k))
+      ? y != T(0) {
+        h = mix(h, u64(x / y))
+        h = mix(h, u64(x % y))
+      }
+    }
+  }
+  ^ h
+}
+
+@ show (h u64) v {
+  px(h)
+  nl()
+}
+
+@ consts (x s64) u64 {
+  $~ h u64 = 5
+  h = mix(h, u64(x / 1))
+  h = mix(h, u64(x / 2))
+  h = mix(h, u64(x / 4096))
+  h = mix(h, u64(x / 4611686018427387904))
+  h = mix(h, u64(x / 7))
+  h = mix(h, u64(x / -1))
+  h = mix(h, u64(x % 2))
+  h = mix(h, u64(x % 1024))
+  h = mix(h, u64(x % 10))
+  h = mix(h, u64(x) / 8)
+  h = mix(h, u64(x) / 10)
+  h = mix(h, u64(x) % 64)
+  h = mix(h, u64(s32(x) / 16))
+  h = mix(h, u64(u8(x) / 3))
+  ^ h
+}
+
+@! () s64 {
+  show(pairs<s64>())
+  show(pairs<u64>())
+  show(pairs<s32>())
+  show(pairs<u32>())
+  show(pairs<s16>())
+  show(pairs<u16>())
+  show(pairs<s8>())
+  show(pairs<u8>())
+  $~ h u64 = 1
+  * i 0 24 {
+    h = mix(h, consts(val(i)))
+  }
+  show(h)
+  ; the smallest number of a narrow type by -1 wraps; it is not an error as it is for s64
+  $ small s32 = s32(vals[16])
+  pnl(s64(small / s32(vals[2])))
+  pnl(vals[7] / vals[3])
+  pnl(vals[7] % vals[3])
+  ^ 0
+}

@@ -847,6 +847,11 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
 
 ; one IR instruction. The ops that Python puts in codegen_ops.vibe go to their functions.
 @ cg_gen_ins (cg *%CG, ins %Ins) v {
+  ? cg.fr.os == OS_MACOS_ARM64 {
+    ; the early return (codegen_early.vibe) comes here for every processor
+    ag_ins(cg, ins)
+    ^
+  }
   $ a *%Asm = &cg.asm
   $ op %Str = ins.op
 
@@ -1368,11 +1373,11 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
   ^ 0
 }
 
-; the labels the code refers to: every rip fixup's target
+; the labels the code refers to: every fixup's target but those of jumps
 @ cg_refs (cg *%CG) %SMap<s64> {
   $~ used %SMap<s64> = smnew<s64>()
   * k 0 cg.asm.fixups.n {
-    ? cg.asm.fixups.p[k].kind == "rip" {
+    ? cg.asm.fixups.p[k].kind != "rel" {
       smset(&used, cg.asm.fixups.p[k].target, 1)
     }
   }
@@ -1475,6 +1480,9 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
     }
     a_relax(&cg.asm)
   }
+  ? cg.fr.os != OS_LINUX {
+    ^ os_link(cg)
+  }
   $~ code %Buf = bnew()
   bpb(&code, cg.asm.buf.p, cg.asm.buf.n)
   $ lay %ElfLayout = plan_layout(code.n, cg.ro.n, elf_phnum(cg.data.n, cg.bss), cg.al)
@@ -1557,11 +1565,16 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
   ? cg.opt {
     opt_all(cg.fr, 1)
   }
+  ? cg.fr.os == OS_MACOS_ARM64 {
+    ^ ag_run(cg)
+  }
   $ a *%Asm = &cg.asm
   ; at -O the entry function is the process start itself, unless something calls it
-  cg.direct = cg.opt && !cg_names(cg.fr, "call", "@!") && !cg_names(cg.fr, "leaf", "@!")
+  cg.direct = cg.opt && (cg.fr.os == OS_LINUX) && !cg_names(cg.fr, "call", "@!") && !cg_names(cg.fr, "leaf", "@!")
   cg.keep_sp = !cg.opt || cg_names(cg.fr, "leag", "$g___sp")
-  ? !cg.direct {
+  ? cg.fr.os != OS_LINUX {
+    os_entry(cg)
+  } : ? !cg.direct {
     ; the kernel enters here with rsp pointing at argc; record it before anything touches the stack
     ? cg.keep_sp {
       a_mov_mr(a, mem_rip("$g___sp"), RSP, 1)
@@ -1590,3 +1603,5 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
 
 <<"codegen_ops.vibe"
 <<"codegen_early.vibe"
+<<"codegen_os.vibe"
+<<"codegen_arm64.vibe"

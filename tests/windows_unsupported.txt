@@ -1,0 +1,13 @@
+# Tests that cannot run on --target=windows. Each line: name  reason
+# tests/run_windows.py reports them as SKIP with the reason.
+t11_sys  starts a child with fork, and Windows has no fork; tests/windows/w1 and w4 cover the rest
+t50_fs  makes a symbolic link, which Windows allows only to administrators or in developer mode; tests/windows/w1 covers the rest
+t51_spawn  runs /bin/sh and other Linux programs; tests/windows/w4 does the same with its own program
+t70_net  starts its servers with fork, and Windows has no fork; tests/windows/w6 uses threads
+t71_http  starts its server with fork, and Windows has no fork; tests/windows/w6 uses threads
+t73_jobs  runs /bin/sh and starts a child with fork; tests/windows/w4 covers jobs.vibe
+t38_simd_wide  256-bit vectors (AVX2) are built only through the C backend, which makes Linux programs
+t119_syscall_args  makes its file with memfd_create, which only Linux has; tests/windows/w1 covers files
+t125_jobs_none_start  runs the Linux program true; tests/windows/w4 has a job that cannot start
+t128_vector_sign_wide  256-bit vectors (AVX2) are built only through the C backend, which makes Linux programs
+t187_no_memory  uses fork and an address space limit, and Windows has neither; tests/windows/w8 asks for too much at once

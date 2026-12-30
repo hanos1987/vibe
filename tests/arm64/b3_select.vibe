@@ -1,0 +1,243 @@
+; choices without a branch, and operations that hold a constant or a value in memory themselves:
+; every compare with and without a sign, 1 to 8 bytes, near and far from the address
+; out: -4 -9 5
+; out: 9223372036854775808 18446744073709551615
+; out: 5793,3390,3633,3390,3633,3390,
+; out: 4343,6533,4343,4100,4343,4100,
+; out: 4089,4119,6522,4119,4362,4119,
+; out: 4262,4292,4262,6452,4262,4019,
+; out: 4100,4130,4100,4130,6533,4130,
+; out: 4262,4292,4262,4292,4262,6452,
+; out: 4741
+; out: -3436231249263 18691990903
+; out: 8223 15787745452
+; out: -18.733333 -5000000044.218750
+; out: 67074903 67075415 67074887
+; out: 33724028 33723516 33723004
+; out: 0 -9223372036854775807 -1 4294967295 -2 65534 -128 255
+; out: 170 77 0 170
+; out: 123456789012345678 -1 12297829382473034410
+; out: -123456 -1431655766 1 40000 7
+; out: 1099511649398
+<<"std.vibe"
+<<"heap.vibe"
+
+%Row { a s64, b s64, c s32, d u32, e s16, f u16, g s8, h u8, x f64, y f32 }
+
+@ least (a s64, b s64) s64 {
+  $~ m s64 = a
+  ? b < a {
+    m = b
+  }
+  ^ m
+}
+
+@ most (p *u64, n s64) u64 {
+  $~ m u64 = 0
+  * i 0 n {
+    ? p[i] > m {
+      m = p[i]
+    }
+  }
+  ^ m
+}
+
+; each compare picks one of two numbers
+@ picks (a s64, b s64) s64 {
+  $~ r s64 = 0
+  $~ t s64 = 1
+  ? a == b { t = 2 }
+  r = (r * 3) + t
+  t = 1
+  ? a != 5 { t = 2 }
+  r = (r * 3) + t
+  t = 1
+  ? a <= b { t = 2 }
+  r = (r * 3) + t
+  t = 1
+  ? a >= -7 { t = 2 }
+  r = (r * 3) + t
+  t = 1
+  ? u64(a) < u64(b) { t = 2 }
+  r = (r * 3) + t
+  t = 1
+  ? u64(a) > 100 { t = 2 }
+  r = (r * 3) + t
+  t = 1
+  ? u64(a) <= u64(b) { t = 2 }
+  r = (r * 3) + t
+  t = 1
+  ? u64(a) >= 70000 { t = 2 } : { t = 0 }
+  ^ (r * 3) + t
+}
+
+; more values than registers, chosen among
+@ crowded (p *s64) s64 {
+  $~ a s64 = p[0]
+  $~ b s64 = p[1]
+  $~ c s64 = p[2]
+  $~ d s64 = p[3]
+  $~ e s64 = p[4]
+  $~ f s64 = p[5]
+  $~ g s64 = p[6]
+  $~ h s64 = p[7]
+  $~ k s64 = p[8]
+  $~ l s64 = p[9]
+  $~ m s64 = p[10]
+  $~ n s64 = p[11]
+  $~ o s64 = p[12]
+  $~ q s64 = p[13]
+  * i 0 5 {
+    ? a < b { a = c }
+    ? d > e { d = f }
+    ? g < h { g = k }
+    ? l > m { l = n }
+    ? o < q { o = a }
+    ? b < d { b = g }
+    ? e > g { e = l }
+    ? h < l { h = o }
+    ? k > o { k = b }
+    ? n < b { n = e }
+    ? q > e { q = h }
+    ? c < h { c = k }
+    ? f > k { f = n }
+    ? m < n { m = q }
+    a += i
+    e -= i
+    n += 2
+  }
+  ^ a + (3 * b) + (5 * c) + (7 * d) + (11 * e) + (13 * f) + (17 * g) + (19 * h) + (23 * k) + (29 * l) + (31 * m) + (37 * n) + (41 * o) + (43 * q)
+}
+
+; the second input of each operation is in memory
+@ mixed (r *%Row, a s64, b s32, c u32) s64 {
+  $~ v s64 = a + r.a
+  v = v - r.b
+  v = v ^ (a * r.b)
+  v = v + (a & r.a)
+  v = v + (a | r.b)
+  v = v + s64(b + r.c) + s64(b - r.c) + s64(b * r.c) + s64(b ^ r.c)
+  ^ v + s64(c + r.d) + s64(c - r.d) + s64(c * r.d) + s64(c & r.d) + s64(c | r.d)
+}
+
+@ indexed (p *s64, q *u32, i s64, a s64, b u32) s64 {
+  $ x s64 = a + p[i]
+  $ y s64 = a - p[i + 2]
+  $ z u32 = b + q[i]
+  $ w u32 = b * q[i + 1]
+  ^ (x * 3) + (y * 5) + (s64(z) * 7) + s64(w)
+}
+
+@ floats (r *%Row, p *f64, q *f32, i s64, a f64, b f32) f64 {
+  $ x f64 = (a - r.x) + (a / p[i])
+  $ y f32 = (b - r.y) * q[i + 1]
+  ^ x + (a * p[i + 1]) + f64(y / q[i])
+}
+
+@ bit (r s64, c b) s64 {
+  ? c {
+    ^ (r << 1) | 1
+  }
+  ^ r << 1
+}
+
+; compares of 1, 2, 4 and 8 bytes in memory with constants, and with a register
+@ tests (r *%Row, a s64) s64 {
+  $~ s s64 = 1
+  s = bit(s, r.a < 1000)
+  s = bit(s, r.b == -2)
+  s = bit(s, r.c < -5)
+  s = bit(s, r.c == -70000)
+  s = bit(s, r.d > 4000000000)
+  s = bit(s, r.d == 4294967295)
+  s = bit(s, r.e < 0)
+  s = bit(s, r.e >= -300)
+  s = bit(s, r.f > 65000)
+  s = bit(s, r.f != 65535)
+  s = bit(s, r.g < -1)
+  s = bit(s, r.g == -128)
+  s = bit(s, r.h > 127)
+  s = bit(s, r.h <= 200)
+  s = bit(s, a < r.a)
+  s = bit(s, r.b < a)
+  s = bit(s, u64(a) < u64(r.b))
+  $~ n s64 = 0
+  ? r.g < 0 { n += 1 }
+  ? r.h == 200 { n += 2 }
+  ? r.c > -70001 { n += 4 }
+  ? r.d < 5 { n += 8 }
+  ? r.a >= a { n += 16 }
+  ? r.f == 0 { n += 32 }
+  ? r.e != 0 { n += 64 }
+  ^ (s << 8) | n
+}
+
+; constants stored right away, some of them far from the address
+@ puts (r *%Row, p *u8, i s64) v {
+  r.a = 0
+  r.b = -9223372036854775807
+  r.c = -1
+  r.d = 4294967295
+  r.e = -2
+  r.f = 65534
+  r.g = -128
+  r.h = 255
+  p[i] = 77
+  p[i + 1] = 0
+  $ w *s64 = *s64(p)
+  w[i + 1] = 123456789012345678
+  w[i + 2] = -1
+  $ far *s32 = *s32(p + 100000)
+  far[0] = -123456
+  far[i] = 1
+  $ h *u16 = *u16(p + 5000)
+  h[0] = 40000
+  h[i] = 7
+}
+
+@ away (p *s64, a s64) s64 {
+  ^ ((a + p[5000]) ^ (a - p[70000])) + (a & p[4095])
+}
+
+@! () s64 {
+  \print("{} {} {}\n", least(3, -4), least(-9, 8), least(5, 5))
+  $~ big [5]u64 = [7, u64(1) << 63, 3, 18446744073709551615, 9]
+  \print("{} {}\n", most(&big[0], 3), most(&big[0], 5))
+  $~ nums [6]s64 = [5, -7, 100, -8, 70000, -9223372036854775807]
+  * i 0 6 {
+    * j 0 6 {
+      \print("{},", picks(nums[i], nums[j]))
+    }
+    nl()
+  }
+  $~ many [14]s64 = [9, 14, -3, 22, 5, 17, -8, 41, 30, -26, 12, 7, 19, 2]
+  pnl(crowded(&many[0]))
+
+  $~ r %Row = %Row{ a: 999, b: -2, c: -70000, d: 4294967295, e: -300, f: 65535, g: -128, h: 200, x: 2.5, y: 0.75 }
+  \print("{} {}\n", mixed(&r, 1234567890123, 2147483000, 77), mixed(&r, -5, -2147483000, 4000000000))
+  $~ ws [6]s64 = [10, -20, 30, -40, 50, -60]
+  $~ us [6]u32 = [1, 4294967295, 3, 2147483648, 5, 6]
+  \print("{} {}\n", indexed(&ws[0], &us[0], 1, 1000, 9), indexed(&ws[0], &us[0], 3, -1, 4000000000))
+  $~ fs [4]f64 = [1.5, -4.0, 0.125, 1e10]
+  $~ gs [4]f32 = [2.5, 0.5, -8.0, 3.0]
+  \print("{} {}\n", floats(&r, &fs[0], &gs[0], 0, 7.0, 1.25), floats(&r, &fs[0], &gs[0], 2, -0.5, 100.0))
+  \print("{} {} {}\n", tests(&r, 999), tests(&r, -3), tests(&r, 1000))
+  r = %Row{ a: 1000, b: 2, c: 5, d: 4, e: 300, f: 0, g: 127, h: 201, x: 0.0, y: 0.0 }
+  \print("{} {} {}\n", tests(&r, 999), tests(&r, -3), tests(&r, 1000))
+
+  $ room *u8 = new(600000)
+  set(room, 170, 600000)
+  puts(&r, room, 3)
+  \print("{} {} {} {} {} {} {} {}\n", r.a, r.b, r.c, r.d, r.e, r.f, r.g, r.h)
+  \print("{} {} {} {}\n", room[2], room[3], room[4], room[5])
+  $ wide *s64 = *s64(room)
+  \print("{} {} {}\n", wide[4], wide[5], u64(wide[6]))
+  $ far *s32 = *s32(room + 100000)
+  $ h *u16 = *u16(room + 5000)
+  \print("{} {} {} {} {}\n", far[0], far[1], far[3], h[0], h[3])
+  wide[5000] = 12345
+  wide[70000] = -999
+  wide[4095] = 1 << 40
+  pnl(away(wide, 98765432109876))
+  ^ 0
+}

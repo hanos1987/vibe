@@ -15,7 +15,52 @@
 
 <<"fs.vibe"
 <<"heap.vibe"
+<<"host.vibe"
 <<"lexer.vibe"
+
+; the systems a program can be built for
+$$ OS_LINUX s64 = 0
+$$ OS_WINDOWS s64 = 1
+$$ OS_MACOS_X64 s64 = 2           ; macOS on Intel
+$$ OS_MACOS_ARM64 s64 = 3         ; macOS on Apple chips
+
+; the system this compiler runs on. HOST_OS (host.vibe) is 2 on every Mac; HOST_CPU tells them apart.
+@ os_here () s64 {
+  ? (HOST_OS == OS_MACOS_X64) && (HOST_CPU == 1) {
+    ^ OS_MACOS_ARM64
+  }
+  ^ HOST_OS
+}
+
+; the folder of a system's own library files, inside the library folder: its layer is there too.
+; Both kinds of Mac share theirs; what differs on Apple chips is in macos-arm64, searched first.
+@ os_folder (os s64) %Str {
+  ? os == OS_WINDOWS {
+    ^ "windows"
+  }
+  ? (os == OS_MACOS_X64) || (os == OS_MACOS_ARM64) {
+    ^ "macos"
+  }
+  ^ ""
+}
+
+; the name of a system in a message
+@ os_title (os s64) %Str {
+  ? os == OS_WINDOWS {
+    ^ "Windows"
+  }
+  ? (os == OS_MACOS_X64) || (os == OS_MACOS_ARM64) {
+    ^ "macOS"
+  }
+  ^ "Linux"
+}
+
+; the system of this build: the command line sets it once, before the program is read. It is
+; OS_LINUX for a wasm build too.
+$~ target_os s64 = 0
+
+; the library folder of this build, set by sc_search_for
+$~ os_lib %Str = ""
 
 ; the state of one scan: the search folders, the files seen, and the names found
 %Scan { search %Vec<%Str>, seen *%SMap<s64>, out *%SMap<s64>, srcs *%SMap<%Str> }
@@ -37,10 +82,10 @@
 
 ; os.path.join(d, inc) without cleaning: an absolute inc wins, else d and inc with one "/"
 @ sc_join (d %Str, inc %Str) %Str {
-  ? (inc.n > 0) && (inc.p[0] == 0x2f) {
+  ? path_abs(inc) {
     ^ inc
   }
-  ? (d.n > 0) && (d.p[d.n - 1] == 0x2f) {
+  ? (d.n > 0) && path_sep(d.p[d.n - 1]) {
     ^ fs_cat(d, inc)
   }
   ^ fs_cat(fs_cat(d, "/"), inc)
@@ -139,9 +184,33 @@
   ^ (j + 1)
 }
 
+; the target system's own copy of the library file inc, for an include in the library folder here:
+; <library>/windows/inc for Windows, or "" when there is none. It comes before the file beside the including
+; one, so a library file gets the same host.vibe as the program does. For Apple chips
+; <library>/macos-arm64/inc comes first, for the files of <library>/macos too.
+@ sc_os_inc (here %Str, inc %Str) %Str {
+  ? (target_os == OS_MACOS_ARM64) && (seq(here, os_lib) || seq(here, sc_join(os_lib, os_folder(target_os)))) {
+    $ own %Str = sc_join(sc_join(os_lib, "macos-arm64"), inc)
+    ? exists(own) {
+      ^ own
+    }
+  }
+  ? (target_os != OS_LINUX) && seq(here, os_lib) {
+    $ c %Str = sc_join(sc_join(here, os_folder(target_os)), inc)
+    ? exists(c) {
+      ^ c
+    }
+  }
+  ^ ""
+}
+
 ; the first folder in which the include inc exists, joined as os.path.join gives it, or ""
 @ sc_find_inc (s *%Scan, here %Str, inc %Str) %Str {
-  $~ c %Str = sc_join(here, inc)
+  $~ c %Str = sc_os_inc(here, inc)
+  ? c.n > 0 {
+    ^ c
+  }
+  c = sc_join(here, inc)
   ? exists(c) {
     ^ c
   }
@@ -226,11 +295,15 @@
     vpush(&out, sc_abs(incdirs.p[i]))
   }
   $ vp %Str = env("VIBE_PATH")
+  $~ vsep u8 = `:
+  ? HOST_OS == OS_WINDOWS {
+    vsep = `;
+  }
   ? vp.p != *u8(0) {
     $~ st s64 = 0
     $~ j s64 = 0
     * j <= vp.n {
-      ? (j == vp.n) || (vp.p[j] == 0x3a) {
+      ? (j == vp.n) || (vp.p[j] == vsep) {
         ? j > st {
           vpush(&out, sc_abs(%Str{ p: vp.p + st, n: (j - st) }))
         }
@@ -240,11 +313,18 @@
     }
   }
   $ lib %Str = sc_abs(sc_stdlib())
+  os_lib = lib
   ? (target == "wasm") || (target == "web") {
     $ overrides %Str = pjoin(lib, "wasm")
     ? sc_isdir(overrides) {
       vpush(&out, overrides)
     }
+  }
+  ? target_os == OS_MACOS_ARM64 {
+    vpush(&out, pjoin(lib, "macos-arm64"))
+  }
+  ? target_os != OS_LINUX {
+    vpush(&out, pjoin(lib, os_folder(target_os)))
   }
   vpush(&out, lib)
   ^ out
@@ -252,6 +332,16 @@
 
 @ sc_search (incdirs %Vec<%Str>) %Vec<%Str> {
   ^ sc_search_for(incdirs, "native")
+}
+
+; the file this program runs from, or "" when the system does not say
+@ sc_self () %Str {
+  $ buf *u8 = alloc(4096)
+  $ n s64 = \89(fs_cstr("/proc/self/exe"), buf, 4096)
+  ? n <= 0 {
+    ^ ""
+  }
+  ^ %Str{ p: buf, n: n }
 }
 
 ; the standard library folder: VIBE_LIB when it is set, and it must then be a folder (the
@@ -267,10 +357,8 @@
     }
     ^ lib
   }
-  $ buf *u8 = alloc(4096)
-  $ n s64 = \89(fs_cstr("/proc/self/exe"), buf, 4096)
-  ? n > 0 {
-    $ exe %Str = %Str{ p: buf, n: n }
+  $ exe %Str = sc_self()
+  ? exe.n > 0 {
     $ cand %Str = norm(pjoin(dirname(exe), "../vibelang/stdlib"))
     ? sc_isdir(cand) {
       ^ cand

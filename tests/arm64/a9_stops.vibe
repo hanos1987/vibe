@@ -1,0 +1,69 @@
+; what ends a program: a division by zero and the smallest number by -1 end it with signal 8, a bad
+; address and a full stack with signal 11. The program runs itself for each one.
+; out: 1: exit 0 signal 8
+; out: 2: exit 0 signal 8
+; out: 3: exit 0 signal 8
+; out: 4: exit 0 signal 8
+; out: 5: exit 0 signal 8
+; out: 6: exit 0 signal 8
+; out: 7: exit 7 signal 0
+; out: 8: exit 0 signal 11
+; out: 9: exit 0 signal 11
+<<"std.vibe"
+<<"heap.vibe"
+<<"proc.vibe"
+
+$~ zero s64 = 0
+$~ less s64 = -1
+$~ low s64 = -9223372036854775807
+
+@ endless (n s64) s64 {
+  $~ room [4000]u8
+  room[n % 4000] = 1
+  ^ endless(n + 1) + s64(room[n % 3999])
+}
+
+@ stop (k s64) s64 {
+  ? k == 1 {
+    ^ 7 / zero
+  } : ? k == 2 {
+    ^ 7 % zero
+  } : ? k == 3 {
+    ^ s64(u64(7) / u64(zero))
+  } : ? k == 4 {
+    ^ (low - 1) / less
+  } : ? k == 5 {
+    ^ (low - 1) % less
+  } : ? k == 6 {
+    ^ s64(u8(7) / u8(zero))
+  } : ? k == 8 {
+    $ p *s64 = *s64(zero + 8)
+    p' = 1
+  } : ? k == 9 {
+    ^ endless(zero)
+  }
+  ^ low / less
+}
+
+@ trial (k s64) %Res<s64, s64> {
+  $~ digit [2]u8 = [u8(48 + k), 0]
+  $~ argv [2]%Str = [arg(0), %Str{ p: &digit[0], n: 1 }]
+  $ r %Run = run(&argv[0], 2, 0)!
+  \print("{}: exit {} signal {}\n", k, r.code, r.sig)
+  ^ %Res|Ok(0)
+}
+
+@! () s64 {
+  ? argc() > 1 {
+    ^ stop(s64(arg(1).p[0]) - 48) & 7
+  }
+  * k 1 10 {
+    ?? trial(k) {
+      |Ok(r) { }
+      |Err(e) {
+        ^ 1
+      }
+    }
+  }
+  ^ 0
+}

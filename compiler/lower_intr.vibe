@@ -240,7 +240,7 @@
     vpush(&four, kint(f, ar.v))
     vpush(&four, kint(f, sr.v))
     vpush(&four, kint(f, tr.v))
-    em(f, "intr", kint(f, d), kstr(f, name), klist(f, four), 0, 0)
+    em_clone(f, d, four)
     vfree(&four)
     f.cur_calls = 1
     ^ %RV{ v: d, t: tp(f, "s64") }

@@ -1,0 +1,44 @@
+; C functions: whole numbers and floats among the arguments after ..., more of them than there are
+; registers, and results narrower than 64 bits
+; out: 142 -1234567890123 2.718 -5 0.625 text -1234567890122 3.7 -1234567890121 4.7 -1234567890120 5.7 -1234567890119 6.7 7.7 8.7 9.7 10.7 -1234567890118
+; out: 20 long
+; out: 4 none
+; out: -76
+; out: 65
+; out: 50
+; out: -9223372036854775807
+; out: 3
+; out: 1
+<<"std.vibe"
+<<"heap.vibe"
+
+@< "c" snprintf (*u8, u64, *u8, ...) s32
+@< "c" atoi (*u8) s32
+@< "c" toupper (s32) s32
+@< "c" strtod (*u8, **u8) f64
+@< "c" strtol (*u8, **u8, s32) s64
+@< "c" labs (s64) s64
+@< "c" strncmp (*u8, *u8, u64) s32
+
+$~ buf [300]u8
+
+@ show (n s32) v {
+  \print("{} {}\n", n, *u8(&buf[0]))
+}
+
+@ mixed (a s64, b f64, c s32, d f32) v {
+  show(snprintf(&buf[0], 300, "%lld %.3f %lld %.3f %s %lld %.1f %lld %.1f %lld %.1f %lld %.1f %.1f %.1f %.1f %.1f %lld".p, a, b, c, d, "text".p, a + 1, b + 1.0, a + 2, b + 2.0, a + 3, b + 3.0, a + 4, b + 4.0, b + 5.0, b + 6.0, b + 7.0, b + 8.0, a + 5))
+}
+
+@! () s64 {
+  mixed(-1234567890123, 2.71828, -5, 0.625)
+  show(snprintf(&buf[0], 5, "%s".p, "longer than the room".p))
+  show(snprintf(&buf[0], 300, "none".p))
+  pnl(s64(atoi("-77".p)) + 1)
+  pnl(s64(toupper(97)))
+  pnl(s64(strtod("12.5".p, **u8(0)) * 4.0))
+  pnl(strtol("-7fffffffffffffff".p, **u8(0), 16))
+  pnl(labs(-3))
+  pnl(s64(strncmp("a".p, "b".p, 1) < 0))
+  ^ 0
+}

@@ -1,0 +1,1174 @@
+; os_layer.vibe: the system layer of a Windows program, in VIBE.
+;
+; A Vibe program talks to the system through \N(...), a Linux system call number. In a Windows
+; build the compiler turns \N(a, b) into __sysN(a, b, 0, 0, 0, 0) and loads this file by itself;
+; a program never includes it. Each __sysN does what Linux does for that number with functions
+; of kernel32 and a few other system libraries, and gives the same result: a count, a file
+; number, or a negative errno. A number that is not here answers -38 (ENOSYS).
+;
+;   os_layer.vibe   start-up, errors, text, paths, file numbers, read and write, memory, time
+;   os_files.vibe   open, stat, folders, rename, remove
+;   os_proc.vibe    threads, waiting (futex), child programs
+;   os_net.vibe     sockets and poll
+;
+; Text is UTF-8 on the Vibe side and UTF-16 on the Windows side. Paths may use / or \, and what
+; comes back (the current folder, this program's path) uses /. "/tmp" is the user's temp
+; folder, "/dev/null" is NUL, "/proc/self/exe" is this program. It needs Windows 10 or later.
+
+<<"os_files.vibe"
+<<"os_proc.vibe"
+<<"os_net.vibe"
+
+@< "kernel32" GetLastError () u32
+@< "kernel32" SetErrorMode (u32) u32
+@< "kernel32" GetProcessHeap () s64
+@< "kernel32" HeapAlloc (s64, u32, s64) *u8
+@< "kernel32" HeapFree (s64, u32, *u8) s32
+@< "kernel32" GetCommandLineW () *u16
+@< "kernel32" GetEnvironmentStringsW () *u16
+@< "kernel32" FreeEnvironmentStringsW (*u16) s32
+@< "kernel32" ExitProcess (u32) v
+@< "kernel32" GetStdHandle (u32) s64
+@< "kernel32" GetFileType (s64) u32
+@< "kernel32" GetConsoleMode (s64, *u32) s32
+@< "kernel32" SetConsoleMode (s64, u32) s32
+@< "kernel32" ReadConsoleW (s64, *u16, u32, *u32, s64) s32
+@< "kernel32" WriteConsoleW (s64, *u16, u32, *u32, s64) s32
+@< "kernel32" ReadFile (s64, *u8, u32, *u32, *%WinOver) s32
+@< "kernel32" WriteFile (s64, *u8, u32, *u32, *%WinOver) s32
+@< "kernel32" CloseHandle (s64) s32
+@< "kernel32" DuplicateHandle (s64, s64, s64, *s64, u32, s32, u32) s32
+@< "kernel32" CreatePipe (*s64, *s64, s64, u32) s32
+@< "kernel32" GetFullPathNameW (*u16, u32, *u16, s64) u32
+@< "kernel32" GetTempPathW (u32, *u16) u32
+@< "kernel32" GetModuleFileNameW (s64, *u16, u32) u32
+@< "kernel32" VirtualAlloc (s64, s64, u32, u32) s64
+@< "kernel32" VirtualFree (s64, s64, u32) s32
+@< "kernel32" VirtualProtect (s64, s64, u32, *u32) s32
+@< "kernel32" VirtualQuery (s64, *%WinMem, s64) s64
+@< "kernel32" GetSystemTimePreciseAsFileTime (*s64) v
+@< "kernel32" QueryPerformanceCounter (*s64) s32
+@< "kernel32" QueryPerformanceFrequency (*s64) s32
+@< "kernel32" GetProcessTimes (s64, *s64, *s64, *s64, *s64) s32
+@< "kernel32" GetThreadTimes (s64, *s64, *s64, *s64, *s64) s32
+@< "kernel32" CreateWaitableTimerExW (s64, s64, u32, u32) s64
+@< "kernel32" SetWaitableTimer (s64, *s64, s32, s64, s64, s32) s32
+@< "kernel32" WaitForSingleObject (s64, u32) u32
+@< "kernel32" Sleep (u32) v
+@< "bcryptprimitives" ProcessPrng (*u8, s64) s32
+
+%WinOver { internal s64, internal_high s64, off u32, off_high u32, event s64 }
+%WinMem { base s64, alloc_base s64, alloc_protect u32, part u32, size s64, state u32, protect u32, kind u32, pad u32 }
+%WinTime { sec s64, nsec s64 }
+
+$$ WIN_FOREVER u32 = 0xFFFFFFFF
+; a program that Vibe stops with signal n ends with the exit code WIN_KILLED + n. Windows itself
+; never uses such a code: its bit 29 marks codes that belong to programs.
+$$ WIN_KILLED s64 = 0xE0564200
+
+; ---- start and end -----------------------------------------------------------------------
+
+; the entry stub calls this first, before the globals that hold addresses are filled in. It
+; returns the address of a block laid out as Linux leaves the stack of a new program: argc,
+; the arguments, 0, the environment, 0.
+@ __os_start () s64 {
+  ; a crash ends the program at once: no message box that waits for a click
+  SetErrorMode(0x8003)
+  $ line *u16 = GetCommandLineW()
+  $ envs *u16 = GetEnvironmentStringsW()
+  $ nline s64 = __w_len16(line)
+  $~ nenv s64 = 0
+  $~ count s64 = 0
+  * envs[nenv] != 0 {
+    nenv += __w_len16(envs + nenv) + 1
+    count += 1
+  }
+  ; every argument but the first takes two units or more of the line
+  $ slots s64 = (nline / 2) + (count * 2) + 6
+  $ block *s64 = *s64(__w_new(slots * 8))
+  $~ text *u8 = __w_new(((nline + nenv) * 8) + 16)
+  $~ argc s64 = 0
+  $ one *u16 = *u16(__w_new((nline + 1) * 2))
+  $~ at s64 = 0
+  * at >= 0 {
+    $~ n s64 = 0
+    at = __w_next_arg(line, at, one, &n, argc == 0)
+    ? at >= 0 {
+      argc += 1
+      block[argc] = s64(text)
+      $ len s64 = __w_to8(one, n, text)
+      text[len] = 0
+      text += len + 1
+    }
+  }
+  __w_del(*u8(one))
+  block[0] = argc
+  block[argc + 1] = 0
+  $~ k s64 = argc + 2
+  $~ e s64 = 0
+  * envs[e] != 0 {
+    $ n s64 = __w_len16(envs + e)
+    ; an entry like =C:=C:\work keeps the current folder of a drive: not for programs
+    ? envs[e] != 0x3D {
+      block[k] = s64(text)
+      k += 1
+      $ len s64 = __w_to8(envs + e, n, text)
+      text[len] = 0
+      ; Windows does not tell Path from PATH, and a Vibe program looks for one of them. A name
+      ; with small letters is here twice: as Windows has it, and in capitals.
+      ? __w_capitals(text, text + len + 1) {
+        text += len + 1
+        block[k] = s64(text)
+        k += 1
+      }
+      text += len + 1
+    }
+    e += n + 1
+  }
+  block[k] = 0
+  FreeEnvironmentStringsW(envs)
+  ^ s64(block)
+}
+
+; copy the environment entry s to out with its name in capitals; 0, and nothing useful at out, when
+; the name has no small letters a to z
+@ __w_capitals (s *u8, out *u8) b {
+  $~ name b = 1
+  $~ small b = 0
+  $ n s64 = __w_len8(s)
+  * i 0 (n + 1) {
+    out[i] = s[i]
+    ? s[i] == 0x3D {
+      name = 0
+    }
+    ? name && (s[i] >= 0x61) && (s[i] <= 0x7A) {
+      out[i] = s[i] - 32
+      small = 1
+    }
+  }
+  ^ small
+}
+
+; the next argument of the command line from at on, by the rules of the Microsoft C library:
+; blanks separate, quotes group, 2n backslashes before a quote are n backslashes, 2n+1 are n and
+; a plain quote, and "" inside quotes is a plain quote. In the program name, which comes first,
+; a backslash is only a backslash. Its text goes to out and its length to n; the result is
+; where the next one starts, or -1 when there is none.
+@ __w_next_arg (s *u16, at s64, out *u16, n *s64, first b) s64 {
+  $~ i s64 = at
+  * !first && ((s[i] == 0x20) || (s[i] == 0x09)) {
+    i += 1
+  }
+  ? !first && (s[i] == 0) {
+    ^ -1
+  }
+  $~ k s64 = 0
+  $~ quoted b = 0
+  * s[i] != 0 {
+    $ c u16 = s[i]
+    ? !quoted && ((c == 0x20) || (c == 0x09)) {
+      *<
+    }
+    ? !first && (c == 0x5C) {
+      $~ bars s64 = 0
+      * s[i] == 0x5C {
+        bars += 1
+        i += 1
+      }
+      $~ keep s64 = bars
+      ? s[i] == 0x22 {
+        keep = bars / 2
+      }
+      * j 0 keep {
+        out[k] = 0x5C
+        k += 1
+      }
+      ? (s[i] == 0x22) && ((bars % 2) == 1) {
+        out[k] = 0x22
+        k += 1
+        i += 1
+      }
+      *>
+    }
+    ? c == 0x22 {
+      ? quoted && !first && (s[i + 1] == 0x22) {
+        out[k] = 0x22
+        k += 1
+        i += 2
+        *>
+      }
+      quoted = !quoted
+      i += 1
+      *>
+    }
+    out[k] = c
+    k += 1
+    i += 1
+  }
+  n' = k
+  ^ i
+}
+
+; exit_group: only the low 8 bits of the status count, as on Linux
+@ __sys231 (code s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ExitProcess(u32(code & 255))
+  ^ 0
+}
+
+; Windows calls this for a crash anywhere in the program: the .exe names it as the handler of its
+; whole code. rcx, a Vibe function's fourth argument, has the address of the facts, and the code
+; of the crash comes first there. The program ends with that code, as it would without a handler;
+; but without one, Windows first looks for one up the stack, where it cannot read Vibe's frames.
+@ __os_fault (a s64, b s64, c s64, facts s64) s64 {
+  $ code *u32 = *u32(facts)
+  TerminateProcess(-1, code')
+  ^ 1
+}
+
+; a system call that this layer does not have
+@ __sys_none (n s64) s64 {
+  ^ -38
+}
+
+; ---- errors ------------------------------------------------------------------------------
+
+; the negative Linux errno for the error of the Windows call that just failed. A Windows error
+; that is not in the table comes out as -(100000 + its number), such as -100317, so that a message
+; with it says which one it was.
+@ __w_err () s64 {
+  ^ __w_errno(s64(GetLastError()))
+}
+
+@ __w_errno (e s64) s64 {
+  ? (e == 2) || (e == 3) || (e == 15) || (e == 53) || (e == 67) || (e == 161) || (e == 303) {
+    ^ -2      ; not found
+  }
+  ? (e == 5) || (e == 32) || (e == 33) || (e == 1224) {
+    ^ -13     ; access denied, or another program keeps the file to itself
+  }
+  ? (e == 80) || (e == 183) {
+    ^ -17     ; exists
+  }
+  ? (e == 109) || (e == 232) || (e == 233) {
+    ^ -32     ; the other end of the pipe is closed
+  }
+  ? (e == 87) || (e == 123) || (e == 131) || (e == 1) {
+    ^ -22     ; a bad argument, or a name with a character that Windows does not allow
+  }
+  ? (e == 8) || (e == 14) || (e == 1455) || (e == 1816) || (e == 487) {
+    ^ -12     ; no memory
+  }
+  ? e == 4 {
+    ^ -24     ; too many open files
+  }
+  ? e == 6 {
+    ^ -9      ; not an open file
+  }
+  ? e == 17 {
+    ^ -18     ; another disk
+  }
+  ? e == 19 {
+    ^ -30     ; write protected
+  }
+  ? (e == 39) || (e == 112) {
+    ^ -28     ; disk full
+  }
+  ? e == 145 {
+    ^ -39     ; the folder is not empty
+  }
+  ? (e == 111) || (e == 206) {
+    ^ -36     ; the name is too long
+  }
+  ? e == 267 {
+    ^ -20     ; not a folder
+  }
+  ? e == 193 {
+    ^ -8      ; not a program
+  }
+  ? e == 1314 {
+    ^ -1      ; needs a right this user does not have
+  }
+  ? e == 1921 {
+    ^ -40     ; links that go in a circle
+  }
+  ? e == 50 {
+    ^ -95     ; this disk or device cannot do it
+  }
+  ? e == 998 {
+    ^ -14     ; an address that is not the program's, or a buffer off its 8-byte step
+  }
+  ? (e == 21) || (e == 23) || ((e >= 25) && (e <= 31)) || (e == 483) || (e == 1117) {
+    ^ -5      ; the disk or device failed
+  }
+  ^ -(100000 + e)
+}
+
+; ---- memory for the layer itself, and a small lock -----------------------------------------
+
+@ __w_new (n s64) *u8 {
+  ^ HeapAlloc(GetProcessHeap(), 0, n)
+}
+
+@ __w_del (p *u8) v {
+  HeapFree(GetProcessHeap(), 0, p)
+}
+
+@ __w_lock (l *s64) v {
+  $~ spins s64 = 0
+  * !\cas(l, 0, 1) {
+    spins += 1
+    ? spins < 100 {
+      \pause()
+    } : {
+      Sleep(u32(spins / 1000))
+    }
+  }
+}
+
+@ __w_unlock (l *s64) v {
+  \store(l, 0)
+}
+
+@ __w_copy (d *u8, s *u8, n s64) v {
+  * i 0 n {
+    d[i] = s[i]
+  }
+}
+
+@ __w_min (a s64, b s64) s64 {
+  ? a < b {
+    ^ a
+  }
+  ^ b
+}
+
+; ---- text --------------------------------------------------------------------------------
+
+@ __w_len8 (s *u8) s64 {
+  $~ n s64 = 0
+  * s[n] != 0 {
+    n += 1
+  }
+  ^ n
+}
+
+@ __w_len16 (s *u16) s64 {
+  $~ n s64 = 0
+  * s[n] != 0 {
+    n += 1
+  }
+  ^ n
+}
+
+; the character that starts at p, with n bytes to look at: its number in cp, and its length.
+; 0 when the bytes stop in the middle of it; a byte that is not UTF-8 is U+FFFD, length 1.
+; Half of a surrogate pair is let through, because Windows allows one in a file name.
+@ __w_char (p *u8, n s64, cp *s64) s64 {
+  $ c s64 = s64(p[0])
+  ? c < 0x80 {
+    cp' = c
+    ^ 1
+  }
+  $~ more s64 = 0
+  $~ v s64 = 0
+  $~ least s64 = 0
+  ? (c >= 0xC2) && (c < 0xE0) {
+    more = 1
+    v = c & 31
+  } : ? (c >= 0xE0) && (c < 0xF0) {
+    more = 2
+    v = c & 15
+    least = 0x800
+  } : ? (c >= 0xF0) && (c < 0xF5) {
+    more = 3
+    v = c & 7
+    least = 0x10000
+  }
+  cp' = 0xFFFD
+  ? more == 0 {
+    ^ 1
+  }
+  * i 1 (more + 1) {
+    ? i >= n {
+      ^ 0
+    }
+    ? (p[i] & 0xC0) != 0x80 {
+      ^ 1
+    }
+    v = (v << 6) | s64(p[i] & 63)
+  }
+  ? (v < least) || (v > 0x10FFFF) {
+    ^ 1
+  }
+  cp' = v
+  ^ more + 1
+}
+
+; put the character cp at out as UTF-16; how many units it took
+@ __w_put16 (out *u16, cp s64) s64 {
+  ? cp < 0x10000 {
+    out[0] = u16(cp)
+    ^ 1
+  }
+  out[0] = u16(0xD800 + ((cp - 0x10000) >> 10))
+  out[1] = u16(0xDC00 + ((cp - 0x10000) & 1023))
+  ^ 2
+}
+
+; n bytes of UTF-8 to UTF-16; the count of units. out has room for n units.
+@ __w_to16 (p *u8, n s64, out *u16) s64 {
+  $~ i s64 = 0
+  $~ k s64 = 0
+  * i < n {
+    $~ cp s64 = 0
+    $ len s64 = __w_char(p + i, n - i, &cp)
+    ? len == 0 {
+      i = n
+    } : {
+      i += len
+    }
+    k += __w_put16(out + k, cp)
+  }
+  ^ k
+}
+
+; n units of UTF-16 to UTF-8; the count of bytes. out has room for 3 * n bytes.
+@ __w_to8 (w *u16, n s64, out *u8) s64 {
+  $~ i s64 = 0
+  $~ k s64 = 0
+  * i < n {
+    $~ c s64 = s64(w[i])
+    i += 1
+    ? (c >= 0xD800) && (c < 0xDC00) && (i < n) {
+      $ d s64 = s64(w[i])
+      ? (d >= 0xDC00) && (d < 0xE000) {
+        c = 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00)
+        i += 1
+      }
+    }
+    ? c < 0x80 {
+      out[k] = u8(c)
+      k += 1
+    } : ? c < 0x800 {
+      out[k] = u8(0xC0 | (c >> 6))
+      out[k + 1] = u8(0x80 | (c & 63))
+      k += 2
+    } : ? c < 0x10000 {
+      out[k] = u8(0xE0 | (c >> 12))
+      out[k + 1] = u8(0x80 | ((c >> 6) & 63))
+      out[k + 2] = u8(0x80 | (c & 63))
+      k += 3
+    } : {
+      out[k] = u8(0xF0 | (c >> 18))
+      out[k + 1] = u8(0x80 | ((c >> 12) & 63))
+      out[k + 2] = u8(0x80 | ((c >> 6) & 63))
+      out[k + 3] = u8(0x80 | (c & 63))
+      k += 4
+    }
+  }
+  ^ k
+}
+
+; the text s as a new UTF-16 string that ends with 0; __w_del gives it back
+@ __w_wide (s *u8) *u16 {
+  $ n s64 = __w_len8(s)
+  $ out *u16 = *u16(__w_new((n + 1) * 2))
+  ? out != *u16(0) {
+    out[__w_to16(s, n, out)] = 0
+  }
+  ^ out
+}
+
+; ---- paths -------------------------------------------------------------------------------
+
+; does s start with want
+@ __w_starts (s *u8, want %Str) b {
+  * i 0 want.n {
+    ? s[i] != want.p[i] {
+      ^ 0
+    }
+  }
+  ^ 1
+}
+
+; put the path of this program at out, with room for 32768 units; its length
+@ __w_exe (out *u16) s64 {
+  ^ s64(GetModuleFileNameW(0, out, 32768))
+}
+
+; the path p as Windows wants it, whole from its drive on, as a new string; __w_del gives it
+; back. 0 for an empty path.
+@ __w_path (p *u8) *u16 {
+  $ n s64 = __w_len8(p)
+  ? n == 0 {
+    ^ *u16(0)
+  }
+  ? (n == 9) && __w_starts(p, "/dev/null") {
+    ^ __w_wide("NUL".p)
+  }
+  ? (n == 14) && __w_starts(p, "/proc/self/exe") {
+    $ me *u16 = *u16(__w_new(65536))
+    __w_exe(me)
+    ^ me
+  }
+  $ raw *u16 = *u16(__w_new((n + 300) * 2))
+  ? raw == *u16(0) {
+    ^ raw
+  }
+  $~ k s64 = 0
+  $~ from s64 = 0
+  ? __w_starts(p, "/tmp") && ((n == 4) || (p[4] == 0x2F) || (p[4] == 0x5C)) {
+    k = s64(GetTempPathW(280, raw))
+    from = __w_min(n, 5)
+  }
+  k += __w_to16(p + from, n - from, raw + k)
+  raw[k] = 0
+  * i 0 k {
+    ? raw[i] == 0x2F {
+      raw[i] = 0x5C
+    }
+  }
+  ; \\?\ and \\.\ mean: take the rest as it is
+  ? (raw[0] == 0x5C) && (raw[1] == 0x5C) && ((raw[2] == 0x3F) || (raw[2] == 0x2E)) && (raw[3] == 0x5C) {
+    ^ raw
+  }
+  ; the whole path, with 8 units free in front of it
+  $~ room s64 = 520
+  $~ out *u16 = *u16(__w_new((room + 8) * 2))
+  $~ got s64 = s64(GetFullPathNameW(raw, u32(room), out + 8, 0))
+  ? got >= room {
+    room = got + 1
+    __w_del(*u8(out))
+    out = *u16(__w_new((room + 8) * 2))
+    got = s64(GetFullPathNameW(raw, u32(room), out + 8, 0))
+  }
+  ? got == 0 {
+    __w_del(*u8(out))
+    ^ raw
+  }
+  __w_del(*u8(raw))
+  $~ start s64 = 8
+  ; most functions take 260 units, and only 248 for a new folder. \\?\ lifts that limit.
+  ? got >= 240 {
+    ? (out[8] != 0x5C) || (out[9] != 0x5C) {
+      start = 4
+      __w_put(out + 4, "\\\\?\\")
+    } : ? (out[10] != 0x3F) && (out[10] != 0x2E) {
+      ; \\server\share\... is \\?\UNC\server\share\...
+      start = 2
+      __w_put(out + 2, "\\\\?\\UNC")
+    }
+  }
+  $ all s64 = (8 + got) - start
+  * i 0 (all + 1) {
+    out[i] = out[start + i]
+  }
+  ^ out
+}
+
+; put plain ASCII text at out
+@ __w_put (out *u16, s %Str) v {
+  * i 0 s.n {
+    out[i] = u16(s.p[i])
+  }
+}
+
+; the wide path w of n units as text for a program, at out: / between the parts, and no \\?\.
+; out has room for 3 * n bytes; the length
+@ __w_back (w *u16, n s64, out *u8) s64 {
+  $~ from s64 = 0
+  $~ k s64 = 0
+  ? (n > 4) && (w[0] == 0x5C) && (w[1] == 0x5C) && (w[2] == 0x3F) && (w[3] == 0x5C) {
+    from = 4
+    ? (n > 8) && (w[4] == 0x55) && (w[5] == 0x4E) && (w[6] == 0x43) && (w[7] == 0x5C) {
+      from = 7
+      out[0] = 0x2F
+      k = 1
+    }
+  }
+  k += __w_to8(w + from, n - from, out + k)
+  * i 0 k {
+    ? out[i] == 0x5C {
+      out[i] = 0x2F
+    }
+  }
+  ^ k
+}
+
+; ---- file numbers ------------------------------------------------------------------------
+;
+; Windows knows an open file by a handle; a Vibe program knows it by a small number, the lowest
+; that is free. This table goes from one to the other.
+
+$$ WIN_FDS s64 = 4096
+$$ WF_FREE s64 = 0
+$$ WF_STD s64 = 1        ; 0, 1 or 2, before its first use
+$$ WF_FILE s64 = 2
+$$ WF_PIPE s64 = 3
+$$ WF_CONSOLE s64 = 4
+$$ WF_DEVICE s64 = 5     ; NUL and other devices
+$$ WF_DIR s64 = 6
+$$ WF_SOCKET s64 = 7
+$$ WF_RANDOM s64 = 8     ; /dev/urandom
+
+; append: every write goes to the end of the file. dir: the listing in progress of a folder.
+; more: for a console, bytes of a character that has not come whole yet.
+%WinFd { kind s64, h s64, append b, dir *%WinDir, more [4]u8, nmore s64 }
+
+$~ __w_fds [WIN_FDS]%WinFd
+$~ __w_fds_lock s64 = 0
+$~ __w_std_done s64 = 0
+
+; what sockets add to read, write and close. os_net.vibe fills it in when the first socket is
+; made, so a program without sockets does not carry the network library.
+%WinNet { get @(s64, s64, s64) s64, put @(s64, s64, s64) s64, close @(s64) s64 }
+$~ __w_net %WinNet
+
+; 0, 1 and 2 are the standard streams from the start
+@ __w_std () v {
+  ? \load(&__w_std_done) == 1 {
+    ^
+  }
+  __w_lock(&__w_fds_lock)
+  ? __w_std_done == 0 {
+    * i 0 3 {
+      __w_fds[i].kind = WF_STD
+    }
+    \store(&__w_std_done, 1)
+  }
+  __w_unlock(&__w_fds_lock)
+}
+
+; the open file fd, or 0
+@ __w_fd (fd s64) *%WinFd {
+  __w_std()
+  ? (fd < 0) || (fd >= WIN_FDS) {
+    ^ *%WinFd(0)
+  }
+  $ f *%WinFd = &__w_fds[fd]
+  ? f.kind == WF_STD {
+    ; -10, -11 and -12 are the names of the standard handles
+    $ h s64 = GetStdHandle(u32(0xFFFFFFF6 - fd))
+    ? (h == 0) || (h == -1) {
+      ; started without one, as a program with no window is: nothing to read or show
+      f.h = __w_nul()
+      f.kind = WF_DEVICE
+    } : {
+      f.h = h
+      f.kind = __w_kind(h)
+    }
+  }
+  ? f.kind == WF_FREE {
+    ^ *%WinFd(0)
+  }
+  ^ f
+}
+
+@ __w_kind (h s64) s64 {
+  $ t u32 = GetFileType(h)
+  ? t == 1 {
+    ^ WF_FILE
+  }
+  ? t == 3 {
+    ^ WF_PIPE
+  }
+  $~ mode u32 = 0
+  ? (t == 2) && (GetConsoleMode(h, &mode) != 0) {
+    ^ WF_CONSOLE
+  }
+  ^ WF_DEVICE
+}
+
+; the lowest free number for the handle h, or -24 when all are taken; h is closed then
+@ __w_fd_new (kind s64, h s64) s64 {
+  __w_std()
+  __w_lock(&__w_fds_lock)
+  * i 0 WIN_FDS {
+    ? __w_fds[i].kind == WF_FREE {
+      __w_fds[i] = %WinFd{ kind: kind, h: h, append: 0, dir: *%WinDir(0), more: [0, 0, 0, 0], nmore: 0 }
+      __w_unlock(&__w_fds_lock)
+      ^ i
+    }
+  }
+  __w_unlock(&__w_fds_lock)
+  __w_shut(kind, h)
+  ^ -24
+}
+
+@ __w_shut (kind s64, h s64) s64 {
+  ? kind == WF_SOCKET {
+    ^ __w_net.close(h)
+  }
+  ? kind != WF_RANDOM {
+    CloseHandle(h)
+  }
+  ^ 0
+}
+
+; close
+@ __sys3 (fd s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ f *%WinFd = __w_fd(fd)
+  ? f == *%WinFd(0) {
+    ^ -9
+  }
+  __w_lock(&__w_fds_lock)
+  $ old %WinFd = f'
+  f.kind = WF_FREE
+  __w_unlock(&__w_fds_lock)
+  ? old.dir != *%WinDir(0) {
+    __w_del(*u8(old.dir))
+  }
+  ^ __w_shut(old.kind, old.h)
+}
+
+; a second number for the same open file: the lowest free one, or to
+@ __w_dup (fd s64, to s64) s64 {
+  $ f *%WinFd = __w_fd(fd)
+  ? (f == *%WinFd(0)) || (to >= WIN_FDS) {
+    ^ -9
+  }
+  ? to == fd {
+    ^ to
+  }
+  ? (f.kind == WF_SOCKET) || (f.kind == WF_DIR) {
+    ^ -22
+  }
+  $~ h s64 = 0
+  ? f.kind != WF_RANDOM {
+    ? DuplicateHandle(-1, f.h, -1, &h, 0, 0, 2) == 0 {
+      ^ __w_err()
+    }
+  }
+  $ append b = f.append
+  $ kind s64 = f.kind
+  $~ made s64 = to
+  ? to >= 0 {
+    __sys3(to, 0, 0, 0, 0, 0)
+    __w_fds[to] = %WinFd{ kind: kind, h: h, append: 0, dir: *%WinDir(0), more: [0, 0, 0, 0], nmore: 0 }
+  } : {
+    made = __w_fd_new(kind, h)
+  }
+  ? made >= 0 {
+    __w_fds[made].append = append
+  }
+  ^ made
+}
+
+; dup and dup2
+@ __sys32 (fd s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __w_dup(fd, -1)
+}
+
+@ __sys33 (fd s64, to s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ? to < 0 {
+    ^ -9
+  }
+  ^ __w_dup(fd, to)
+}
+
+; pipe and pipe2: the end to read and the end to write, as two s32
+@ __sys22 (fds s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $~ r s64 = 0
+  $~ w s64 = 0
+  ? CreatePipe(&r, &w, 0, 65536) == 0 {
+    ^ __w_err()
+  }
+  $ rfd s64 = __w_fd_new(WF_PIPE, r)
+  ? rfd < 0 {
+    CloseHandle(w)
+    ^ rfd
+  }
+  $ wfd s64 = __w_fd_new(WF_PIPE, w)
+  ? wfd < 0 {
+    __sys3(rfd, 0, 0, 0, 0, 0)
+    ^ wfd
+  }
+  $ out *s32 = *s32(fds)
+  out[0] = s32(rfd)
+  out[1] = s32(wfd)
+  ^ 0
+}
+
+@ __sys293 (fds s64, flags s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __sys22(fds, 0, 0, 0, 0, 0)
+}
+
+; ---- read and write ------------------------------------------------------------------------
+
+; the most bytes one Windows call is asked to move
+$$ WIN_MOST s64 = 0x40000000
+
+; read
+@ __sys0 (fd s64, p s64, n s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ f *%WinFd = __w_fd(fd)
+  ? f == *%WinFd(0) {
+    ^ -9
+  }
+  ? n <= 0 {
+    ^ 0
+  }
+  ? f.kind == WF_SOCKET {
+    ^ __w_net.get(fd, p, n)
+  }
+  ? f.kind == WF_CONSOLE {
+    ^ __w_con_read(f, *u8(p), n)
+  }
+  ? f.kind == WF_RANDOM {
+    ProcessPrng(*u8(p), n)
+    ^ n
+  }
+  ? f.kind == WF_DIR {
+    ^ -21
+  }
+  * 1 {
+    $~ got u32 = 0
+    ? ReadFile(f.h, *u8(p), u32(__w_min(n, WIN_MOST)), &got, *%WinOver(0)) == 0 {
+      $ e s64 = s64(GetLastError())
+      ? (e == 38) || (e == 109) {
+        ^ 0             ; the end of the file, or a pipe with nobody left to write to it
+      }
+      ^ __w_errno(e)
+    }
+    ; a pipe gives 0 bytes when the other side wrote 0 bytes: that is not its end
+    ? (got != 0) || (f.kind != WF_PIPE) {
+      ^ s64(got)
+    }
+  }
+  ^ 0
+}
+
+; write
+@ __sys1 (fd s64, p s64, n s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ f *%WinFd = __w_fd(fd)
+  ? f == *%WinFd(0) {
+    ^ -9
+  }
+  ? n <= 0 {
+    ^ 0
+  }
+  ? f.kind == WF_SOCKET {
+    ^ __w_net.put(fd, p, n)
+  }
+  ? f.kind == WF_CONSOLE {
+    ^ __w_con_write(f, *u8(p), n)
+  }
+  ? (f.kind == WF_RANDOM) || (f.kind == WF_DIR) {
+    ^ -9
+  }
+  ; an offset of all ones means the end of the file, wherever that is by then
+  $~ end %WinOver = %WinOver{ internal: 0, internal_high: 0, off: 0xFFFFFFFF, off_high: 0xFFFFFFFF, event: 0 }
+  $~ how *%WinOver = *%WinOver(0)
+  ? f.append {
+    how = &end
+  }
+  $~ put u32 = 0
+  ? WriteFile(f.h, *u8(p), u32(__w_min(n, WIN_MOST)), &put, how) == 0 {
+    $ e s64 = __w_err()
+    ? (e == -32) && (f.kind == WF_PIPE) {
+      ; nobody reads the pipe any more. Linux stops the program with SIGPIPE (13).
+      ExitProcess(u32(WIN_KILLED + 13))
+    }
+    ^ e
+  }
+  ^ s64(put)
+}
+
+; ---- the console ---------------------------------------------------------------------------
+
+$~ __w_con_lock s64 = 0
+$~ __w_con_ready s64 = 0      ; 1 when the console has been told to follow escape codes
+$~ __w_line [1600]u8          ; what was typed and not read yet
+$~ __w_line_at s64 = 0
+$~ __w_line_n s64 = 0
+$~ __w_line_half u16 = 0      ; the first half of a character that needs two units
+
+; show UTF-8 text. A character may come in pieces, from one write to the next.
+@ __w_con_write (f *%WinFd, p *u8, n s64) s64 {
+  __w_lock(&__w_con_lock)
+  ? __w_con_ready == 0 {
+    $~ mode u32 = 0
+    ? GetConsoleMode(f.h, &mode) != 0 {
+      SetConsoleMode(f.h, mode | 4)
+    }
+    __w_con_ready = 1
+  }
+  $~ w [512]u16
+  $~ k s64 = 0
+  $~ i s64 = 0
+  $~ cp s64 = 0
+  * (f.nmore > 0) && (i < n) {
+    f.more[f.nmore] = p[i]
+    f.nmore += 1
+    i += 1
+    $ len s64 = __w_char(&f.more[0], f.nmore, &cp)
+    ? len > 0 {
+      k += __w_put16(&w[k], cp)
+      ; not a character after all: the byte that showed it starts afresh
+      ? len < f.nmore {
+        i -= 1
+      }
+      f.nmore = 0
+    }
+  }
+  $~ e s64 = n
+  * i < n {
+    $ len s64 = __w_char(p + i, n - i, &cp)
+    ? len == 0 {
+      __w_copy(&f.more[0], p + i, n - i)
+      f.nmore = n - i
+      *<
+    }
+    i += len
+    k += __w_put16(&w[k], cp)
+    ? k >= 510 {
+      ? !__w_con_put(f.h, &w[0], k) {
+        e = __w_err()
+      }
+      k = 0
+    }
+  }
+  ? k > 0 {
+    ? !__w_con_put(f.h, &w[0], k) {
+      e = __w_err()
+    }
+  }
+  __w_unlock(&__w_con_lock)
+  ^ e
+}
+
+@ __w_con_put (h s64, w *u16, k s64) b {
+  $~ put u32 = 0
+  ^ WriteConsoleW(h, w, u32(k), &put, 0) != 0
+}
+
+; what was typed, a line at a time, as UTF-8 with \n at the end. Ctrl-Z at the start of a line
+; is the end of the input.
+@ __w_con_read (f *%WinFd, p *u8, n s64) s64 {
+  __w_lock(&__w_con_lock)
+  * __w_line_at == __w_line_n {
+    $~ w [512]u16
+    $~ got u32 = 0
+    $~ k s64 = 0
+    ? __w_line_half != 0 {
+      w[0] = __w_line_half
+      __w_line_half = 0
+      k = 1
+    }
+    ; the program may show text while one of its threads waits here
+    __w_unlock(&__w_con_lock)
+    ? ReadConsoleW(f.h, &w[k], 500, &got, 0) == 0 {
+      ^ __w_err()
+    }
+    ? (got == 0) || (w[k] == 0x1A) {
+      ^ 0
+    }
+    __w_lock(&__w_con_lock)
+    k += s64(got)
+    ? (w[k - 1] >= 0xD800) && (w[k - 1] < 0xDC00) {
+      __w_line_half = w[k - 1]
+      k -= 1
+    }
+    $~ m s64 = 0
+    * i 0 k {
+      ? w[i] != 0x0D {
+        w[m] = w[i]
+        m += 1
+      }
+    }
+    __w_line_n = __w_to8(&w[0], m, &__w_line[0])
+    __w_line_at = 0
+  }
+  $ take s64 = __w_min(n, __w_line_n - __w_line_at)
+  __w_copy(p, &__w_line[__w_line_at], take)
+  __w_line_at += take
+  __w_unlock(&__w_con_lock)
+  ^ take
+}
+
+; ---- memory --------------------------------------------------------------------------------
+
+; the Windows name for a mix of PROT_READ 1, PROT_WRITE 2 and PROT_EXEC 4
+@ __w_prot (prot s64) u32 {
+  ? (prot & 6) == 6 {
+    ^ 0x40
+  }
+  ? (prot & 4) != 0 {
+    ^ 0x20
+  }
+  ? (prot & 2) != 0 {
+    ^ 0x04
+  }
+  ? (prot & 1) != 0 {
+    ^ 0x02
+  }
+  ^ 0x01
+}
+
+; mmap, for fresh memory only. All of it counts against the memory of the computer at once,
+; where Linux counts a page when it is first used.
+@ __sys9 (at s64, n s64, prot s64, flags s64, fd s64, off s64) s64 {
+  ? (flags & 0x20) == 0 {
+    ^ -19               ; a file in memory
+  }
+  ? (n <= 0) || ((flags & 0x10) != 0) {
+    ^ -22
+  }
+  $ p s64 = VirtualAlloc(0, n, 0x3000, __w_prot(prot))
+  ? p == 0 {
+    ^ -12
+  }
+  ^ p
+}
+
+; mprotect
+@ __sys10 (p s64, n s64, prot s64, a3 s64, a4 s64, a5 s64) s64 {
+  $~ old u32 = 0
+  ? VirtualProtect(p, n, __w_prot(prot), &old) == 0 {
+    ^ __w_err()
+  }
+  ^ 0
+}
+
+; munmap. Windows gives back whole mappings only. For a part of one, its pages are given back
+; and its addresses stay taken; when the last part goes, so do the addresses.
+@ __sys11 (p s64, n s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ? ((p & 4095) != 0) || (n <= 0) {
+    ^ -22
+  }
+  $~ at s64 = p
+  $ end s64 = p + ((n + 4095) & -4096)
+  * at < end {
+    $~ m %WinMem
+    ? VirtualQuery(at, &m, #%WinMem) == 0 {
+      ^ -22
+    }
+    ? m.state == 0x10000 {
+      at = m.base + m.size          ; nothing here
+      *>
+    }
+    $ base s64 = m.alloc_base
+    $ top s64 = __w_map_end(base, 0)
+    $ upto s64 = __w_min(end, top)
+    $~ all b = (at == base) && (upto == top)
+    ? !all {
+      ? VirtualFree(at, upto - at, 0x4000) == 0 {
+        ^ __w_err()
+      }
+      all = __w_map_end(base, 1) == top
+    }
+    ? all {
+      ? VirtualFree(base, 0, 0x8000) == 0 {
+        ^ __w_err()
+      }
+    }
+    at = upto
+  }
+  ^ 0
+}
+
+; the end of the mapping that starts at base; with unused set, the end of its first run of
+; pages that have been given back (base itself when the first page is in use)
+@ __w_map_end (base s64, unused b) s64 {
+  $~ at s64 = base
+  * 1 {
+    $~ m %WinMem
+    ? (VirtualQuery(at, &m, #%WinMem) == 0) || (m.state == 0x10000) || (m.alloc_base != base) {
+      *<
+    }
+    ? unused && (m.state != 0x2000) {
+      *<
+    }
+    at = m.base + m.size
+  }
+  ^ at
+}
+
+; ---- time ----------------------------------------------------------------------------------
+
+; Windows counts in 100 ns from 1601, Linux from 1970
+$$ WIN_1970 s64 = 116444736000000000
+
+; t is n times 100 ns
+@ __w_ticks (t *%WinTime, n s64) s64 {
+  t.sec = n / 10000000
+  t.nsec = (n % 10000000) * 100
+  ^ 0
+}
+
+; clock_gettime: 0 is the time of day, 1 (and others like it) the time since the computer
+; started, 2 the processor time of this program, 3 that of this thread
+@ __sys228 (clock s64, ts s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ t *%WinTime = *%WinTime(ts)
+  ? (clock == 0) || (clock == 5) {
+    $~ now s64 = 0
+    GetSystemTimePreciseAsFileTime(&now)
+    ^ __w_ticks(t, now - WIN_1970)
+  }
+  ? (clock == 2) || (clock == 3) {
+    $~ x s64 = 0
+    $~ sys s64 = 0
+    $~ user s64 = 0
+    ? clock == 2 {
+      GetProcessTimes(-1, &x, &x, &sys, &user)
+    } : {
+      GetThreadTimes(-2, &x, &x, &sys, &user)
+    }
+    ^ __w_ticks(t, sys + user)
+  }
+  ? (clock != 1) && (clock != 4) && (clock != 6) && (clock != 7) {
+    ^ -22
+  }
+  $~ c s64 = 0
+  $~ hz s64 = 1
+  QueryPerformanceCounter(&c)
+  QueryPerformanceFrequency(&hz)
+  t.sec = c / hz
+  t.nsec = ((c % hz) * 1000000000) / hz
+  ^ 0
+}
+
+; gettimeofday and time
+@ __sys96 (tv s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ t *%WinTime = *%WinTime(tv)
+  __sys228(0, tv, 0, 0, 0, 0)
+  t.nsec = t.nsec / 1000
+  ^ 0
+}
+
+@ __sys201 (out s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $~ t %WinTime
+  __sys228(0, s64(&t), 0, 0, 0, 0)
+  ? out != 0 {
+    $ p *s64 = *s64(out)
+    p' = t.sec
+  }
+  ^ t.sec
+}
+
+; nanosleep. A plain Sleep wakes on the clock tick, up to 16 ms late; this timer is finer.
+@ __sys35 (req s64, rem s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ t *%WinTime = *%WinTime(req)
+  ? (t.sec < 0) || (t.nsec < 0) || (t.nsec > 999999999) {
+    ^ -22
+  }
+  $~ due s64 = -((t.sec * 10000000) + ((t.nsec + 99) / 100))
+  ? due == 0 {
+    Sleep(0)
+    ^ 0
+  }
+  $ h s64 = CreateWaitableTimerExW(0, 0, 2, 0x1F0003)
+  ? h == 0 {
+    Sleep(u32((t.sec * 1000) + ((t.nsec + 999999) / 1000000)))
+    ^ 0
+  }
+  SetWaitableTimer(h, &due, 0, 0, 0, 0)
+  WaitForSingleObject(h, WIN_FOREVER)
+  CloseHandle(h)
+  ^ 0
+}
+
+; getrandom
+@ __sys318 (p s64, n s64, flags s64, a3 s64, a4 s64, a5 s64) s64 {
+  ProcessPrng(*u8(p), n)
+  ^ n
+}

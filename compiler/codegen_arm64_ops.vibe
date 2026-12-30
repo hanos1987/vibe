@@ -1,0 +1,355 @@
+; codegen_arm64_ops.vibe: the calls, the intrinsics, the vectors and the conversions of the code
+; generator for Apple chips. Included at the bottom of codegen_arm64.vibe, which has the registers
+; and the rules; codegen_ops.vibe is its counterpart for x86-64.
+
+<<"codegen_arm64.vibe"
+
+; ---- calls -------------------------------------------------------------------------
+
+; room bytes of the stack for arguments, or giving them back when room is negative
+@ ag_room (cg *%CG, room s64) v {
+  ar_addi(&cg.asm, AR_SP, AR_SP, -room, 0)
+  ? !cg.frameless {
+    cg.pad += room
+  }
+}
+
+; one argument on the stack, in size bytes at off from sp
+@ ag_stack_arg (cg *%CG, v s64, isf b, off s64, size s64) v {
+  ? isf {
+    ar_storef(&cg.asm, mem_base(AR_SP, off), ag_rdf(cg, v, AG_F0), size)
+  } : {
+    ar_store(&cg.asm, mem_base(AR_SP, off), ag_rd(cg, v, AG_T1), size)
+  }
+}
+
+; a call of a Vibe function (gen_call), or of a C function
+@ ag_call (cg *%CG, ins %Ins) v {
+  $ a *%Asm = &cg.asm
+  $ indirect b = ins.k == OP_CALLI
+  $ ext s64 = os_extern(cg, ins)
+  ? ext >= 0 {
+    ag_c_call(cg, ins, oval(&cg.fr.externs, ext))
+    ^
+  }
+  ? indirect {
+    ; x8 is never an argument
+    ar_mov(a, AG_T0, ag_rd(cg, cg_int(cg, ins.o2), AG_T0))
+  }
+  $~ gp %Vec<%PMove> = vnew<%PMove>()
+  $~ xm %Vec<%PMove> = vnew<%PMove>()
+  $~ stk %Vec<%PLate> = vnew<%PLate>()
+  $~ used s64 = 0
+  * k 0 ivlen(cg.fr, ins.o3) {
+    $ v s64 = cg_li(cg, ins.o3, k)
+    $ isf b = cg_lb(cg, ins.o4, k)
+    $ pv %PVal = ag_src_of(cg, v)
+    ? isf && (xm.n < 8) {
+      vpush(&xm, %PMove{ d: xm.n, k: pv.k, v: pv.v })
+    } : ? !isf && (gp.n < 6) {
+      vpush(&gp, %PMove{ d: gp.n, k: pv.k, v: pv.v })
+    } : {
+      vpush(&stk, %PLate{ pv: v, isf: isf, m: mem_base(AR_SP, used) })
+      used += cg_home_size(cg, v)
+    }
+  }
+  $ room s64 = align_up(used, 16)
+  ag_room(cg, room)
+  * k 0 stk.n {
+    ag_stack_arg(cg, stk.p[k].pv, stk.p[k].isf, stk.p[k].m.disp, cg_home_size(cg, stk.p[k].pv))
+  }
+  ag_moves(cg, gp, 0)
+  ag_moves(cg, xm, 1)
+  ? indirect {
+    ar_blr(a, AG_T0)
+  } : {
+    ar_bl(a, cg_str(cg, ins.o2))
+  }
+  ag_room(cg, -room)
+  ag_result(cg, ins, -1)
+  vfree(&gp)
+  vfree(&xm)
+  vfree(&stk)
+}
+
+; the result of a call goes to its vreg; a C function leaves the high part of a narrow one (type ty)
+; undefined
+@ ag_result (cg *%CG, ins %Ins, ty s64) v {
+  ? !has_dest(ins) {
+    ^
+  }
+  ? cg_bool(cg, ins.o5) {
+    ag_donef(cg, cg_int(cg, ins.o1), 0)
+  } : {
+    ag_narrow(cg, 0, ty)
+    ag_done(cg, cg_int(cg, ins.o1), 0)
+  }
+}
+
+; a call of the C function ext by Apple's rules: 8 whole numbers in x0 to x7, 8 floats in v0 to v7.
+; An argument that finds no register goes on the stack at its own size and alignment; one that
+; stands for the ... of the declaration goes there always, in 8 bytes.
+@ ag_c_call (cg *%CG, ins %Ins, ext %Ext) v {
+  $ a *%Asm = &cg.asm
+  $~ gp %Vec<%PMove> = vnew<%PMove>()
+  $~ xm %Vec<%PMove> = vnew<%PMove>()
+  $~ stk %Vec<s64> = vnew<s64>()                  ; for each: its number, its place, its size
+  $~ top s64 = 0
+  * k 0 ivlen(cg.fr, ins.o3) {
+    $ v s64 = cg_li(cg, ins.o3, k)
+    $ isf b = cg_lb(cg, ins.o4, k)
+    ? cg_is_vec(cg, v) {
+      x_die(\fmt("vibec: {}: a vector cannot be passed to a macOS function\n", ext.csym))
+    }
+    $ pv %PVal = ag_src_of(cg, v)
+    $ fixed b = k < ext.ps.n
+    ? fixed && isf && (xm.n < 8) {
+      vpush(&xm, %PMove{ d: xm.n, k: pv.k, v: pv.v })
+    } : ? fixed && !isf && (gp.n < 8) {
+      vpush(&gp, %PMove{ d: gp.n, k: pv.k, v: pv.v })
+    } : {
+      $~ size s64 = 8
+      ? fixed {
+        size = tsz(cg.fr, ext.ps.p[k])
+      }
+      top = align_up(top, size)
+      vpush(&stk, k)
+      vpush(&stk, top)
+      vpush(&stk, size)
+      top += size
+    }
+  }
+  $ room s64 = align_up(top, 16)
+  ag_room(cg, room)
+  * i 0 (stk.n / 3) {
+    $ k s64 = stk.p[3 * i]
+    ag_stack_arg(cg, cg_li(cg, ins.o3, k), cg_lb(cg, ins.o4, k), stk.p[(3 * i) + 1], stk.p[(3 * i) + 2])
+  }
+  ag_moves(cg, gp, 0)
+  ag_moves(cg, xm, 1)
+  ar_ldr_label(a, AR_IP0, mac_label(cg.fr.os, ext), 0)
+  ar_blr(a, AR_IP0)
+  ag_room(cg, -room)
+  ag_result(cg, ins, ext.rt)
+  vfree(&gp)
+  vfree(&xm)
+  vfree(&stk)
+}
+
+; ---- vectors -----------------------------------------------------------------------
+
+; the vector operations (gen_vec): f32x4 is "ps", f64x2 "pd" and s32x4 "d"
+@ ag_vec (cg *%CG, ins %Ins) v {
+  $ a *%Asm = &cg.asm
+  $ name %Str = cg_str(cg, ins.o2)
+  $ en %Str = cg.fr.tys.p[cg.fr.tys.p[cg_tyof(cg, ins.o5)].to].s
+  $~ kind %Str = "d"
+  $~ bits s64 = 32
+  ? seq(en, "f32") {
+    kind = "ps"
+  } : ? seq(en, "f64") {
+    kind = "pd"
+    bits = 64
+  }
+  ? seq(name, "vstore") {
+    $ at s64 = ag_rd(cg, cg_li(cg, ins.o3, 0), AG_T1)
+    ar_storef(a, mem_base(at, 0), ag_rdf(cg, cg_li(cg, ins.o3, 1), AG_F0), 16)
+    ^
+  }
+  $ d s64 = cg_int(cg, ins.o1)
+  ? (kind == "d") && (seq(name, "vsum") || seq(name, "vget")) {
+    ; the result is a whole number
+    $~ x s64 = ag_rdf(cg, cg_li(cg, ins.o3, 0), AG_F1)
+    $~ lane s64 = 0
+    ? seq(name, "vsum") {
+      ar_vaddv(a, AG_F0, x)
+      x = AG_F0
+    } : {
+      lane = cg_int(cg, ins.o4)
+    }
+    $ r s64 = ag_wreg(cg, d, AG_T0)
+    ar_vget_s(a, r, x, lane)
+    ag_done(cg, d, r)
+    ^
+  }
+  $~ to s64 = ag_wregf(cg, d, AG_F0)
+  ? seq(name, "vload") {
+    ar_loadf(a, to, mem_base(ag_rd(cg, cg_li(cg, ins.o3, 0), AG_T1), 0), 16)
+  } : ? seq(name, "vzero") {
+    ar_vzero(a, to)
+  } : ? seq(name, "vconst") {
+    ; 16 bytes of constants
+    smset(&cg.ro_align, cg_str(cg, ins.o4), 16)
+    ar_adr(a, AG_T1, cg_str(cg, ins.o4))
+    ar_loadf(a, to, mem_base(AG_T1, 0), 16)
+  } : ? seq(name, "vsplat") {
+    $ v s64 = cg_li(cg, ins.o3, 0)
+    ? kind == "d" {
+      ar_vdup_w(a, to, ag_rd(cg, v, AG_T0))
+    } : {
+      ar_vdup(a, kind, to, ag_rdf(cg, v, AG_F1), 0)
+    }
+  } : ? seq(name, "vbin") || seq(name, "vmin") || seq(name, "vmax") {
+    $ x s64 = ag_rdf(cg, cg_li(cg, ins.o3, 0), AG_F0)
+    $ y s64 = ag_rdf(cg, cg_li(cg, ins.o3, 1), AG_F1)
+    ? seq(name, "vbin") {
+      ar_vop(a, cg_str(cg, ins.o4), kind, to, x, y)
+    } : ? kind == "d" {
+      ar_vop(a, ssub(name, 1, name.n), kind, to, x, y)
+    } : {
+      ; minps and maxps give y when the two are equal or one is a NaN; ARM's own fmin does not
+      ? seq(name, "vmin") {
+        ar_vgt(a, kind, AG_F2, y, x)
+      } : {
+        ar_vgt(a, kind, AG_F2, x, y)
+      }
+      ar_vpick(a, AG_F2, x, y)
+      to = AG_F2
+    }
+  } : ? seq(name, "vsqrt") {
+    ar_vsqrt(a, kind, to, ag_rdf(cg, cg_li(cg, ins.o3, 0), AG_F1))
+  } : ? seq(name, "vneg") {
+    ar_vneg(a, kind, to, ag_rdf(cg, cg_li(cg, ins.o3, 0), AG_F1))
+  } : ? seq(name, "vsum") {
+    $~ x s64 = ag_rdf(cg, cg_li(cg, ins.o3, 0), AG_F1)
+    ? kind == "ps" {
+      ; (l0 + l1) + (l2 + l3)
+      ar_vpairs(a, AG_F0, x, x)
+      x = AG_F0
+    }
+    ar_vpair(a, to, x, bits)
+  } : ? seq(name, "vget") {
+    ar_vget(a, kind, to, ag_rdf(cg, cg_li(cg, ins.o3, 0), AG_F1), cg_int(cg, ins.o4))
+  } : {
+    x_die(\fmt("codegen: unknown vector op {}\n", name))
+  }
+  ag_donef(cg, d, to)
+}
+
+; ---- intrinsics --------------------------------------------------------------------
+
+; item k of the arguments of an intrinsic, in a register
+@ ag_arg (cg *%CG, ins %Ins, k s64, scratch s64) s64 {
+  ^ ag_rd(cg, cg_li(cg, ins.o3, k), scratch)
+}
+
+@ ag_intr (cg *%CG, ins %Ins) v {
+  $ a *%Asm = &cg.asm
+  $ d s64 = cg_int(cg, ins.o1)
+  $ name %Str = cg_str(cg, ins.o2)
+  ? is_vec_intr(name) {
+    ag_vec(cg, ins)
+    ^
+  } : ? seq(name, "sqrt") {
+    $ x s64 = ag_rdf(cg, cg_li(cg, ins.o3, 0), AG_F0)
+    $ t s64 = ag_wregf(cg, d, AG_F0)
+    ar_fsqrt(a, t, x, cg_int(cg, ins.o5))
+    ag_donef(cg, d, t)
+    ^
+  } : ? seq(name, "fbits") {
+    $ t s64 = ag_wregf(cg, d, AG_F0)
+    ar_fmov_dx(a, t, ag_arg(cg, ins, 0, AG_T0))
+    ag_donef(cg, d, t)
+    ^
+  } : ? seq(name, "pause") {
+    ar_yield(a)
+    ^
+  } : ? seq(name, "store") {
+    $ at s64 = ag_arg(cg, ins, 0, AG_T1)
+    ar_stlr(a, at, ag_arg(cg, ins, 1, AG_T0))
+    ^
+  }
+  $ r s64 = ag_wreg(cg, d, AG_T0)
+  ? seq(name, "bits") {
+    ar_fmov_xd(a, r, ag_rdf(cg, cg_li(cg, ins.o3, 0), AG_F0))
+  } : ? seq(name, "popcnt") {
+    ar_popcnt(a, r, ag_arg(cg, ins, 0, AG_T1), AG_F0)
+  } : ? seq(name, "clz") {
+    ar_clz(a, r, ag_arg(cg, ins, 0, AG_T1))
+  } : ? seq(name, "ctz") {
+    ar_rbit(a, r, ag_arg(cg, ins, 0, AG_T1))
+    ar_clz(a, r, r)
+  } : ? seq(name, "bswap") {
+    ar_rev(a, r, ag_arg(cg, ins, 0, AG_T1))
+  } : ? seq(name, "rdtsc") {
+    ar_counter(a, r)
+  } : ? seq(name, "load") {
+    ar_ldar(a, r, ag_arg(cg, ins, 0, AG_T1))
+  } : ? seq(name, "xadd") {
+    $ at s64 = ag_arg(cg, ins, 0, AG_T1)
+    ar_ldaddal(a, ag_arg(cg, ins, 1, AG_T2), r, at)
+  } : ? seq(name, "cas") {
+    $ at s64 = ag_arg(cg, ins, 0, AG_T1)
+    $ old s64 = ag_arg(cg, ins, 1, AG_T0)
+    $ new s64 = ag_arg(cg, ins, 2, AG_T3)
+    ar_mov(a, AG_T2, old)
+    ar_casal(a, AG_T2, new, at)
+    ar_cmp(a, AG_T2, old)
+    ar_cset(a, r, AC_EQ)
+  } : {
+    x_die(\fmt("codegen: unknown intrinsic {}\n", name))
+  }
+  ag_done(cg, d, r)
+}
+
+; ---- conversions -------------------------------------------------------------------
+
+; r = the float x as a whole number, as x86-64 has it: a number that does not fit in 64 bits and a
+; NaN give the smallest s64. ARM gives the nearest number, and 0 for a NaN; the largest s64 can
+; only come from a number that does not fit, as no float has that value. For u64 the numbers from
+; 2^63 up have a conversion of their own.
+@ ag_cvt_int (cg *%CG, r s64, x s64, bits s64, u64_too b) v {
+  $ a *%Asm = &cg.asm
+  $ to s64 = AG_T0
+  $~ other s64 = AG_T1
+  ar_fcvtz(a, to, x, bits, 1)
+  ar_movi(a, AG_T1, CG_INT_MIN)
+  ? u64_too {
+    ; all ones means that it does not fit in 64 bits without a sign; the bit of 2^63 is set in
+    ; the ones that do, and has to be set for a NaN
+    other = AG_T2
+    ar_fcvtz(a, AG_T2, x, bits, 0)
+    ar_cmpi(a, AG_T2, -1)
+    ar_csel(a, AG_T2, AG_T1, AG_T2, AC_EQ)
+    ar_alu(a, "|", AG_T2, AG_T2, AG_T1, 0, 0)
+  }
+  ; the overflow flag: x is a NaN, or 1 more than the result is too much
+  ar_fcmp(a, x, x, bits)
+  ar_ccmn(a, to, 1, 1, AC_VC)
+  ar_csel(a, r, other, to, AC_VS)
+}
+
+; the conversion of ins.o2 from the type ins.o3 to the type ins.o4 (gen_cvt)
+@ ag_cvt (cg *%CG, ins %Ins) v {
+  $ a *%Asm = &cg.asm
+  $ d s64 = cg_int(cg, ins.o1)
+  $ s s64 = cg_int(cg, ins.o2)
+  $ tt s64 = cg_tyof(cg, ins.o4)
+  $ from *%Ty = &cg.fr.tys.p[cg_tyof(cg, ins.o3)]
+  $ to *%Ty = &cg.fr.tys.p[tt]
+  ? to.k == TY_FLOAT {
+    $ t s64 = ag_wregf(cg, d, AG_F0)
+    ? from.k != TY_FLOAT {
+      $ unsigned b = (from.k == TY_INT) && !from.signed && (from.size == 8)
+      ar_cvtf(a, t, ag_rd(cg, s, AG_T0), to.bits, !unsigned)
+    } : {
+      $ x s64 = ag_rdf(cg, s, AG_F0)
+      ? from.bits != to.bits {
+        ar_fcvt(a, t, x, to.bits)
+      } : {
+        ar_vmov(a, t, x)
+      }
+    }
+    ag_donef(cg, d, t)
+    ^
+  }
+  $ r s64 = ag_wreg(cg, d, AG_T0)
+  ? from.k == TY_FLOAT {
+    $ wide b = (to.k == TY_INT) && !to.signed && (to.size == 8)
+    ag_cvt_int(cg, r, ag_rdf(cg, s, AG_F0), from.bits, wide)
+  } : {
+    ar_mov(a, r, ag_rd(cg, s, AG_T0))
+  }
+  ag_narrow(cg, r, tt)
+  ag_done(cg, d, r)
+}

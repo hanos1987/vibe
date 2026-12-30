@@ -141,7 +141,7 @@
 }
 
 ; Every call of a function must be in sight for its parameters to change: a function whose address is
-; taken, or that some call gives another number of arguments, keeps them all.
+; taken, or that some call gives another number of arguments, or that the system calls, keeps them all.
 @ opt_dead_pars (f *%Front) v {
   $~ byname %SMap<s64> = smnew<s64>()
   $~ fixed %Vec<s64> = ivec(f.funcs.n, 0)
@@ -162,6 +162,16 @@
       }
     }
   }
+  ; a function that something outside the program calls, as Windows does for a crash
+  $~ outside %Vec<%Str> = vnew<%Str>()
+  prune_roots(f, &outside)
+  * i 0 outside.n {
+    $ t s64 = smget(&byname, outside.p[i], -1)
+    ? t != -1 {
+      fixed.p[t] = 1
+    }
+  }
+  vfree(&outside)
   ; gone has the dead parameters of all functions as flags, from gat.p[k] for function k
   $~ gone %Vec<s64> = vnew<s64>()
   $~ gat %Vec<s64> = ivec(f.funcs.n, -1)

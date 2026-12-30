@@ -4,7 +4,7 @@
 
 ; os.path.join(a, b) for a relative b: a folder without a trailing slash gets one
 @ cli_join (a %Str, b %Str) %Str {
-  ? (a.n == 0) || (a.p[a.n - 1] == 0x2f) {
+  ? (a.n == 0) || path_sep(a.p[a.n - 1]) {
     ^ fs_cat(a, b)
   }
   ^ fs_cat(fs_cat(a, "/"), b)
@@ -142,7 +142,7 @@
   $~ i s64 = 0
   $~ k s64 = 0
   * k < n {
-    ? p.p[k] == 0x2f {
+    ? path_sep(p.p[k]) {
       i = k + 1
     }
     k += 1
@@ -154,7 +154,7 @@
 ; its trailing slashes, unless it is all slashes
 @ cli_head_end (p %Str, i s64) s64 {
   $~ j s64 = i
-  * (j > 0) && (p.p[j - 1] == 0x2f) {
+  * (j > 0) && path_sep(p.p[j - 1]) {
     j -= 1
   }
   ? j == 0 {

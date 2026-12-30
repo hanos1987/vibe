@@ -1,5 +1,6 @@
 ; Write WGSL from the checked shader functions and their types.
 <<"lower.vibe"
+<<"proc.vibe"
 
 ; WGSL Candidate Recommendation Draft, 2026-11-28, sections 6.4, 16 and 17.
 $ WG_RESERVED [7]%Str = [
@@ -1122,6 +1123,50 @@ $ WG_RESERVED [7]%Str = [
   ^ source
 }
 
+; the shader compiler's messages, in one line, at the host's \wgsl expression
+@ wg_failed (f *%Front, e s64, text %Str) v {
+  $~ rest %Str = strim(text)
+  $~ done b = 0
+  $~ message %Buf = bnew()
+  * !done {
+    $ line %Str = strim(stok(&rest, `\n, &done))
+    ? line.n > 0 {
+      ? message.n > 0 {
+        bps(&message, " | ")
+      }
+      bps(&message, line)
+    }
+  }
+  ? message.n == 0 {
+    bps(&message, "the shader compiler failed")
+  }
+  front_at(f, e, \fmt("\\wgsl: {}", bstr(&message)))
+}
+
+; the child compiler on a system with no fork: this program again, with --emit-wgsl
+@ wg_run_self (f *%Front, e s64, path %Str) %Str {
+  $~ av %Vec<%Str> = vnew<%Str>()
+  vpush(&av, sc_self())
+  vpush(&av, "--emit-wgsl")
+  * k 0 f.incs.n {
+    vpush(&av, "-I")
+    vpush(&av, f.incs.p[k])
+  }
+  vpush(&av, path)
+  ?? run(av.p, av.n, 0) {
+    |Ok(r) {
+      ? (r.code == 0) && (r.sig == 0) {
+        ^ r.out
+      }
+      wg_failed(f, e, fs_cat(r.out, r.err))
+    }
+    |Err(err) {
+      front_at(f, e, "\\wgsl: cannot start the shader compiler")
+    }
+  }
+  ^ ""
+}
+
 ; The same compiler runs in a child so the embedded shader's parse and type
 ; errors can be reported at the host's \wgsl expression.
 @ fe_wgsl (f *%Front, e s64) %Str {
@@ -1142,6 +1187,9 @@ $ WG_RESERVED [7]%Str = [
       front_at(f, e, \fmt("\\wgsl: cannot find {}", path))
       ^ ""
     }
+  }
+  ? HOST_OS != OS_LINUX {
+    ^ wg_run_self(f, e, path)
   }
   $~ fds [2]s32
   ? pip(&fds[0]) < 0 {
@@ -1187,22 +1235,7 @@ $ WG_RESERVED [7]%Str = [
       ? (waited == child) && (status == 0) {
         ^ text
       }
-      $~ rest %Str = strim(text)
-      $~ done b = 0
-      $~ message %Buf = bnew()
-      * !done {
-        $ line %Str = strim(stok(&rest, `\n, &done))
-        ? line.n > 0 {
-          ? message.n > 0 {
-            bps(&message, " | ")
-          }
-          bps(&message, line)
-        }
-      }
-      ? message.n == 0 {
-        bps(&message, "the shader compiler failed")
-      }
-      front_at(f, e, \fmt("\\wgsl: {}", bstr(&message)))
+      wg_failed(f, e, text)
     }
     |Err(err) {
       front_at(f, e, "\\wgsl: cannot read the shader compiler output")

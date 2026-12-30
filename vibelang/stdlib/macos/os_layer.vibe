@@ -1,0 +1,388 @@
+; os_layer.vibe: the system layer of a macOS program, in VIBE.
+;
+; A Vibe program talks to the system through \N(...), a Linux system call number. In a macOS
+; build the compiler turns \N(a, b) into __sysN(a, b, 0, 0, 0, 0) and loads this file by itself;
+; a program never includes it. Each __sysN does what Linux does for that number with functions
+; of libSystem, the library every Mac has, and gives the same result: a count, a file number, or
+; a negative errno. A number that is not here answers -38 (ENOSYS).
+;
+;   os_layer.vibe   start-up, errors, read and write, memory, time
+;   os_files.vibe   open, stat, folders, rename, remove
+;   os_proc.vibe    processes, signals, limits, threads and waiting on memory
+;   os_net.vibe     sockets
+;
+; macOS and Linux have the same ideas and the same names, but other numbers: flags, errno
+; values, some signals, and the places of the fields in a struct. The numbers and layouts here
+; come from the headers Apple publishes (github.com/apple-oss-distributions: xnu for the kernel's
+; bsd/sys, Libc and libpthread); the comment at each one names its header. They are the same on
+; Intel and on Apple chips. The page size is not: 4096 bytes on Intel, 16384 on Apple chips.
+
+<<"os_files.vibe"
+<<"os_proc.vibe"
+<<"os_net.vibe"
+
+@< "System" __m_c_errno = __error () *s32
+@< "System" __m_c_exit = _exit (s32) v
+@< "System" __m_c_malloc = malloc (u64) *u8
+@< "System" __m_c_read = read (s32, *u8, u64) s64
+@< "System" __m_c_write = write (s32, *u8, u64) s64
+@< "System" __m_c_close = close (s32) s32
+@< "System" __m_c_poll = poll (*u8, u32, s32) s32
+@< "System" __m_c_ioctl = ioctl (s32, u64, ...) s32
+@< "System" __m_c_pagesize = getpagesize () s32
+@< "System" __m_c_mmap = mmap (*u8, u64, s32, s32, s32, s64) *u8
+@< "System" __m_c_munmap = munmap (*u8, u64) s32
+@< "System" __m_c_mprotect = mprotect (*u8, u64, s32) s32
+@< "System" __m_c_task = task_self_trap () u32
+@< "System" __m_c_vm_read = vm_read_overwrite (u32, u64, u64, *s64, *u64) s32
+@< "System" __m_c_clock = clock_gettime (s32, *%MacTime) s32
+@< "System" __m_c_nanosleep = nanosleep (*%MacTime, *%MacTime) s32
+@< "System" __m_c_random = arc4random_buf (*u8, u64) v
+
+; struct timespec, the same on both systems
+%MacTime { sec s64, nsec s64 }
+
+; ---- start and end -----------------------------------------------------------------------
+
+; the entry stub calls this first, before the globals that hold addresses are filled in. It
+; returns the address of a block laid out as Linux leaves the stack of a new program: argc,
+; the arguments, 0, the environment, 0.
+@ __os_start (argc s64, argv **u8, envp **u8) s64 {
+  $~ nenv s64 = 0
+  * envp[nenv] != *u8(0) {
+    nenv += 1
+  }
+  $ block *s64 = *s64(__m_c_malloc(u64((argc + nenv + 3) * 8)))
+  ? block == *s64(0) {
+    __m_c_exit(127)
+  }
+  block[0] = argc
+  * i 0 argc {
+    block[i + 1] = s64(argv[i])
+  }
+  block[argc + 1] = 0
+  * i 0 nenv {
+    block[argc + 2 + i] = s64(envp[i])
+  }
+  block[argc + nenv + 2] = 0
+  ^ s64(block)
+}
+
+; exit_group: only the low 8 bits of the status count, as on Linux
+@ __sys231 (code s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  __m_c_exit(s32(code & 255))
+  ^ 0
+}
+
+; a system call that this layer does not have
+@ __sys_none (n s64) s64 {
+  ^ -38
+}
+
+; ---- errors ------------------------------------------------------------------------------
+
+; the Linux errno of each macOS one, 0 to 107 (bsd/sys/errno.h). The first 34 are the same but
+; for 11, which is EDEADLK here. The ones Linux lacks get the nearest it has.
+$ __m_errnos [108]u8 = [
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 35, 12, 13, 14, 15, 16, 17, 18, 19,
+  20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
+  11, 115, 114,                                    ; 35 EAGAIN EINPROGRESS EALREADY
+  88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99,  ; 38 ENOTSOCK to 49 EADDRNOTAVAIL
+  100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,  ; 50 ENETDOWN to 61 ECONNREFUSED
+  40, 36, 112, 113, 39,                            ; 62 ELOOP ENAMETOOLONG EHOSTDOWN EHOSTUNREACH ENOTEMPTY
+  11, 87, 122, 116, 66,                            ; 67 EPROCLIM EUSERS EDQUOT ESTALE EREMOTE
+  5, 5, 5, 5, 5,                                   ; 72 EBADRPC and the other RPC errors
+  37, 38, 22, 13, 13, 5, 5, 75,                    ; 77 ENOLCK ENOSYS EFTYPE EAUTH ENEEDAUTH EPWROFF EDEVERR EOVERFLOW
+  8, 8, 8, 8,                                      ; 85 EBADEXEC EBADARCH ESHLIBVERS EBADMACHO
+  125, 43, 42, 84, 61, 74, 72, 61, 67, 63, 60,     ; 89 ECANCELED EIDRM ENOMSG EILSEQ ENOATTR EBADMSG EMULTIHOP ENODATA ENOLINK ENOSR ENOSTR
+  71, 62, 95, 22, 131, 130, 105, 1                 ; 100 EPROTO ETIME EOPNOTSUPP ENOPOLICY ENOTRECOVERABLE EOWNERDEAD EQFULL ENOTCAPABLE
+]
+
+; the Linux errno for the macOS errno e, both positive
+@ __m_errno (e s64) s64 {
+  ? (e < 0) || (e > 107) {
+    ^ 5
+  }
+  ^ s64(__m_errnos[e])
+}
+
+; the negative Linux errno for the error of the call that just failed
+@ __m_err () s64 {
+  $ p *s32 = __m_c_errno()
+  ^ -__m_errno(s64(p'))
+}
+
+; the result r of a call: as it is, or the negative errno when it is -1
+@ __m_ret (r s64) s64 {
+  ? r < 0 {
+    ^ __m_err()
+  }
+  ^ r
+}
+
+; ---- small helpers -------------------------------------------------------------------------
+
+@ __m_copy (d *u8, s *u8, n s64) v {
+  * i 0 n {
+    d[i] = s[i]
+  }
+}
+
+@ __m_min (a s64, b s64) s64 {
+  ? a < b {
+    ^ a
+  }
+  ^ b
+}
+
+@ __m_len (s *u8) s64 {
+  $~ n s64 = 0
+  * s[n] != 0 {
+    n += 1
+  }
+  ^ n
+}
+
+; is the text at s exactly want
+@ __m_same (s *u8, want %Str) b {
+  * i 0 want.n {
+    ? s[i] != want.p[i] {
+      ^ 0
+    }
+  }
+  ^ s[want.n] == 0
+}
+
+; ---- read and write --------------------------------------------------------------------------
+
+; the most bytes one call may move: Linux stops there, macOS refuses more than 2 GB outright
+$$ MAC_IO_MAX s64 = 0x7FFFF000
+
+@ __m_io_len (n s64) u64 {
+  ? (n < 0) || (n > MAC_IO_MAX) {
+    ^ u64(MAC_IO_MAX)
+  }
+  ^ u64(n)
+}
+
+@ __sys0 (fd s64, p s64, n s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(__m_c_read(s32(fd), *u8(p), __m_io_len(n)))
+}
+
+@ __sys1 (fd s64, p s64, n s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(__m_c_write(s32(fd), *u8(p), __m_io_len(n)))
+}
+
+@ __sys3 (fd s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(s64(__m_c_close(s32(fd))))
+}
+
+; struct pollfd
+%MacPoll { fd s32, ev s16, rev s16 }
+
+; poll. struct pollfd and the bits 1 to 128 (POLLIN to POLLRDBAND) are the same (bsd/sys/poll.h),
+; and a negative file number is passed over, as on Linux.
+; For a pipe that is empty and has no writer left macOS says POLLIN and POLLHUP, Linux POLLHUP
+; alone: POLLIN goes away then. Sockets keep both, as on Linux.
+@ __sys7 (p s64, n s64, ms s64, a3 s64, a4 s64, a5 s64) s64 {
+  $~ wait s64 = -1
+  ? ms >= 0 {
+    wait = __m_min(ms, 0x7FFFFFFF)
+  }
+  $ r s64 = __m_ret(s64(__m_c_poll(*u8(p), u32(n), s32(wait))))
+  ? r > 0 {
+    $ f *%MacPoll = *%MacPoll(p)
+    * i 0 n {
+      $ rev s64 = s64(f[i].rev)
+      ; POLLHUP 16, POLLIN 1 and POLLRDNORM 64
+      ? ((rev & 16) != 0) && ((rev & 65) != 0) && __m_pipe_empty(s64(f[i].fd)) {
+        f[i].rev = s16(rev & -66)
+      }
+    }
+  }
+  ^ r
+}
+
+; is fd a pipe with nothing in it? FIONREAD (bsd/sys/filio.h) tells how much there is to read
+@ __m_pipe_empty (fd s64) b {
+  $~ st %MacStat
+  ? __m_c_fstat(s32(fd), &st) != 0 {
+    ^ 0
+  }
+  $~ left s32 = 0
+  ^ ((s64(st.mode) & 0xF000) == 0x1000) && (__m_c_ioctl(s32(fd), u64(0x4004667F), &left) == 0) && (left == 0)
+}
+
+; ---- memory ------------------------------------------------------------------------------------
+;
+; Programs think in pages of 4096 bytes. Where a page is 16384, a range that ends inside a page
+; needs care. The end of a mapping is one such place: the rest of its last page belongs to nobody,
+; so mmap leaves a mark there, and munmap, which sees the mark, gives that page back as well.
+; Without the mark the page is still in use, and munmap leaves it alone.
+
+$$ MAC_MARK s64 = 0x5649424550414745
+
+$~ __m_page_size s64 = 0
+
+@ __m_page () s64 {
+  ? __m_page_size == 0 {
+    __m_page_size = s64(__m_c_pagesize())
+  }
+  ^ __m_page_size
+}
+
+@ __m_up (x s64, step s64) s64 {
+  ^ ((x + step) - 1) & -step
+}
+
+; the flags of mmap (bsd/sys/mman.h): MAP_SHARED 1, MAP_PRIVATE 2 and MAP_FIXED 16 are the same;
+; MAP_ANONYMOUS is 32 on Linux and 0x1000 here, MAP_NORESERVE 0x4000 and 0x40. The other Linux
+; ones are advice.
+@ __m_map_flags (flags s64) s64 {
+  $~ f s64 = flags & 19
+  ? (f & 3) == 3 {
+    f = f - 2                      ; MAP_SHARED_VALIDATE
+  }
+  ? (flags & 32) != 0 {
+    f = f | 0x1000
+  }
+  ? (flags & 0x4000) != 0 {
+    f = f | 0x40
+  }
+  ^ f
+}
+
+; mmap; the bits of prot are the same
+@ __sys9 (at s64, n s64, prot s64, flags s64, fd s64, off s64) s64 {
+  ? n == 0 {
+    ^ -22
+  }
+  ? (n < 0) || (n > (1 << 47)) {
+    ^ -12
+  }
+  $ p s64 = s64(__m_c_mmap(*u8(at), u64(n), s32(prot & 7), s32(__m_map_flags(flags)), s32(fd), off))
+  ? p == -1 {
+    ^ __m_err()
+  }
+  $ end s64 = p + __m_up(n, 4096)
+  ? ((flags & 32) != 0) && ((prot & 2) != 0) && ((end & (__m_page() - 1)) != 0) {
+    $ mark *s64 = *s64(end)
+    mark' = MAC_MARK ^ end
+  }
+  ^ p
+}
+
+; mprotect: a page that is only partly in the range keeps the rights it needs. Taking rights
+; away skips it, and giving the right to write includes it.
+@ __sys10 (p s64, n s64, prot s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ page s64 = __m_page()
+  ? (p & 4095) != 0 {
+    ^ -22
+  }
+  $ end s64 = p + __m_up(n, 4096)
+  $~ from s64 = __m_up(p, page)
+  $~ to s64 = end & -page
+  ? (prot & 2) != 0 {
+    from = p & -page
+    to = __m_up(end, page)
+  }
+  ? to <= from {
+    ^ 0
+  }
+  ^ __m_ret(s64(__m_c_mprotect(*u8(from), u64(to - from), s32(prot & 7))))
+}
+
+; the 8 bytes at an address, or 0 when that memory is gone or may not be read. The kernel does
+; the reading, so a bad address is an answer and not a crash (osfmk/mach/vm_map.defs and
+; mach_traps.h).
+@ __m_peek (at s64) s64 {
+  $~ value s64 = 0
+  $~ got u64 = 0
+  ? __m_c_vm_read(__m_c_task(), u64(at), u64(8), &value, &got) != 0 {
+    ^ 0
+  }
+  ^ value
+}
+
+; munmap, for a whole mapping or a part of one
+@ __sys11 (p s64, n s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ page s64 = __m_page()
+  ? ((p & 4095) != 0) || (n <= 0) {
+    ^ -22
+  }
+  $~ to s64 = p + __m_up(n, 4096)
+  ? (to & (page - 1)) != 0 {
+    ? __m_peek(to) == (MAC_MARK ^ to) {
+      to = __m_up(to, page)
+    } : {
+      to = to & -page
+    }
+  }
+  $ from s64 = __m_up(p, page)
+  ? to <= from {
+    ^ 0
+  }
+  ^ __m_ret(s64(__m_c_munmap(*u8(from), u64(to - from))))
+}
+
+; ---- time ----------------------------------------------------------------------------------------
+
+; the macOS number of a Linux clock (Libc include/_time.h), or -1. CLOCK_MONOTONIC becomes
+; CLOCK_UPTIME_RAW, which like Linux's stands still while the computer sleeps and counts in
+; nanoseconds; macOS's own CLOCK_MONOTONIC does neither, and serves as CLOCK_BOOTTIME.
+@ __m_clock (clock s64) s64 {
+  ? (clock == 0) || (clock == 5) {
+    ^ 0                            ; CLOCK_REALTIME
+  }
+  ? (clock == 1) || (clock == 4) || (clock == 6) {
+    ^ 8                            ; CLOCK_UPTIME_RAW
+  }
+  ? clock == 2 {
+    ^ 12                           ; CLOCK_PROCESS_CPUTIME_ID
+  }
+  ? clock == 3 {
+    ^ 16                           ; CLOCK_THREAD_CPUTIME_ID
+  }
+  ? clock == 7 {
+    ^ 6                            ; CLOCK_MONOTONIC
+  }
+  ^ -1
+}
+
+; clock_gettime
+@ __sys228 (clock s64, ts s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ c s64 = __m_clock(clock)
+  ? c < 0 {
+    ^ -22
+  }
+  ^ __m_ret(s64(__m_c_clock(s32(c), *%MacTime(ts))))
+}
+
+; gettimeofday and time
+@ __sys96 (tv s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ t *%MacTime = *%MacTime(tv)
+  $ r s64 = __sys228(0, tv, 0, 0, 0, 0)
+  t.nsec = t.nsec / 1000
+  ^ r
+}
+
+@ __sys201 (out s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $~ t %MacTime
+  __sys228(0, s64(&t), 0, 0, 0, 0)
+  ? out != 0 {
+    $ p *s64 = *s64(out)
+    p' = t.sec
+  }
+  ^ t.sec
+}
+
+; nanosleep
+@ __sys35 (req s64, rem s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(s64(__m_c_nanosleep(*%MacTime(req), *%MacTime(rem))))
+}
+
+; getrandom
+@ __sys318 (p s64, n s64, flags s64, a3 s64, a4 s64, a5 s64) s64 {
+  __m_c_random(*u8(p), u64(n))
+  ^ n
+}

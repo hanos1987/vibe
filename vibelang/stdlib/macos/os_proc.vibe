@@ -1,0 +1,372 @@
+; os_proc.vibe: processes, signals, limits, threads and waiting on memory for a macOS program.
+; Part of the system layer; os_layer.vibe includes it.
+;
+; What macOS does not have: pidfd_open (434), so proc.vibe and jobs.vibe have versions of their
+; own in this folder; prctl (157), so a child does not end by itself when its parent goes; and
+; a useful limit on memory: RLIMIT_AS counts the libraries that all programs share, many GB, and
+; a limit below that is refused. boxrun.vibe has a version here that looks at the memory itself.
+
+@< "System" __m_c_getpid = getpid () s32
+@< "System" __m_c_getppid = getppid () s32
+@< "System" __m_c_fork = fork () s32
+@< "System" __m_c_execve = execve (*u8, **u8, **u8) s32
+@< "System" __m_c_wait4 = wait4 (s32, *s32, s32, *s64) s32
+@< "System" __m_c_kill = kill (s32, s32) s32
+@< "System" __m_c_setpgid = setpgid (s32, s32) s32
+@< "System" __m_c_setpriority = setpriority (s32, u32, s32) s32
+@< "System" __m_c_setrlimit = setrlimit (s32, *u64) s32
+@< "System" __m_c_yield = sched_yield () s32
+@< "System" __m_c_attr_init = pthread_attr_init (*s64) s32
+@< "System" __m_c_attr_stack = pthread_attr_setstacksize (*s64, u64) s32
+@< "System" __m_c_attr_detach = pthread_attr_setdetachstate (*s64, s32) s32
+@< "System" __m_c_attr_end = pthread_attr_destroy (*s64) s32
+@< "System" __m_c_thread = pthread_create (*s64, *s64, @(*%MacThread) *u8, *%MacThread) s32
+@< "System" __m_c_thread_exit = pthread_exit (*u8) v
+@< "System" __m_c_thread_id = pthread_threadid_np (s64, *s64) s32
+@< "System" __m_c_key_new = pthread_key_create (*u64, s64) s32
+@< "System" __m_c_key_set = pthread_setspecific (u64, *u8) s32
+@< "System" __m_c_key_get = pthread_getspecific (u64) *u8
+@< "System" __m_c_ulock_wait = __ulock_wait (u32, *u8, u64, u32) s32
+@< "System" __m_c_ulock_wake = __ulock_wake (u32, *u8, u64) s32
+
+; ---- a small lock --------------------------------------------------------------------------------
+
+@ __m_lock (l *s64) v {
+  $~ spins s64 = 0
+  * !\cas(l, 0, 1) {
+    spins += 1
+    ? spins < 100 {
+      \pause()
+    } : {
+      __m_c_yield()
+    }
+  }
+}
+
+@ __m_unlock (l *s64) v {
+  \store(l, 0)
+}
+
+; ---- signals and the status of a child -------------------------------------------------------------
+
+; the Linux number of each macOS signal, 0 to 31 (bsd/sys/signal.h). SIGEMT (7) and SIGINFO (29)
+; do not exist on Linux, and get the two numbers that do not exist here: SIGSTKFLT and SIGPWR.
+$ __m_signals [32]u8 = [
+  0, 1, 2, 3, 4, 5, 6, 16, 8, 9,
+  7, 11, 31, 13, 14, 15, 23, 19, 20, 18,           ; 10 SIGBUS SIGSEGV SIGSYS ... SIGURG SIGSTOP SIGTSTP SIGCONT
+  17, 21, 22, 29, 24, 25, 26, 27, 28, 30, 10, 12   ; 20 SIGCHLD ... SIGIO ... SIGINFO SIGUSR1 SIGUSR2
+]
+
+@ __m_signal_back (mac s64) s64 {
+  ^ s64(__m_signals[mac & 31])
+}
+
+; the macOS number of a Linux signal, or -1
+@ __m_signal (linux s64) s64 {
+  * i 0 32 {
+    ? s64(__m_signals[i]) == linux {
+      ^ i
+    }
+  }
+  ^ -1
+}
+
+; the status of wait4 (bsd/sys/wait.h) has the layout of Linux: 7 bits for the signal that ended
+; the child, one for a memory dump, then the exit code; or 127 and the signal that stopped it.
+; Only the signal numbers differ, and the word for "it goes on again".
+@ __m_status (st s64) s64 {
+  $ low s64 = st & 127
+  $ high s64 = (st >> 8) & 255
+  ? low == 0 {
+    ^ high << 8
+  }
+  ? low != 127 {
+    ^ (st & 128) | __m_signal_back(low)
+  }
+  ? high == 19 {
+    ^ 0xFFFF
+  }
+  ^ (__m_signal_back(high) << 8) | 127
+}
+
+; struct rusage (bsd/sys/resource.h) has the fields of Linux in the same order. In a timeval the
+; microseconds are 4 bytes and 4 unused ones, and the peak memory is in bytes, not kilobytes.
+@ __m_rusage (m *s64, out *s64) v {
+  * i 0 18 {
+    out[i] = m[i]
+  }
+  out[1] = m[1] & 0xFFFFFFFF
+  out[3] = m[3] & 0xFFFFFFFF
+  out[4] = m[4] / 1024
+}
+
+; ---- processes -------------------------------------------------------------------------------------
+
+; getpid and getppid
+@ __sys39 (a0 s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ s64(__m_c_getpid())
+}
+
+@ __sys110 (a0 s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ s64(__m_c_getppid())
+}
+
+; held while this process copies itself, and while a pipe or a socket has yet to be marked as
+; not for child programs
+$~ __m_fork_lock s64 = 0
+
+; fork. The lock is copied in its held state, so the child opens its own.
+@ __sys57 (a0 s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  __m_lock(&__m_fork_lock)
+  $ r s64 = __m_ret(s64(__m_c_fork()))
+  __m_unlock(&__m_fork_lock)
+  ^ r
+}
+
+@ __sys59 (path s64, argv s64, envs s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(s64(__m_c_execve(*u8(path), **u8(argv), **u8(envs))))
+}
+
+; wait4. WNOHANG 1 and WUNTRACED 2 are the same; WCONTINUED is 8 on Linux and 16 here
+@ __sys61 (pid s64, status s64, how s64, usage s64, a4 s64, a5 s64) s64 {
+  $~ st s32 = 0
+  $~ ru [18]s64
+  $~ opt s64 = how & 3
+  ? (how & 8) != 0 {
+    opt = opt | 16
+  }
+  $ r s64 = __m_ret(s64(__m_c_wait4(s32(pid), &st, s32(opt), &ru[0])))
+  ? r <= 0 {
+    ^ r
+  }
+  ? status != 0 {
+    $ out *s32 = *s32(status)
+    out' = s32(__m_status(s64(st)))
+  }
+  ? usage != 0 {
+    __m_rusage(&ru[0], *s64(usage))
+  }
+  ^ r
+}
+
+; kill. For a group whose programs have all ended but are not waited for yet, macOS answers EPERM
+; where Linux answers 0
+@ __sys62 (pid s64, sig s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ s s64 = __m_signal(sig)
+  ? s < 0 {
+    ^ -22
+  }
+  ^ __m_ret(s64(__m_c_kill(s32(pid), s32(s))))
+}
+
+@ __sys109 (pid s64, group s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(s64(__m_c_setpgid(s32(pid), s32(group))))
+}
+
+; setpriority: one process 0, a group 1, a user 2 on both (bsd/sys/resource.h); Linux stops at 19
+@ __sys141 (which s64, who s64, nice s64, a3 s64, a4 s64, a5 s64) s64 {
+  ? (which < 0) || (which > 2) {
+    ^ -22
+  }
+  ^ __m_ret(s64(__m_c_setpriority(s32(which), u32(who & 0xFFFFFFFF), s32(__m_min(nice, 19)))))
+}
+
+; prctl: macOS has nothing like it, so nothing can be asked of it
+@ __sys157 (what s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ -22
+}
+
+; the macOS number of a Linux limit (bsd/sys/resource.h), or -1. The first five, processor time,
+; file size, data, stack and memory dump, are the same.
+@ __m_limit (l s64) s64 {
+  ? (l >= 0) && (l <= 5) {
+    ^ l                            ; 5 is RLIMIT_RSS, which neither system enforces
+  }
+  ? l == 6 {
+    ^ 7                            ; RLIMIT_NPROC
+  }
+  ? l == 7 {
+    ^ 8                            ; RLIMIT_NOFILE
+  }
+  ? l == 8 {
+    ^ 6                            ; RLIMIT_MEMLOCK
+  }
+  ? l == 9 {
+    ^ 5                            ; RLIMIT_AS: -22 when it is below what is mapped now
+  }
+  ^ -1
+}
+
+; "no limit" is all ones on Linux and all but the highest here
+@ __m_most (x u64) u64 {
+  ? x > 0x7FFFFFFFFFFFFFFF {
+    ^ 0x7FFFFFFFFFFFFFFF
+  }
+  ^ x
+}
+
+; setrlimit
+@ __sys160 (what s64, limits s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ w s64 = __m_limit(what)
+  ? w < 0 {
+    ^ -22
+  }
+  $ l *u64 = *u64(limits)
+  $~ two [2]u64
+  two[0] = __m_most(l[0])
+  two[1] = __m_most(l[1])
+  ^ __m_ret(s64(__m_c_setrlimit(s32(w), &two[0])))
+}
+
+; ---- threads ------------------------------------------------------------------------------------------
+
+; what a new thread is to do. tid is the cell that says it runs: 0 when it has ended.
+%MacThread { f @(s64) v, arg s64, tid *s64 }
+
+$~ __m_key u64 = 0             ; where a thread keeps its %MacThread; ready when __m_key_made is 1
+$~ __m_key_made s64 = 0
+$~ __m_key_lock s64 = 0
+$~ __m_threads s64 = 0         ; how many threads made here still run
+
+; \clone: run f(arg) on a new thread. libSystem makes the thread's stack, because it keeps its own
+; notes next to it; the one that ends at top only holds the thread's %MacThread, which goes away
+; with that stack once tid is 0.
+@ __sys_clone (f @(s64) v, arg s64, top *u8, tid *s64) s64 {
+  __m_lock(&__m_key_lock)
+  ? __m_key_made == 0 {
+    ? __m_c_key_new(&__m_key, 0) != 0 {
+      __m_unlock(&__m_key_lock)
+      ^ -11
+    }
+    \store(&__m_key_made, 1)
+  }
+  __m_unlock(&__m_key_lock)
+  $ t *%MacThread = *%MacThread(top - 64)
+  t.f = f
+  t.arg = arg
+  t.tid = tid
+  ; pthread_attr_t is 64 bytes (libpthread sys/_pthread/_pthread_types.h); 2 is
+  ; PTHREAD_CREATE_DETACHED (pthread/pthread.h): nobody asks for the thread's result
+  $~ attr [8]s64
+  __m_c_attr_init(&attr[0])
+  __m_c_attr_stack(&attr[0], 1048576)
+  __m_c_attr_detach(&attr[0], 2)
+  $ was s64 = \load(tid)
+  \store(tid, 1)
+  \xadd(&__m_threads, 1)
+  $~ thread s64 = 0
+  $ e s64 = s64(__m_c_thread(&thread, &attr[0], @__m_thread, t))
+  __m_c_attr_end(&attr[0])
+  ? e != 0 {
+    \xadd(&__m_threads, -1)
+    \store(tid, was)
+    ^ -__m_errno(e)
+  }
+  ^ 1
+}
+
+; where a new thread starts
+@ __m_thread (t *%MacThread) *u8 {
+  __m_c_key_set(__m_key, *u8(t))
+  t.f(t.arg)
+  __m_thread_end(t)
+  ^ *u8(0)
+}
+
+; as the Linux kernel does when a thread ends: clear its cell and wake who waits for that. The
+; memory of t and of the cell may be gone as soon as the cell is 0; waking needs only the address.
+@ __m_thread_end (t *%MacThread) v {
+  $ tid *s64 = t.tid
+  \xadd(&__m_threads, -1)
+  \store(tid, 0)
+  __m_c_ulock_wake(MAC_UL_WAKE_ALL, *u8(tid), 0)
+}
+
+; exit: ends this thread, and the program with it when it is the only one
+@ __sys60 (code s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ? \load(&__m_key_made) != 0 {
+    $ me *u8 = __m_c_key_get(__m_key)
+    ? me != *u8(0) {
+      __m_thread_end(*%MacThread(me))
+      __m_c_thread_exit(*u8(0))
+    }
+    * \load(&__m_threads) > 0 {
+      __sys35(s64(&__m_ms), 0, 0, 0, 0, 0)
+    }
+  }
+  ^ __sys231(code, 0, 0, 0, 0, 0)
+}
+$ __m_ms %MacTime = %MacTime{ sec: 0, nsec: 1000000 }
+
+@ __sys24 (a0 s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(s64(__m_c_yield()))
+}
+
+; gettid
+@ __sys186 (a0 s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $~ id s64 = 0
+  __m_c_thread_id(0, &id)
+  ^ id
+}
+
+; ---- waiting on memory ---------------------------------------------------------------------------------
+
+; the operations of __ulock_wait and __ulock_wake (bsd/sys/ulock.h): UL_COMPARE_AND_WAIT, which
+; compares 32 bits as a futex does, with ULF_NO_ERRNO: the result is a negative errno
+$$ MAC_UL_WAIT u32 = 0x01000001
+$$ MAC_UL_WAKE_ALL u32 = 0x01000101
+
+; the longest wait of one call, in microseconds: a little over an hour
+$$ MAC_UL_LONG s64 = 4000000000
+
+; a Linux wait time in microseconds, rounded up; 0 would mean "for ever" here
+@ __m_micros (t *%MacTime) s64 {
+  ? t.sec >= 4000 {
+    ^ MAC_UL_LONG
+  }
+  $ us s64 = (t.sec * 1000000) + ((t.nsec + 999) / 1000)
+  ? us <= 0 {
+    ^ 1
+  }
+  ^ us
+}
+
+; futex: 0 waits while the 32-bit cell at p holds v, for the time t at most; 1 wakes one of the
+; threads that wait there, or with v over 1 all of them. Only threads of this program: macOS has
+; other operations for memory that programs share. Waking answers 1 when anybody waited.
+@ __sys202 (p s64, op s64, v s64, t s64, a4 s64, a5 s64) s64 {
+  $ what s64 = op & 127
+  ? what == 1 {
+    $~ wake u32 = MAC_UL_WAIT
+    ? v != 1 {
+      wake = MAC_UL_WAKE_ALL
+    }
+    ? __m_c_ulock_wake(wake, *u8(p), 0) < 0 {
+      ^ 0
+    }
+    ^ 1
+  }
+  ? what != 0 {
+    ^ -38
+  }
+  $ cell *u32 = *u32(p)
+  $ want u32 = u32(v & 0xFFFFFFFF)
+  ? cell' != want {
+    ^ -11
+  }
+  $~ us s64 = 0
+  ? t != 0 {
+    us = __m_micros(*%MacTime(t))
+  }
+  $ r s64 = s64(__m_c_ulock_wait(MAC_UL_WAIT, *u8(p), u64(want), u32(us)))
+  ? r >= 0 {
+    ^ 0
+  }
+  ? r == -14 {
+    ^ -4                           ; the page was not in memory just then: the caller tries again
+  }
+  ? (r == -60) && (us == MAC_UL_LONG) {
+    ^ -4                           ; the time asked for was longer, and is not over
+  }
+  ^ -__m_errno(-r)
+}

@@ -1,0 +1,61 @@
+; VIBE job pool for Windows: run many programs, at most N at a time, and collect each result.
+; The functions are those of ../jobs.vibe, and a program includes this file by the same name.
+;
+;   $~ res [20]%JobRes
+;   jobs_run(&jobs[0], 20, 4, &res[0])!     jobs[i] is a %Cmd; res[i] gets job i
+;
+; The jobs start in order as slots free up, and every result lands in its own slot of
+; res, so res comes back in job order however the jobs finish. Each job's stdout and
+; stderr are captured in full, stdin is NUL, and a job still running after its
+; timeout_ms is stopped (timed_out, sig 9). spawn_err is the negative errno when a job
+; could not start (-2 for a program that is not on PATH), and 0 otherwise. Times are
+; in nanoseconds; maxrss_kb is the most memory the job had in use, in kilobytes.
+; Each of the N slots is a thread that runs one job after another. jobs_run returns Err
+; only when it cannot start a single one of them.
+
+<<"proc.vibe"
+<<"thread.vibe"
+
+%JobRes { spawn_err s64, code s64, sig s64, timed_out b, out %Str, errs %Str, wall_ns s64, user_ns s64, sys_ns s64, maxrss_kb s64 }
+
+%PoolWork { jobs *%Cmd, res *%JobRes, n s64, next s64 }
+
+; one slot: take the next job until there are none left
+@ pool_slot (arg s64) v {
+  $ w *%PoolWork = *%PoolWork(arg)
+  * 1 {
+    $ j s64 = \xadd(&w.next, 1)
+    ? j >= w.n {
+      ^
+    }
+    $ r %WinRan = pr_run(&w.jobs[j])
+    w.res[j] = %JobRes{ spawn_err: r.err, code: r.end.code, sig: r.end.sig, timed_out: r.timed_out, out: r.out, errs: r.errs, wall_ns: r.wall_ns, user_ns: r.end.user_ns, sys_ns: r.end.sys_ns, maxrss_kb: r.end.rss }
+  }
+}
+
+; run the n jobs of c, at most par at once, into res[0] to res[n-1]
+@ jobs_run (c *%Cmd, n s64, par s64, res *%JobRes) %Res<s64, s64> {
+  ? n <= 0 {
+    ^ %Res|Ok(0)
+  }
+  $~ width s64 = min(par, n)
+  ? width < 1 {
+    width = 1
+  }
+  $~ w %PoolWork = %PoolWork{ jobs: c, res: res, n: n, next: 0 }
+  $ slots **%Thread = **%Thread(alloc(width * 8))
+  $~ up s64 = 0
+  * i 0 width {
+    slots[up] = spawn(@pool_slot, s64(&w))
+    ? slots[up] != *%Thread(0) {
+      up += 1
+    }
+  }
+  ? up == 0 {
+    ^ %Res|Err(-11)
+  }
+  * i 0 up {
+    join(slots[i])
+  }
+  ^ %Res|Ok(0)
+}

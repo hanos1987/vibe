@@ -1,0 +1,1050 @@
+; codegen_arm64.vibe: the code generator for Apple chips, in VIBE: what codegen.vibe and
+; codegen_ops.vibe are for x86-64, from the same IR. Included at the bottom of codegen.vibe.
+; codegen_arm64_ops.vibe has the calls, the intrinsics, the vectors and the conversions.
+;
+;   ag_run(cg) %Buf           the whole program, as the macOS file (cg_run calls it)
+;
+; The register allocator is the one of x86-64 and hands out x86-64 numbers. They are translated
+; one to one, by ag_reg and ag_freg, where a location is read; every number in this file is ARM's:
+;   rdi rsi rdx rcx r8 r9   x0 to x5, the first six arguments
+;   rbx r12 r13 r14 r15     x19 to x23, which a function keeps for its caller
+;   rax r10 r11             x8 x9 x10, never allocated: they carry a value through one instruction
+;   rbp rsp                 x29 sp
+;   xmm0-7 xmm8-15          v0 to v7, v16 to v23 (v8 to v15 belong to C callers: never touched)
+; x11 is one more of these scratch registers, v24 to v26 are the float ones. x16 and x17 are used
+; inside the encoder (arm64.vibe). x18 belongs to macOS.
+;
+; A call between Vibe functions has the shape of codegen.vibe: 6 whole numbers in x0 to x5, 8
+; floats in v0 to v7, the rest on the stack, 16 bytes for a vector and 8 for anything else; the
+; result is in x0 or v0. The frame has its shape too, x29 and x30 being where rbp and the return
+; address are, so cg_layout_frame serves both. sp is a multiple of 16 at all times.
+;
+; The results are the ones of x86-64 where ARM alone would give others: division (ag_divide), a
+; float to a whole number (ag_cvt_int), the minimum and maximum of vectors (ag_vec). Only the sign
+; of a NaN that a calculation makes differs: x86-64 sets it, ARM does not.
+
+<<"arm64.vibe"
+<<"codegen_os.vibe"
+
+$$ AG_T0 s64 = 8
+$$ AG_T1 s64 = 9
+$$ AG_T2 s64 = 10
+$$ AG_T3 s64 = 11
+$$ AG_F0 s64 = 24
+$$ AG_F1 s64 = 25
+$$ AG_F2 s64 = 26
+$$ AG_FAR_OPS s64 = 5000        ; a function with more than this may be longer than b.cond reaches
+
+$ AG_REGS [16]s64 = [8, 3, 2, 19, 31, 29, 1, 0, 4, 5, 9, 10, 20, 21, 22, 23]
+
+; for the function being made: may it be too long for b.cond, and does it divide
+$~ ag_far b = 0
+$~ ag_divides b = 0
+
+@ ag_reg (x86 s64) s64 {
+  ^ AG_REGS[x86]
+}
+
+@ ag_freg (x86 s64) s64 {
+  ? x86 < 8 {
+    ^ x86
+  }
+  ^ x86 + 8
+}
+
+; ---- value access ------------------------------------------------------------------
+;
+; These are cg_rd, cg_wreg, cg_done and their float forms (codegen.vibe), in ARM's registers.
+
+; the memory at off from x29 (off is negative). Far from x29 it is reached from sp, which is
+; cg.pad below the end of the frame while a call has arguments on the stack.
+@ ag_frame (cg *%CG, off s64) %Mem {
+  ? off >= -256 {
+    ^ mem_base(AR_FP, off)
+  }
+  ^ mem_base(AR_SP, cg.frame + cg.pad + off)
+}
+
+@ ag_home (cg *%CG, v s64) %Mem {
+  $ h s64 = cg.home.p[v]
+  ? h == 0 {
+    x_die("codegen: a vreg with no home\n")
+  }
+  ^ ag_frame(cg, h)
+}
+
+@ ag_rd (cg *%CG, v s64, scratch s64) s64 {
+  $ l %RLoc = cg.loc.p[v]
+  ? l.kind == RL_REG {
+    ^ ag_reg(l.reg)
+  }
+  ar_load(&cg.asm, scratch, ag_home(cg, v), 8, 0)
+  ^ scratch
+}
+
+@ ag_wreg (cg *%CG, v s64, scratch s64) s64 {
+  $ l %RLoc = cg.loc.p[v]
+  ? l.kind == RL_REG {
+    ^ ag_reg(l.reg)
+  }
+  ^ scratch
+}
+
+@ ag_done (cg *%CG, v s64, r s64) v {
+  $ l %RLoc = cg.loc.p[v]
+  ? l.kind == RL_REG {
+    ar_mov(&cg.asm, ag_reg(l.reg), r)
+  } : {
+    ar_store(&cg.asm, ag_home(cg, v), r, 8)
+  }
+}
+
+@ ag_rdf (cg *%CG, v s64, scratch s64) s64 {
+  $ l %RLoc = cg.loc.p[v]
+  ? l.kind == RL_XMM {
+    ^ ag_freg(l.reg)
+  }
+  ar_loadf(&cg.asm, scratch, ag_home(cg, v), cg_home_size(cg, v))
+  ^ scratch
+}
+
+@ ag_wregf (cg *%CG, v s64, scratch s64) s64 {
+  $ l %RLoc = cg.loc.p[v]
+  ? l.kind == RL_XMM {
+    ^ ag_freg(l.reg)
+  }
+  ^ scratch
+}
+
+@ ag_donef (cg *%CG, v s64, x s64) v {
+  $ l %RLoc = cg.loc.p[v]
+  ? l.kind == RL_XMM {
+    ar_vmov(&cg.asm, ag_freg(l.reg), x)
+  } : {
+    ar_storef(&cg.asm, ag_home(cg, v), x, cg_home_size(cg, v))
+  }
+}
+
+; the width of a whole number: a bool or a narrow one is extended from its size (cg_narrow)
+@ ag_narrow (cg *%CG, r s64, ty s64) v {
+  ? ty < 0 {
+    ^
+  }
+  $ t *%Ty = &cg.fr.tys.p[ty]
+  ? t.k == TY_BOOL {
+    ar_ext(&cg.asm, r, r, 1, 0)
+  } : ? t.k == TY_INT {
+    ar_ext(&cg.asm, r, r, t.size, t.signed)
+  }
+}
+
+; is ty u32: the 32-bit form of an instruction gives its result already extended
+@ ag_u32 (cg *%CG, ty s64) b {
+  ? ty < 0 {
+    ^ 0
+  }
+  ^ (cg.fr.tys.p[ty].k == TY_INT) && !cg.fr.tys.p[ty].signed && (cg.fr.tys.p[ty].size == 4)
+}
+
+@ ag_signed (cg *%CG, ty s64) b {
+  ? ty < 0 {
+    ^ 0
+  }
+  ^ (cg.fr.tys.p[ty].k == TY_INT) && cg.fr.tys.p[ty].signed
+}
+
+; ---- parallel moves ----------------------------------------------------------------
+
+; where a value is read from for a parallel move: its register, or its memory home
+@ ag_src_of (cg *%CG, v s64) %PVal {
+  $ l %RLoc = cg.loc.p[v]
+  ? l.kind == RL_REG {
+    ^ %PVal{ k: "r", v: ag_reg(l.reg) }
+  } : ? l.kind == RL_XMM {
+    ^ %PVal{ k: "r", v: ag_freg(l.reg) }
+  }
+  ^ %PVal{ k: "m", v: v }
+}
+
+@ ag_emit_move (cg *%CG, m %PMove, isf b) v {
+  ? isf {
+    ? m.k == "r" {
+      ar_vmov(&cg.asm, m.d, m.v)
+    } : {
+      ar_loadf(&cg.asm, m.d, ag_home(cg, m.v), cg_home_size(cg, m.v))
+    }
+  } : ? m.k == "r" {
+    ar_mov(&cg.asm, m.d, m.v)
+  } : {
+    ar_load(&cg.asm, m.d, ag_home(cg, m.v), 8, 0)
+  }
+}
+
+; the moves done as if at the same time (cg_parallel_move); a cycle is broken through x10 or v24
+@ ag_moves (cg *%CG, moves %Vec<%PMove>, isf b) v {
+  $~ pending %Vec<%PMove> = vnew<%PMove>()
+  * i 0 moves.n {
+    $ m %PMove = moves.p[i]
+    ? !((m.k == "r") && (m.d == m.v)) {
+      vpush(&pending, m)
+    }
+  }
+  * pending.n > 0 {
+    $~ srcs [32]b
+    * i 0 pending.n {
+      ? pending.p[i].k == "r" {
+        srcs[pending.p[i].v] = 1
+      }
+    }
+    $~ i s64 = 0
+    * (i < pending.n) && srcs[pending.p[i].d] {
+      i += 1
+    }
+    ? i < pending.n {
+      ag_emit_move(cg, pending.p[i], isf)
+      cg_vdel(&pending, i)
+      *>
+    }
+    ; every target is also a source
+    $ from s64 = pending.p[0].v
+    $~ tmp s64 = AG_T2
+    ? isf {
+      tmp = AG_F0
+      ar_vmov(&cg.asm, tmp, from)
+    } : {
+      ar_mov(&cg.asm, tmp, from)
+    }
+    * k 0 pending.n {
+      ? (pending.p[k].k == "r") && (pending.p[k].v == from) {
+        pending.p[k].v = tmp
+      }
+    }
+  }
+  vfree(&pending)
+}
+
+; ---- jumps ---------------------------------------------------------------------------
+
+; jump to a label of this function when cond holds. In a function that may be too long for
+; b.cond the jump is a b, which reaches 128 MB, with a short jump round it.
+@ ag_jump_if (cg *%CG, cond s64, label %Str) v {
+  ? ag_far {
+    ar_bcond_near(&cg.asm, cond ^ 1, 1)
+    ar_b(&cg.asm, label)
+  } : {
+    ar_bcond(&cg.asm, cond, label)
+  }
+}
+
+; a two-way branch, falling through to the label that comes next when it can
+@ ag_branch (cg *%CG, cond s64, lt %Str, lf %Str) v {
+  ? seq(cg.next_lbl, lt) {
+    ag_jump_if(cg, cond ^ 1, lf)
+    ^
+  }
+  ag_jump_if(cg, cond, lt)
+  ? !seq(cg.next_lbl, lf) {
+    ar_b(&cg.asm, lf)
+  }
+}
+
+; the same on whether the register r is zero (zero is 1) or not
+@ ag_branch_zero (cg *%CG, r s64, zero b, lt %Str, lf %Str) v {
+  $ a *%Asm = &cg.asm
+  ? ag_far {
+    ar_cmpi(a, r, 0)
+    ? zero {
+      ag_branch(cg, AC_EQ, lt, lf)
+    } : {
+      ag_branch(cg, AC_NE, lt, lf)
+    }
+    ^
+  }
+  $~ jump_zero b = zero
+  $~ target %Str = lt
+  $~ rest %Str = lf
+  ? seq(cg.next_lbl, lt) {
+    jump_zero = !zero
+    target = lf
+    rest = lt
+  }
+  ? jump_zero {
+    ar_cbz(a, r, target)
+  } : {
+    ar_cbnz(a, r, target)
+  }
+  ? !seq(cg.next_lbl, rest) {
+    ar_b(a, rest)
+  }
+}
+
+; ---- one function ------------------------------------------------------------------
+
+; save the registers a function without a frame keeps for its caller, or load them again: x30 when
+; it makes calls, then cg.callee, two at a time
+@ ag_saves (cg *%CG, calls b, load b) v {
+  $~ regs [6]s64
+  $~ n s64 = 0
+  ? calls {
+    regs[0] = AR_LR
+    n = 1
+  }
+  * k 0 cg.callee.n {
+    regs[n] = ag_reg(cg.callee.p[k])
+    n += 1
+  }
+  ? n == 0 {
+    ^
+  }
+  ? (n % 2) == 1 {
+    regs[n] = AR_ZR
+    n += 1
+  }
+  ? !load {
+    ar_pair(&cg.asm, 0, 0, regs[0], regs[1], AR_SP, -8 * n, 1)
+  }
+  $~ k s64 = 2
+  * k < n {
+    ar_pair(&cg.asm, load, 0, regs[k], regs[k + 1], AR_SP, 8 * k, 0)
+    k += 2
+  }
+  ? load {
+    ar_pair(&cg.asm, 1, 0, regs[0], regs[1], AR_SP, 8 * n, 2)
+  }
+}
+
+; the same in a function with a frame, where cg_layout_frame put them: one below the other
+@ ag_frame_saves (cg *%CG, load b) v {
+  $~ k s64 = 0
+  * k < cg.callee.n {
+    $ r s64 = ag_reg(cg.callee.p[k])
+    $ off s64 = cg.save_off.p[k]
+    ? ((k + 1) < cg.callee.n) && ((off - 8) >= -512) {
+      ar_pair(&cg.asm, load, 0, ag_reg(cg.callee.p[k + 1]), r, AR_FP, off - 8, 0)
+      k += 2
+      *>
+    }
+    ? load {
+      ar_load(&cg.asm, r, ag_frame(cg, off), 8, 0)
+    } : {
+      ar_store(&cg.asm, ag_frame(cg, off), r, 8)
+    }
+    k += 1
+  }
+}
+
+; the return: undo the saves and the frame. cg.pad says whether x30 is saved in a function
+; without one.
+@ ag_epilogue (cg *%CG) v {
+  $ a *%Asm = &cg.asm
+  ? cg.bare {
+    ; the early return: there is nothing to undo yet
+  } : ? cg.frameless {
+    ag_saves(cg, cg.pad != 0, 1)
+  } : {
+    ag_frame_saves(cg, 1)
+    ar_mov_sp(a, AR_SP, AR_FP)
+    ar_pair(a, 1, 0, AR_FP, AR_LR, AR_SP, 16, 2)
+  }
+  ar_ret(a)
+}
+
+; the incoming arguments go to their homes (cg_gen_func): first to memory, then the registers all
+; at once, then the ones that came on the stack
+@ ag_params (cg *%CG) v {
+  $ a *%Asm = &cg.asm
+  $~ ints s64 = 0
+  $~ flts s64 = 0
+  $~ nstack s64 = 0
+  $~ gp %Vec<%PMove> = vnew<%PMove>()
+  $~ xm %Vec<%PMove> = vnew<%PMove>()
+  $~ late %Vec<%PLate> = vnew<%PLate>()
+  * k 0 cg.cf.pars.n {
+    $ pa %Par = cg.cf.pars.p[k]
+    $ pv s64 = cg_int(cg, pa.home)
+    $ tk s64 = cg.fr.tys.p[pa.ty].k
+    $ isf b = (tk == TY_FLOAT) || (tk == TY_VEC)
+    $ to %PVal = ag_src_of(cg, pv)
+    ? (isf && (flts >= 8)) || (!isf && (ints >= 6)) {
+      vpush(&late, %PLate{ pv: pv, isf: isf, m: mem_base(AR_FP, 16 + nstack) })
+      nstack += cg_home_size(cg, pv)
+    } : ? isf {
+      ? to.k == "r" {
+        vpush(&xm, %PMove{ d: to.v, k: "r", v: flts })
+      } : {
+        ar_storef(a, ag_home(cg, pv), flts, cg_home_size(cg, pv))
+      }
+      flts += 1
+    } : {
+      ? to.k == "r" {
+        vpush(&gp, %PMove{ d: to.v, k: "r", v: ints })
+      } : {
+        ar_store(a, ag_home(cg, pv), ints, 8)
+      }
+      ints += 1
+    }
+  }
+  ag_moves(cg, gp, 0)
+  ag_moves(cg, xm, 1)
+  * k 0 late.n {
+    $ lt %PLate = late.p[k]
+    ? lt.isf {
+      $ x s64 = ag_wregf(cg, lt.pv, AG_F0)
+      ar_loadf(a, x, lt.m, cg_home_size(cg, lt.pv))
+      ag_donef(cg, lt.pv, x)
+    } : {
+      $ r s64 = ag_wreg(cg, lt.pv, AG_T0)
+      ar_load(a, r, lt.m, 8, 0)
+      ag_done(cg, lt.pv, r)
+    }
+  }
+  vfree(&gp)
+  vfree(&xm)
+  vfree(&late)
+}
+
+; the function fi of the program (cg_gen_func)
+@ ag_func (cg *%CG, fi s64) v {
+  $ a *%Asm = &cg.asm
+  cg.cf = cg.fr.funcs.p[fi]
+  $~ ra %RAlloc
+  ? cg.opt {
+    ra = allocate(cg.fr, cg.cf, 1)
+  } : {
+    ra = all_memory(cg.cf)
+  }
+  cg.loc = ra.loc
+  cg.callee = ra.callee
+  cg_layout_frame(cg)
+
+  $~ code *%Ins = ra.code.p
+  $~ n s64 = ra.code.n
+  ? !cg.opt {
+    code = &cg.fr.ins.p[cg.cf.i0]
+    n = cg.cf.i1 - cg.cf.i0
+  }
+  $~ calls b = 0
+  $~ size s64 = n
+  * k 0 n {
+    ? (code[k].k == OP_CALL) || (code[k].k == OP_CALLI) {
+      calls = 1
+      size += ivlen(cg.fr, code[k].o3)
+    }
+  }
+  ag_far = size > AG_FAR_OPS
+  ag_divides = 0
+
+  a_label(a, cg.cf.name)
+  cg.pad = 0
+  ? cg.opt && (!cg.frameless || (cg.callee.n > 0) || calls) {
+    cg_early(cg, code, n)
+  }
+  ? cg.frameless {
+    ag_saves(cg, calls, 0)
+    ? calls {
+      cg.pad = 1
+    }
+  } : {
+    ar_pair(a, 0, 0, AR_FP, AR_LR, AR_SP, -16, 1)
+    ar_mov_sp(a, AR_FP, AR_SP)
+    ar_addi(a, AR_SP, AR_SP, -cg.frame, 0)
+    ag_frame_saves(cg, 0)
+  }
+  ag_params(cg)
+
+  * k 0 n {
+    $ ins %Ins = code[k]
+    ? ins.op.n == 0 {
+      *>
+    }
+    ? (ins.k == OP_JMP) || (ins.k == OP_BR) || (ins.k == OP_BRC) || (ins.k == OP_FBRC) {
+      $~ next s64 = k + 1
+      * (next < n) && (code[next].op.n == 0) {
+        next += 1
+      }
+      cg.next_lbl = ""
+      ? (next < n) && (code[next].k == OP_LABEL) {
+        cg.next_lbl = ivt(cg.fr, code[next].o1)
+      }
+    }
+    ag_ins(cg, ins)
+  }
+  ar_udf(a)
+  ? ag_divides {
+    a_label(a, ag_div_label(cg))
+    ar_b(a, ".div")
+  }
+  vfree(&cg.loc)
+  vfree(&cg.callee)
+  vfree(&ra.code)
+}
+
+; where a function goes for a division that x86-64 refuses
+@ ag_div_label (cg *%CG) %Str {
+  ^ \fmt(".div_{}", cg.cf.name)
+}
+
+; ---- memory -------------------------------------------------------------------------
+
+; d <- the value at m, sign or zero extended from size bytes (an f32 or f64 for isf)
+@ ag_load_mem (cg *%CG, d s64, m %Mem, size s64, signed b, isf b) v {
+  ? isf {
+    $ x s64 = ag_wregf(cg, d, AG_F0)
+    ar_loadf(&cg.asm, x, m, size)
+    ag_donef(cg, d, x)
+    ^
+  }
+  $ r s64 = ag_wreg(cg, d, AG_T0)
+  ar_load(&cg.asm, r, m, size, signed)
+  ag_done(cg, d, r)
+}
+
+; m <- the operand vo of a store: a vreg, or the constant that ra_fuse (regalloc.vibe) put there
+@ ag_store_mem (cg *%CG, m %Mem, vo s64, size s64, isf b) v {
+  ? ra_folded(cg.fr, vo) {
+    $ k s64 = cg_li(cg, vo, 0)
+    $~ r s64 = AR_ZR
+    ? k != 0 {
+      r = AG_T0
+      ar_movi(&cg.asm, r, k)
+    }
+    ar_store(&cg.asm, m, r, size)
+  } : ? isf {
+    ar_storef(&cg.asm, m, ag_rdf(cg, cg_int(cg, vo), AG_F0), size)
+  } : {
+    ar_store(&cg.asm, m, ag_rd(cg, cg_int(cg, vo), AG_T0), size)
+  }
+}
+
+; the memory operand that ra_fuse put into an instruction, as the list t. The base may be loaded
+; into scratch and the index into x11.
+@ ag_folded_mem (cg *%CG, t s64, scratch s64) %Mem {
+  $ p s64 = ag_rd(cg, cg_li(cg, t, 0), scratch)
+  ? ivitem(cg.fr, t, 1) == 0 {
+    ^ mem_base(p, cg_li(cg, t, 3))
+  }
+  ^ mem_index(p, cg_li(cg, t, 3), ag_rd(cg, cg_li(cg, t, 1), AG_T3), cg_li(cg, t, 2))
+}
+
+; the register with the whole number o, a vreg or a memory operand of ra_fuse; signed says how that
+; one is extended
+@ ag_operand (cg *%CG, o s64, scratch s64, signed b) s64 {
+  ? !ra_folded(cg.fr, o) {
+    ^ ag_rd(cg, cg_int(cg, o), scratch)
+  }
+  ar_load(&cg.asm, scratch, ag_folded_mem(cg, o, scratch), cg_li(cg, o, 4), signed)
+  ^ scratch
+}
+
+; the operand base + index * scale + disp of a loadx or a storex; at is the list with the last three
+@ ag_indexed (cg *%CG, base s64, at s64) %Mem {
+  $ b s64 = ag_rd(cg, cg_int(cg, base), AG_T1)
+  ^ mem_index(b, cg_li(cg, at, 2), ag_rd(cg, cg_li(cg, at, 0), AG_T2), cg_li(cg, at, 1))
+}
+
+; the compare o of a brc, sel, cmp or cmpi (cg_compare): yo is 0 for the constant k. The result is
+; the condition that holds when the compare does.
+@ ag_compare (cg *%CG, o %Str, signed b, xo s64, yo s64, k s64) s64 {
+  $ x s64 = ag_operand(cg, xo, AG_T1, signed)
+  ? yo == 0 {
+    ar_cmpi(&cg.asm, x, k)
+  } : {
+    ar_cmp(&cg.asm, x, ag_operand(cg, yo, AG_T2, signed))
+  }
+  ^ ar_cond(o, signed)
+}
+
+; copy the n bytes at sp to dp, or write zeros there (sp is -1), n at most a few dozen
+@ ag_copy_few (cg *%CG, dp s64, sp s64, n s64) v {
+  $ a *%Asm = &cg.asm
+  $~ off s64 = 0
+  * (n - off) >= 16 {
+    ? sp < 0 {
+      ar_pair(a, 0, 0, AR_ZR, AR_ZR, dp, off, 0)
+    } : {
+      ar_loadf(a, AG_F0, mem_base(sp, off), 16)
+      ar_storef(a, mem_base(dp, off), AG_F0, 16)
+    }
+    off += 16
+  }
+  * si 0 4 {
+    $ size s64 = CG_COPY_SIZES[si]
+    ? (n - off) >= size {
+      $~ r s64 = AR_ZR
+      ? sp >= 0 {
+        r = AG_T2
+        ar_load(a, r, mem_base(sp, off), size, 0)
+      }
+      ar_store(a, mem_base(dp, off), r, size)
+      off += size
+    }
+  }
+}
+
+; copy n bytes from the address in vreg src to the one in vreg dst, or write zeros (src is -1). A
+; long copy goes from the first byte to the last, 32 at a time.
+@ ag_copy (cg *%CG, dst s64, src s64, n s64) v {
+  $ a *%Asm = &cg.asm
+  $~ dp s64 = ag_rd(cg, dst, AG_T1)
+  $~ sp s64 = -1
+  ? src >= 0 {
+    sp = ag_rd(cg, src, AG_T0)
+  }
+  ? n <= CG_SMALL_COPY {
+    ag_copy_few(cg, dp, sp, n)
+    ^
+  }
+  ar_mov(a, AG_T1, dp)
+  ? sp >= 0 {
+    ar_mov(a, AG_T0, sp)
+    sp = AG_T0
+  } : {
+    ar_vzero(a, AG_F0)
+    ar_vzero(a, AG_F1)
+  }
+  ar_movi(a, AG_T2, n / 32)
+  $ top s64 = a.buf.n
+  ? sp >= 0 {
+    ar_pair(a, 1, 1, AG_F0, AG_F1, sp, 32, 2)
+  }
+  ar_pair(a, 0, 1, AG_F0, AG_F1, AG_T1, 32, 2)
+  ar_w(a, 0xF1000400 | (AG_T2 << 5) | AG_T2)      ; subs x10, x10, 1
+  ar_bcond_near(a, AC_NE, ((top - a.buf.n) / 4) - 1)
+  ag_copy_few(cg, AG_T1, sp, n % 32)
+}
+
+; ---- arithmetic --------------------------------------------------------------------
+
+; r = x / y, or the rest of it for "%". Where x86-64 stops the program, for y = 0 and for the
+; smallest number by -1, ARM has an answer, so both are looked for first.
+@ ag_divide (cg *%CG, op %Str, r s64, x s64, y s64, signed b) v {
+  $ a *%Asm = &cg.asm
+  $ bad %Str = ag_div_label(cg)
+  ag_divides = 1
+  ? ag_far {
+    ar_cmpi(a, y, 0)
+    ag_jump_if(cg, AC_EQ, bad)
+  } : {
+    ar_cbz(a, y, bad)
+  }
+  ? signed {
+    ; when y is -1, compare x with 1: that overflows for the smallest number only
+    ar_cmpi(a, y, -1)
+    ar_ccmp(a, x, 1, 0, AC_EQ)
+    ag_jump_if(cg, AC_VS, bad)
+  }
+  ? seq(op, "/") {
+    ar_div(a, r, x, y, signed)
+  } : {
+    ar_div(a, AG_T3, x, y, signed)
+    ar_msub(a, r, AG_T3, y, x)
+  }
+}
+
+; d = x op y on whole numbers
+@ ag_bin (cg *%CG, ins %Ins) v {
+  $ a *%Asm = &cg.asm
+  $ d s64 = cg_int(cg, ins.o1)
+  $ o %Str = cg_str(cg, ins.o2)
+  $ ty s64 = cg_tyof(cg, ins.o5)
+  $ x s64 = ag_rd(cg, cg_int(cg, ins.o3), AG_T1)
+  $ y s64 = ag_operand(cg, ins.o4, AG_T2, 0)
+  $ r s64 = ag_wreg(cg, d, AG_T0)
+  $ w b = ag_u32(cg, ty)
+  ? seq(o, "/") || seq(o, "%") {
+    ag_divide(cg, o, r, x, y, ag_signed(cg, ty))
+    ag_narrow(cg, r, ty)
+  } : ? seq(o, "<<") {
+    ar_shift(a, o, r, x, y)
+    ag_narrow(cg, r, ty)
+  } : ? seq(o, ">>") {
+    ? ag_signed(cg, ty) {
+      ar_shift(a, ">>", r, x, y)
+    } : {
+      ar_shift(a, ">>u", r, x, y)
+    }
+    ag_narrow(cg, r, ty)
+  } : {
+    ? seq(o, "*") {
+      ar_madd(a, r, x, y, AR_ZR, w)
+    } : {
+      ar_alu(a, o, r, x, y, 0, w)
+    }
+    ? !w {
+      ag_narrow(cg, r, ty)
+    }
+  }
+  ag_done(cg, d, r)
+}
+
+; r = x / k for a constant k of at least 3 that is no power of two, by a multiplication and a shift:
+; gen_divi (codegen_ops.vibe), with the numbers of opt_div.vibe
+@ ag_divi (cg *%CG, r s64, x0 s64, k s64, ty s64) v {
+  $ a *%Asm = &cg.asm
+  $ z s64 = cg.fr.tys.p[ty].size
+  $ signed b = cg.fr.tys.p[ty].signed
+  $~ x s64 = x0
+  ? !signed && (z <= 2) {
+    ar_movi(a, AR_IP1, (4294967296 / k) + 1)
+    ar_madd(a, AG_T0, x, AR_IP1, AR_ZR, 0)
+    ar_shift_i(a, ">>u", r, AG_T0, 32)
+    ^
+  }
+  ? signed && (z <= 4) {
+    ; the product has the sign of x; the shift rounds down, so a negative result is 1 short
+    $ g %Magic = div_magic(k, 31, 32)
+    ar_movi(a, AR_IP1, s64(g.m))
+    ar_madd(a, AG_T0, x, AR_IP1, AR_ZR, 0)
+    ar_shift_i(a, ">>", AG_T0, AG_T0, g.p)
+    ar_add_sign(a, r, AG_T0, AG_T0)
+    ^
+  }
+  $~ bits s64 = (z * 8) - s64(signed)
+  $~ g %Magic = div_magic(k, bits, 64)
+  ? !signed && g.big && ((k & 1) == 0) {
+    ; an even divisor: its twos go first, and the smaller dividend needs a smaller multiplier
+    $~ odd s64 = k
+    * (odd & 1) == 0 {
+      odd = odd >> 1
+      bits -= 1
+    }
+    ar_shift_i(a, ">>u", AG_T2, x, 64 - bits)
+    x = AG_T2
+    g = div_magic(odd, bits, 64)
+  }
+  ar_movi(a, AR_IP1, s64(g.m))
+  ar_mulh(a, AG_T0, x, AR_IP1, signed)
+  ? signed {
+    ? s64(g.m) < 0 {
+      ; the multiplier was taken as m - 2^64
+      ar_alu(a, "+", AG_T0, AG_T0, x, 0, 0)
+    }
+    ar_shift_i(a, ">>", AG_T0, AG_T0, g.p - 64)
+    ar_add_sign(a, r, AG_T0, AG_T0)
+  } : ? g.big {
+    ; the multiplier is 2^64 more: x is added, by halves so that nothing is lost
+    ar_alu(a, "-", AG_T3, x, AG_T0, 0, 0)
+    ar_shift_i(a, ">>u", AG_T3, AG_T3, 1)
+    ar_alu(a, "+", AG_T0, AG_T0, AG_T3, 0, 0)
+    ar_shift_i(a, ">>u", r, AG_T0, g.p - 65)
+  } : {
+    ar_shift_i(a, ">>u", r, AG_T0, g.p - 64)
+  }
+}
+
+; d = x op k with a constant k
+@ ag_bini (cg *%CG, ins %Ins) v {
+  $ a *%Asm = &cg.asm
+  $ d s64 = cg_int(cg, ins.o1)
+  $ o %Str = cg_str(cg, ins.o2)
+  $ k s64 = cg_int(cg, ins.o4)
+  $ ty s64 = cg_tyof(cg, ins.o5)
+  $ x s64 = ag_rd(cg, cg_int(cg, ins.o3), AG_T1)
+  $ r s64 = ag_wreg(cg, d, AG_T0)
+  $ signed b = ag_signed(cg, ty)
+  $~ w b = ag_u32(cg, ty)
+  ? seq(o, "/") {
+    $ count s64 = log2(k)
+    ? k == 1 {
+      ar_mov(a, r, x)
+    } : ? !is_pow2(k) {
+      ag_divi(cg, r, x, k, ty)
+    } : ? signed {
+      ; k - 1 is added to a negative x, so that the shift rounds towards zero
+      ar_shift_i(a, ">>", AG_T2, x, 63)
+      ar_shift_i(a, ">>u", AG_T2, AG_T2, 64 - count)
+      ar_alu(a, "+", AG_T2, x, AG_T2, 0, 0)
+      ar_shift_i(a, ">>", r, AG_T2, count)
+    } : {
+      ar_shift_i(a, ">>u", r, x, count)
+    }
+    ag_done(cg, d, r)
+    ^
+  }
+  ? seq(o, "+") {
+    ar_addi(a, r, x, k, w)
+  } : ? seq(o, "-") {
+    ar_addi(a, r, x, -k, w)
+  } : ? seq(o, "<<") {
+    ar_shift_i(a, "<<", r, x, k)
+    w = 0
+  } : ? seq(o, ">>") {
+    ? signed {
+      ar_shift_i(a, ">>", r, x, k)
+    } : {
+      ar_shift_i(a, ">>u", r, x, k)
+    }
+    w = 0
+  } : ? seq(o, "*") {
+    ? is_pow2(k) {
+      ar_shift_i(a, "<<", r, x, log2(k))
+      w = 0
+    } : ? is_pow2(k - 1) {
+      ar_alu(a, "+", r, x, x, log2(k - 1), 0)
+      w = 0
+    } : {
+      ar_movi(a, AR_IP1, k)
+      ar_madd(a, r, x, AR_IP1, AR_ZR, w)
+    }
+  } : {
+    ar_logi(a, o, r, x, k, w)
+  }
+  ? !w {
+    ag_narrow(cg, r, ty)
+  }
+  ag_done(cg, d, r)
+}
+
+; ---- instructions -------------------------------------------------------------------
+
+; one IR instruction (cg_gen_ins)
+@ ag_ins (cg *%CG, ins %Ins) v {
+  $ a *%Asm = &cg.asm
+  $ k s64 = ins.k
+  ? k == OP_LABEL {
+    a_label(a, cg_str(cg, ins.o1))
+  } : ? k == OP_CONST {
+    $ d s64 = cg_int(cg, ins.o1)
+    $ r s64 = ag_wreg(cg, d, AG_T0)
+    ar_movi(a, r, cg_int(cg, ins.o2))
+    ag_done(cg, d, r)
+  } : ? k == OP_FCONST {
+    $ d s64 = cg_int(cg, ins.o1)
+    $ bits s64 = cg_int(cg, ins.o3)
+    $~ x s64 = s64(f64bits(ivfv(cg.fr, ins.o2)))
+    ? bits == 32 {
+      x = s64(f32_bits(f32_round(ivfv(cg.fr, ins.o2))))
+    }
+    $ to s64 = ag_wregf(cg, d, AG_F0)
+    ? !ar_fmovi(a, to, x, bits) {
+      $ lbl %Str = add_ro(cg.fr, le_bytes(u64(x), 8))
+      smset(&cg.ro_align, lbl, 8)
+      ar_ldr_label(a, to, lbl, 1)
+    }
+    ag_donef(cg, d, to)
+  } : ? k == OP_MOV {
+    $ d s64 = cg_int(cg, ins.o1)
+    $ s s64 = cg_int(cg, ins.o2)
+    ? cg_is_float(cg, d) || cg_is_float(cg, s) {
+      ag_donef(cg, d, ag_rdf(cg, s, ag_wregf(cg, d, AG_F0)))
+    } : {
+      ag_done(cg, d, ag_rd(cg, s, ag_wreg(cg, d, AG_T0)))
+    }
+  } : ? k == OP_LEA {
+    $ d s64 = cg_int(cg, ins.o1)
+    $ r s64 = ag_wreg(cg, d, AG_T0)
+    $~ m %Mem = mem_base(AR_FP, cg.fr.slots.p[cg.cf.sbase + ivnum(cg.fr, ins.o2)].off)
+    ? m.disp <= -4096 {
+      m = ag_frame(cg, m.disp)
+    }
+    ar_addi(a, r, m.base, m.disp, 0)
+    ag_done(cg, d, r)
+  } : ? (k == OP_LEAF) || (k == OP_LEAG) || (k == OP_LEAS) {
+    $ d s64 = cg_int(cg, ins.o1)
+    $ r s64 = ag_wreg(cg, d, AG_T0)
+    ar_adr(a, r, cg_str(cg, ins.o2))
+    ag_done(cg, d, r)
+  } : ? k == OP_BIN {
+    ag_bin(cg, ins)
+  } : ? k == OP_BINI {
+    ag_bini(cg, ins)
+  } : ? seq(ins.op, "imul_mem") {
+    ; d = o2 * the 8 bytes at o3 + o4 (regalloc.vibe ra_fold_mul)
+    $ d s64 = cg_int(cg, ins.o1)
+    $ x s64 = ag_rd(cg, cg_int(cg, ins.o2), AG_T1)
+    ar_load(a, AG_T2, mem_base(ag_rd(cg, cg_int(cg, ins.o3), AG_T2), cg_int(cg, ins.o4)), 8, 0)
+    $ r s64 = ag_wreg(cg, d, AG_T0)
+    ar_madd(a, r, x, AG_T2, AR_ZR, 0)
+    ag_narrow(cg, r, cg_tyof(cg, ins.o5))
+    ag_done(cg, d, r)
+  } : ? k == OP_UN {
+    $ d s64 = cg_int(cg, ins.o1)
+    $ ty s64 = cg_tyof(cg, ins.o4)
+    $ x s64 = ag_rd(cg, cg_int(cg, ins.o3), AG_T1)
+    $ r s64 = ag_wreg(cg, d, AG_T0)
+    ? seq(cg_str(cg, ins.o2), "-") {
+      ar_neg(a, r, x, 0)
+    } : {
+      ar_not(a, r, x, 0)
+    }
+    ag_narrow(cg, r, ty)
+    ag_done(cg, d, r)
+  } : ? (k == OP_CMP) || (k == OP_CMPI) {
+    $ d s64 = cg_int(cg, ins.o1)
+    $~ yo s64 = ins.o4
+    ? k == OP_CMPI {
+      yo = 0
+    }
+    $ cond s64 = ag_compare(cg, cg_str(cg, ins.o2), cg_bool(cg, ins.o5), ins.o3, yo, cg_int(cg, ins.o4))
+    $ r s64 = ag_wreg(cg, d, AG_T0)
+    ar_cset(a, r, cond)
+    ag_done(cg, d, r)
+  } : ? k == OP_SEL {
+    ; o1 becomes o5 when the compare holds; what follows it leaves the flags alone
+    $~ c s64 = 0
+    ? ins.o3 == 0 {
+      c = cg_li(cg, ins.o4, 1)
+    }
+    $ cond s64 = ag_compare(cg, cg_ls(cg, ins.o4, 2), cg_lb(cg, ins.o4, 0), ins.o2, ins.o3, c)
+    $ d s64 = cg_int(cg, ins.o1)
+    $ r s64 = ag_rd(cg, d, AG_T0)
+    ar_csel(a, r, ag_rd(cg, cg_int(cg, ins.o5), AG_T1), r, cond)
+    ag_done(cg, d, r)
+  } : ? k == OP_FCMP {
+    $ d s64 = cg_int(cg, ins.o1)
+    $ x s64 = ag_rdf(cg, cg_int(cg, ins.o3), AG_F0)
+    $ y s64 = ag_rdf(cg, cg_int(cg, ins.o4), AG_F1)
+    ar_fcmp(a, x, y, cg_int(cg, ins.o5))
+    $ r s64 = ag_wreg(cg, d, AG_T0)
+    ar_cset(a, r, ar_fcond(cg_str(cg, ins.o2)))
+    ag_done(cg, d, r)
+  } : ? k == OP_FBIN {
+    $ d s64 = cg_int(cg, ins.o1)
+    $ x s64 = ag_rdf(cg, cg_int(cg, ins.o3), AG_F0)
+    $~ y s64 = AG_F1
+    ? ra_folded(cg.fr, ins.o4) {
+      ar_loadf(a, y, ag_folded_mem(cg, ins.o4, AG_T1), cg_li(cg, ins.o4, 4))
+    } : {
+      y = ag_rdf(cg, cg_int(cg, ins.o4), AG_F1)
+    }
+    $ t s64 = ag_wregf(cg, d, AG_F0)
+    ar_fbin(a, cg_str(cg, ins.o2), t, x, y, cg_int(cg, ins.o5))
+    ag_donef(cg, d, t)
+  } : ? k == OP_FUN {
+    ; the sign bit is turned round, so -(0.0) is -0.0
+    $ d s64 = cg_int(cg, ins.o1)
+    $ x s64 = ag_rdf(cg, cg_int(cg, ins.o3), AG_F0)
+    $ t s64 = ag_wregf(cg, d, AG_F0)
+    ar_fneg(a, t, x, cg_int(cg, ins.o4))
+    ag_donef(cg, d, t)
+  } : ? k == OP_LOAD {
+    $ p s64 = ag_rd(cg, cg_int(cg, ins.o2), AG_T1)
+    ag_load_mem(cg, cg_int(cg, ins.o1), mem_base(p, 0), cg_int(cg, ins.o3), cg_bool(cg, ins.o4), cg_bool(cg, ins.o5))
+  } : ? k == OP_LOADD {
+    $ p s64 = ag_rd(cg, cg_int(cg, ins.o2), AG_T1)
+    ag_load_mem(cg, cg_int(cg, ins.o1), mem_base(p, cg_int(cg, ins.o3)), cg_li(cg, ins.o4, 0), cg_lb(cg, ins.o4, 1), cg_lb(cg, ins.o4, 2))
+  } : ? k == OP_LOADX {
+    ag_load_mem(cg, cg_int(cg, ins.o1), ag_indexed(cg, ins.o2, ins.o3), cg_li(cg, ins.o4, 0), cg_lb(cg, ins.o4, 1), cg_lb(cg, ins.o4, 2))
+  } : ? k == OP_STORE {
+    $ p s64 = ag_rd(cg, cg_int(cg, ins.o1), AG_T1)
+    ag_store_mem(cg, mem_base(p, 0), ins.o2, cg_int(cg, ins.o3), cg_bool(cg, ins.o4))
+  } : ? k == OP_STORED {
+    $ p s64 = ag_rd(cg, cg_int(cg, ins.o1), AG_T1)
+    ag_store_mem(cg, mem_base(p, cg_int(cg, ins.o2)), ins.o3, cg_li(cg, ins.o4, 0), cg_lb(cg, ins.o4, 1))
+  } : ? k == OP_STOREX {
+    ag_store_mem(cg, ag_indexed(cg, ins.o1, ins.o2), ins.o3, cg_li(cg, ins.o4, 0), cg_lb(cg, ins.o4, 1))
+  } : ? k == OP_MEMCPY {
+    ? cg_int(cg, ins.o3) != 0 {
+      ag_copy(cg, cg_int(cg, ins.o1), cg_int(cg, ins.o2), cg_int(cg, ins.o3))
+    }
+  } : ? k == OP_MEMZERO {
+    ? cg_int(cg, ins.o2) != 0 {
+      ag_copy(cg, cg_int(cg, ins.o1), -1, cg_int(cg, ins.o2))
+    }
+  } : ? k == OP_JMP {
+    ? !seq(cg.next_lbl, cg_str(cg, ins.o1)) {
+      ar_b(a, cg_str(cg, ins.o1))
+    }
+  } : ? k == OP_BR {
+    ag_branch_zero(cg, ag_rd(cg, cg_int(cg, ins.o1), AG_T0), 0, cg_str(cg, ins.o2), cg_str(cg, ins.o3))
+  } : ? k == OP_FBRC {
+    $ x s64 = ag_rdf(cg, cg_int(cg, ins.o2), AG_F0)
+    $ y s64 = ag_rdf(cg, cg_int(cg, ins.o3), AG_F1)
+    ar_fcmp(a, x, y, cg_int(cg, ins.o4))
+    ag_branch(cg, ar_fcond(cg_str(cg, ins.o1)), cg_ls(cg, ins.o5, 0), cg_ls(cg, ins.o5, 1))
+  } : ? k == OP_BRC {
+    $ o %Str = cg_str(cg, ins.o1)
+    $ signed b = cg_lb(cg, ins.o4, 0)
+    $ lt %Str = cg_ls(cg, ins.o5, 0)
+    $ lf %Str = cg_ls(cg, ins.o5, 1)
+    $~ c s64 = 0
+    ? ins.o3 == 0 {
+      c = cg_li(cg, ins.o4, 1)
+      ? (c == 0) && (seq(o, "==") || seq(o, "!=")) {
+        ag_branch_zero(cg, ag_operand(cg, ins.o2, AG_T1, signed), seq(o, "=="), lt, lf)
+        ^
+      }
+    }
+    ag_branch(cg, ag_compare(cg, o, signed, ins.o2, ins.o3, c), lt, lf)
+  } : ? k == OP_RET {
+    ? ins.o1 != 0 {
+      ? cg_bool(cg, ins.o2) {
+        ar_vmov(a, 0, ag_rdf(cg, cg_int(cg, ins.o1), 0))
+      } : {
+        ar_mov(a, 0, ag_rd(cg, cg_int(cg, ins.o1), 0))
+      }
+    }
+    ag_epilogue(cg)
+  } : ? (k == OP_CALL) || (k == OP_CALLI) {
+    ag_call(cg, ins)
+  } : ? k == OP_CVT {
+    ag_cvt(cg, ins)
+  } : ? k == OP_INTR {
+    ag_intr(cg, ins)
+  } : ? k == OP_TRAP {
+    ar_udf(a)
+  } : {
+    ; a system call is a call of the system layer here, and raw bytes were refused before
+    x_die(\fmt("codegen: arm64: unhandled IR op {}\n", ins.op))
+  }
+}
+
+; ---- the program --------------------------------------------------------------------
+
+; the entry stub, which macOS calls as main(argc, argv, envp): os_entry (codegen_os.vibe)
+@ ag_entry (cg *%CG) v {
+  $ a *%Asm = &cg.asm
+  ar_pair(a, 0, 0, AR_FP, AR_LR, AR_SP, -16, 1)
+  ar_mov_sp(a, AR_FP, AR_SP)
+  ar_ext(a, 0, 0, 4, 1)                           ; argc is a C int
+  ar_bl(a, "__os_start")
+  ar_adr(a, AG_T1, "$g___sp")
+  ar_store(a, mem_base(AG_T1, 0), 0, 8)
+  ar_bl(a, "@!")
+  ar_bl(a, "__sys231")
+  ar_udf(a)
+}
+
+; the end of every division that x86-64 refuses: the program sends itself SIGFPE (8)
+@ ag_div_end (cg *%CG) v {
+  $ a *%Asm = &cg.asm
+  a_label(a, ".div")
+  ar_movi(a, 0, 8)
+  ar_ldr_label(a, AR_IP0, "$i_raise", 0)
+  ar_blr(a, AR_IP0)
+  ar_udf(a)
+}
+
+; the link (mac_link in codegen_os.vibe): the address table, the fixups, the file
+@ ag_link (cg *%CG) %Buf {
+  $ want %Vec<%Str> = os_wanted(cg)
+  $ lay %MachLayout = plan_macho(cg.asm.buf.n, cg.ro.n, want.n, cg.data.n, cg.bss)
+  $~ names %Vec<%Str> = vnew<%Str>()
+  * k 0 want.n {
+    smset(&cg.data_syms, want.p[k], (lay.slots + (8 * k)) - lay.data)
+    vpush(&names, ssub(want.p[k], 3, want.p[k].n))
+  }
+  * k 0 cg.asm.fixups.n {
+    $ fx %Fix = cg.asm.fixups.p[k]
+    $ at *u32 = *u32(cg.asm.buf.p + fx.off)
+    $ to s64 = os_symbol(cg, lay.code, lay.ro, lay.data, fx.target)
+    at' = u32(ar_link(fx.kind, s64(at'), lay.code + fx.off, to, fx.target))
+  }
+  ^ build_macho(MACH_ARM64, bstr(&cg.asm.buf), bstr(&cg.ro), bstr(&cg.data), cg.bss, names, mac_syms(cg), mac_ident(cg.fr.root))
+}
+
+@ ag_run (cg *%CG) %Buf {
+  $~ divides b = 0
+  ag_entry(cg)
+  * k 0 cg.fr.funcs.n {
+    ag_func(cg, k)
+    divides = divides || ag_divides
+  }
+  ? divides {
+    ag_div_end(cg)
+  }
+  cg_build_data(cg)
+  ^ ag_link(cg)
+}
+
+<<"codegen_arm64_ops.vibe"

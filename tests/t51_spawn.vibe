@@ -136,13 +136,15 @@
   }
   nl()
 
-  ; the working folder, made here and removed after
+  ; the working folder, made here and removed after: the child finds the file put there. Not by
+  ; the name that pwd prints, because the folder for temporary files may be a link
   $ dirp %Str = tmpdir("vibe-t51")!
   ~ rmtree(dirp)
-  $~ w [2]%Str = ["/bin/pwd", "-P"]
+  $ put s64 = write_file(fs_cat(dirp, "/here"), "in the folder\n")!
+  $~ w [2]%Str = ["cat", "here"]
   $ r9 %Run = pspawn(%Cmd{ argv: &w[0], nargv: 2, envs: *%Str(0), nenvs: 0, cwd: dirp, timeout_ms: 0 })!
   ps("cwd ")
-  ? seq(r9.out, fs_cat(dirp, "\n")) {
+  ? (r9.code == 0) && seq(r9.out, "in the folder\n") {
     ps("ok")
   } : {
     ps("bad")

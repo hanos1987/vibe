@@ -1,0 +1,271 @@
+; os_net.vibe: sockets for a macOS program. Part of the system layer; os_layer.vibe includes it.
+;
+; The numbers come from bsd/sys/socket.h, bsd/netinet/in.h and bsd/netinet/tcp.h. macOS has no
+; accept4 and no flags in socket: they are set after the call.
+
+@< "System" __m_c_socket = socket (s32, s32, s32) s32
+@< "System" __m_c_connect = connect (s32, *u8, u32) s32
+@< "System" __m_c_accept = accept (s32, *u8, *u32) s32
+@< "System" __m_c_sendto = sendto (s32, *u8, u64, s32, *u8, u32) s64
+@< "System" __m_c_recvfrom = recvfrom (s32, *u8, u64, s32, *u8, *u32) s64
+@< "System" __m_c_shutdown = shutdown (s32, s32) s32
+@< "System" __m_c_bind = bind (s32, *u8, u32) s32
+@< "System" __m_c_listen = listen (s32, s32) s32
+@< "System" __m_c_getsockname = getsockname (s32, *u8, *u32) s32
+@< "System" __m_c_getpeername = getpeername (s32, *u8, *u32) s32
+@< "System" __m_c_setsockopt = setsockopt (s32, s32, s32, *u8, u32) s32
+@< "System" __m_c_getsockopt = getsockopt (s32, s32, s32, *u8, *u32) s32
+
+; ---- addresses --------------------------------------------------------------------------------------
+;
+; A Linux address starts with its family in 2 bytes; a macOS one with its length in 1 byte and
+; the family in 1. What follows is the same for IPv4, IPv6 and paths. AF_INET6 is 10 on Linux
+; and 30 here; AF_UNIX 1 and AF_INET 2 are the same.
+
+$$ MAC_ADDR s64 = 128              ; room for any address, as 16 words: an address starts on 8 bytes
+
+; the Linux address of n bytes at a becomes a macOS one at out: its length, or the negative errno
+@ __m_addr_in (a *u8, n s64, out *u8) s64 {
+  ? (n < 2) || (n > MAC_ADDR) {
+    ^ -22
+  }
+  $~ family s64 = s64(a[0]) | (s64(a[1]) << 8)
+  ? family == 10 {
+    family = 30
+  } : ? family > 2 {
+    ^ -97
+  }
+  ? (family == 1) && (n > 106) {
+    ^ -36                          ; a path has 104 bytes here, 108 on Linux
+  }
+  __m_copy(out, a, n)
+  out[0] = u8(n)
+  out[1] = u8(family)
+  ^ n
+}
+
+; the macOS address of n bytes at a goes back to a caller that has room for len' bytes at out
+@ __m_addr_out (a *u8, n s64, out *u8, len *u32) v {
+  $ room s64 = s64(len')
+  $~ family u8 = a[1]
+  ? family == 30 {
+    family = 10
+  }
+  a[0] = family
+  a[1] = 0
+  __m_copy(out, a, __m_min(n, room))
+  len' = u32(n)
+}
+
+; ---- making connections -------------------------------------------------------------------------------
+
+; the flags in a socket's type on Linux: 0x800 does not wait, 0x80000 is not for child programs
+@ __m_sock_flags (fd s64, flags s64) v {
+  ? (flags & 0x80000) != 0 {
+    __m_cloexec(fd)
+  }
+  __m_nonblock(fd, (flags & 0x800) != 0)
+}
+
+@ __sys41 (family s64, kind s64, proto s64, a3 s64, a4 s64, a5 s64) s64 {
+  $~ fam s64 = family
+  ? fam == 10 {
+    fam = 30
+  } : ? (fam != 1) && (fam != 2) {
+    ^ -97
+  }
+  __m_lock(&__m_fork_lock)
+  $ fd s64 = __m_ret(s64(__m_c_socket(s32(fam), s32(kind & 15), s32(proto))))
+  ? fd >= 0 {
+    __m_sock_flags(fd, kind)
+  }
+  __m_unlock(&__m_fork_lock)
+  ^ fd
+}
+
+@ __sys42 (fd s64, addr s64, n s64, a3 s64, a4 s64, a5 s64) s64 {
+  $~ words [16]s64
+  $ a *u8 = *u8(&words[0])
+  $ k s64 = __m_addr_in(*u8(addr), n, a)
+  ? k < 0 {
+    ^ k
+  }
+  ^ __m_ret(s64(__m_c_connect(s32(fd), a, u32(k))))
+}
+
+; accept4. A macOS socket takes "does not wait" over from the one that listens, a Linux one does
+; not: __m_sock_flags sets it either way. A program started by another thread between the two
+; calls gets this socket too: the wait inside accept is too long to hold a lock for.
+@ __sys288 (fd s64, addr s64, len s64, flags s64, a4 s64, a5 s64) s64 {
+  $~ words [16]s64
+  $ a *u8 = *u8(&words[0])
+  $~ n u32 = u32(MAC_ADDR)
+  $ c s64 = __m_ret(s64(__m_c_accept(s32(fd), a, &n)))
+  ? c < 0 {
+    ^ c
+  }
+  __m_sock_flags(c, flags)
+  ? (addr != 0) && (len != 0) {
+    __m_addr_out(a, s64(n), *u8(addr), *u32(len))
+  }
+  ^ c
+}
+
+@ __sys43 (fd s64, addr s64, len s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __sys288(fd, addr, len, 0, 0, 0)
+}
+
+@ __sys48 (fd s64, how s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(s64(__m_c_shutdown(s32(fd), s32(how))))
+}
+
+@ __sys49 (fd s64, addr s64, n s64, a3 s64, a4 s64, a5 s64) s64 {
+  $~ words [16]s64
+  $ a *u8 = *u8(&words[0])
+  $ k s64 = __m_addr_in(*u8(addr), n, a)
+  ? k < 0 {
+    ^ k
+  }
+  ^ __m_ret(s64(__m_c_bind(s32(fd), a, u32(k))))
+}
+
+@ __sys50 (fd s64, backlog s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(s64(__m_c_listen(s32(fd), s32(backlog))))
+}
+
+; getsockname and getpeername
+@ __sys51 (fd s64, addr s64, len s64, a3 s64, a4 s64, a5 s64) s64 {
+  $~ words [16]s64
+  $ a *u8 = *u8(&words[0])
+  $~ n u32 = u32(MAC_ADDR)
+  ? __m_c_getsockname(s32(fd), a, &n) < 0 {
+    ^ __m_err()
+  }
+  __m_addr_out(a, s64(n), *u8(addr), *u32(len))
+  ^ 0
+}
+
+@ __sys52 (fd s64, addr s64, len s64, a3 s64, a4 s64, a5 s64) s64 {
+  $~ words [16]s64
+  $ a *u8 = *u8(&words[0])
+  $~ n u32 = u32(MAC_ADDR)
+  ? __m_c_getpeername(s32(fd), a, &n) < 0 {
+    ^ __m_err()
+  }
+  __m_addr_out(a, s64(n), *u8(addr), *u32(len))
+  ^ 0
+}
+
+; ---- sending and receiving ------------------------------------------------------------------------------
+
+; the flags of sendto and recvfrom. MSG_OOB 1, MSG_PEEK 2 and MSG_DONTROUTE 4 are the same.
+@ __m_msg_flags (l s64) s64 {
+  $~ f s64 = l & 7
+  ? (l & 0x20) != 0 {
+    f = f | 0x10                   ; MSG_TRUNC
+  }
+  ? (l & 0x40) != 0 {
+    f = f | 0x80                   ; MSG_DONTWAIT
+  }
+  ? (l & 0x100) != 0 {
+    f = f | 0x40                   ; MSG_WAITALL
+  }
+  ? (l & 0x4000) != 0 {
+    f = f | 0x80000                ; MSG_NOSIGNAL
+  }
+  ^ f
+}
+
+@ __sys44 (fd s64, p s64, n s64, flags s64, addr s64, an s64) s64 {
+  $~ words [16]s64
+  $ a *u8 = *u8(&words[0])
+  $~ to *u8 = *u8(0)
+  $~ k s64 = 0
+  ? addr != 0 {
+    k = __m_addr_in(*u8(addr), an, a)
+    ? k < 0 {
+      ^ k
+    }
+    to = a
+  }
+  $ r s64 = __m_ret(__m_c_sendto(s32(fd), *u8(p), __m_io_len(n), s32(__m_msg_flags(flags)), to, u32(k)))
+  ? r == -91 {
+    ^ -32                          ; EPROTOTYPE: the connection is closing just now, so EPIPE
+  }
+  ^ r
+}
+
+@ __sys45 (fd s64, p s64, n s64, flags s64, addr s64, len s64) s64 {
+  $~ words [16]s64
+  $ a *u8 = *u8(&words[0])
+  $~ k u32 = u32(MAC_ADDR)
+  $ r s64 = __m_ret(__m_c_recvfrom(s32(fd), *u8(p), __m_io_len(n), s32(__m_msg_flags(flags)), a, &k))
+  ? (r >= 0) && (addr != 0) && (len != 0) {
+    __m_addr_out(a, s64(k), *u8(addr), *u32(len))
+  }
+  ^ r
+}
+
+; ---- options --------------------------------------------------------------------------------------------
+
+; the macOS numbers of the option name at level, as level * 65536 + name, or -1. Linux has
+; SOL_SOCKET 1, macOS 0xFFFF; IPPROTO_TCP 6 and IPPROTO_IPV6 41 are the same.
+@ __m_option (level s64, name s64) s64 {
+  ? level == 1 {
+    ? (name < 0) || (name > 30) {
+      ^ -1
+    }
+    $ n s64 = s64(__m_sock_options[name])
+    ? n == 0 {
+      ^ -1
+    }
+    ^ 0xFFFF0000 | n
+  }
+  ? level == 6 {
+    ? (name == 1) || (name == 2) {
+      ^ 0x60000 | name             ; TCP_NODELAY and TCP_MAXSEG are the same
+    }
+    ? name == 4 {
+      ^ 0x60010                    ; TCP_KEEPIDLE is TCP_KEEPALIVE here
+    }
+    ? (name == 5) || (name == 6) {
+      ^ 0x600FC + name             ; TCP_KEEPINTVL 0x101, TCP_KEEPCNT 0x102
+    }
+  }
+  ? (level == 41) && (name == 26) {
+    ^ 0x29001B                     ; IPV6_V6ONLY 27
+  }
+  ^ -1
+}
+
+; SO_ options by their Linux numbers, 0 where macOS has none
+$ __m_sock_options [31]u16 = [
+  0, 1, 4, 0x1008, 0x1007,         ; SO_DEBUG SO_REUSEADDR SO_TYPE SO_ERROR
+  0x10, 0x20, 0x1001, 0x1002, 8,   ; 5 SO_DONTROUTE SO_BROADCAST SO_SNDBUF SO_RCVBUF SO_KEEPALIVE
+  0x100, 0, 0, 0x1080, 0, 0x200,   ; 10 SO_OOBINLINE, 13 SO_LINGER in seconds, 15 SO_REUSEPORT
+  0, 0, 0x1004, 0x1003, 0x1006, 0x1005,  ; 18 SO_RCVLOWAT SO_SNDLOWAT SO_RCVTIMEO SO_SNDTIMEO
+  0, 0, 0, 0, 0, 0, 0, 0, 2        ; 30 SO_ACCEPTCONN
+]
+
+@ __sys54 (fd s64, level s64, name s64, val s64, n s64, a5 s64) s64 {
+  $ o s64 = __m_option(level, name)
+  ? o < 0 {
+    ^ -92
+  }
+  ^ __m_ret(s64(__m_c_setsockopt(s32(fd), s32(o >> 16), s32(o & 0xFFFF), *u8(val), u32(n))))
+}
+
+@ __sys55 (fd s64, level s64, name s64, val s64, len s64, a5 s64) s64 {
+  $ o s64 = __m_option(level, name)
+  ? o < 0 {
+    ^ -92
+  }
+  ? __m_c_getsockopt(s32(fd), s32(o >> 16), s32(o & 0xFFFF), *u8(val), *u32(len)) < 0 {
+    ^ __m_err()
+  }
+  ? (level == 1) && (name == 4) {
+    $ e *s32 = *s32(val)
+    e' = s32(__m_errno(s64(e')))   ; SO_ERROR gives an errno
+  }
+  ^ 0
+}

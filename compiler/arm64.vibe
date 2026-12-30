@@ -1,0 +1,907 @@
+; arm64.vibe: the 64-bit ARM machine code encoder, in VIBE: what x64.vibe is for x86-64. It writes
+; into the same %Asm (x64.vibe: the code buffer, its labels and its fixups). Every instruction is
+; one 32-bit word.
+;
+;   ar_<name>(a, ...)     one instruction. The registers are given target first, as in ARM's own
+;                         notation. w is 1 for the 32-bit form (w0 to w30), 0 for the 64-bit one.
+;   ar_movi, ar_addi, ar_logi, ar_cmpi, ar_mem, ar_fmem
+;                         the ones that take any constant or any distance: the short form when it
+;                         fits, else more instructions, with x17 for a constant and x16 for an address
+;   ar_logimm(x, w)       the 13 bits of a constant for and, orr and eor, or -1
+;   ar_link(kind, word, at, to)    the word of a fixup once its place and its target are known
+;
+; Register 31 is sp or xzr, the register that reads as zero: the instruction says which.
+;
+; The kinds of a fixup (%Fix.kind). A distance that does not fit stops the compiler.
+;   "b26"    b and bl: 128 MB either way
+;   "b19"    b.cond, cbz and cbnz: 1 MB either way
+;   "page"   adrp: the distance in pages of 4096 bytes, 4 GB either way
+;   "add12"  add: the place in that page
+;   "ldr12"  ldr of 8 bytes: the same, for a target aligned to 8
+
+<<"std.vibe"
+<<"heap.vibe"
+<<"x64.vibe"
+
+$$ AR_IP0 s64 = 16              ; holds an address while it is made
+$$ AR_IP1 s64 = 17              ; holds a constant while it is used
+$$ AR_FP s64 = 29
+$$ AR_LR s64 = 30
+$$ AR_SP s64 = 31
+$$ AR_ZR s64 = 31
+
+$$ AC_EQ s64 = 0
+$$ AC_NE s64 = 1
+$$ AC_HS s64 = 2
+$$ AC_LO s64 = 3
+$$ AC_MI s64 = 4
+$$ AC_VS s64 = 6
+$$ AC_VC s64 = 7
+$$ AC_HI s64 = 8
+$$ AC_LS s64 = 9
+$$ AC_GE s64 = 10
+$$ AC_LT s64 = 11
+$$ AC_GT s64 = 12
+$$ AC_LE s64 = 13
+
+$$ AR_SF s64 = 0x80000000       ; the bit of the 64-bit form
+
+@ ar_die (msg %Str) v {
+  x_die(\fmt("codegen: arm64: {}\n", msg))
+}
+
+@ ar_w (a *%Asm, word s64) v {
+  a_d32(a, word)
+}
+
+@ ar_fix (a *%Asm, kind %Str, target %Str, word s64) v {
+  vpush(&a.fixups, %Fix{ off: a.buf.n, kind: kind, target: scopy(target), addend: 0 })
+  a_d32(a, word)
+}
+
+; the bit of the 64-bit form, or nothing for the 32-bit one
+@ ar_sf (w b) s64 {
+  ? w {
+    ^ 0
+  }
+  ^ AR_SF
+}
+
+; is x a whole number of 0 up to n - 1
+@ ar_in (x s64, n s64) b {
+  ^ (x >= 0) && (x < n)
+}
+
+; an instruction with the target d and the inputs n and m at their usual places
+@ ar_dnm (a *%Asm, op s64, d s64, n s64, m s64) v {
+  ar_w(a, op | (m << 16) | (n << 5) | d)
+}
+
+; ---- registers and constants --------------------------------------------------------
+
+; d = n; neither is sp
+@ ar_mov (a *%Asm, d s64, n s64) v {
+  ? d != n {
+    ar_dnm(a, 0xAA0003E0, d, 0, n)
+  }
+}
+
+; d = n where either may be sp
+@ ar_mov_sp (a *%Asm, d s64, n s64) v {
+  ar_w(a, 0x91000000 | (n << 5) | d)
+}
+
+; the constant x (the low 32 bits of it for w) as the N, immr and imms fields of and, orr and eor,
+; or -1. These take a run of ones, rotated, repeated in pieces of 2, 4, 8, 16, 32 or 64 bits.
+@ ar_logimm (x s64, w b) s64 {
+  $~ v u64 = u64(x)
+  ? w {
+    v = v & 0xFFFFFFFF
+    v = v | (v << 32)
+  }
+  ? (v == 0) || (~v == 0) {
+    ^ -1
+  }
+  $~ size s64 = 64
+  $~ more b = 1
+  * more && (size > 2) {
+    $ half s64 = size / 2
+    $ mask u64 = (u64(1) << u64(half)) - 1
+    ? (v & mask) == ((v >> u64(half)) & mask) {
+      size = half
+    } : {
+      more = 0
+    }
+  }
+  $~ all u64 = ~u64(0)
+  ? size < 64 {
+    all = (u64(1) << u64(size)) - 1
+  }
+  v = v & all
+  $ ones s64 = s64(\popcnt(v))
+  ; how far the run at the bottom has to be turned right
+  $~ turn s64 = 0
+  ? (v & 1) == 1 {
+    turn = ones - s64(\ctz(~v))
+  } : {
+    turn = size - s64(\ctz(v))
+  }
+  $ run u64 = (u64(1) << u64(ones)) - 1
+  $~ back u64 = run
+  ? turn > 0 {
+    back = ((run >> u64(turn)) | (run << u64(size - turn))) & all
+  }
+  ? back != v {
+    ^ -1
+  }
+  $~ nbit s64 = 0
+  ? size == 64 {
+    nbit = 1
+  }
+  ^ (nbit << 12) | (turn << 6) | ((~((size * 2) - 1) & 63) | (ones - 1))
+}
+
+; d = the constant x, all 64 bits of it
+@ ar_movi (a *%Asm, d s64, x s64) v {
+  $ low s64 = x & 0xFFFFFFFF
+  $ inv s64 = ~x
+  ? ar_in(x, 0x10000) {
+    ar_w(a, 0xD2800000 | (x << 5) | d)
+    ^
+  }
+  ? ar_in(inv, 0x10000) {
+    ar_w(a, 0x92800000 | (inv << 5) | d)
+    ^
+  }
+  $ f s64 = ar_logimm(x, 0)
+  ? f >= 0 {
+    ar_w(a, 0xB2000000 | (f << 10) | (AR_ZR << 5) | d)
+    ^
+  }
+  ? (x == low) && ar_in(x ^ 0xFFFFFFFF, 0x10000) {
+    ; writing w clears the upper half
+    ar_w(a, 0x12800000 | ((x ^ 0xFFFFFFFF) << 5) | d)
+    ^
+  }
+  ; 16 bits at a time, on zeros or on ones, whichever leaves less to write
+  $~ zeros s64 = 0
+  $~ ones s64 = 0
+  * k 0 4 {
+    $ part s64 = (x >> (16 * k)) & 0xFFFF
+    ? part == 0 {
+      zeros += 1
+    } : ? part == 0xFFFF {
+      ones += 1
+    }
+  }
+  $~ op s64 = 0xD2800000
+  $~ skip s64 = 0
+  ? ones > zeros {
+    op = 0x92800000
+    skip = 0xFFFF
+  }
+  $~ first b = 1
+  * k 0 4 {
+    $ part s64 = (x >> (16 * k)) & 0xFFFF
+    ? part != skip {
+      ? first {
+        ar_w(a, op | (k << 21) | ((part ^ skip) << 5) | d)
+        first = 0
+      } : {
+        ar_w(a, 0xF2800000 | (k << 21) | (part << 5) | d)
+      }
+    }
+  }
+}
+
+; ---- whole numbers ------------------------------------------------------------------
+
+@ ar_alu_op (op %Str) s64 {
+  ? op == "+" {
+    ^ 0x0B000000
+  } : ? op == "-" {
+    ^ 0x4B000000
+  } : ? op == "&" {
+    ^ 0x0A000000
+  } : ? op == "|" {
+    ^ 0x2A000000
+  } : ? op == "^" {
+    ^ 0x4A000000
+  }
+  ar_die(\fmt("no operation {}", op))
+  ^ 0
+}
+
+; d = n op (m << by), for + - & | ^; no register is sp
+@ ar_alu (a *%Asm, op %Str, d s64, n s64, m s64, by s64, w b) v {
+  ar_dnm(a, ar_alu_op(op) | ar_sf(w) | (by << 10), d, n, m)
+}
+
+; add or subtract the constant x; d and n may be sp
+@ ar_addi (a *%Asm, d s64, n s64, x s64, w b) v {
+  $~ k s64 = x
+  ? w {
+    k = s64(s32(x))
+  }
+  $~ op s64 = 0x11000000 | ar_sf(w)
+  $~ size s64 = k
+  ? (k < 0) && (k > CG_INT_MIN) {
+    op = 0x51000000 | ar_sf(w)
+    size = -k
+  }
+  ? ar_in(size, 4096) {
+    ? (size != 0) || (d != n) || w {
+      ar_w(a, op | (size << 10) | (n << 5) | d)
+    }
+    ^
+  }
+  ? ar_in(size, 0x1000000) {
+    ar_w(a, op | 0x400000 | ((size >> 12) << 10) | (n << 5) | d)
+    ? (size & 4095) != 0 {
+      ar_w(a, op | ((size & 4095) << 10) | (d << 5) | d)
+    }
+    ^
+  }
+  ar_movi(a, AR_IP1, k)
+  ? w {
+    ar_alu(a, "+", d, n, AR_IP1, 0, w)
+    ^
+  }
+  ; the form that reads register 31 as sp
+  ar_dnm(a, 0x8B206000, d, n, AR_IP1)
+}
+
+; d = n op x for & | ^ and any constant x
+@ ar_logi (a *%Asm, op %Str, d s64, n s64, x s64, w b) v {
+  $ f s64 = ar_logimm(x, w)
+  ? f < 0 {
+    ar_movi(a, AR_IP1, x)
+    ar_alu(a, op, d, n, AR_IP1, 0, w)
+    ^
+  }
+  $~ code s64 = 0x12000000
+  ? op == "|" {
+    code = 0x32000000
+  } : ? op == "^" {
+    code = 0x52000000
+  } : ? op != "&" {
+    ar_die(\fmt("no operation {} with a constant", op))
+  }
+  ar_w(a, code | ar_sf(w) | (f << 10) | (n << 5) | d)
+}
+
+@ ar_cmp (a *%Asm, n s64, m s64) v {
+  ar_dnm(a, 0xEB000000, AR_ZR, n, m)
+}
+
+; compare n with any constant x
+@ ar_cmpi (a *%Asm, n s64, x s64) v {
+  ? ar_in(x, 4096) {
+    ar_w(a, 0xF1000000 | (x << 10) | (n << 5) | AR_ZR)
+  } : ? ar_in(-x, 4096) {
+    ar_w(a, 0xB1000000 | ((-x) << 10) | (n << 5) | AR_ZR)
+  } : ? ar_in(x, 0x1000000) && ((x & 4095) == 0) {
+    ar_w(a, 0xF1400000 | ((x >> 12) << 10) | (n << 5) | AR_ZR)
+  } : {
+    ar_movi(a, AR_IP1, x)
+    ar_cmp(a, n, AR_IP1)
+  }
+}
+
+; d = n * m + plus, and d = from - n * m
+@ ar_madd (a *%Asm, d s64, n s64, m s64, plus s64, w b) v {
+  ar_dnm(a, 0x1B000000 | ar_sf(w) | (plus << 10), d, n, m)
+}
+
+@ ar_msub (a *%Asm, d s64, n s64, m s64, from s64) v {
+  ar_dnm(a, 0x9B008000 | (from << 10), d, n, m)
+}
+
+@ ar_div (a *%Asm, d s64, n s64, m s64, signed b) v {
+  $~ op s64 = 0x9AC00800
+  ? signed {
+    op = 0x9AC00C00
+  }
+  ar_dnm(a, op, d, n, m)
+}
+
+; d = the upper 64 bits of the 128-bit product n * m
+@ ar_mulh (a *%Asm, d s64, n s64, m s64, signed b) v {
+  $~ op s64 = 0x9BC07C00
+  ? signed {
+    op = 0x9B407C00
+  }
+  ar_dnm(a, op, d, n, m)
+}
+
+; d = n + 1 when m is negative, else n
+@ ar_add_sign (a *%Asm, d s64, n s64, m s64) v {
+  ar_dnm(a, 0x8B40FC00, d, n, m)
+}
+
+; the shifts: kind is "<<", ">>" (the sign comes in) or ">>u" (zeros come in). Only the low 6 bits
+; of the count in m matter.
+@ ar_shift (a *%Asm, kind %Str, d s64, n s64, m s64) v {
+  $~ op s64 = 0x9AC02000
+  ? kind == ">>" {
+    op = 0x9AC02800
+  } : ? kind == ">>u" {
+    op = 0x9AC02400
+  }
+  ar_dnm(a, op, d, n, m)
+}
+
+; the same by a constant of 0 to 63
+@ ar_shift_i (a *%Asm, kind %Str, d s64, n s64, count s64) v {
+  $ c s64 = count & 63
+  ? kind == "<<" {
+    ar_w(a, 0xD3400000 | (((64 - c) & 63) << 16) | ((63 - c) << 10) | (n << 5) | d)
+  } : ? kind == ">>" {
+    ar_w(a, 0x9340FC00 | (c << 16) | (n << 5) | d)
+  } : {
+    ar_w(a, 0xD340FC00 | (c << 16) | (n << 5) | d)
+  }
+}
+
+; d = the low size bytes of n, extended to 64 bits
+@ ar_ext (a *%Asm, d s64, n s64, size s64, signed b) v {
+  ? size == 8 {
+    ar_mov(a, d, n)
+  } : ? signed {
+    ar_w(a, 0x93400000 | (((size * 8) - 1) << 10) | (n << 5) | d)
+  } : ? size == 4 {
+    ar_dnm(a, 0x2A0003E0, d, 0, n)
+  } : {
+    ar_w(a, 0x53000000 | (((size * 8) - 1) << 10) | (n << 5) | d)
+  }
+}
+
+@ ar_neg (a *%Asm, d s64, n s64, w b) v {
+  ar_dnm(a, 0x4B0003E0 | ar_sf(w), d, 0, n)
+}
+
+@ ar_not (a *%Asm, d s64, n s64, w b) v {
+  ar_dnm(a, 0x2A2003E0 | ar_sf(w), d, 0, n)
+}
+
+@ ar_clz (a *%Asm, d s64, n s64) v {
+  ar_dnm(a, 0xDAC01000, d, n, 0)
+}
+
+; the bits, or the bytes, in the opposite order
+@ ar_rbit (a *%Asm, d s64, n s64) v {
+  ar_dnm(a, 0xDAC00000, d, n, 0)
+}
+
+@ ar_rev (a *%Asm, d s64, n s64) v {
+  ar_dnm(a, 0xDAC00C00, d, n, 0)
+}
+
+; d = n when cond holds, else m
+@ ar_csel (a *%Asm, d s64, n s64, m s64, cond s64) v {
+  ar_dnm(a, 0x9A800000 | (cond << 12), d, n, m)
+}
+
+; d = 1 when cond holds, else 0
+@ ar_cset (a *%Asm, d s64, cond s64) v {
+  ar_dnm(a, 0x9A800400 | ((cond ^ 1) << 12), d, AR_ZR, AR_ZR)
+}
+
+; when cond holds, the flags of comparing n with x (or with -x); else the flags given
+@ ar_ccmp (a *%Asm, n s64, x s64, flags s64, cond s64) v {
+  ar_w(a, 0xFA400800 | (x << 16) | (cond << 12) | (n << 5) | flags)
+}
+
+@ ar_ccmn (a *%Asm, n s64, x s64, flags s64, cond s64) v {
+  ar_w(a, 0xBA400800 | (x << 16) | (cond << 12) | (n << 5) | flags)
+}
+
+; the condition of a comparison of whole numbers
+@ ar_cond (op %Str, signed b) s64 {
+  ? op == "==" {
+    ^ AC_EQ
+  } : ? op == "!=" {
+    ^ AC_NE
+  } : ? signed {
+    ? op == "<" {
+      ^ AC_LT
+    } : ? op == "<=" {
+      ^ AC_LE
+    } : ? op == ">" {
+      ^ AC_GT
+    } : ? op == ">=" {
+      ^ AC_GE
+    }
+  } : ? op == "<" {
+    ^ AC_LO
+  } : ? op == "<=" {
+    ^ AC_LS
+  } : ? op == ">" {
+    ^ AC_HI
+  } : ? op == ">=" {
+    ^ AC_HS
+  }
+  ar_die(\fmt("no comparison {}", op))
+  ^ 0
+}
+
+; the condition of a comparison of floats. With a NaN each of them is false but !=, and the
+; opposite condition is true, so a jump may be turned round.
+@ ar_fcond (op %Str) s64 {
+  ? op == "==" {
+    ^ AC_EQ
+  } : ? op == "!=" {
+    ^ AC_NE
+  } : ? op == "<" {
+    ^ AC_MI
+  } : ? op == "<=" {
+    ^ AC_LS
+  } : ? op == ">" {
+    ^ AC_GT
+  } : ? op == ">=" {
+    ^ AC_GE
+  }
+  ar_die(\fmt("no comparison {}", op))
+  ^ 0
+}
+
+; ---- jumps and addresses --------------------------------------------------------------
+
+@ ar_b (a *%Asm, target %Str) v {
+  ar_fix(a, "b26", target, 0x14000000)
+}
+
+@ ar_bl (a *%Asm, target %Str) v {
+  ar_fix(a, "b26", target, 0x94000000)
+}
+
+@ ar_bcond (a *%Asm, cond s64, target %Str) v {
+  ar_fix(a, "b19", target, 0x54000000 | cond)
+}
+
+; a jump when n is zero, or when it is not
+@ ar_cbz (a *%Asm, n s64, target %Str) v {
+  ar_fix(a, "b19", target, 0xB4000000 | n)
+}
+
+@ ar_cbnz (a *%Asm, n s64, target %Str) v {
+  ar_fix(a, "b19", target, 0xB5000000 | n)
+}
+
+; a short jump over the next skip instructions, or back over them when it is negative
+@ ar_bcond_near (a *%Asm, cond s64, skip s64) v {
+  ar_w(a, 0x54000000 | (((skip + 1) & 0x7FFFF) << 5) | cond)
+}
+
+@ ar_blr (a *%Asm, n s64) v {
+  ar_w(a, 0xD63F0000 | (n << 5))
+}
+
+@ ar_ret (a *%Asm) v {
+  ar_w(a, 0xD65F03C0)
+}
+
+; an instruction that does not exist: SIGILL
+@ ar_udf (a *%Asm) v {
+  ar_w(a, 0)
+}
+
+@ ar_yield (a *%Asm) v {
+  ar_w(a, 0xD503203F)
+}
+
+; the counter that runs at the same speed all the time
+@ ar_counter (a *%Asm, d s64) v {
+  ar_w(a, 0xD53BE040 | d)
+}
+
+; d = the address of a label
+@ ar_adr (a *%Asm, d s64, label %Str) v {
+  ar_fix(a, "page", label, 0x90000000 | d)
+  ar_fix(a, "add12", label, 0x91000000 | (d << 5) | d)
+}
+
+; d = the 8 bytes at a label, d a general register or, for isf, a float one
+@ ar_ldr_label (a *%Asm, d s64, label %Str, isf b) v {
+  ? isf {
+    ar_fix(a, "page", label, 0x90000000 | AR_IP0)
+    ar_fix(a, "ldr12", label, 0xFD400000 | (AR_IP0 << 5) | d)
+    ^
+  }
+  ar_fix(a, "page", label, 0x90000000 | d)
+  ar_fix(a, "ldr12", label, 0xF9400000 | (d << 5) | d)
+}
+
+; the word of a fixup: at is the place of the instruction, to the place it means
+@ ar_link (kind %Str, word s64, at s64, to s64, name %Str) s64 {
+  $ dist s64 = to - at
+  ? (kind == "b26") || (kind == "b19") {
+    $~ bits s64 = 26
+    $~ shift s64 = 0
+    ? kind == "b19" {
+      bits = 19
+      shift = 5
+    }
+    $ steps s64 = dist >> 2
+    ? ((dist & 3) != 0) || !ar_in(steps + (1 << (bits - 1)), 1 << bits) {
+      ar_die(\fmt("a jump of {} bytes to {} is too far", dist, name))
+    }
+    ^ word | ((steps & ((1 << bits) - 1)) << shift)
+  } : ? kind == "page" {
+    $ pages s64 = (to >> 12) - (at >> 12)
+    ? !ar_in(pages + (1 << 20), 1 << 21) {
+      ar_die(\fmt("{} is too far from the code", name))
+    }
+    ^ word | ((pages & 3) << 29) | (((pages >> 2) & 0x7FFFF) << 5)
+  } : ? kind == "add12" {
+    ^ word | ((to & 4095) << 10)
+  } : ? kind == "ldr12" {
+    ? (to & 7) != 0 {
+      ar_die(\fmt("{} is not aligned to 8 bytes", name))
+    }
+    ^ word | (((to & 4095) >> 3) << 10)
+  }
+  ar_die("a fixup of an unknown kind")
+  ^ 0
+}
+
+; ---- memory ---------------------------------------------------------------------------
+
+; the instruction bits of a load (or a store) of size bytes. A signed load extends to 64 bits.
+; Floats and vectors have a bit of their own, and 16 bytes a code of its own.
+@ ar_mem_op (size s64, load b, signed b, isf b) s64 {
+  ? isf && (size == 16) {
+    ? load {
+      ^ 0x04C00000
+    }
+    ^ 0x04800000
+  }
+  $~ op s64 = log2(size) << 30
+  ? isf {
+    op = op | 0x04000000
+  }
+  ? !load {
+    ^ op
+  }
+  ? signed && !isf && (size < 8) {
+    ^ op | 0x00800000
+  }
+  ^ op | 0x00400000
+}
+
+; load r from the memory m, or store it there. The base may be sp. A distance or an index that
+; the instruction cannot hold goes into x16 first.
+@ ar_ldst (a *%Asm, op s64, size s64, r s64, m %Mem) v {
+  $~ base s64 = m.base
+  ? m.index >= 0 {
+    ? (m.disp == 0) && ((m.scale == 1) || (m.scale == size)) {
+      $~ s s64 = 0
+      ? m.scale > 1 {
+        s = 0x1000
+      }
+      ar_w(a, op | 0x38206800 | s | (m.index << 16) | (base << 5) | r)
+      ^
+    }
+    ar_alu(a, "+", AR_IP0, base, m.index, log2(m.scale), 0)
+    base = AR_IP0
+  }
+  ? ar_in(m.disp, 4096 * size) && ((m.disp % size) == 0) {
+    ar_w(a, op | 0x39000000 | ((m.disp / size) << 10) | (base << 5) | r)
+    ^
+  }
+  ? ar_in(m.disp + 256, 512) {
+    ar_w(a, op | 0x38000000 | ((m.disp & 511) << 12) | (base << 5) | r)
+    ^
+  }
+  $~ low s64 = m.disp & 4095
+  ? (low % size) != 0 {
+    low = 0
+  }
+  ar_addi(a, AR_IP0, base, m.disp - low, 0)
+  ar_w(a, op | 0x39000000 | ((low / size) << 10) | (AR_IP0 << 5) | r)
+}
+
+@ ar_load (a *%Asm, r s64, m %Mem, size s64, signed b) v {
+  ar_ldst(a, ar_mem_op(size, 1, signed, 0), size, r, m)
+}
+
+@ ar_store (a *%Asm, m %Mem, r s64, size s64) v {
+  ar_ldst(a, ar_mem_op(size, 0, 0, 0), size, r, m)
+}
+
+; the same for a float or vector register: 4, 8 or 16 bytes
+@ ar_loadf (a *%Asm, x s64, m %Mem, size s64) v {
+  ar_ldst(a, ar_mem_op(size, 1, 0, 1), size, x, m)
+}
+
+@ ar_storef (a *%Asm, m %Mem, x s64, size s64) v {
+  ar_ldst(a, ar_mem_op(size, 0, 0, 1), size, x, m)
+}
+
+; two registers at once, at base + disp and the 8 (for vectors 16) bytes after it. how: 0 plain,
+; 1 moves the base by disp first, 2 moves it afterwards and uses it as it was.
+@ ar_pair (a *%Asm, load b, isv b, r1 s64, r2 s64, base s64, disp s64, how s64) v {
+  $~ op s64 = 0xA9000000
+  $~ size s64 = 8
+  ? isv {
+    op = 0xAD000000
+    size = 16
+  }
+  ? how == 1 {
+    op = op | 0x00800000
+  } : ? how == 2 {
+    op = op ^ 0x01800000
+  }
+  ? load {
+    op = op | 0x00400000
+  }
+  ? ((disp % size) != 0) || !ar_in((disp / size) + 64, 128) {
+    ar_die("a pair of registers too far from its base")
+  }
+  ar_w(a, op | (((disp / size) & 127) << 15) | (r2 << 10) | (base << 5) | r1)
+}
+
+; ---- memory that threads share: 8 bytes, aligned ----------------------------------------
+
+; loads and stores that keep their order with the ones around them, as every one on x86-64 does
+@ ar_ldar (a *%Asm, r s64, at s64) v {
+  ar_w(a, 0xC8DFFC00 | (at << 5) | r)
+}
+
+@ ar_stlr (a *%Asm, at s64, r s64) v {
+  ar_w(a, 0xC89FFC00 | (at << 5) | r)
+}
+
+; store new when the memory holds the value of was; was gets what it held
+@ ar_casal (a *%Asm, was s64, new s64, at s64) v {
+  ar_dnm(a, 0xC8E0FC00, new, at, was)
+}
+
+; add plus to the memory; old gets what it held
+@ ar_ldaddal (a *%Asm, plus s64, old s64, at s64) v {
+  ar_dnm(a, 0xF8E00000, old, at, plus)
+}
+
+; ---- floats ---------------------------------------------------------------------------
+
+; the bit of the f64 form
+@ ar_ft (bits s64) s64 {
+  ? bits == 64 {
+    ^ 0x00400000
+  }
+  ^ 0
+}
+
+; d = n, all 128 bits
+@ ar_vmov (a *%Asm, d s64, n s64) v {
+  ? d != n {
+    ar_dnm(a, 0x4EA01C00, d, n, n)
+  }
+}
+
+@ ar_fbin (a *%Asm, op %Str, d s64, n s64, m s64, bits s64) v {
+  $~ code s64 = 0
+  ? op == "+" {
+    code = 0x1E202800
+  } : ? op == "-" {
+    code = 0x1E203800
+  } : ? op == "*" {
+    code = 0x1E200800
+  } : ? op == "/" {
+    code = 0x1E201800
+  } : {
+    ar_die(\fmt("no float operation {}", op))
+  }
+  ar_dnm(a, code | ar_ft(bits), d, n, m)
+}
+
+@ ar_fneg (a *%Asm, d s64, n s64, bits s64) v {
+  ar_dnm(a, 0x1E214000 | ar_ft(bits), d, n, 0)
+}
+
+@ ar_fsqrt (a *%Asm, d s64, n s64, bits s64) v {
+  ar_dnm(a, 0x1E21C000 | ar_ft(bits), d, n, 0)
+}
+
+@ ar_fcmp (a *%Asm, n s64, m s64, bits s64) v {
+  ar_dnm(a, 0x1E202000 | ar_ft(bits), 0, n, m)
+}
+
+; from f32 to f64, or back
+@ ar_fcvt (a *%Asm, d s64, n s64, to s64) v {
+  ? to == 64 {
+    ar_dnm(a, 0x1E22C000, d, n, 0)
+  } : {
+    ar_dnm(a, 0x1E624000, d, n, 0)
+  }
+}
+
+; a 64-bit whole number to a float
+@ ar_cvtf (a *%Asm, d s64, n s64, bits s64, signed b) v {
+  $~ op s64 = 0x9E230000
+  ? signed {
+    op = 0x9E220000
+  }
+  ar_dnm(a, op | ar_ft(bits), d, n, 0)
+}
+
+; a float to a 64-bit whole number, towards zero. One that does not fit gives the nearest number
+; there is, and a NaN gives 0.
+@ ar_fcvtz (a *%Asm, d s64, n s64, bits s64, signed b) v {
+  $~ op s64 = 0x9E390000
+  ? signed {
+    op = 0x9E380000
+  }
+  ar_dnm(a, op | ar_ft(bits), d, n, 0)
+}
+
+; d = the float with the bits x, when the instruction can hold it: 16 steps of a power of two from
+; 1/8 to 16, and zero. Returns 0 and writes nothing when it cannot.
+@ ar_fmovi (a *%Asm, d s64, x s64, bits s64) b {
+  ? x == 0 {
+    ar_vzero(a, d)
+    ^ 1
+  }
+  ; the fraction has 4 bits, the exponent 1 and the opposite of 7 (of 4 for f32) copies of it
+  $~ frac s64 = 48
+  $~ copies s64 = 9
+  ? bits == 32 {
+    frac = 19
+    copies = 6
+  }
+  $ top s64 = (x >> (frac + 6)) & ((1 << copies) - 1)
+  $ half s64 = 1 << (copies - 1)
+  ? ((x & ((1 << frac) - 1)) != 0) || ((top != half) && (top != (half - 1))) {
+    ^ 0
+  }
+  $ low s64 = (x >> frac) & 127
+  $ sign s64 = (x >> (bits - 1)) & 1
+  ar_w(a, 0x1E201000 | ar_ft(bits) | (((sign << 7) | low) << 13) | d)
+  ^ 1
+}
+
+; 64 bits from a float register to a general one, and back
+@ ar_fmov_xd (a *%Asm, d s64, n s64) v {
+  ar_dnm(a, 0x9E660000, d, n, 0)
+}
+
+@ ar_fmov_dx (a *%Asm, d s64, n s64) v {
+  ar_dnm(a, 0x9E670000, d, n, 0)
+}
+
+; ---- vectors of 128 bits -----------------------------------------------------------------
+;
+; kind is "ps" (4 f32), "pd" (2 f64) or "d" (4 s32), as in x64.vibe
+
+@ ar_vzero (a *%Asm, d s64) v {
+  ar_w(a, 0x6F00E400 | d)
+}
+
+@ ar_vop_f (op %Str) s64 {
+  ? op == "+" {
+    ^ 0x4E20D400
+  } : ? op == "-" {
+    ^ 0x4EA0D400
+  } : ? op == "*" {
+    ^ 0x6E20DC00
+  } : ? op == "/" {
+    ^ 0x6E20FC00
+  }
+  ^ 0
+}
+
+@ ar_vop_d (op %Str) s64 {
+  ? op == "+" {
+    ^ 0x4EA08400
+  } : ? op == "-" {
+    ^ 0x6EA08400
+  } : ? op == "*" {
+    ^ 0x4EA09C00
+  } : ? op == "min" {
+    ^ 0x4EA06C00
+  } : ? op == "max" {
+    ^ 0x4EA06400
+  }
+  ^ 0
+}
+
+; d = n op m, lane by lane; min and max here only for whole numbers
+@ ar_vop (a *%Asm, op %Str, kind %Str, d s64, n s64, m s64) v {
+  $~ code s64 = 0
+  ? op == "&" {
+    code = 0x4E201C00
+  } : ? op == "|" {
+    code = 0x4EA01C00
+  } : ? op == "^" {
+    code = 0x6E201C00
+  } : ? kind == "d" {
+    code = ar_vop_d(op)
+  } : {
+    code = ar_vop_f(op)
+    ? (kind == "pd") && (code != 0) {
+      code = code | 0x00400000
+    }
+  }
+  ? code == 0 {
+    ar_die(\fmt("no vector operation {}", op))
+  }
+  ar_dnm(a, code, d, n, m)
+}
+
+; the bit of the f64 form of a vector instruction
+@ ar_vt (kind %Str) s64 {
+  ? kind == "pd" {
+    ^ 0x00400000
+  }
+  ^ 0
+}
+
+; all ones in each lane where n > m, else zeros (floats)
+@ ar_vgt (a *%Asm, kind %Str, d s64, n s64, m s64) v {
+  ar_dnm(a, 0x6EA0E400 | ar_vt(kind), d, n, m)
+}
+
+; each bit of d, 1 or 0, picks the bit of n or of m
+@ ar_vpick (a *%Asm, d s64, n s64, m s64) v {
+  ar_dnm(a, 0x6E601C00, d, n, m)
+}
+
+@ ar_vsqrt (a *%Asm, kind %Str, d s64, n s64) v {
+  ar_dnm(a, 0x6EA1F800 | ar_vt(kind), d, n, 0)
+}
+
+; the sign bit of every float lane turned round
+@ ar_vneg (a *%Asm, kind %Str, d s64, n s64) v {
+  ar_dnm(a, 0x6EA0F800 | ar_vt(kind), d, n, 0)
+}
+
+; n0 + n1, n2 + n3, m0 + m1, m2 + m3 (f32)
+@ ar_vpairs (a *%Asm, d s64, n s64, m s64) v {
+  ar_dnm(a, 0x6E20D400, d, n, m)
+}
+
+; the sum of the two lowest lanes, as one float
+@ ar_vpair (a *%Asm, d s64, n s64, bits s64) v {
+  ar_dnm(a, 0x7E30D800 | ar_ft(bits), d, n, 0)
+}
+
+; the sum of the four s32 lanes
+@ ar_vaddv (a *%Asm, d s64, n s64) v {
+  ar_dnm(a, 0x4EB1B800, d, n, 0)
+}
+
+; the field that names a lane, by the size of the lane
+@ ar_lane (kind %Str, lane s64) s64 {
+  ? kind == "pd" {
+    ^ ((lane << 4) | 8) << 16
+  }
+  ^ ((lane << 3) | 4) << 16
+}
+
+; every lane of d = one lane of n
+@ ar_vdup (a *%Asm, kind %Str, d s64, n s64, lane s64) v {
+  ar_dnm(a, 0x4E000400 | ar_lane(kind, lane), d, n, 0)
+}
+
+; every s32 lane of d = the general register n
+@ ar_vdup_w (a *%Asm, d s64, n s64) v {
+  ar_dnm(a, 0x4E040C00, d, n, 0)
+}
+
+; the float d = one lane of n
+@ ar_vget (a *%Asm, kind %Str, d s64, n s64, lane s64) v {
+  ar_dnm(a, 0x5E000400 | ar_lane(kind, lane), d, n, 0)
+}
+
+; the general register d = one s32 lane of n, with its sign
+@ ar_vget_s (a *%Asm, d s64, n s64, lane s64) v {
+  ar_dnm(a, 0x4E002C00 | ar_lane("d", lane), d, n, 0)
+}
+
+; the number of ones in the 64 bits of n; x is a float register for the work
+@ ar_popcnt (a *%Asm, d s64, n s64, x s64) v {
+  ar_fmov_dx(a, x, n)
+  ar_dnm(a, 0x0E205800, x, x, 0)                  ; per byte
+  ar_dnm(a, 0x0E31B800, x, x, 0)                  ; their sum
+  ar_fmov_xd(a, d, x)
+}

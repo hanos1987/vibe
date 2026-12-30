@@ -1,0 +1,18 @@
+; host.vibe: which system this program is built for, and the small rules that differ from one
+; system to another: macOS on Intel. The Linux one is ../host.vibe.
+
+$$ HOST_OS s64 = 2              ; 0 Linux, 1 Windows, 2 macOS
+$$ HOST_CPU s64 = 0             ; 0 x86-64, 1 an Apple chip
+
+; does the byte c separate the parts of a path
+@ path_sep (c u8) b {
+  ^ c == `/
+}
+
+; is p a whole path, one that does not start from the current folder
+@ path_abs (p %Str) b {
+  ? p.n == 0 {
+    ^ 0
+  }
+  ^ p.p[0] == `/
+}
