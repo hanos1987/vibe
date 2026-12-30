@@ -1,12 +1,12 @@
 # VIBE
 
-VIBE is a small programming language that uses symbols where other languages use words like `if`, `for` and `return`. It turns your code into tiny, fast Linux programs, and it doesn't need another compiler (the tool that turns code into a program) to do it. The VIBE compiler, `vibec`, is written in VIBE.
+VIBE is a small programming language that uses symbols where other languages use words like `if`, `for` and `return`. It turns your code into tiny, fast programs for Linux, Windows and Mac, and it doesn't need another compiler (the tool that turns code into a program) to do it. The VIBE compiler, `vibec`, is written in VIBE.
 
 VIBE was designed for AI models to write, which is why it uses short symbols and strict rules. People can read and write it too.
 
-You might like it if you enjoy working close to the machine, or want a single small file you can copy to another Linux PC and run.
+You might like it if you enjoy working close to the machine, or want a single small file you can copy to another computer of the same kind and run.
 
-It's a poor choice if you need Windows or Mac programs, or want the language to manage memory for you. See [what doesn't work yet](#what-doesnt-work-yet).
+It's a poor choice if you want the language to manage memory for you. See [what doesn't work yet](#what-doesnt-work-yet).
 
 ## Hello, world
 
@@ -27,7 +27,7 @@ Line by line:
 - `<<"std.vibe"` and `<<"heap.vibe"` bring in two parts of the standard library, the ready-made code that comes with VIBE. `\print` needs both.
 - `@! () s64 {` is where the program starts. `s64` says it hands back a whole number when it finishes.
 - `\print(...)` prints the text. `\n` ends the line.
-- `^ 0` returns 0, which tells Linux that all went well.
+- `^ 0` returns 0, which tells the system that all went well.
 
 Once you've [installed VIBE](#install), build and run it from the `vibe` folder:
 
@@ -85,6 +85,25 @@ VIBE is strict on purpose. `1 + 2 * 3` won't build until you write `1 + (2 * 3)`
 
 ## Install
 
+### Windows and Mac
+
+Get the compiler from the [newest release](https://github.com/hanos1987/vibe/releases/latest). That page has the steps, and says what to do when your computer warns about an unknown program.
+
+On a Mac, the commands on this page work as they are. On Windows, type them in Command Prompt like this, in the `vibe` folder:
+
+```bat
+bin\vibec.exe hello.vibe
+hello.exe
+```
+
+If Windows says that Smart App Control blocked it, use VIBE inside Ubuntu on Windows (WSL):
+
+1. Open the Start menu, type `PowerShell`, right-click it and choose **Run as administrator**. Type `wsl --install -d Ubuntu`, and restart the computer when it asks.
+2. Open **Ubuntu** from the Start menu. The first time, it asks you to make up a user name and a password.
+3. In the Ubuntu window, follow the Linux steps below.
+
+### Linux
+
 You need Linux on a 64-bit Intel or AMD processor (x86-64), and `git`.
 
 ```sh
@@ -138,11 +157,11 @@ The next table shows how big a program is when all it does is print one line. Th
 
 These are weak spots. They're being worked on and are planned to get better.
 
-- Native programs only run on Linux on x86-64. There's nothing for ARM, macOS or Windows yet.
+- Native programs are for x86-64 processors (from about 2013 or newer), and for Macs with an Apple chip. There's nothing for Linux or Windows on ARM yet.
+- Windows can't split a running program in two (`fork`), so programs that do that don't work there.
 - Some programs are a lot slower than in C. The two worst ones measured, both in [bench/fresh](bench/fresh), are `collatz`, which takes 2.2 times as long as C with `gcc` 16.2 at `-O2`, and `life`, which takes 1.6 times as long, or 4 times as long as C at `-O3`.
 - There's no package manager or editor plugin, and debuggers can't show you the source line.
 - Browser builds can't use threads, files, other programs or network sockets.
-- There's an older Python version of the compiler (without shaders) for Windows, but its installer hasn't been tested. You can also use a Linux virtual machine, or WSL on Windows.
 
 Some things work differently from many languages:
 

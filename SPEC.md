@@ -1226,11 +1226,12 @@ Stated plainly so nothing is inferred that is not there:
   source lines in `gdb`), no code formatter (`tools/restyle.py` only applies
   provably equivalent simplifications), no package manager, no language
   server.
-- **Targets:** the native backend emits x86-64 Linux only. The main `vibec`
-  compiler is a Linux x86-64 binary built in VIBE itself. A Python stage-0
-  compiler (`bootstrap/stage0/vibec0`, also used by `install.ps1` on Windows)
-  is included for the non-shader subset; running on Windows has not been
-  proven. `--backend=c` needs gcc or clang.
+- **Targets:** the native backend makes x86-64 programs for Linux, Windows
+  and macOS. Without `--target` they are for the system `vibec` runs on. On
+  Windows and macOS `\N(...)` calls the standard library's own version of the
+  Linux call; one it does not have returns -38 (ENOSYS). Windows has no
+  `fork`. 256-bit vectors need `--backend=c`, which makes Linux programs and
+  needs gcc or clang.
 - **WebAssembly (`--target=wasm`, `--target=web`):** threads are not there:
   `\clone`, and so `spawn` and `join`, are compile errors. Raw machine bytes
   (`\\[...]`) and variadic C calls are compile errors. The atomics `\cas`,
