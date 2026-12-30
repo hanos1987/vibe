@@ -10,3 +10,4 @@ t70_net  uses Linux socket syscalls (socket, connect, poll); no browser equivale
 t71_http  serves and fetches over Linux sockets in a forked child; no browser equivalent
 t73_jobs  uses process syscalls (fork, execve, pidfd, wait4); no browser equivalent
 t95_parallel_workers  exercises a Linux kernel thread exit
+macos_layer  tests files, processes, threads and sockets; no browser equivalent

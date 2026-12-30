@@ -714,7 +714,7 @@ $~ low [64]u8
     ? \110() != me {
       ex(1)
     }
-    nap(50)
+    nap(1000)
     ex(263)                        ; the low 8 bits: 7
   }
   ck("fork", kid > 0, kid)
