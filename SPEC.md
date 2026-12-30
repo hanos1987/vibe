@@ -1227,11 +1227,13 @@ Stated plainly so nothing is inferred that is not there:
   provably equivalent simplifications), no package manager, no language
   server.
 - **Targets:** the native backend makes x86-64 programs for Linux, Windows
-  and macOS. Without `--target` they are for the system `vibec` runs on. On
-  Windows and macOS `\N(...)` calls the standard library's own version of the
+  and macOS, and arm64 programs for Macs with an Apple chip. Without
+  `--target` they are for the system `vibec` runs on. On Windows and macOS
+  `\N(...)` calls the standard library's own version of the
   Linux call; one it does not have returns -38 (ENOSYS). Windows has no
   `fork`. 256-bit vectors need `--backend=c`, which makes Linux programs and
-  needs gcc or clang.
+  needs gcc or clang. Raw machine bytes (`\\[...]`) are x86-64 code, so they are
+  a compile error for Apple chips.
 - **WebAssembly (`--target=wasm`, `--target=web`):** threads are not there:
   `\clone`, and so `spawn` and `join`, are compile errors. Raw machine bytes
   (`\\[...]`) and variadic C calls are compile errors. The atomics `\cas`,
