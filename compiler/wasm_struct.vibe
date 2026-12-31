@@ -6,6 +6,8 @@
 ; or a value per vreg, so no iteration order can reach the output: every loop below walks the vregs
 ; in number order, or the blocks in reverse postorder, as the IR gives them.
 
+<<"deep.vibe"
+
 $$ WA_CTX_I s64 = 2
 
 ; a vector of n copies of v
@@ -672,6 +674,7 @@ $$ WA_CTX_I s64 = 2
 
 ; the children ys from index s on: a block around the rest, then the child's tree after its end
 @ wa_node_within (fg *%WF, x s64, ys *%Vec<s64>, s s64, ctx *%Vec<s64>) v {
+  deep_here()
   ? s >= ys.n {
     wa_block_body(fg, x)
     wa_terminator(fg, x, ctx)

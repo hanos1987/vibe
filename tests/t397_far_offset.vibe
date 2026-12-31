@@ -1,0 +1,34 @@
+; an address whose first part lies below 0 and whose constant brings it back: wasm once stopped there with
+; "memory access out of bounds".
+; out: 5 40 9
+; out: 7 11
+<<"std.vibe"
+<<"heap.vibe"
+
+@ far (m *s64, p s64) s64 {
+  ^ m[((p & 7) - 134217729) + 134217731]
+}
+
+@ ring (m *u8, i s64, back s64) u8 {
+  ^ m[(i - back) + 65536]
+}
+
+@ put_far (m *s32, p s64, x s32) v {
+  m[(p - 300000000) + 300000001] = x
+  ^
+}
+
+@! () s64 {
+  $~ m [16]s64
+  * i 0 16 {
+    m[i] = i * 5
+  }
+  put_far(*s32(&m[4]), argc(), 9)
+  \print("{} {} {}\n", far(&m[0], 7) / 9, far(&m[0], 14), m[5])
+  $~ b [32]u8
+  * i 0 32 {
+    b[i] = u8(i)
+  }
+  \print("{} {}\n", ring(&b[0], argc() + 6, 65536), ring(&b[0], 100, 65625))
+  ^ 0
+}

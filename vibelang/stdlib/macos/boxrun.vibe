@@ -24,7 +24,8 @@
 %Box { argv *%Str, nargv s64, secs s64, cpu_secs s64, mem s64, file_max s64, out_max s64, low b }
 
 ; code is the exit status when sig is 0. late: it was stopped after secs. text is how many bytes
-; it wrote, shown or not, and cut says that some were not shown.
+; it wrote, shown or not, and cut says that some were not shown: they were too many, or this
+; program's stdout took no more (a full disk). The latter counts as a failed print (print_failed).
 %BoxEnd { code s64, sig s64, late b, text s64, cut b, wall_ns s64 }
 
 %BoxLimit { soft s64, hard s64 }
@@ -156,35 +157,39 @@ $$ BOX_ALL s64 = 0x7FFFFFFFFFFFFFFF
 ; pass on n bytes of text, as far as out_max allows
 @ box_show (x *%Box, end *%BoxEnd, p *u8, n s64) v {
   $ room s64 = min(n, x.out_max - min(end.text, x.out_max))
-  $~ done s64 = 0
-  * done < room {
-    $ k s64 = wr(1, &p[done], room - done)
-    ? (k <= 0) && (k != EINTR) {
-      *<
-    }
-    done += max(k, 0)
-  }
   end.text += n
   ? room < n {
     end.cut = 1
+  }
+  ?? write_all(1, p, room) {
+    |Ok(k) {
+    }
+    |Err(e) {
+      end.cut = 1
+      ? e != PR_EPIPE {
+        \cas(&print_err, 0, -e)
+      }
+    }
   }
 }
 
 @ boxrun (x *%Box) %Res<%BoxEnd, s64> {
   $~ end %BoxEnd
-  ? x.nargv < 1 {
-    ^ %Res|Err(-22)
+  $~ c %Cmd = %Cmd{ argv: x.argv, nargv: x.nargv, envs: *%Str(0), nenvs: 0, cwd: "", timeout_ms: 0 }
+  $~ y %PrExec
+  ~ pr_drop(&y)
+  $~ bad s64 = pr_prep(&c, &y)      ; later the errno when a look at the memory failed
+  ? bad < 0 {
+    ^ %Res|Err(bad)
   }
-  $ exe %Str = pr_find(x.argv[0], pr_path(%Cmd{ argv: x.argv, nargv: x.nargv, envs: *%Str(0), nenvs: 0, cwd: "", timeout_ms: 0 }))!
-  $ path *u8 = fs_cstr(exe)
-  $ av **u8 = **u8(alloc((x.nargv + 1) * 8))
-  * i 0 x.nargv {
-    av[i] = fs_cstr(x.argv[i])
+  $ buf *u8 = new(65536)
+  ~ del(buf)
+  $ room *u8 = new(BOX_PIDS * 4)
+  ~ del(room)
+  ? (buf == *u8(0)) || (room == *u8(0)) {
+    ^ %Res|Err(FS_ENOMEM)
   }
-  av[x.nargv] = *u8(0)
-  $ base *s64 = *s64(__sp)
-  $ nn s64 = base'
-  $ ep **u8 = **u8(&base[(nn + 2)])
+  $ pids *s32 = *s32(room)
   $ nul s64 = fo("/dev/null".p, O_RDONLY | O_CLOEXEC, 0)
   ? nul < 0 {
     ^ %Res|Err(nul)
@@ -210,8 +215,6 @@ $$ BOX_ALL s64 = 0x7FFFFFFFFFFFFFFF
     box_shut(&go[0])
     ^ %Res|Err(lr)
   }
-  $ buf *u8 = alloc(65536)
-  $ pids *s32 = *s32(alloc(BOX_PIDS * 4))
   $ from s64 = s64(fds[0])
   $ start s64 = now_ns()
   $ kid s64 = fork()
@@ -234,10 +237,8 @@ $$ BOX_ALL s64 = 0x7FFFFFFFFFFFFFFF
     box_limit(0, x.cpu_secs, x.cpu_secs + 1)    ; at the hard limit the kernel sends 9, not 24
     box_limit(1, x.file_max, x.file_max)
     box_limit(4, 1, 1)              ; no crash dumps: with 0, a dump may still go to a program
-    dup2(nul, 0)
-    dup2(s64(fds[1]), 1)
-    dup2(s64(fds[1]), 2)
-    exec(path, av, ep)
+    pr_ends(nul, s64(fds[1]), s64(fds[1]))
+    exec(&y.path[0], y.argv, y.envp)
     ex(127)
   }
   fc(nul)
@@ -266,7 +267,6 @@ $$ BOX_ALL s64 = 0x7FFFFFFFFFFFFFFF
     ^ %Res|Err(guard)
   }
   $~ look s64 = start               ; when to look at the memory again
-  $~ bad s64 = 0                    ; the errno when that failed
   $~ open b = 1
   $~ gone b = 0
   * !gone {

@@ -16,6 +16,7 @@
 ;   lower_all(f)            the program: every function, in order; then the startup code of the
 ;                           entry function is built in lower_fn
 
+<<"deep.vibe"
 <<"ir.vibe"
 <<"front.vibe"
 <<"lower_os.vibe"
@@ -195,6 +196,7 @@
     f.tbind = smnew<s64>()
   }
   f.lowering = 0
+  f.file = ""   ; what follows is not about one file
   ; the shader pass runs on a shader program that type checked
   ? f.shader && (f.errs.n == 0) {
     shader_pass(f)
@@ -228,6 +230,7 @@
 
 ; the names whose address is taken anywhere in the tree under node v (Front.addr_taken)
 @ taken_walk (a *%Ast, v s64, out *%SMap<s64>) v {
+  deep_here()
   $ x %Val = a.vals.p[v]
   ? x.k == V_NODE {
     $ n s64 = x.n
@@ -355,6 +358,7 @@
 
 ; Front.block: the statements in a new scope
 @ block (f *%Front, stmts %Vec<s64>) v {
+  deep_here()
   $ saved s64 = f.cur_scope
   f.cur_scope = scope_new(f, saved)
   f.dn += 1
@@ -426,6 +430,7 @@
 
 ; Front.returns: true when control cannot fall out of the bottom of the statements
 @ returns (f *%Front, body s64) b {
+  deep_node(f.ast, body)
   $ a *%Ast = f.ast
   $ stmts %Vec<s64> = node_items(a, body)
   * k 0 stmts.n {
@@ -480,6 +485,7 @@
 
 ; Front.has_break: a break in the statements, not counting one in a nested loop
 @ has_break (f *%Front, body s64) b {
+  deep_node(f.ast, body)
   $ a *%Ast = f.ast
   $ stmts %Vec<s64> = node_items(a, body)
   * k 0 stmts.n {
@@ -511,6 +517,7 @@
 
 ; Front.stmt, for each statement kind
 @ stmt (f *%Front, s s64) v {
+  deep_node(f.ast, s)
   ? f.dead {
     ^
   }
@@ -568,7 +575,7 @@
     ^
   }
   ? kd == K_EXPRSTMT {
-    $ er RV = rval(f, fnode_opt(a, s, "expr"), -1)
+    $ er RV = rval_any(f, fnode_opt(a, s, "expr"), -1)
     ^
   }
   ? kd == K_ASMBYTES {
@@ -760,14 +767,14 @@
     em(f, "ret", 0, kbool(f, 0), 0, 0, 0)
     ^
   }
-  $~ r RV = rval(f, value, f.cur_ret)
+  $~ r RV = rval_any(f, value, f.cur_ret)
   assignable(f, s, f.cur_ret, r.t)
   ? tagg(f, f.cur_ret) {
     em(f, "memcpy", kint(f, f.cur_sret), kvr(f, r.v), kint(f, tsz(f, f.cur_ret)), 0, 0)
     run_defers(f, 0)
     em(f, "ret", kint(f, f.cur_sret), kbool(f, 0), 0, 0, 0)
   } : {
-    ? f.dl.n > 0 {
+    ? (f.dl.n > 0) && (r.v >= 0) {
       ; the value is fixed before the deferred code runs
       $ keep s64 = newv(f, f.cur_ret)
       em(f, "mov", kint(f, keep), kint(f, r.v), 0, 0, 0)
@@ -1293,6 +1300,7 @@
 
 ; Front.lval: the address of an assignable expression, and its type
 @ lval (f *%Front, e0 s64) %RV {
+  deep_node(f.ast, e0)
   $ r RV = lval_body(f, e0)
   ? f.cur_shf && (!f.dead) {
     f.ast.nodes.p[e0].ty = r.t
@@ -1405,7 +1413,7 @@
     ^ %RV{ v: r, t: elem }
   }
   front_at(f, e, "not assignable")
-  ^ %RV{ v: -1, t: -1 }
+  ^ dead_rv(f)
 }
 
 ; Front.field_base: the address of the struct a field access applies to (auto-derefs *%S)
@@ -1553,6 +1561,7 @@
 
 ; is e a literal, or a minus on one (Front.is_lit)
 @ is_lit (a *%Ast, e s64) b {
+  deep_node(a, e)
   $ kd s64 = a.nodes.p[e].kind
   ? (kd == K_UN) && seq(fstr(a, e, "op"), "-") {
     ^ is_lit(a, fnode_opt(a, e, "a"))
@@ -1561,8 +1570,36 @@
 }
 
 ; Front.rval: the value of expression e0 (its vreg and type); want is the type it is expected
-; to have, or -1 for none
+; to have, or -1 for none. A void value has no vreg (-1), which the IR cannot hold. Where one is
+; used all the same, as in [f()] (that has always compiled), it gets one that holds 0. WGSL has no
+; vregs; a shader function built for the CPU has them and needs this too
 @ rval (f *%Front, e0 s64, want s64) %RV {
+  deep_node(f.ast, e0)
+  $~ r RV = rval_body(f, e0, want)
+  ? f.cur_shf && (!f.dead) {
+    f.ast.nodes.p[e0].ty = r.t
+  }
+  ? r.v < 0 {
+    r.v = void_reg(f)
+  }
+  ^ r
+}
+
+; rval's vreg for a void value, or -1 still where none may be made. A function of its own, to keep
+; rval's stack frame small
+@ void_reg (f *%Front) s64 {
+  ? f.dead || (f.shwgsl && f.cur_shf) {
+    ^ -1
+  }
+  $ v s64 = fv_new(f, 0)
+  em(f, "const", kint(f, v), kint(f, 0), 0, 0, 0)
+  ^ v
+}
+
+; the same for a statement or a return, which drop the value: a void one keeps no vreg. Not rval
+; with this on top, because every level of nesting would pay for one more stack frame
+@ rval_any (f *%Front, e0 s64, want s64) %RV {
+  deep_node(f.ast, e0)
   $ r RV = rval_body(f, e0, want)
   ? f.cur_shf && (!f.dead) {
     f.ast.nodes.p[e0].ty = r.t
@@ -1739,7 +1776,7 @@
     ^ rv_arrlit(f, e, want)
   }
   front_fail(f, "internal: unhandled expression")
-  ^ %RV{ v: -1, t: -1 }
+  ^ dead_rv(f)
 }
 
 ; the value of an integer literal, as a Big
@@ -1939,6 +1976,14 @@
       ^ %RV{ v: nv, t: want }
     }
   }
+  ? seq(op, "-") && (a.nodes.p[ae].kind == K_INTLIT) && (want >= 0) && (tk(f, want) == TY_INT) {
+    $ lit %Big = int_bg(a, ae)
+    $ nl %Big = bg_neg(&lit)
+    ? !fe_fits(f, &nl, want) {
+      front_at(f, e, \fmt("{} does not fit in {}", bg_dec_text(&nl), ts(f, want)))
+      ^ dead_rv(f)
+    }
+  }
   ? seq(op, "!") {
     $ r RV = rval(f, ae, tp(f, "b"))
     ? sh_bvec(f, r.t) {
@@ -1999,7 +2044,7 @@
     ^ %RV{ v: d5, t: v.t }
   }
   front_fail(f, \fmt("internal: unary {}", pyrepr(op)))
-  ^ %RV{ v: -1, t: -1 }
+  ^ dead_rv(f)
 }
 
 ; a binary operator: && and || short-circuit; the rest go through finish_bin

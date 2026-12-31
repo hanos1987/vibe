@@ -1,0 +1,230 @@
+; bytes that are copied while a signal hits the process every 300 microseconds, with a handler
+; that doesn't restart calls: through pipes, files, a socket and a captured child. Nothing may
+; be lost or doubled.
+; out: copied through a pipe 1000003 whole
+; out: copier 0
+; out: reads were interrupted 1
+; out: read_all 500000 whole
+; out: write_file, read_file 500000 whole
+; out: files 0
+; out: tcp_send, tcp_read 1000003 whole
+; out: sender 0
+; out: socket 0
+; out: run, standard output 200000 whole
+; out: run, standard error 200000 whole
+; out: run, exit code 3
+; out: captured 0
+; exit: 0
+<<"lib/os_no.vibe"
+<<"net.vibe"
+<<"proc.vibe"
+
+@ num (r %Res<s64, s64>) s64 {
+  ?? r {
+    |Ok(n) {
+      ^ n
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+  ^ 0
+}
+
+@ say (what %Str, x s64) v {
+  ps(what)
+  ps(" ")
+  pnl(x)
+  ^
+}
+
+; write the first n bytes of d to fd: the first half without a stop, so that whoever copies them
+; waits for room, the rest with pauses, so that he waits for bytes
+@ source (fd s64, d *u8, n s64) v {
+  $~ at s64 = 0
+  * at < n {
+    at += max(0, \1(fd, &d[at], min(20011, n - at)))
+    ? at > (n / 2) {
+      os_rest(1500)
+    }
+  }
+  ^
+}
+
+; the child that copies in to out, 9000 bytes at a time. shared[0] counts the interrupted reads.
+@ copier (in s64, out s64, shared *s64) %Res<s64, s64> {
+  $~ buf [9000]u8
+  $ t s64 = os_tick(300)
+  * 1 {
+    $ n s64 = rd(in, &buf[0], 9000)
+    ? n == EINTR {
+      \xadd(&shared[0], 1)
+      *>
+    }
+    ? n < 0 {
+      ^ %Res|Err(n)
+    }
+    ? n == 0 {
+      *<
+    }
+    $ w s64 = write_all(out, &buf[0], n)!
+  }
+  os_tock(t)
+  ^ %Res|Ok(0)
+}
+
+@ copy_test (d *u8) v {
+  $ shared *s64 = *s64(\9(0, 4096, 3, 33, -1, 0))
+  $ last s64 = 1000002
+  $~ p [2]s32
+  $~ q [2]s32
+  ; room for more than the copier takes at once, so that its writes are longer than a page
+  os_pipe(&p[0], 65536)
+  $ a s64 = os_kid()
+  ? a == 0 {
+    os_shut(s64(p[0]))
+    source(s64(p[1]), d, last)
+    ; the last byte waits until a signal has interrupted the copier while it waits in rd
+    * \load(&shared[0]) == 0 {
+      os_rest(1000)
+    }
+    \1(s64(p[1]), &d[last], 1)
+    ex(0)
+  }
+  os_shut(s64(p[1]))
+  os_pipe(&q[0], 4096)
+  $ k s64 = os_kid()
+  ? k == 0 {
+    os_shut(s64(q[0]))
+    ex(-num(copier(s64(p[0]), s64(q[1]), shared)))
+  }
+  os_shut(s64(p[0]))
+  os_shut(s64(q[1]))
+  $~ s %OsSum = os_new()
+  $~ buf [3001]u8
+  ; a slow start: the copier's writes wait for room, and signals cut them short
+  * i 0 100 {
+    os_feed(&s, &buf[0], max(0, \0(s64(q[0]), &buf[0], 3001)))
+    os_rest(700)
+  }
+  os_take(s64(q[0]), &s, 3001, 10)
+  os_shut(s64(q[0]))
+  os_tell("copied through a pipe", &s, 1000003)
+  say("copier", os_end(k))
+  os_end(a)
+  say("reads were interrupted", s64(\load(&shared[0]) > 0))
+  ^
+}
+
+; read_all from a pipe, then write_file and read_file on a file in memory
+@ file_test (d *u8) %Res<s64, s64> {
+  $~ p [2]s32
+  os_pipe(&p[0], 4096)
+  $ a s64 = os_kid()
+  ? a == 0 {
+    source(s64(p[1]), d, 500000)
+    ex(0)
+  }
+  os_shut(s64(p[1]))
+  $ t s64 = os_tick(300)
+  $ got %Str = read_all(s64(p[0]))!
+  $ fd s64 = os_memfile()
+  $ w s64 = write_file(os_path(fd), got)!
+  $ back %Str = read_file(os_path(fd))!
+  os_tock(t)
+  $~ s %OsSum = os_new()
+  os_feed(&s, got.p, got.n)
+  os_tell("read_all", &s, 500000)
+  s = os_new()
+  os_feed(&s, back.p, back.n)
+  os_tell("write_file, read_file", &s, 500000)
+  ^ %Res|Ok(os_end(a))
+}
+
+@ sender (port s64, d *u8) %Res<s64, s64> {
+  $ t s64 = os_tick(300)
+  $ fd s64 = tcp_dial("127.0.0.1", port, OS_LONG)!
+  $ n s64 = tcp_send(fd, d, 1000003, OS_LONG)!
+  os_tock(t)
+  ^ %Res|Ok(n - 1000003)
+}
+
+@ socket_test (d *u8) %Res<s64, s64> {
+  $ lfd s64 = tcp_listen("127.0.0.1", 0)!
+  $~ small s32 = 4096
+  \54(lfd, 1, 8, &small, 4)
+  $ port s64 = tcp_port(lfd)!
+  $ k s64 = os_kid()
+  ? k == 0 {
+    ex(-num(sender(port, d)))
+  }
+  $ t s64 = os_tick(300)
+  $ fd s64 = tcp_accept(lfd, OS_LONG)!
+  $~ s %OsSum = os_new()
+  $~ buf [8192]u8
+  * 1 {
+    $ n s64 = tcp_read(fd, &buf[0], 8192, OS_LONG)!
+    ? n == 0 {
+      *<
+    }
+    os_feed(&s, &buf[0], n)
+    ? (s.n % 16) == 0 {
+      os_rest(1000)
+    }
+  }
+  os_tock(t)
+  os_tell("tcp_send, tcp_read", &s, 1000003)
+  say("sender", os_end(k))
+  ^ %Res|Ok(0)
+}
+
+; this same program, run by run(): 200000 bytes on each stream, then exit code 3
+@ emit () s64 {
+  $ d *u8 = os_fill(200000)
+  * i 0 100 {
+    \1(1, &d[i * 2000], 2000)
+    \1(2, &d[i * 2000], 2000)
+    os_rest(300)
+  }
+  ^ 3
+}
+
+@ run_test () %Res<s64, s64> {
+  $~ a [2]%Str = ["/proc/self/exe", "emit"]
+  $ t s64 = os_tick(1000)
+  $ r %Run = run(&a[0], 2, 0)!
+  os_tock(t)
+  $~ s %OsSum = os_new()
+  os_feed(&s, r.out.p, r.out.n)
+  os_tell("run, standard output", &s, 200000)
+  s = os_new()
+  os_feed(&s, r.err.p, r.err.n)
+  os_tell("run, standard error", &s, 200000)
+  say("run, exit code", r.code + (r.sig * 1000))
+  ^ %Res|Ok(0)
+}
+
+@! () s64 {
+  os_dog(OS_DOG)
+  ? argc() == 2 {
+    ^ emit()
+  }
+  os_tick_on()
+  $ d *u8 = os_fill(1000003)
+  copy_test(d)
+  $ names [3]%Str = ["files", "socket", "captured"]
+  * i 0 3 {
+    $ k s64 = os_kid()
+    ? k == 0 {
+      ? i == 0 {
+        ex(-num(file_test(d)))
+      }
+      ? i == 1 {
+        ex(-num(socket_test(d)))
+      }
+      ex(-num(run_test()))
+    }
+    say(names[i], os_end(k))
+  }
+  ^ 0
+}

@@ -221,6 +221,25 @@
           }
         }
         f.funcs.p[k].pars = keep
+        ; what only made numbers that nothing needs still reads them, and a later pass could make such a number one with
+        ; another that is needed: so it goes now, each instruction into one that reads nothing
+        L.n = 0
+        $ i0 s64 = f.funcs.p[k].i0
+        $ i1 s64 = f.funcs.p[k].i1
+        * i i0 i1 {
+          vpush(&L, f.ins.p[i])
+        }
+        $~ d %Need = opt_needs(f, k, &L, 1)
+        * i i0 i1 {
+          $ x %Ins = f.ins.p[i]
+          ? opt_pure(x.k) && (OPT_DEF_O1[x.k] == 1) && (x.o1 != 0) && (d.live.p[ivn(f, x.o1)] == 0) {
+            f.ins.p[i] = ins_new("const", x.o1, kint(f, 0), 0, 0, 0)
+            ? f.vfl.p[f.funcs.p[k].vbase + ivn(f, x.o1)] != 0 {
+              f.ins.p[i] = ins_new("fconst", x.o1, kflt(f, 0.0), kint(f, 64), 0, 0)
+            }
+          }
+        }
+        nd_free(&d)
       }
     }
   }
