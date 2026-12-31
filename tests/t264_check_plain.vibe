@@ -1,0 +1,22 @@
+; out: 3
+; out: 9
+; out: 5
+; out: 7
+; out: 2.0
+; out: yes
+; --check builds a program that uses \min, \max, \clamp, \abs, \select or \floor, as a build without it does. Until
+; 0.6.1 it wrote no program, said nothing and ended with 0.
+<<"heap.vibe"
+
+@! () s64 {
+  $~ a [4]s32 = [3, 9, 5, 0 - 7]
+  $~ x f32 = 2.75
+  $ i = s64(\min(a[0], 2))
+  \print("{}\n", \min(a[0], a[1]))
+  \print("{}\n", \max(a[i - 1], a[2]))
+  \print("{}\n", \clamp(a[1], 0, 5))
+  \print("{}\n", \abs(a[3]))
+  \print("{.1}\n", \floor(x))
+  println(\select("no", "yes", a[i] == 5))
+  ^ 0
+}

@@ -162,7 +162,8 @@
   $~ ts %TSpec
   \228(0, &ts)
   $ age s64 = ts.sec - st2.mtime
-  say("times", (age >= -2) && (age < 60) && (mtime_ns(y)! >= mtime_ns(lf2)!))
+  $ same b = mtime_ns(y)! == ((st2.mtime * 1000000000) + st2.mtime_ns)
+  say("times", (age >= -2) && (age < 60) && same && (st2.mtime_ns >= 0) && (st2.mtime_ns < 1000000000) && (mtime_ns(y)! >= mtime_ns(lf2)!))
 
   ; seek
   $ q s64 = open_fd(y, O_RDWR, 0)!

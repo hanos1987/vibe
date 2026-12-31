@@ -1,0 +1,492 @@
+; What the library does on a Mac when something runs out: file numbers, processes, memory. t217, t219
+; and t241 check it on Linux, with /proc and files in memory. Every limit is set in a child of its own.
+; RLIMIT_AS counts here what the program itself has asked for, without the libraries of the system.
+; Memory is measured twice: the whole program in MB, and what the library itself holds, in steps of
+; 100 bytes for each child.
+; out: a leak of 2 MB is seen 1
+; out: a leak of 500 bytes a child is seen 1, one that is given back 0
+; out: 200 children, memory grown 0 MB, 0 for each child
+; out: 200 children with 3000 bytes each, given back, 600000 bytes, memory grown 0 MB, 0 for each child
+; out: 200 jobs, memory grown 0 MB, 0 for each job
+; out: argument with a NUL -22 -22, environment -22, folder too long -36, empty name -2
+; out: environment [A=1|B=two|] 0
+; out: pr_find /bin/sh ./x -2
+; out: too much output -12 -12, afterwards 0 [ab]
+; out: jparse, many values: out of memory, afterwards 1
+; out: jparse, one long string: out of memory, afterwards 1
+; out: b64_dec: base64: out of memory, afterwards 1
+; out: jparse, many members: out of memory, afterwards 1
+; out: jparse, one long number: out of memory, afterwards 1
+; out: jlines: out of memory, afterwards 1
+; out: jstr: out of memory, exit code 1
+; out: b64_enc: out of memory, exit code 1
+; out: hexenc: out of memory, exit code 1
+; out: no file numbers: read_file -24, write_file -24, ls -24
+; out: no file numbers: tcp_listen -24, tcp_dial -24, tcp_accept -24
+; out: room again: the connection was kept 1
+; out: one file number: read_file, five times 5
+; out: run with 0 file numbers -24, free as before 1
+; out: run with 1 file numbers -24, free as before 1
+; out: run with 2 file numbers -24, free as before 1
+; out: run with 3 file numbers -24, free as before 1
+; out: run with 4 file numbers -24, free as before 1
+; out: run with 5 file numbers 7, free as before 1
+; out: no processes: fork -11
+; out: no processes: run -11, free as before 1
+; out: no processes: a job -11
+; out: no memory: mm gives 0 1, spawn gives 0 1, conn_open -12, free as before 1
+; out: no memory: parallel_blocks 0, blocks done once 40, by this thread 40
+; out: what ended wrongly 0
+; out: children left over 0
+; exit: 0
+<<"room.vibe"
+<<"jobs.vibe"
+<<"net.vibe"
+<<"parallel.vibe"
+<<"heap.vibe"
+<<"json.vibe"
+<<"base64.vibe"
+<<"sha256.vibe"
+
+$~ dir %Str = ""
+
+; the most memory this program has had, in KB
+@ peak () s64 {
+  $~ use [18]s64
+  \98(0, &use[0])
+  ^ use[4]
+}
+
+; the bytes that the library holds: all it has mapped, less what is left of the block that alloc()
+; hands out from, which sys.vibe counts in the high 16 bits of arena, 16 bytes each. new() takes from
+; there too when no block has been given back. Memory of the system's own C functions is not in it.
+@ held () s64 {
+  ^ \load(&__m_mapped) - (s64(u64(\load(&arena)) >> 48) * 16)
+}
+
+; what has been added since, for each of 200 children, in steps of 100 bytes
+@ each (since s64) s64 {
+  ^ ((held() - since) / 20000) * 100
+}
+
+@ cmd (a *%Str, n s64) %Cmd {
+  ^ %Cmd{ argv: a, nargv: n, envs: *%Str(0), nenvs: 0, cwd: "", timeout_ms: OS_LONG }
+}
+
+; the exit code, or the error
+@ code (r %Res<%Run, s64>) s64 {
+  ?? r {
+    |Ok(x) {
+      ^ x.code + (x.sig * 1000)
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+}
+
+; this program as its own child: write so many bytes, or show the environment
+@ child () s64 {
+  ? arg(1) == "write" {
+    $~ left s64 = nat(arg(2))
+    $~ t [4096]u8
+    set(&t[0], `a, 4096)
+    t[1] = `b
+    * left > 0 {
+      $ k s64 = wr(1, &t[0], min(left, 4096))
+      ? k <= 0 {
+        ^ 1
+      }
+      left -= k
+    }
+  }
+  ? arg(1) == "env" {
+    $~ i s64 = 0
+    * envp(i) != *u8(0) {
+      \print("{}|", envp(i))
+      i += 1
+    }
+  }
+  ^ 0
+}
+
+; ---- children and memory ----------------------------------------------------------------------------
+
+@ children () v {
+  $~ m s64 = peak()
+  * i 0 20000 {
+    \store(*s64(alloc(104)), i)
+  }
+  \print("a leak of 2 MB is seen {}\n", (peak() - m) >= 1024)
+
+  $~ h s64 = held()
+  * i 0 200 {
+    alloc(500)
+  }
+  $ lost s64 = each(h)
+  del(new(500))
+  h = held()
+  * i 0 200 {
+    del(new(500))
+  }
+  \print("a leak of 500 bytes a child is seen {}, one that is given back {}\n", s64(lost >= 500), each(h))
+
+  $ far *u8 = mm(6000)
+  set(far, `/, 5000)
+  $~ a [2]%Str = ["/usr/bin/true", ""]
+  a[1] = %Str{ p: far, n: 2000 }
+  $ c %Cmd = cmd(&a[0], 2)
+  $~ bad s64 = code(pspawn(c))
+  m = peak()
+  h = held()
+  * i 0 200 {
+    bad += code(pspawn(c))
+  }
+  \print("{} children, memory grown {} MB, {} for each child\n", 200 - bad, (peak() - m) / 1024, each(h))
+
+  $~ o [2]%Str = ["/bin/echo", ""]
+  o[1] = %Str{ p: far, n: 2999 }
+  $~ total s64 = 0
+  m = peak()
+  h = held()
+  * i 0 200 {
+    ?? pspawn(cmd(&o[0], 2)) {
+      |Ok(r) {
+        total += r.out.n
+        del(r.out.p)
+        del(r.err.p)
+      }
+      |Err(e) {
+        bad += 1
+      }
+    }
+  }
+  \print("{} children with 3000 bytes each, given back, {} bytes, memory grown {} MB, {} for each child\n", 200 - bad, total, (peak() - m) / 1024, each(h))
+
+  $~ jobs [4]%Cmd
+  $~ res [4]%JobRes
+  * i 0 4 {
+    jobs[i] = c
+  }
+  m = peak()
+  h = held()
+  * i 0 50 {
+    bad += num(jobs_run(&jobs[0], 4, 2, &res[0]))
+    * j 0 4 {
+      bad += res[j].spawn_err + res[j].code + res[j].sig
+    }
+  }
+  \print("{} jobs, memory grown {} MB, {} for each job\n", 200 - bad, (peak() - m) / 1024, each(h))
+
+  $~ n [2]%Str = ["/proc/self/exe", "wri\0te"]
+  jobs[0] = cmd(&n[0], 2)
+  num(jobs_run(&jobs[0], 1, 1, &res[0]))
+  \print("argument with a NUL {} {}, ", code(pspawn(jobs[0])), res[0].spawn_err)
+  $~ ev [2]%Str = ["A=1", "B=\0two"]
+  $~ s [2]%Str = ["/proc/self/exe", "env"]
+  $~ ce %Cmd = cmd(&s[0], 2)
+  ce.envs = &ev[0]
+  ce.nenvs = 2
+  $~ cc %Cmd = c
+  cc.cwd = %Str{ p: far, n: 5000 }
+  $~ none [1]%Str = [""]
+  \print("environment {}, folder too long {}, empty name {}\n", code(pspawn(ce)), code(pspawn(cc)), code(pspawn(cmd(&none[0], 1))))
+  ev[1] = "B=two"
+  ?? pspawn(ce) {
+    |Ok(r) {
+      \print("environment [{}] {}\n", r.out, r.code)
+    }
+    |Err(e) {
+      \print("environment {}\n", e)
+    }
+  }
+
+  $ names [3]%Str = ["sh", "./x", "no such program"]
+  ps("pr_find")
+  * i 0 3 {
+    ?? pr_find(names[i], "/no/such/folder:/bin") {
+      |Ok(p) {
+        \print(" {}", p)
+      }
+      |Err(e) {
+        \print(" {}", e)
+      }
+    }
+  }
+  nl()
+
+  ; room for 40 MB, and a child that writes 60 MB. The limit is this process's and its children's
+  os_limit(9, 41943040)
+  $~ w [3]%Str = ["/proc/self/exe", "write", "60000000"]
+  $ e1 s64 = code(pspawn(cmd(&w[0], 3)))
+  jobs[0] = cmd(&w[0], 3)
+  num(jobs_run(&jobs[0], 1, 1, &res[0]))
+  del(res[0].out.p)
+  \print("too much output {} {}, ", e1, res[0].spawn_err)
+  w[2] = "2"
+  ?? pspawn(cmd(&w[0], 3)) {
+    |Ok(r) {
+      \print("afterwards {} [{}]\n", r.code, r.out)
+    }
+    |Err(e) {
+      \print("afterwards {}\n", e)
+    }
+  }
+}
+
+; ---- no memory for a text -----------------------------------------------------------------------------
+
+; text n bytes long: head, then unit over and over, then tail
+@ made (n s64, head %Str, unit %Str, tail %Str) %Str {
+  $ p *u8 = mm(n + 100)
+  $~ m s64 = head.n
+  cp(p, head.p, head.n)
+  * m < (n - (unit.n + tail.n)) {
+    cp(p + m, unit.p, unit.n)
+    m += unit.n
+  }
+  cp(p + m, tail.p, tail.n)
+  ^ %Str{ p: p, n: m + tail.n }
+}
+
+; what was given back is enough for 8 MB in blocks as small as a value
+@ after () b {
+  $~ all **u8 = **u8(0)
+  * i 0 250000 {
+    $ q **u8 = **u8(new(32))
+    ? q == **u8(0) {
+      ^ 0
+    }
+    q' = *u8(all)
+    all = q
+  }
+  * all != **u8(0) {
+    $ q **u8 = all
+    all = **u8(q')
+    del(*u8(q))
+  }
+  ^ 1
+}
+
+@ parse (what %Str, s %Str) v {
+  ; the text itself, and 40 MB more
+  os_limit(9, s.n + 40000000)
+  ?? jparse(s) {
+    |Ok(v) {
+      \print("jparse, {}: parsed\n", what)
+    }
+    |Err(e) {
+      \print("jparse, {}: {}, afterwards {}\n", what, e.msg, after())
+    }
+  }
+}
+
+@ texts (i s64) v {
+  ? i == 0 {
+    parse("many values", made(6000000, "[", "1,", "1]"))
+  }
+  ? i == 1 {
+    parse("one long string", made(50000000, "\"", "a", "\""))
+  }
+  ? i == 2 {
+    $ s %Str = made(80000000, "", "AAAA", "")
+    os_limit(9, s.n + 40000000)
+    ?? b64_dec(ssub(s, 0, s.n - (s.n % 4))) {
+      |Ok(v) {
+        ps("b64_dec: decoded\n")
+      }
+      |Err(e) {
+        \print("b64_dec: {}, afterwards {}\n", e, after())
+      }
+    }
+  }
+  ? i == 3 {
+    parse("many members", made(6000000, "{", "\"k\":[],", "\"k\":[]}"))
+  }
+  ? i == 4 {
+    parse("one long number", made(50000000, "1", "0", ""))
+  }
+  ? i == 5 {
+    $ s %Str = made(6000000, "", "1\n", "")
+    os_limit(9, s.n + 40000000)
+    ?? jlines(s) {
+      |Ok(v) {
+        ps("jlines: parsed\n")
+      }
+      |Err(e) {
+        \print("jlines: {}, afterwards {}\n", e.msg, after())
+      }
+    }
+  }
+  ? i > 5 {
+    ; these have no error to give: the program ends
+    $ names [3]%Str = ["jstr", "b64_enc", "hexenc"]
+    $~ p [2]s32
+    os_pipe(&p[0], 0)
+    $ s %Str = made(50000000, "1", "0", "")
+    $ k s64 = os_kid()
+    ? k == 0 {
+      dup2(s64(p[1]), 2)
+      os_limit(9, s.n + 40000000)
+      $~ v %JV = %JV|Str(s)
+      ? i == 6 {
+        jstr(&v)
+      } : ? i == 7 {
+        b64_enc(s)
+      } : {
+        hexenc(s.p, s.n)
+      }
+      ex(0)
+    }
+    $~ said [100]u8
+    $ e s64 = os_end(k)
+    $ n s64 = rd(s64(p[0]), &said[0], 100)
+    \print("{}: {}, exit code {}\n", names[i - 6], %Str{ p: &said[0], n: max(n - 1, 0) }, e)
+  }
+}
+
+; ---- no file numbers --------------------------------------------------------------------------------
+
+; the exit code of a small program that ends with 7, or the error
+@ run7 () s64 {
+  $~ a [3]%Str = ["/bin/sh", "-c", "exit 7"]
+  ^ code(run(&a[0], 3, OS_LONG))
+}
+
+@ file_numbers () %Res<s64, s64> {
+  $ f %Str = fs_cat(dir, "/f")
+  write_file(f, "some text")!
+  $ l s64 = tcp_listen("127.0.0.1", 0)!
+  $ port s64 = tcp_port(l)!
+  ; a connection that waits to be accepted
+  $ far s64 = tcp_dial("127.0.0.1", port, OS_LONG)!
+  tcp_send(far, "x".p, 1, OS_LONG)!
+  ; no holes in the numbers, so the limit says exactly how many are left
+  $ free s64 = os_free_fd()
+  \436(free, 0x7fffffff, 0)
+  os_limit(7, free)
+  $~ listed s64 = 0
+  ?? ls(dir) {
+    |Ok(e) {
+      listed = e.n
+    }
+    |Err(e) {
+      listed = e
+    }
+  }
+  \print("no file numbers: read_file {}, write_file {}, ls {}\n", snum(read_file(f)), num(write_file(f, "x")), listed)
+  \print("no file numbers: tcp_listen {}, tcp_dial {}, tcp_accept {}\n", num(tcp_listen("127.0.0.1", 0)), num(tcp_dial("127.0.0.1", port, OS_LONG)), num(tcp_accept(l, OS_LONG)))
+  os_limit(7, free + 1)
+  $ near s64 = tcp_accept(l, OS_LONG)!
+  $~ buf [8]u8
+  say("room again: the connection was kept", tcp_read(near, &buf[0], 8, OS_LONG)!)
+  fc(near)
+  $~ fine s64 = 0
+  * i 0 5 {
+    fine += s64(snum(read_file(f)) == 9)
+  }
+  say("one file number: read_file, five times", fine)
+  * more 0 6 {
+    os_limit(7, free + more)
+    $ r s64 = run7()
+    ; os_free_fd needs a number itself
+    os_limit(7, free + 6)
+    \print("run with {} file numbers {}, free as before {}\n", more, r, os_free_fd() == free)
+  }
+  ^ %Res|Ok(\61(-1, 0, 1, 0) + 10)
+}
+
+; ---- no processes, no memory ------------------------------------------------------------------------
+
+@ nothing (x s64) v {
+}
+
+@ processes () v {
+  ; root has no such limit: become a user that has nothing running. As another user this fails, and the
+  ; limit holds anyway. Threads don't count on a Mac: memory() below is where none can start.
+  join(spawn(@nothing, 0))
+  \105(61234)
+  os_limit(6, 0)
+  $ free s64 = os_free_fd()
+  $ k s64 = fork()
+  ? k == 0 {
+    ex(0)
+  }
+  say("no processes: fork", k)
+  $ r s64 = run7()
+  \print("no processes: run {}, free as before {}\n", r, os_free_fd() == free)
+  $~ a [2]%Str = ["/bin/sh", "-c"]
+  $~ c %Cmd = cmd(&a[0], 2)
+  $~ res %JobRes
+  num(jobs_run(&c, 1, 1, &res))
+  say("no processes: a job", res.spawn_err)
+}
+
+$~ blocks_done [40]s64
+$~ blocks_here s64 = 0
+
+@ block (context s64, i s64, worker s64) b {
+  \xadd(&blocks_done[i], 1)
+  \xadd(&blocks_here, s64(worker == 0))
+  ^ 1
+}
+
+@ memory () v {
+  $ free s64 = os_free_fd()
+  $ fd s64 = \32(0)
+  ; what is there stays, nothing more can be had
+  os_limit(9, 0)
+  $ none b = mm(4096) == *u8(0)
+  $ thread b = spawn(@nothing, 0) == *%Thread(0)
+  $~ r s64 = 0
+  ?? conn_open(fd, 100) {
+    |Ok(c) {
+    }
+    |Err(e) {
+      r = e
+    }
+  }
+  \print("no memory: mm gives 0 {}, spawn gives 0 {}, conn_open {}, free as before {}\n", none, thread, r, os_free_fd() == free)
+  ; no thread can start, for want of memory for its stack: this one does every block, each once
+  $ p s64 = parallel_blocks(40, 4, 0, @block)
+  $~ once s64 = 0
+  * i 0 40 {
+    once += s64(blocks_done[i] == 1)
+  }
+  \print("no memory: parallel_blocks {}, blocks done once {}, by this thread {}\n", p, once, blocks_here)
+}
+
+@! () s64 {
+  ? argc() > 1 {
+    ^ child()
+  }
+  os_dog(110)      ; below the 120 s of the runner, and enough for a busy computer
+  dir = folder()
+  $~ wrong s64 = 0
+  * i 0 13 {
+    $ k s64 = os_kid()
+    ? k == 0 {
+      ? i == 0 {
+        children()
+      } : ? i < 10 {
+        texts(i - 1)
+      } : ? i == 10 {
+        ex(-num(file_numbers()))
+      } : ? i == 11 {
+        processes()
+      } : {
+        memory()
+      }
+      ex(0)
+    }
+    $ e s64 = os_end(k)
+    ? e != 0 {
+      wrong += 1
+      \print("part {} ended with {}\n", i, e)
+    }
+  }
+  num(rmtree(dir))
+  say("what ended wrongly", wrong)
+  say("children left over", s64(\61(-1, 0, 1, 0) != -10))
+  ^ 0
+}

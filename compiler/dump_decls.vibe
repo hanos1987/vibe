@@ -489,6 +489,7 @@
   $~ ast %Ast = ast_new()
   $ root %Str = sc_abs(src)
   $~ f %Front = fe_new(&ast, incs, root, json)
+  deep_from(&f.file)
   $~ grp %Vec<%Decl> = vnew<%Decl>()
   fe_load(&f, root, "", 0, &grp, 0)
   fe_collect(&f)

@@ -2,7 +2,38 @@
 # tests/run_macos.py reports them as SKIP with the reason.
 t38_simd_wide  256-bit vectors (AVX2) are built only through the C backend, which makes Linux programs
 w2_text  names, drives and shares as Windows has them; it is for Windows only
-t119_syscall_args  makes its file with memfd_create, which only Linux has; tests/macos_layer covers files
+w10_paths_trees  asks Windows itself about memory; it stands in for shared tests that Windows can't run
+w11_no_waste  asks Windows itself about memory; it stands in for shared tests that Windows can't run
+w12_http_time  asks Windows itself about memory; it stands in for shared tests that Windows can't run
+w13_ws  asks Windows itself about memory; it stands in for shared tests that Windows can't run
+w14_wait  asks Windows itself about memory; it stands in for shared tests that Windows can't run
+w15_streams  asks Windows itself about memory; it stands in for shared tests that Windows can't run
+w16_print_fails  asks Windows itself about memory; it stands in for shared tests that Windows can't run
+w17_children  asks Windows itself about memory; it stands in for shared tests that Windows can't run
+w18_no_room  asks Windows itself about memory; it stands in for shared tests that Windows can't run
+w19_sizes  asks Windows itself about memory; it stands in for shared tests that Windows can't run
+w20_cdp  asks Windows itself about memory; it stands in for shared tests that Windows can't run
+w21_print_once  asks Windows itself about memory; it stands in for shared tests that Windows can't run
+w22_rename_two  asks Windows itself about memory; it is about how Windows renames, and a Mac does that in one step by itself
+w23_box_and_shared  asks Windows itself about memory; it stands in for shared tests that Windows can't run
+w24_no_addresses  asks Windows itself for all the addresses of a program; tests/macos/m3 has a Mac without memory
+t119_syscall_args  makes its file with memfd_create, which only Linux has; tests/macos_layer makes its calls with an ordinary file
 t128_vector_sign_wide  256-bit vectors (AVX2) are built only through the C backend, which makes Linux programs
-w4_child@macos-arm64  its child ends itself with the x86 bytes of an illegal instruction; tests/arm64/a9_stops has the crashes of Apple chips
-t187_no_memory  uses fork and an address space limit, which macOS does not have; tests/windows/w8 asks for too much at once
+w4_child@macos-arm64  its child ends itself with the x86 bytes of an illegal instruction; tests/arm64/a9_stops has the crashes of Apple chips and the odd arguments
+t209_print_rest  uses /dev/full, a file in memory (memfd_create) and x86 machine code; tests/macos/m1 and m5 have its cases
+t211_fs_memory  uses a path of 4095 bytes, and a Mac takes 1023, and /proc/self/statm; tests/macos/m2 has its cases
+t212_fs_trees  makes a path of over 2400 bytes, and a Mac takes 1023, and reads /proc/self/status; tests/macos/m2 and m7 have its cases, with a tree as deep as a path can go
+t217_proc_memory  reads its memory in /proc/self/statm; tests/macos/m3 has its cases
+t219_data_memory  reads its memory in /proc/self/statm; tests/macos/m3 and m7 have its cases
+t226_print_failed  uses /dev/full and memfd_create; tests/macos/m1 has its cases
+t228_print_once  uses socketpair with SOCK_SEQPACKET, which AF_UNIX does not have on a Mac, and memfd_create; tests/macos/m4 has its cases, with fewer numbers
+t230_fall  uses files of /proc and memfd_create; tests/macos/m2 has its cases
+t236_write_fails  uses /dev/full, /proc and memfd_create; tests/macos/m1 and m2 have its cases
+t238_signals_copy  uses memfd_create, and its name in /proc; tests/macos/m2 and m5 have its cases
+t241_limits  uses files of /proc and memfd_create; tests/macos/m3 has its cases; there threads fail to start for want of memory, as the limit on processes does not count them on a Mac
+t242_print_exit  uses /dev/full; tests/macos/m1 has its cases
+t250_exit_names  uses /dev/full; tests/macos/m6 has its cases
+t260_boxrun  uses files in memory (memfd_create) and files of /proc; tests/macos/m8 has its cases
+t262_fork_heap  its signal handler makes children that go back from the handler, and a Mac ends those; tests/macos/m10 has its cases
+t263_run_shared  starts a program with no memory left, and a Mac's own libraries need some for that; tests/macos/m9 has its cases
+t261_open_signals  makes its named pipe with mknod, which the Mac layer leaves out; tests/macos/m8 and m11 have its cases, with mkfifo

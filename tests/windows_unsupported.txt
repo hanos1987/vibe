@@ -1,13 +1,47 @@
 # Tests that cannot run on --target=windows. Each line: name  reason
 # tests/run_windows.py reports them as SKIP with the reason.
-t11_sys  starts a child with fork, and Windows has no fork; tests/windows/w1 and w4 cover the rest
-t50_fs  makes a symbolic link, which Windows allows only to administrators or in developer mode; tests/windows/w1 covers the rest
-t51_spawn  runs /bin/sh and other Linux programs; tests/windows/w4 does the same with its own program
+t11_sys  starts a child with fork, and Windows has no fork; tests/windows/w1, w2, w8 and w17 cover the rest
+t50_fs  expects a symbolic link in a listing, and Windows lets only administrators make one, or everybody in developer mode; tests/windows/w1 and w10 cover the rest, and w10 the links where they can be made
+t51_spawn  runs /bin/sh and other Linux programs; tests/windows/w4 and w17 do the same with their own program
 t70_net  starts its servers with fork, and Windows has no fork; tests/windows/w6 uses threads
 t71_http  starts its server with fork, and Windows has no fork; tests/windows/w6 uses threads
 t73_jobs  runs /bin/sh and starts a child with fork; tests/windows/w4 covers jobs.vibe
 t38_simd_wide  256-bit vectors (AVX2) are built only through the C backend, which makes Linux programs
-t119_syscall_args  makes its file with memfd_create, which only Linux has; tests/windows/w1 covers files
+t119_syscall_args  makes its file with memfd_create, which only Linux has, and uses pread and pwrite, which the Windows layer leaves out; tests/windows/w15 does the same with a file on a disk and seek
 t125_jobs_none_start  runs the Linux program true; tests/windows/w4 has a job that cannot start
 t128_vector_sign_wide  256-bit vectors (AVX2) are built only through the C backend, which makes Linux programs
-t187_no_memory  uses fork and an address space limit, and Windows has neither; tests/windows/w8 asks for too much at once
+t187_no_memory  uses fork and an address space limit, and Windows has neither; tests/windows/w8 asks for too much at once and w18 fills lists and maps until nothing is left
+t209_print_rest  prints in a child made with fork, under signals and into a pipe set not to wait, and Windows has none of these; tests/windows/w14, w15 and w16 cover slow readers, own limits and failed prints
+t211_fs_memory  reads its memory from /proc, which Windows does not have, so it would pass without having measured; tests/windows/w11 measures it another way and w10 has the long paths
+t212_fs_trees  adds to a file from a child made with fork, reads /proc and needs symbolic links; tests/windows/w10 covers folders, trees, paths and files, and links where they can be made
+t213_http_time  starts its servers with fork, and Windows has no fork; tests/windows/w12 uses threads
+t216_inflate_limit  its last line needs an address space limit, which Windows doesn't have; tests/windows/w19 covers the limits and w18 no memory
+t217_proc_memory  reads its memory from /proc and sets an address space limit, and a child on Windows always has SYSTEMROOT; tests/windows/w11, w17 and w18 cover it
+t218_http_sizes  starts its servers with fork and sets an address space limit; tests/windows/w11, w12, w18 and w19 cover it
+t219_data_memory  uses fork and an address space limit, and Windows has neither; tests/windows/w18 takes its own address space away
+t221_ws  starts its servers with fork and sets an address space limit; tests/windows/w13 uses threads, w11 has the many messages and w18 no memory
+t222_cdp  cdp_open starts the browser with fork, and Windows has no fork; tests/windows/w20 covers how it says so, and everything after that
+t223_net_signals  sends itself signals, and Windows has none; tests/windows/w14 covers the time limits
+t224_http_whole_limit  starts its servers with fork, and Windows has no fork; tests/windows/w12 uses threads
+t225_closed_fds  uses fork and /bin/sh; tests/windows/w17 does the same with its own program
+t226_print_failed  prints to /dev/full and uses fork, signals and a file size limit, and Windows has none of these; tests/windows/w14 and w16 cover print_failed, and w16 checks only which error a full disk stands for
+t228_print_once  needs a socket that keeps writes apart (SOCK_SEQPACKET) and fork; tests/windows/w21 does the same with a pipe for messages, and w16 has the two programs with one file
+t230_fall  uses fork, signals and memfd_create; tests/windows/w15 covers fall
+t231_nonblock  uses fork, signals and pipes set not to wait, and Windows has none of these; tests/windows/w14 covers sockets
+t232_waitpid  makes its children with fork; tests/windows/w17 covers waitpid
+t233_nap_signals  sends itself signals, and Windows has none; tests/windows/w14 covers nap
+t234_run_fds  uses fork, /bin/sh and a limit for file numbers; tests/windows/w17 and w18 cover it
+t235_run_limit_signals  sends itself signals and runs /bin/sh; tests/windows/w17 stops programs at their limit
+t236_write_fails  uses /dev/full, fork, signals and a file size limit, and Windows has none of these; tests/windows/w15 and w16 cover writes that fail for other reasons, and w16 checks only which error a full disk stands for
+t237_short_io  uses fork and a pipe set not to wait; tests/windows/w15 does the rest with threads
+t238_signals_copy  sends itself signals, and Windows has none; tests/windows/w15 covers the copying
+t239_signals_wait  sends its threads signals, and Windows has none; tests/windows/w3, w14 and w17 cover the waiting
+t240_peer_dies  uses fork and signals; tests/windows/w15 does it with threads and its own program
+t241_limits  sets limits for file numbers, processes and memory, which Windows doesn't have; tests/windows/w18 uses them up instead
+t242_print_exit  starts its cases with fork and exec and prints to /dev/full; tests/windows/w16 does the same with a closed output and one only for reading
+t244_jobs_signals  makes poll fail with a limit for file numbers, under signals; jobs.vibe on Windows has no poll, tests/windows/w17 runs many jobs at once
+t250_exit_names  uses fork and /dev/full; tests/windows/w16 covers it
+t260_boxrun  uses fork, /bin/sh and a memory limit; tests/windows/w23 does the same with its own program, but for an output set not to wait, which Windows doesn't have
+t261_open_signals  opens named pipes of the file system under signals, and Windows has neither; no test there stands in for it
+t262_fork_heap  forks while other threads use the heap, and Windows has no fork; t22 runs there and uses the heap from many threads
+t263_run_shared  uses fork, scripts for /bin/sh and limits; tests/windows/w23 does the same with copies of its own program

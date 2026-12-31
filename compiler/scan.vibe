@@ -13,6 +13,7 @@
 ; Python ones do. \w is ASCII letters, digits and _, plus every non-ASCII byte (an accepted
 ; difference for non-ASCII punctuation). An include name may span lines, as [^"]+ allows.
 
+<<"deep.vibe"
 <<"fs.vibe"
 <<"heap.vibe"
 <<"host.vibe"
@@ -260,6 +261,7 @@ $~ os_lib %Str = ""
 
 ; the names of one file and, through its includes, of every file it reaches
 @ sc_walk (s *%Scan, path %Str) v {
+  deep_here()
   $ ap %Str = sc_abs(path)
   ? smhas(s.seen, ap) || !exists(ap) {
     ^
@@ -346,7 +348,7 @@ $~ os_lib %Str = ""
 
 ; the version of this compiler; vibelang/stdlib/VERSION has the same text
 @ vibec_version () %Str {
-  ^ "0.6.0"
+  ^ "0.6.1"
 }
 
 ; what to do without the right library: the end of both error lines about it

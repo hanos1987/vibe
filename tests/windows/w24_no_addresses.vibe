@@ -1,0 +1,85 @@
+; no room left in the address space, while there is memory: Windows says error 8 then, and not 1455 as when the
+; memory is at its limit (w18, w23). Taken once, because Windows needs many seconds for it. Windows Server 2022
+; is so slow at it that the whole computer hangs for minutes. On an ARM computer Windows translates the program and
+; needs addresses for that itself: at times it ends the program (c000009a). So only a newer Windows on x64 is asked
+; out: error 8 is -12
+; out: no addresses: mm 1, mmap -12, the error -12, new 1, the heap 1, spawn 1
+; or: all addresses taken: not tried, this Windows can't do without them
+; out: given back: mm 0, mmap 0, the error 0, new 0, the heap 0, spawn 0
+; or: so nothing was given back
+; exit: 0
+<<"heap.vibe"
+<<"thread.vibe"
+<<"no_memory.vibe"
+
+@ nothing (arg s64) v {
+}
+
+; what was refused, as 1 or an error
+%Refused { no_mm b, raw s64, e s64, no_new b, no_heap b, no_spawn b }
+
+; size is what new is asked for: more each time, because what it got once stays in the free list of the program
+@ asked (size s64) %Refused {
+  $~ r %Refused
+  $ p *u8 = mm(65536)
+  r.no_mm = (p == *u8(0))
+  ? !r.no_mm {
+    mu(p, 65536)
+  }
+  r.raw = min(\9(0, 65536, 3, 0x22, -1, 0), 0)
+  $ a s64 = VirtualAlloc(0, 65536, 0x3000, 4)
+  ? a == 0 {
+    r.e = __w_err()
+  }
+  VirtualFree(a, 0, 0x8000)
+  $ q *u8 = new(size)
+  r.no_new = (q == *u8(0))
+  ? !r.no_new {
+    q[0] = 1                       ; room that came back is real memory, from end to end
+    q[size - 1] = 1
+  }
+  del(q)
+  $ h *u8 = __w_new(100000000)
+  r.no_heap = (h == *u8(0))
+  __w_del(h)
+  $ t *%Thread = spawn(@nothing, 0)
+  r.no_spawn = (t == *%Thread(0))
+  ? !r.no_spawn {
+    join(t)
+  }
+  ^ r
+}
+
+@ tell (what %Str, r *%Refused) v {
+  \print("{}: mm {}, mmap {}, the error {}, new {}, the heap {}, spawn {}\n", what, r.no_mm, r.raw, r.e, r.no_new, r.no_heap, r.no_spawn)
+}
+
+; the build number of Windows, which stands at this place in every program: 20348 is Server 2022, 26100 Server 2025
+@ build () s64 {
+  $ p *u32 = *u32(0x7FFE0260)
+  ^ s64(p')
+}
+
+@! () s64 {
+  \print("error 8 is {}\n", __w_errno(8))
+  ? !on_wine() && (on_arm() || (build() < 26100)) {
+    \print("all addresses taken: not tried, this Windows can't do without them\n")
+    \print("so nothing was given back\n")
+    ^ 0
+  }
+  addresses_leave(0)
+  $~ without %Refused = asked(1000000)
+  ; Windows has threads of its own in a program, and one that ends meanwhile makes room again: that is taken, too
+  ; (any of them may find it)
+  * i 0 8 {
+    ? (without.raw == 0) || !without.no_mm || (without.e == 0) || !without.no_new || !without.no_heap || !without.no_spawn {
+      addresses_leave(0)
+      without = asked((i + 2) * 1000000)
+    }
+  }
+  addresses_back()
+  $~ again %Refused = asked(1000000)
+  tell("no addresses", &without)
+  tell("given back", &again)
+  ^ 0
+}

@@ -13,6 +13,7 @@
 ; (sh_reach) marks the stages each function runs in. The uniformity pass (sh_uni_rec) runs to a
 ; fixed point, because a helper's parameters are non-uniform when a caller passes one.
 
+<<"deep.vibe"
 <<"heap.vibe"
 <<"coll.vibe"
 
@@ -77,6 +78,7 @@
 ; a type that can't be used in shader code (section 6), or "" for one that can. Scalars are 32-bit;
 ; a struct is fine when its fields are.
 @ sh_bad_ty (f *%Front, t s64) %Str {
+  deep_here()
   $ tys *%Vec<%Ty> = &f.tys
   $ k s64 = tys.p[t].k
   $ nm %Str = tys.p[t].s
@@ -143,6 +145,7 @@
 
 ; the text of a literal: an integer, a float, or a minus sign and one of those; "" for others
 @ sh_lit_text (a *%Ast, e s64) %Str {
+  deep_node(a, e)
   $ k s64 = a.nodes.p[e].kind
   ? k == K_INTLIT {
     ^ a.vals.p[nd_val(a, e, "v")].t
@@ -312,6 +315,7 @@
 ; a let or for loop named name anywhere under value v (the body of a shader record): a local that
 ; hides a binding of that name
 @ sh_declares (a *%Ast, v s64, name %Str) b {
+  deep_here()
   $ x %Val = a.vals.p[v]
   ? x.k == V_NODE {
     $ n s64 = x.n
@@ -362,6 +366,7 @@
 }
 
 @ sh_own (f *%Front, p *%SP, r *%SRec, n s64) v {
+  deep_node(f.ast, n)
   $ a *%Ast = f.ast
   $ k s64 = a.nodes.p[n].kind
   ? k == K_LET {
@@ -491,6 +496,7 @@
 ; marks record ci, and the records it calls, with the stage bit (1 vertex, 2 fragment, 4 compute).
 ; par is the caller the first time it is reached (for the call path)
 @ sh_reach (f *%Front, p *%SP, ci s64, bit s64, par s64) v {
+  deep_here()
   ? (p.recs.p[ci].stg & bit) != 0 {
     ^
   }
@@ -528,6 +534,7 @@
 
 ; the depth-first walk of the call graph: a call to a function on the stack is a cycle
 @ sh_cyc (f *%Front, p *%SP, ci s64, stack *%Vec<s64>) v {
+  deep_here()
   p.recs.p[ci].color = 1
   vpush(stack, ci)
   * j 0 p.recs.p[ci].calls.n {
@@ -937,6 +944,7 @@
 ; scalars, no pointers, strings, sums, function pointers or SIMD types; in a uniform, every array's
 ; elements and every nested struct are multiples of 16 bytes (WGSL). path names the field, "" the type.
 @ sh_host (f *%Front, t s64, what %Str, path %Str, uni b) %Str {
+  deep_here()
   $ tys *%Vec<%Ty> = &f.tys
   $ k s64 = tys.p[t].k
   $ nm %Str = tys.p[t].s
@@ -995,6 +1003,7 @@
 
 ; the text of an expression for a message: a name, a field chain, a call
 @ sh_etext (a *%Ast, n s64) %Str {
+  deep_node(a, n)
   $ k s64 = a.nodes.p[n].kind
   ? k == K_IDENT {
     ^ fstr(a, n, "name")
@@ -1016,6 +1025,7 @@
 
 ; the variable a left side writes to: a name, or the name under a field or index
 @ sh_root (a *%Ast, n s64) %Str {
+  deep_node(a, n)
   $ k s64 = a.nodes.p[n].kind
   ? k == K_IDENT {
     ^ fstr(a, n, "name")
@@ -1047,6 +1057,7 @@
 ; the uniformity of node n: a parameter of an entry is an input, a storage read, a texture result
 ; and a value made from one of them are not uniform; a call is when an argument or the callee is
 @ sh_nu (f *%Front, p *%SP, ci s64, m *%SMap<%Nu>, n s64) %Nu {
+  deep_node(f.ast, n)
   $ a *%Ast = f.ast
   $ k s64 = a.nodes.p[n].kind
   ? k == K_IDENT {
@@ -1122,6 +1133,7 @@
 ; and a call to a function that uses derivatives, are errors; a call passes its non-uniform
 ; arguments to the callee's parameters
 @ sh_uexpr (f *%Front, p *%SP, ci s64, m *%SMap<%Nu>, w *%UW, v s64, eff %Str) v {
+  deep_here()
   $ a *%Ast = f.ast
   $ x %Val = a.vals.p[v]
   ? (x.k == V_LIST) || (x.k == V_TUP) {
@@ -1290,6 +1302,7 @@
 
 ; a statement or a list of them (a block) under control
 @ sh_uval (f *%Front, p *%SP, ci s64, m *%SMap<%Nu>, w *%UW, v s64, cause %Str) v {
+  deep_here()
   $ a *%Ast = f.ast
   $ x %Val = a.vals.p[v]
   ? x.k == V_NODE {

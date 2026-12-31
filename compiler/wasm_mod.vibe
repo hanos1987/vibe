@@ -3,7 +3,7 @@
 ;
 ; The module has the host imports (module "vibe": write, exit, now, sys, in that order, only the ones
 ; the code calls), the C externs (module lib), the functions of the program, the start function
-; "_start", the helpers (f2i, f2u, srem, bswap, mmap, munmap, clock) added as they are used, one table of the
+; "_start", the helpers (f2i, f2u, sdiv, bswap, mmap, munmap, clock) added as they are used, one table of the
 ; functions that are taken by address (leaf), one memory, and the data.
 ;
 ; The order of registration matters for the output: a function's type is registered before its body is
@@ -36,6 +36,7 @@ $$ WA_FREE s64 = 1
   argv_addr s64,
   data %Buf,
   dlen s64,
+  whole b,
   addr %SMap<s64>,
   fpos %SMap<s64>,
   base s64,
@@ -178,7 +179,7 @@ $$ WA_FREE s64 = 1
   $~ p %Vec<s64> = vnew()
   ? seq(name, "f2i") || seq(name, "f2u") {
     vpush(&p, W_F64)
-  } : ? seq(name, "srem") || seq(name, "munmap") {
+  } : ? seq(name, "sdiv") || seq(name, "munmap") {
     vpush(&p, W_I64)
     vpush(&p, W_I64)
   } : {
@@ -649,25 +650,24 @@ $$ WA_FREE s64 = 1
     wa_b(c, W_CALL)
     wa_bu(c, wa_helper_idx(wg, "f2i"))
     wa_b(c, W_END)
-  } : ? seq(name, "srem") {
-    ; INT64_MIN % -1 traps, as on x86; wasm would give 0
+  } : ? seq(name, "sdiv") {
+    ; the smallest number divided by -1 is itself; i64.div_s would trap
     wa_bu(c, 0)
-    wa_bget(c, 0)
-    wa_b(c, W_I64_CONST)
-    wa_bs(c, -9223372036854775807 - 1)
-    wa_b(c, W_I64_EQ)
     wa_bget(c, 1)
     wa_b(c, W_I64_CONST)
     wa_bs(c, -1)
     wa_b(c, W_I64_EQ)
-    wa_b(c, W_I32_AND)
     wa_b(c, W_IF)
-    wa_b(c, W_EMPTY)
-    wa_b(c, W_UNREACHABLE)
-    wa_b(c, W_END)
+    wa_b(c, W_I64)
+    wa_b(c, W_I64_CONST)
+    wa_bs(c, 0)
+    wa_bget(c, 0)
+    wa_b(c, W_I64_SUB)
+    wa_b(c, W_ELSE)
     wa_bget(c, 0)
     wa_bget(c, 1)
-    wa_b(c, W_I64_REM_S)
+    wa_b(c, W_I64_DIV_S)
+    wa_b(c, W_END)
   } : ? seq(name, "bswap") {
     wa_bu(c, 0)
     * j 0 2 {
@@ -773,14 +773,35 @@ $$ WA_FREE s64 = 1
   ^
 }
 
-; the data from W_DATA_BASE: rodata, initialised globals, the argv block, then zeroed globals (no bytes
+; the labels of the data that the program's instructions take the address of. A string in a global's initial
+; value counts: the startup code in @! stores it. A vector constant does not: its bytes are in the code.
+@ wa_refs (f *%Front) %SMap<s64> {
+  $~ used %SMap<s64> = smnew()
+  * k 0 f.funcs.n {
+    $ i0 s64 = f.funcs.p[k].i0
+    $ i1 s64 = f.funcs.p[k].i1
+    * i i0 i1 {
+      $ ins *%Ins = &f.ins.p[i]
+      ? (ins.k == OP_LEAS) || (ins.k == OP_LEAG) {
+        smset(&used, ivt(f, ins.o2), 1)
+      }
+    }
+  }
+  ^ used
+}
+
+; the data from W_DATA_BASE: rodata (at the default level only what the program refers to, as in cg_build_data), initialised globals, the argv block, then zeroed globals (no bytes
 ; in the file). The shadow stack follows them.
 @ wa_layout (wg *%WG) v {
   $ f *%Front = wg.f
   $~ buf = bnew()
+  $~ used %SMap<s64> = wa_refs(f)
   * k 0 f.rodata.n {
-    wa_place(wg, &buf, f.rodata.p[k].label, 8, f.rodata.p[k].data)
+    ? wg.whole || smhas(&used, f.rodata.p[k].label) {
+      wa_place(wg, &buf, f.rodata.p[k].label, 8, f.rodata.p[k].data)
+    }
   }
+  smfree(&used)
   $~ pos s64 = 0
   $~ gi s64 = onext(&f.pglobals, &pos)
   * gi >= 0 {
@@ -1140,12 +1161,14 @@ $$ WA_FREE s64 = 1
 ; the wasm module of the program f, as bytes (wasm.py compile_program_wasm): the same passes as the
 ; native build (prune, then optimise when opt)
 @ wa_compile (f *%Front, opt b) %Buf {
+  exit_whole(f)
   prune_all(f)
   ? opt {
     opt_all(f, 0)
   }
   $~ wg %WG
   wg.f = f
+  wg.whole = !opt
   wg.addr = smnew()
   wg.fpos = smnew()
   wg.ext = vnew()
