@@ -1,0 +1,66 @@
+; nap sleeps the whole time, whatever signals come, with SA_RESTART as well. Before, the first
+; signal ended it. The time must not grow with the number of signals either: with one every 0.1 ms,
+; sleeping again and again for what is left takes nearly twice as long.
+; Every nap is tried until it is close once, so that a busy PC doesn't fail the test: a nap that
+; is always too long still does.
+; out: no signals: never too short 1, close 1
+; out: every 5 ms: never too short 1, close 1
+; out: every 5 ms, SA_RESTART: never too short 1, close 1
+; out: every 0.1 ms: never too short 1, close 1
+; out: signals came 1
+; out: 0 and less come back at once 1
+; out: a nap without end goes on under signals 1
+; exit: 0
+<<"lib/os_no.vibe"
+
+@ try (label %Str, us s64, restart s64) v {
+  $~ a %OsAct = %OsAct{ h: @os_count, flags: 0x04000000 | (restart << 28), back: os_back(), mask: 0 }
+  \13(OS_SIGTICK, &a, 0, 8)
+  $~ long_enough b = 1
+  $~ close b = 0
+  $~ tries s64 = 0
+  * (tries < 20) && !close {
+    $~ t s64 = -1
+    ? us > 0 {
+      t = os_tick(us)
+    }
+    $ start s64 = now_ns()
+    nap(200)
+    $ slept s64 = now_ns() - start
+    ? t >= 0 {
+      os_tock(t)
+    }
+    long_enough = long_enough && (slept >= 200000000)
+    close = slept < 230000000
+    tries += 1
+  }
+  ps(label)
+  ps(": never too short ")
+  pn(s64(long_enough))
+  ps(", close ")
+  pnl(s64(close))
+  ^
+}
+
+@! () s64 {
+  os_dog(OS_DOG)
+  try("no signals", 0, 0)
+  try("every 5 ms", 5000, 0)
+  try("every 5 ms, SA_RESTART", 5000, 1)
+  try("every 0.1 ms", 100, 0)
+  ps("signals came ")
+  pnl(s64(\load(&os_hits) > 20))
+  nap(0)
+  nap(-5)
+  ps("0 and less come back at once 1\n")
+  ; the largest number there is: no sum of times may overflow into the past
+  $ k s64 = os_kid()
+  ? k == 0 {
+    os_tick(1000)
+    nap(9223372036854775807)
+    ex(0)
+  }
+  ps("a nap without end goes on under signals ")
+  pnl(s64(os_end_ms(k, 100) == -110))
+  ^ 0
+}

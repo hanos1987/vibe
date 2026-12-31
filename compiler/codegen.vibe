@@ -53,7 +53,7 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
 ; never 0). next_lbl is the label that comes next in the function, "" for none. direct: the entry
 ; function is the process start (at -O, when nothing calls it), and start: it is the one being made.
 ; keep_sp: the kernel's stack pointer is stored in $g___sp.
-%CG { fr *%Front, asm %Asm, ro %Buf, ro_syms %SMap<s64>, data %Buf, data_syms %SMap<s64>, bss s64, cf %IFn, loc %Vec<%RLoc>, callee %Vec<s64>, save_off %Vec<s64>, home %Vec<s64>, frame s64, frameless b, pad s64, next_lbl %Str, strip b, opt b, al %ElfAlign, ro_align %SMap<s64>, direct b, keep_sp b, start b, fl_reg s64, fl_at s64, fl_half b, bare b }
+%CG { fr *%Front, asm %Asm, ro %Buf, ro_syms %SMap<s64>, data %Buf, data_syms %SMap<s64>, bss s64, cf %IFn, loc %Vec<%RLoc>, callee %Vec<s64>, save_off %Vec<s64>, home %Vec<s64>, frame s64, frameless b, pad s64, next_lbl %Str, strip b, opt b, al %ElfAlign, ro_align %SMap<s64>, direct b, keep_sp b, start b, fl_reg s64, fl_at s64, fl_half b, bare b, notm1 %Vec<s64> }
 
 ; one parallel move: the physical register d gets the value v of kind k ("r" a register, "m" a
 ; vreg in memory, "i" an immediate)
@@ -545,6 +545,7 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
 @ cg_gen_func (cg *%CG, fi s64) v {
   $ a *%Asm = &cg.asm
   cg.cf = cg.fr.funcs.p[fi]
+  vfree(&cg.notm1)
   $~ ra %RAlloc
   ? cg.opt {
     ra = allocate(cg.fr, cg.cf, 1)
@@ -1354,7 +1355,7 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
 ; ---- the program --------------------------------------------------------------------
 
 @ cg_new (fr *%Front, strip b, opt b) %CG {
-  ^ %CG{ fr: fr, asm: a_new(), ro: bnew(), ro_syms: smnew<s64>(), data: bnew(), data_syms: smnew<s64>(), bss: 0, cf: %IFn{ name: "", pars: vnew<%Par>(), ret: -1, sret: 0, vbase: 0, nvreg: 0, sbase: 0, nslot: 0, i0: 0, i1: 0, calls: 0 }, loc: vnew<%RLoc>(), callee: vnew<s64>(), save_off: vnew<s64>(), home: vnew<s64>(), frame: 0, frameless: 0, pad: 0, next_lbl: "", strip: strip, opt: opt, al: %ElfAlign{ code: 16, rodata: 16, data: 1, note: 8 }, ro_align: smnew<s64>(), direct: 0, keep_sp: 0, start: 0, fl_reg: -1, fl_at: -1, fl_half: 0, bare: 0 }
+  ^ %CG{ fr: fr, asm: a_new(), ro: bnew(), ro_syms: smnew<s64>(), data: bnew(), data_syms: smnew<s64>(), bss: 0, cf: %IFn{ name: "", pars: vnew<%Par>(), ret: -1, sret: 0, vbase: 0, nvreg: 0, sbase: 0, nslot: 0, i0: 0, i1: 0, calls: 0 }, loc: vnew<%RLoc>(), callee: vnew<s64>(), save_off: vnew<s64>(), home: vnew<s64>(), frame: 0, frameless: 0, pad: 0, next_lbl: "", strip: strip, opt: opt, al: %ElfAlign{ code: 16, rodata: 16, data: 1, note: 8 }, ro_align: smnew<s64>(), direct: 0, keep_sp: 0, start: 0, fl_reg: -1, fl_at: -1, fl_half: 0, bare: 0, notm1: vnew<s64>() }
 }
 
 ; whether a kept function has an instruction op that names name

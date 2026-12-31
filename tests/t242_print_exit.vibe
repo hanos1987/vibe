@@ -1,0 +1,304 @@
+; How a program ends when its printing failed: with 1 and one line on stderr, if it would have reported
+; success. The compiler puts the check in (compiler/opt_exit.vibe).
+;
+; Each case is this program again, started with the number of the case.
+; out: nothing printed: 0, 0 lines
+; out: printed well: 0, 0 lines
+; out: full disk, by return: 1, 1 lines
+; out: full disk, by ex(0): 1, 1 lines
+; out: full disk, own code by return: 3, 0 lines
+; out: full disk, own code by ex: 4, 0 lines
+; out: asked, by return: 0, 0 lines
+; out: asked, by ex(0): 0, 0 lines
+; out: asked, then failed again: 1, 1 lines
+; out: only the last print failed: 1, 1 lines
+; out: only the first print failed: 1, 1 lines
+; out: closed output: 1, 1 lines
+; out: reader gone, signal ignored: 0, 0 lines
+; out: reader gone: signal 13, 0 lines
+; out: stderr full, nothing else wrong: 0, 0 lines
+; out: both full: 1, 0 lines
+; out: \print to a full disk: 1, 1 lines
+; out: \eprint only: 0, 0 lines
+; out: failed in a thread: 1, 1 lines
+; out: fork, the child: 0, 0 lines
+; out: fork, the parent: 1, 1 lines
+; out: bare \57, the child: 1, 1 lines
+; exit: 0
+<<"heap.vibe"
+<<"thread.vibe"
+
+%Case { name %Str, run @() s64 }
+
+@ stdout_to (path %Str) v {
+  $ fd = fo(path.p, O_WRONLY, 0)
+  dup2(fd, 1)
+  fc(fd)
+}
+
+@ stderr_full () v {
+  $ fd = fo("/dev/full".p, O_WRONLY, 0)
+  dup2(fd, 2)
+  fc(fd)
+}
+
+; standard output is a pipe that nobody reads
+@ stdout_gone () v {
+  $~ ends [2]s32
+  \22(&ends)
+  fc(s64(ends[0]))
+  dup2(s64(ends[1]), 1)
+  fc(s64(ends[1]))
+}
+
+@ fail () v {
+  stdout_to("/dev/full")
+  println("text")
+}
+
+@ silent () s64 {
+  ^ 0
+}
+
+@ well () s64 {
+  stdout_to("/dev/null")
+  println("text")
+  ^ 0
+}
+
+@ by_return () s64 {
+  fail()
+  ^ 0
+}
+
+@ by_ex () s64 {
+  fail()
+  ex(0)
+  ^ 0
+}
+
+@ own_return () s64 {
+  fail()
+  ^ 3
+}
+
+@ own_ex () s64 {
+  fail()
+  ex(4)
+  ^ 0
+}
+
+@ asked_return () s64 {
+  fail()
+  print_failed()
+  ^ 0
+}
+
+@ asked_ex () s64 {
+  fail()
+  print_failed()
+  ex(0)
+  ^ 0
+}
+
+@ asked_again () s64 {
+  fail()
+  print_failed()
+  nl()
+  ^ 0
+}
+
+@ last_one () s64 {
+  stdout_to("/dev/null")
+  println("text")
+  fail()
+  ^ 0
+}
+
+@ first_one () s64 {
+  fail()
+  stdout_to("/dev/null")
+  println("text")
+  ^ 0
+}
+
+@ closed () s64 {
+  fc(1)
+  println("text")
+  ^ 0
+}
+
+@ gone_ignored () s64 {
+  $~ ignore [4]u64
+  ignore[0] = 1
+  \13(13, &ignore, 0, 8)
+  stdout_gone()
+  println("text")
+  println("text")
+  ^ 0
+}
+
+@ gone () s64 {
+  stdout_gone()
+  println("text")
+  ^ 0
+}
+
+@ err_full () s64 {
+  stderr_full()
+  pe("text")
+  ^ 0
+}
+
+@ both_full () s64 {
+  stderr_full()
+  fail()
+  ^ 0
+}
+
+@ by_format () s64 {
+  stdout_to("/dev/full")
+  \print("{}\n", 5)
+  ^ 0
+}
+
+@ err_format () s64 {
+  $ keep_fd = \32(2)
+  stderr_full()
+  \eprint("{}\n", 5)
+  dup2(keep_fd, 2)
+  ^ 0
+}
+
+@ worker (arg s64) v {
+  println("text")
+}
+
+@ in_thread () s64 {
+  stdout_to("/dev/full")
+  join(spawn(@worker, 0))
+  ^ 0
+}
+
+; ends as its child ended
+@ as_child (kid s64) s64 {
+  $~ st s32 = 0
+  \61(kid, &st, 0, 0)
+  print_failed()
+  ^ s64(st >> 8)
+}
+
+@ child () s64 {
+  fail()
+  $ kid = fork()
+  ? kid == 0 {
+    ^ 0
+  }
+  ^ as_child(kid)
+}
+
+@ parent () s64 {
+  fail()
+  $ kid = fork()
+  ? kid == 0 {
+    ^ 0
+  }
+  $~ st s32 = 0
+  \61(kid, &st, 0, 0)
+  ^ 0
+}
+
+@ bare_child () s64 {
+  fail()
+  $ kid = \57()
+  ? kid == 0 {
+    ^ 0
+  }
+  ^ as_child(kid)
+}
+
+$$ CASES s64 = 22
+$ cases [CASES]%Case = [
+  %Case{ name: "nothing printed", run: @silent },
+  %Case{ name: "printed well", run: @well },
+  %Case{ name: "full disk, by return", run: @by_return },
+  %Case{ name: "full disk, by ex(0)", run: @by_ex },
+  %Case{ name: "full disk, own code by return", run: @own_return },
+  %Case{ name: "full disk, own code by ex", run: @own_ex },
+  %Case{ name: "asked, by return", run: @asked_return },
+  %Case{ name: "asked, by ex(0)", run: @asked_ex },
+  %Case{ name: "asked, then failed again", run: @asked_again },
+  %Case{ name: "only the last print failed", run: @last_one },
+  %Case{ name: "only the first print failed", run: @first_one },
+  %Case{ name: "closed output", run: @closed },
+  %Case{ name: "reader gone, signal ignored", run: @gone_ignored },
+  %Case{ name: "reader gone", run: @gone },
+  %Case{ name: "stderr full, nothing else wrong", run: @err_full },
+  %Case{ name: "both full", run: @both_full },
+  %Case{ name: "\\print to a full disk", run: @by_format },
+  %Case{ name: "\\eprint only", run: @err_format },
+  %Case{ name: "failed in a thread", run: @in_thread },
+  %Case{ name: "fork, the child", run: @child },
+  %Case{ name: "fork, the parent", run: @parent },
+  %Case{ name: "bare \\57, the child", run: @bare_child }
+]
+
+; case i in a new process, its stderr in a pipe
+@ try (i s64) v {
+  $~ ends [2]s32
+  \22(&ends)
+  $ kid = fork()
+  ? kid == 0 {
+    dup2(s64(ends[1]), 2)
+    fc(s64(ends[0]))
+    fc(s64(ends[1]))
+    $~ argv [3]*u8
+    argv[0] = "case".p
+    argv[1] = \fmt("{}", i).p
+    exec("/proc/self/exe".p, &argv[0], envp0())
+    ex(99)
+  }
+  fc(s64(ends[1]))
+  $~ said = bnew()
+  * 1 {
+    bneed(&said, 1000)
+    $ n = rd(s64(ends[0]), said.p + said.n, 1000)
+    ? n <= 0 {
+      *<
+    }
+    said.n += n
+  }
+  fc(s64(ends[0]))
+  $~ st s32 = 0
+  \61(kid, &st, 0, 0)
+  $~ lines = 0
+  * k 0 said.n {
+    lines += s64(said.p[k] == `\n)
+  }
+  ; text without a newline at its end is a line too many
+  ? (said.n > 0) && (said.p[said.n - 1] != `\n) {
+    lines += 100
+  }
+  ? (st & 127) != 0 {
+    \print("{}: signal {}, {} lines\n", cases[i].name, st & 127, lines)
+  } : {
+    \print("{}: {}, {} lines\n", cases[i].name, st >> 8, lines)
+  }
+}
+
+; no environment
+$~ no_env [1]*u8
+@ envp0 () **u8 {
+  ^ &no_env[0]
+}
+
+@! () s64 {
+  ? argc() == 2 {
+    $ f = cases[sint(arg(1))].run
+    ^ f()
+  }
+  * i 0 CASES {
+    try(i)
+  }
+  ^ 0
+}

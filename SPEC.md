@@ -167,6 +167,10 @@ integer or float literal needs no type: `$~ total = 0` is an `s64`,
 address, and may be built from other `$$` constants, `#T`, and (for floats)
 literals, casts and arithmetic: `$$ TAU f64 = 2.0 * 3.14159`.
 
+The value of a constant has to fit its type, in a `$$` constant, a global and a local alike: `$$ N u8 = 300`
+is an error. For an unsigned type a negative number down to half its range stands for its bits, so
+`$ x u8 = -1` is 255, and `-129` is an error.
+
 Functions take any number of parameters. A function with a return type
 must return on every path; falling off the end is a compile error.
 
@@ -295,6 +299,8 @@ CPU code outside shaders keeps the rule under "Semantics worth stating".
 ### Semantics worth stating
 
 * `/` and `%` truncate toward zero: `(-7 / 2)` is `-3`, `(-7 % 2)` is `-1`.
+* The smallest number of a signed type divided by -1 doesn't fit the type. `/` gives that same number and `%`
+  gives 0, for `s8`, `s16`, `s32` and `s64` alike, on every target.
 * `>>` is arithmetic on signed types and logical on unsigned.
 * Sized integers wrap at their own width: `u8` 250 + 10 is 4.
 * Pointer arithmetic scales by the pointee size. `(p + 1)` advances one
@@ -481,7 +487,9 @@ $ s = \fmt("{}-{}", a, b)        ; a heap %Str; del(s.p) when done
 `{}` prints by type: integers in decimal, floats with six decimals (values
 of 10^18 and above in exponent form, `inf`/`nan` as such), `%Str` and `*u8`
 as text (a null `*u8` as `(null)`), `b` as 0/1, other pointers in hex. `{.N}` sets a float's
-decimals, `{x}` prints an integer in hex, `{c}` a `u8` as a character.
+decimals, any number of them, `{x}` prints an integer in hex, `{c}` a `u8` as a character.
+A float prints as the decimal nearest to its exact value, a half away from 0: `{.1}` of 0.95 is
+`0.9`, because the `f64` nearest to 0.95 is a little below it. `pf` and `pfl` do the same.
 Formatting needs `<<"heap.vibe"`.
 
 ### Embedded files
@@ -930,7 +938,7 @@ read from it. Everything else below is ordinary VIBE.
 
 | Name | Signature | Purpose |
 |---|---|---|
-| `ex` | `(c s64) v` | exit |
+| `ex` | `(c s64) v` | exit; a 0 becomes 1 when a print failed (see Printing) |
 | `wr` | `(fd s64, p *u8, n s64) s64` | write |
 | `rd` | `(fd s64, p *u8, n s64) s64` | read |
 | `ps` | `(s %Str) v` | print a string |
@@ -940,6 +948,7 @@ read from it. Everything else below is ordinary VIBE.
 | `pn` | `(x s64) v` | print a signed decimal |
 | `pnl` | `(x s64) v` | print a decimal and a newline |
 | `px` | `(x u64) v` | print lowercase hex |
+| `print_failed` | `() s64` | the first error of a print to standard output since the last call, 0 if there was none |
 | `mm` | `(n s64) *u8` | map n bytes; 0 on failure |
 | `mu` | `(p *u8, n s64) v` | unmap |
 | `cp` | `(d *u8, s *u8, n s64) v` | copy bytes |
@@ -957,6 +966,30 @@ read from it. Everything else below is ordinary VIBE.
 | `%Res<T,E>` `%Opt<T>` | | see section 7 |
 | `print` `println` `printi` `printiln` `eprint` `exit` `copy` `fill` `cstrlen` | | long names for `ps`, `ps`+`nl`, `pn`, `pnl`, `pe`, `ex`, `cp`, `set`, `ln` |
 
+**Whole lines.** The text of one call goes to the kernel in one piece, its newline included, so programs that
+print to one file at the same time do not mix inside a line. That holds for up to 4096 bytes of text and a
+newline: a longer `println` sends its newline by itself, and a longer `pf` or `pfl` goes in pieces of 4096
+bytes. A pipe keeps a line whole only up to 4096 bytes with its newline. `ps`, `pn` and `nl` one after the
+other are three pieces.
+
+**Printing.** A print function hands its text to the kernel before it returns; nothing is collected.
+When the kernel takes only a part, or a signal comes in between, the rest follows; where the output is set
+not to wait and is full, the call waits for room. `\print` and `\eprint` do the same. A socket whose own time
+limit for sending is over counts as an error (11). `wr` is the bare system call and returns what the kernel
+says.
+
+The first error of a print function that writes to standard output is kept in the global `print_err`, as a
+positive number (28: the disk is full, 9: the output is closed). `print_failed()` returns it and sets it
+back to 0. Printing to stderr does not count, and neither does a reader that went away (`EPIPE`, which a
+program sees only when it ignores the signal). `fork` clears it in the child; a bare `\57` does not, so such
+a child starts with the error of its parent.
+
+A program that ends with success, by a return from `@!` or by `ex`, while an error is kept ends with 1 in
+place of 0, and with the line `error: not all output could be written` on stderr. Its own failing code stays
+as it is. A program that calls `print_failed()` has taken the error back, and its code is its own. Only an
+error that is already kept counts when a program ends: what another thread has not written by then is lost.
+A bare `\231` or `\60` ends the program without the check.
+
 ### System (`sys.vibe`, included by `std.vibe`)
 
 | Name | Signature | Purpose |
@@ -966,13 +999,13 @@ read from it. Everything else below is ordinary VIBE.
 | `argp` | `(i s64) *u8` | argument i as a C string |
 | `env` | `(name %Str) %Str` | environment variable, empty if unset |
 | `alloc` | `(n s64) *u8` | arena allocation; no free; thread-safe |
-| `nat` | `(s %Str) s64` | decimal to integer |
-| `pf` `pfl` | `(x f64, dp s64) v` | print a float, rounded to dp places |
+| `nat` | `(s %Str) s64` | decimal to integer; a number outside `s64` gives the nearest end, as with `sint` |
+| `pf` `pfl` | `(x f64, dp s64) v` | print a float with dp decimals, the nearest to its exact value; `pfl` adds a newline |
 | `fo` `fc` `fsz` | file descriptor calls | open, close, size |
-| `fall` | `(path *u8) %Str` | read a whole file |
+| `fall` | `(path *u8) %Str` | read a file, a pipe or a file of `/proc` to its end; the null pointer when that fails |
 | `now_ns` | `() s64` | monotonic nanoseconds |
-| `nap` | `(ms s64) v` | sleep |
-| `fork` `pid` `waitpid` | process control | concurrency is by process |
+| `nap` | `(ms s64) v` | sleep; a signal doesn't end it |
+| `fork` `pid` `waitpid` | process control | concurrency is by process; `waitpid` gives the exit status, 128 + the signal for a child that a signal ended, or -1 |
 | `exec` `pip` `dup2` | process plumbing | run programs, pipes, redirection |
 | `srv` | `(port s64) s64` | bind and listen on a TCP port |
 | `acc` | `(fd s64) s64` | accept a connection |
@@ -987,7 +1020,7 @@ read from it. Everything else below is ordinary VIBE.
 
 | Name | Signature | Purpose |
 |---|---|---|
-| `new` | `(n s64) *u8` | allocate; thread-safe |
+| `new` | `(n s64) *u8` | allocate; thread-safe; 0 when there is no memory or n is negative |
 | `del` | `(p *u8) v` | free; `del(0)` is a no-op |
 | `renew` | `(p *u8, n s64) *u8` | resize, keeping contents |
 | `%Buf` `bnew` `bpc` `bpb` `bps` `bpn` `bpu` `bpf` `bpx` `bstr` `bfree` | | growable byte buffer / string builder |
@@ -1046,7 +1079,11 @@ after a failure.
 ### Files and processes (`fs.vibe`, `proc.vibe`, include them yourself)
 
 `fs.vibe` covers directories, stat, files, paths and temporary folders. `proc.vibe`
-runs a program with its output captured and an optional timeout (`pspawn`, `run`).
+runs a program with its output captured and an optional timeout (`pspawn`, `run`). Exit code 126
+means that the child could not be set up, for example because its folder is missing or no file
+numbers are left, and 127 that the program could not be started.
+`write_all`, `write_file`, `read_all` and `read_file` go on after a signal or a short count, and wait
+where a file is set not to wait. A socket whose own time limit is over still gives Err(-11).
 
 | Name | Signature | Purpose |
 |---|---|---|
@@ -1060,7 +1097,7 @@ runs a program with its output captured and an optional timeout (`pspawn`, `run`
 | `sha256.vibe` | SHA-256 digest, as bytes or 64 hex digits (`sha256`, `sha256_hex`, `hexenc`) |
 | `base64.vibe` | RFC 4648 Base64 with `=` padding; decoding is strict and returns an Err on any bad input (`b64_enc`, `b64_dec`) |
 | `json.vibe` | JSON (RFC 8259) parse, canonical output and JSON Lines; numbers keep their exact text (`jparse`, `jlines`, `jstr`, `jnum`, `jget`) |
-| `inflate.vibe` | DEFLATE and zlib decoding with the Adler-32 check (`inflate`, `zlib_inflate`, `adler32`) |
+| `inflate.vibe` | DEFLATE and zlib decoding with the Adler-32 check, at most 1 GiB of output or the limit you give (`inflate`, `zlib_inflate`, `inflate_max`, `zlib_inflate_max`, `adler32`) |
 | `glob.vibe` | glob patterns: `gmatch` for strings, `glob_match` for paths, where `**` spans folders |
 | `date.vibe` | UTC dates from Unix time, with a strftime subset for the layout (`date_iso`, `date_fmt`, `days_from_civil`) |
 | `flags.vibe` | command-line options: bool and value options, `--name=V`, usage text (`fl_new`, `fl_bool`, `fl_val`, `fl_parse`, `fl_argv`) |
@@ -1070,11 +1107,11 @@ runs a program with its output captured and an optional timeout (`pspawn`, `run`
 | Module | Gives |
 |---|---|
 | `net.vibe` | TCP with timeouts, and a buffered connection (`tcp_dial`, `tcp_listen`, `conn_dial`, `conn_line`); needs Linux |
-| `http.vibe` | HTTP/1.1 client, whole or streamed, and a one-request server with chunked replies (`http_get`, `http_post`, `http_req`, `http_reply`); includes net.vibe |
+| `http.vibe` | HTTP/1.1 client, whole or streamed, and a one-request server with chunked replies (`http_get`, `http_post`, `http_req`, `http_reply`), with limits for time and size; `hdr_add` appends a header whose value comes from somewhere else and refuses one that would start a new line; includes net.vibe |
 | `sse.vibe` | Server-Sent Events: an incremental parser and the writer (`sse_feed`, `sse_stream`, `sse_event`); includes http.vibe |
 | `jobs.vibe` | run many programs, at most N at a time, and collect each result in job order (`jobs_run`); needs Linux 5.3 or later |
-| `ws.vibe` | WebSocket client with its own SHA-1 (`ws_dial`, `ws_send`, `ws_recv`); needs Linux |
-| `cdp.vibe` | Chrome DevTools driver: a headless Chrome, its pages, eval, input and screenshots (`cdp_open`, `cdp_new_page`, `cdp_eval`, `cdp_shot`, `cdp_close`); needs Linux, includes ws.vibe and json.vibe |
+| `ws.vibe` | WebSocket client with its own SHA-1 (`ws_dial`, `ws_send`, `ws_recv`); needs Linux, includes http.vibe |
+| `cdp.vibe` | Chrome DevTools driver: a headless Chrome, its pages, eval, input and screenshots (`cdp_open`, `cdp_new_page`, `cdp_eval`, `cdp_shot`, `cdp_close`); needs Linux, includes ws.vibe, json.vibe, fs.vibe and proc.vibe |
 
 ---
 
@@ -1099,7 +1136,7 @@ python3 tools/restyle.py f.vibe   rewrite a file in the economical style
 ```
 
 Native binaries carry an ELF symbol table, so `gdb`, `perf` and `objdump`
-name VIBE functions; `-s` drops it (a stripped hello world is about 300
+name VIBE functions; `-s` drops it (a stripped hello world is about 700
 bytes). Small functions are inlined by the optimiser, so at `-O` their
 symbols may be absent; build with `-O0` to break on any function.
 
@@ -1233,7 +1270,8 @@ Stated plainly so nothing is inferred that is not there:
   Linux call; one it does not have returns -38 (ENOSYS). Windows has no
   `fork`. 256-bit vectors need `--backend=c`, which makes Linux programs and
   needs gcc or clang. Raw machine bytes (`\\[...]`) are x86-64 code, so they are
-  a compile error for Apple chips.
+  a compile error for Apple chips. The old Python compiler
+  (`bootstrap/stage0/vibec0`) is a test tool and not Vibe.
 - **WebAssembly (`--target=wasm`, `--target=web`):** threads are not there:
   `\clone`, and so `spawn` and `join`, are compile errors. Raw machine bytes
   (`\\[...]`) and variadic C calls are compile errors. The atomics `\cas`,

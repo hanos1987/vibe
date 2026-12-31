@@ -1,0 +1,316 @@
+; writes and reads that come up short: a pipe with 4096 bytes of room and a slow reader, a writer
+; that trickles, a non-blocking pipe written by hand with wr, and a socket with small buffers on
+; the loopback. Every byte is checked against its place, with a running checksum.
+; out: write_all to a slow reader 1000003
+; out: read slowly 1000003 whole
+; out: read_all from a trickle 60000 whole
+; out: read_all of nothing 0 whole
+; out: wr on a full pipe is short 1
+; out: wr on a full pipe says -11
+; out: read slowly 300000 whole
+; out: tcp_send came up short 1
+; out: tcp_send 2000003
+; out: tcp_read 2000003 whole
+; out: conn_read 100000 whole
+; out: lines 2000 bytes 101000
+; out: last line without its end 1
+; out: ps to a slow reader 500000 whole
+; out: print to a slow reader 500000 whole
+; out: pn, pnl, pc and px 40000
+; out: child 0
+; exit: 0
+<<"lib/os_no.vibe"
+<<"net.vibe"
+<<"heap.vibe"
+
+@ num (r %Res<s64, s64>) s64 {
+  ?? r {
+    |Ok(n) {
+      ^ n
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+  ^ 0
+}
+
+@ say (what %Str, x s64) v {
+  ps(what)
+  ps(" ")
+  pnl(x)
+  ^
+}
+
+; a child that reads fd slowly to its end and tells what it got; the parent's copy is closed
+@ slow_reader (label %Str, p *s32, n s64, piece s64, us s64) s64 {
+  $ k s64 = os_kid()
+  ? k == 0 {
+    os_shut(s64(p[1]))
+    $~ s %OsSum = os_new()
+    os_take(s64(p[0]), &s, piece, us)
+    os_tell(label, &s, n)
+    ex(0)
+  }
+  os_shut(s64(p[0]))
+  ^ k
+}
+
+; write n bytes of d to fd in small odd pieces, with rests
+@ trickle (fd s64, d *u8, n s64) v {
+  $~ at s64 = 0
+  $~ piece s64 = 1
+  * at < n {
+    $ k s64 = min(piece, n - at)
+    \1(fd, &d[at], k)
+    at += k
+    piece = ((piece * 7) + 3) % 2003
+    os_rest(200)
+  }
+  ^
+}
+
+@ pipes (d *u8) v {
+  $~ p [2]s32
+  os_pipe(&p[0], 4096)
+  $ k s64 = slow_reader("read slowly", &p[0], 1000003, 3001, 100)
+  $ n s64 = num(write_all(s64(p[1]), d, 1000003))
+  say("write_all to a slow reader", n)
+  os_shut(s64(p[1]))
+  os_end(k)
+
+  $~ q [2]s32
+  os_pipe(&q[0], 4096)
+  $ k2 s64 = os_kid()
+  ? k2 == 0 {
+    os_shut(s64(q[0]))
+    trickle(s64(q[1]), d, 60000)
+    ex(0)
+  }
+  os_shut(s64(q[1]))
+  $~ s %OsSum = os_new()
+  ?? read_all(s64(q[0])) {
+    |Ok(t) {
+      os_feed(&s, t.p, t.n)
+    }
+    |Err(e) {
+      say("read_all failed", e)
+    }
+  }
+  os_tell("read_all from a trickle", &s, 60000)
+  s = os_new()
+  ?? read_all(s64(q[0])) {
+    |Ok(t) {
+      os_feed(&s, t.p, t.n)
+    }
+    |Err(e) {
+      say("read_all failed", e)
+    }
+  }
+  os_tell("read_all of nothing", &s, 0)
+  os_shut(s64(q[0]))
+  os_end(k2)
+  ^
+}
+
+; a non-blocking pipe: wr says how much went out, and the program goes on from there
+@ by_hand (d *u8) v {
+  $~ p [2]s32
+  os_pipe(&p[0], 4096)
+  $ w s64 = s64(p[1])
+  \72(w, 4, 1 | OS_NONBLOCK)
+  $ first s64 = wr(w, d, 300000)
+  say("wr on a full pipe is short", s64((first > 0) && (first < 300000)))
+  say("wr on a full pipe says", wr(w, &d[first], 300000 - first))
+  $ k s64 = slow_reader("read slowly", &p[0], 300000, 1777, 50)
+  $~ at s64 = first
+  * at < 300000 {
+    $ r s64 = wr(w, &d[at], 300000 - at)
+    ? r == OS_EAGAIN {
+      net_wait(w, NET_POLLOUT, OS_LONG)
+    } : ? r < 0 {
+      say("wr failed", r)
+      *<
+    } : {
+      at += r
+    }
+  }
+  os_shut(w)
+  os_end(k)
+  ^
+}
+
+; the peer: sends d with tcp_send through a small buffer, then lines
+@ peer (port s64, d *u8, shared *s64) %Res<s64, s64> {
+  $ fd s64 = tcp_dial("127.0.0.1", port, OS_LONG)!
+  $~ small s32 = 4096
+  \54(fd, 1, 7, &small, 4)
+  ; one send by hand shows that the socket does cut a write of this size
+  $ first s64 = \44(fd, d, 2000003, MSG_NOSIGNAL, 0, 0)
+  shared[0] = s64((first > 0) && (first < 2000003))
+  $ rest s64 = tcp_send(fd, &d[first], 2000003 - first, OS_LONG)!
+  shared[1] = first + rest
+  fc(fd)
+  $~ c %Conn = conn_dial("127.0.0.1", port, OS_LONG)!
+  $ sent s64 = conn_send(&c, d, 100000)!
+  ; 2000 lines whose lengths run from 1 to 100
+  $~ line [128]u8
+  * i 0 2000 {
+    $ n s64 = (i % 100) + 1
+    set(&line[0], `a + u8(i % 26), n)
+    line[n] = `\n
+    $ m s64 = conn_send(&c, &line[0], n + 1)!
+  }
+  ; and a last one without its end
+  $ last s64 = conn_send(&c, "end".p, 3)!
+  conn_close(&c)
+  ^ %Res|Ok(0)
+}
+
+@ sockets (d *u8) %Res<s64, s64> {
+  $ shared *s64 = *s64(\9(0, 4096, 3, 33, -1, 0))
+  $ lfd s64 = tcp_listen("127.0.0.1", 0)!
+  $~ small s32 = 4096
+  \54(lfd, 1, 8, &small, 4)
+  $ port s64 = tcp_port(lfd)!
+  $ k s64 = os_kid()
+  ? k == 0 {
+    ex(s64(num(peer(port, d, shared)) != 0))
+  }
+  $ fd s64 = tcp_accept(lfd, OS_LONG)!
+  $~ buf [5000]u8
+  $~ s %OsSum = os_new()
+  * 1 {
+    $ n s64 = tcp_read(fd, &buf[0], 4999, OS_LONG)!
+    ? n == 0 {
+      *<
+    }
+    os_feed(&s, &buf[0], n)
+    ? (s.n % 16) == 0 {
+      os_rest(1000)
+    }
+  }
+  fc(fd)
+  say("tcp_send came up short", shared[0])
+  say("tcp_send", shared[1])
+  os_tell("tcp_read", &s, 2000003)
+
+  $~ c %Conn = conn_accept(lfd, OS_LONG)!
+  s = os_new()
+  * s.n < 100000 {
+    $ n s64 = conn_read(&c, &buf[0], min(777, 100000 - s.n))!
+    ? n == 0 {
+      *<
+    }
+    os_feed(&s, &buf[0], n)
+  }
+  os_tell("conn_read", &s, 100000)
+  $~ lines s64 = 0
+  $~ bytes s64 = 0
+  $~ ended s64 = 0
+  $~ more b = 1
+  * more {
+    ?? conn_line(&c) {
+      |Ok(t) {
+        ; the letter and the length say which line it is
+        ? (lines < 2000) && (t.n == ((lines % 100) + 1)) && (t.p[t.n - 1] == (`a + u8(lines % 26))) {
+          lines += 1
+          bytes += t.n
+        } : ? (lines == 2000) && seq(t, "end") {
+          ended = 1
+        } : {
+          say("wrong line", lines)
+          more = 0
+        }
+      }
+      |Err(e) {
+        ? e != CONN_EOF {
+          say("conn_line failed", e)
+        }
+        more = 0
+      }
+    }
+  }
+  ps("lines ")
+  pn(lines)
+  ps(" bytes ")
+  pnl(bytes)
+  say("last line without its end", ended)
+  conn_close(&c)
+  fc(lfd)
+  ^ %Res|Ok(os_end(k))
+}
+
+; the print functions into a blocking pipe with little room: the call waits for the reader
+@ prints (d *u8) v {
+  * kind 0 2 {
+    $~ p [2]s32
+    os_pipe(&p[0], 4096)
+    $ k s64 = os_kid()
+    ? k == 0 {
+      \33(s64(p[1]), 1)
+      os_shut(s64(p[0]))
+      ? kind == 0 {
+        ps(%Str{ p: d, n: 500000 })
+      } : {
+        \print("{}", %Str{ p: d, n: 500000 })
+      }
+      ex(0)
+    }
+    os_shut(s64(p[1]))
+    $~ s %OsSum = os_new()
+    os_take(s64(p[0]), &s, 3001, 50)
+    ? kind == 0 {
+      os_tell("ps to a slow reader", &s, 500000)
+    } : {
+      os_tell("print to a slow reader", &s, 500000)
+    }
+    os_shut(s64(p[0]))
+    os_end(k)
+  }
+  ; 5000 times "12" "-34\n" "x" "f" is 5000 * 8 bytes
+  $~ p [2]s32
+  os_pipe(&p[0], 4096)
+  $ k s64 = os_kid()
+  ? k == 0 {
+    \33(s64(p[1]), 1)
+    os_shut(s64(p[0]))
+    * i 0 5000 {
+      pn(12)
+      pnl(-34)
+      pc(`x)
+      px(15)
+    }
+    ex(0)
+  }
+  os_shut(s64(p[1]))
+  $~ buf [997]u8
+  $ want %Str = "12-34\nxf"
+  $~ good s64 = 0
+  * 1 {
+    $ n s64 = \0(s64(p[0]), &buf[0], 997)
+    ? n <= 0 {
+      *<
+    }
+    * i 0 n {
+      ? buf[i] == want.p[good % 8] {
+        good += 1
+      }
+    }
+    os_rest(50)
+  }
+  say("pn, pnl, pc and px", good)
+  os_end(k)
+  ^
+}
+
+@! () s64 {
+  os_dog(OS_DOG)
+  $ d *u8 = os_fill(2000003)
+  pipes(d)
+  by_hand(d)
+  $ e s64 = num(sockets(d))
+  prints(d)
+  say("child", e)
+  ^ 0
+}
