@@ -1,0 +1,68 @@
+; the rights of an open file: fchmod and umask, which the compiler uses for the programs it makes
+; out: made ok
+; out: read only ok
+; out: written again ok
+; out: with umask ok
+; out: no such file -9
+; out: umask 18 63 18
+<<"std.vibe"
+<<"heap.vibe"
+<<"fs.vibe"
+<<"host.vibe"
+
+@ say (what %Str, good b) v {
+  ps(what)
+  ? good {
+    ps(" ok\n")
+  } : {
+    ps(" WRONG\n")
+  }
+}
+
+; the mode in fstat's answer: 4 bytes at 24
+@ mode (fd s64) s64 {
+  $~ s [18]s64
+  ? \5(fd, &s[0]) != 0 {
+    ^ -1
+  }
+  ^ s[3] & 0xFFFFFFFF
+}
+
+@ run_all () %Res<s64, s64> {
+  $ was s64 = \95(18)
+  $ top %Str = tmpdir("vibe-mode-")!
+  $ p %Str = pjoin(top, "a file")
+  $ fd s64 = open_fd(p, O_RDWR | O_CREAT, 438)!
+  $ all s64 = mode(fd)
+  say("made", ((all & 0xF000) == 0x8000) && ((all & 128) != 0) && ((all & 18) == 0))
+  $ r1 s64 = \91(fd, 292)
+  say("read only", (r1 == 0) && ((mode(fd) & 128) == 0))
+  $ r2 s64 = \91(fd, 420)
+  say("written again", (r2 == 0) && ((mode(fd) & 128) != 0) && (wr(fd, "text".p, 4) == 4))
+  fc(fd)
+  \95(146)
+  $ q s64 = open_fd(pjoin(top, "another"), O_RDWR | O_CREAT, 438)!
+  say("with umask", (mode(q) & 128) == 0)
+  \91(q, 420)
+  fc(q)
+  \95(18)
+  ps("no such file ")
+  pnl(\91(987, 420))
+  $ a s64 = \95(63)
+  $ b s64 = \95(18)
+  \print("umask {} {} {}\n", a, b, \95(was))
+  rmtree(top)!
+  ^ %Res|Ok(0)
+}
+
+@! () s64 {
+  ?? run_all() {
+    |Ok(x) {
+      ^ x
+    }
+    |Err(e) {
+      \print("error {}\n", e)
+      ^ 1
+    }
+  }
+}

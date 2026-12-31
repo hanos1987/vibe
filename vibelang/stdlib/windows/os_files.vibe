@@ -82,7 +82,7 @@ $ __w_nul_name [4]u16 = [78, 85, 76, 0]
   }
   ; 0x02000000 lets a folder be opened too
   $~ attr u32 = 0x02000000 | 0x80
-  ? creat && ((mode & 128) == 0) {
+  ? creat && ((mode & 128 & ~__w_umask) == 0) {
     attr = 0x02000000 | WA_READONLY
   }
   $~ h s64 = -1
@@ -704,6 +704,47 @@ $ __w_nul_name [4]u16 = [78, 85, 76, 0]
   __w_del(text)
   __w_del(*u8(w))
   ^ m
+}
+
+; umask: kept for whoever asks, and new files follow it where it takes away the owner's right to write
+$~ __w_umask s64 = 18
+
+@ __sys95 (mask s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ was s64 = __w_umask
+  __w_umask = mask & 511
+  ^ was
+}
+
+; fchmod, for an open file: as chmod below. Other things that are open take any mode
+@ __sys91 (fd s64, mode s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ f *%WinFd = __w_fd(fd)
+  ? f == *%WinFd(0) {
+    ^ -9
+  }
+  ? f.kind != WF_FILE {
+    ^ 0
+  }
+  ; FILE_BASIC_INFO: four times, where 0 leaves one as it is, and then the attributes
+  $~ now [5]s64
+  ? GetFileInformationByHandleEx(f.h, 0, *u8(&now[0]), 40) == 0 {
+    ^ __w_err()
+  }
+  $ attr s64 = now[4] & 0xFFFFFFFF
+  $~ want s64 = attr & ~s64(WA_READONLY)
+  ? (mode & 128) == 0 {
+    want = attr | s64(WA_READONLY)
+  }
+  ? want == attr {
+    ^ 0
+  }
+  ? want == 0 {
+    want = 0x80                    ; 0 would leave them as they are; this says "none"
+  }
+  $~ next [5]s64 = [0, 0, 0, 0, want]
+  ? SetFileInformationByHandle(f.h, 0, *u8(&next[0]), 40) == 0 {
+    ^ __w_err()
+  }
+  ^ 0
 }
 
 ; chmod: only "may the owner write" has a meaning here

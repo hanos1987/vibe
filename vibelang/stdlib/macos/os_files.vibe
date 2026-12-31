@@ -24,6 +24,8 @@
 @< "System" __m_c_symlink = symlink (*u8, *u8) s32
 @< "System" __m_c_readlink = readlink (*u8, *u8, u64) s64
 @< "System" __m_c_chmod = chmod (*u8, u32) s32
+@< "System" __m_c_fchmod = fchmod (s32, u32) s32
+@< "System" __m_c_umask = umask (u32) u32
 @< "System" __m_c_getcwd = getcwd (*u8, u64) *u8
 @< "System" __m_c_chdir = chdir (*u8) s32
 @< "System" __m_c_dup = dup (s32) s32
@@ -379,6 +381,16 @@
 
 @ __sys90 (path s64, mode s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
   ^ __m_ret(s64(__m_c_chmod(*u8(path), u32(mode & 0xFFF))))
+}
+
+; fchmod
+@ __sys91 (fd s64, mode s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(s64(__m_c_fchmod(s32(fd), u32(mode & 0xFFF))))
+}
+
+; umask: the rights that new files don't get; it answers with the ones before
+@ __sys95 (mask s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ s64(__m_c_umask(u32(mask & 511))) & 0xFFF
 }
 
 ; getcwd: the length counts the 0 at the end, as on Linux
