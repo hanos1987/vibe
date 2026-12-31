@@ -1,0 +1,227 @@
+; Every print goes to the kernel in one piece on a Mac as well. t228 shows it with a kind of socket
+; that a Mac doesn't have (SOCK_SEQPACKET for AF_UNIX); here it is one of datagrams (SOCK_DGRAM), which
+; keeps every write apart too: one read gives back what one write put in. Then two processes print to
+; one file, and no line has another one inside it.
+; Each line of the output ends with the number of wrong answers.
+; out: whole numbers 0
+; out: lines 0
+; out: floats 0
+; out: words 0
+; out: more decimals than there are 0
+; out: two processes, one file 0
+; exit: 0
+<<"room.vibe"
+<<"heap.vibe"
+
+$~ ends [2]s32                      ; the socket: [1] is written to, [0] is read
+$~ screen s64 = 0                   ; the real standard output
+$~ bad s64 = 0
+$~ shown s64 = 0
+$~ page [8192]u8
+
+@ told (what %Str) v {
+  dup2(screen, 1)
+  say(what, bad)
+  bad = 0
+  dup2(s64(ends[1]), 1)
+}
+
+; the last write was exactly this text; reading does not wait, so a piece too few or too many is wrong, no more
+@ got (want %Str) v {
+  $ n s64 = rd(s64(ends[0]), &page[0], 8192)
+  $ s %Str = %Str{ p: &page[0], n: max(n, 0) }
+  ? !(s == want) {
+    bad += 1
+    shown += 1
+    ? shown < 10 {
+      \eprint("wrong: \"{}\", not \"{}\"\n", s, want)
+    }
+    * rd(s64(ends[0]), &page[0], 8192) > 0 {
+    }
+  }
+}
+
+@ whole_numbers () v {
+  $~ x s64 = 1
+  * i 0 63 {
+    $~ y s64 = x - 1
+    * j 0 4 {
+      $ t %Str = \fmt("{}\n", y)
+      pnl(y)
+      got(t)
+      pn(y)
+      got(ssub(t, 0, t.n - 1))
+      y = -y - (j & 1)
+    }
+    x *= 2
+  }
+}
+
+; println up to 4096 bytes in one piece, above that the text and then the newline
+@ lines () v {
+  $~ text [5000]u8
+  * i 0 5000 {
+    text[i] = u8(33 + (i % 90))
+  }
+  $~ o %Buf = bnew()
+  * k 0 330 {
+    $~ n s64 = k
+    ? k >= 300 {
+      n = 4080 + (k - 300)
+    }
+    $ s %Str = %Str{ p: &text[0], n: n }
+    o.n = 0
+    bps(&o, s)
+    println(s)
+    ? n <= 4096 {
+      bpc(&o, `\n)
+      got(bstr(&o))
+    } : {
+      got(s)
+      got("\n")
+    }
+  }
+}
+
+@ line (x f64, dp s64, want %Str) v {
+  pfl(x, dp)
+  got(want)
+  pf(x, dp)
+  got(ssub(want, 0, want.n - 1))
+  ; the same below 0
+  pfl(-x, dp)
+  got(\fmt("-{}", want))
+}
+
+@ floats () v {
+  line(1.5, 2, "1.50\n")
+  line(99.995, 2, "100.00\n")
+  line(1000000000000000019884624838656.0, 2, "1000000000000000019884624838656.00\n")
+  line(9223372036854775808.0, -5, "9223372036854775808\n")
+  line(92.0, 17, "92.00000000000000000\n")
+  line(0.1, 19, "0.1000000000000000056\n")
+  line(\fbits(0x401D14124D25DEB3), 19, "7.2696010641445125700\n")
+  line(9999999999999998.0, 19, "9999999999999998.0000000000000000000\n")
+  line(0.99999999999999988898, 3, "1.000\n")
+}
+
+@ words () v {
+  pfl(1.0 / 0.0, 3)
+  got("inf\n")
+  pf(-1.0 / 0.0, 30)
+  got("-inf")
+  pfl(0.0 / 0.0, 3)
+  got("nan\n")
+  px(0xFEDCBA9876543210)
+  got("fedcba9876543210")
+  nl()
+  got("\n")
+  pc(`x)
+  got("x")
+  ps("text")
+  got("text")
+  \print("{} and {}\n", 1, "two")
+  got("1 and two\n")
+}
+
+; what is asked for beyond the last decimal comes as zeros after the first piece, pieces of 4096
+; bytes, and the newline with the last one
+@ many_decimals () v {
+  $~ o %Buf = bnew()
+  $ places [6]s64 = [1073, 1074, 1075, 4093, 4094, 9000]
+  * i 0 6 {
+    o.n = 0
+    bpf(&o, \fbits(1), places[i])
+    bpc(&o, `\n)
+    $ l %Str = bstr(&o)
+    pfl(\fbits(1), places[i])
+    $~ at s64 = 0
+    * (l.n - at) > 4097 {
+      got(ssub(l, at, at + 4096))
+      at += 4096
+    }
+    got(ssub(l, at, l.n))
+  }
+}
+
+$~ long_line [4096]u8
+
+@ many_lines () v {
+  * i 0 2000 {
+    pnl(12345)
+    pfl(-123.25, 2)
+    ? (i % 4) == 0 {
+      println("short")
+      println(%Str{ p: &long_line[0], n: 200 })
+      println(%Str{ p: &long_line[0], n: 4096 })
+    }
+  }
+}
+
+; a child prints the same lines as its parent, to the same file; then every line has to be one of them
+@ two_processes () v {
+  set(&long_line[0], `x, 4096)
+  $ dir %Str = folder()
+  $ f %Str = fs_cat(dir, "/lines")
+  $ fd s64 = \2(f.p, O_RDWR | O_CREAT | O_APPEND, 384)
+  dup2(fd, 1)
+  $ child s64 = os_kid()
+  many_lines()
+  ? child == 0 {
+    ex(0)
+  }
+  bad += os_end(child)
+  $~ all %Str = ""
+  ?? read_file(f) {
+    |Ok(s) {
+      all = s
+    }
+    |Err(e) {
+      bad += 1
+    }
+  }
+  $~ count s64 = 0
+  $~ from s64 = 0
+  * i 0 all.n {
+    ? all.p[i] == `\n {
+      $ s %Str = ssub(all, from, i)
+      $~ ok b = (s == "12345") || (s == "-123.25") || (s == "short")
+      ? (s.n == 200) || (s.n == 4096) {
+        ok = beq(s.p, &long_line[0], s.n)
+      }
+      bad += s64(!ok)
+      count += 1
+      from = i + 1
+    }
+  }
+  bad += s64(count != 11000)
+  num(rmtree(dir))
+}
+
+@! () s64 {
+  os_dog(110)      ; below the 120 s of the runner, and enough for a busy computer
+  screen = \32(1)
+  ; socketpair: AF_UNIX, SOCK_DGRAM that does not wait. A Mac takes datagrams of 2048 bytes until it is
+  ; asked for more room
+  ? \53(1, 2 | 2048, 0, &ends[0]) != 0 {
+    pe("no socket\n")
+    ^ 1
+  }
+  $~ size s32 = 65536
+  \54(s64(ends[1]), 1, 7, &size, 4)
+  \54(s64(ends[0]), 1, 8, &size, 4)
+  dup2(s64(ends[1]), 1)
+  whole_numbers()
+  told("whole numbers")
+  lines()
+  told("lines")
+  floats()
+  told("floats")
+  words()
+  told("words")
+  many_decimals()
+  told("more decimals than there are")
+  two_processes()
+  told("two processes, one file")
+  ^ 0
+}

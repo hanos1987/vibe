@@ -8,10 +8,12 @@
 ; res, so res comes back in job order however the jobs finish. Each job's stdout and
 ; stderr are captured in full, stdin is NUL, and a job still running after its
 ; timeout_ms is stopped (timed_out, sig 9). spawn_err is the negative errno when a job
-; could not start (-2 for a program that is not on PATH), and 0 otherwise. Times are
-; in nanoseconds; maxrss_kb is the most memory the job had in use, in kilobytes.
+; could not start (-2 for a program that is not on PATH), -12 when there was no memory for
+; all of its output, and 0 otherwise. Times are in nanoseconds; maxrss_kb is the most memory
+; the job had in use, in kilobytes. out and errs are heap strings: del(res[i].out.p)
+; and del(res[i].errs.p) give them back.
 ; Each of the N slots is a thread that runs one job after another. jobs_run returns Err
-; only when it cannot start a single one of them.
+; only when it cannot start a single one of them, or when there is no memory to start with.
 
 <<"proc.vibe"
 <<"thread.vibe"
@@ -35,15 +37,19 @@
 
 ; run the n jobs of c, at most par at once, into res[0] to res[n-1]
 @ jobs_run (c *%Cmd, n s64, par s64, res *%JobRes) %Res<s64, s64> {
+  * j 0 n {
+    res[j] = %JobRes{ spawn_err: 0, code: 0, sig: 0, timed_out: 0, out: %Str{ p: *u8(0), n: 0 }, errs: %Str{ p: *u8(0), n: 0 }, wall_ns: 0, user_ns: 0, sys_ns: 0, maxrss_kb: 0 }
+  }
   ? n <= 0 {
     ^ %Res|Ok(0)
   }
-  $~ width s64 = min(par, n)
-  ? width < 1 {
-    width = 1
-  }
+  $ width s64 = max(min(par, n), 1)
   $~ w %PoolWork = %PoolWork{ jobs: c, res: res, n: n, next: 0 }
-  $ slots **%Thread = **%Thread(alloc(width * 8))
+  $ slots **%Thread = **%Thread(new(width * 8))
+  ? slots == **%Thread(0) {
+    ^ %Res|Err(FS_ENOMEM)
+  }
+  ~ del(*u8(slots))
   $~ up s64 = 0
   * i 0 width {
     slots[up] = spawn(@pool_slot, s64(&w))

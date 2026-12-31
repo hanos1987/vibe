@@ -1,0 +1,271 @@
+; fs.vibe: ls, rmtree, norm and read_file on what they were rewritten for: a folder of 3,000 names in sorted order, a tree
+; deeper than its calls could nest on a thread's stack, links that are removed and not followed, clean paths against
+; parts put together one by one, and files of every size around the block sizes
+; out: 3000 names, 0 out of order, 0 wrong paths
+; out: ends f0000 f2999
+; out: relative x:x y:y
+; out: deep tree made 1200 levels, removed 0, there 0
+; out: link removed, its target kept 1 1
+; out: a file, a link and nothing 0 0 -2 1
+; out: norm 0 differences in 20000
+; out: pjoin 0 differences in 20000
+; out: read_file 0 wrong
+; out: a file that grows: 0 wrong, 200000 bytes at the end
+; out: read_all of a pipe 300000 1
+; out: /proc file read 1
+<<"fs.vibe"
+<<"heap.vibe"
+
+@ err<T> (r %Res<T, s64>) s64 {
+  ?? r {
+    |Ok(v) {
+      ^ 0
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+}
+
+$~ seed u64 = 12345
+
+@ rnd (n s64) s64 {
+  seed = (seed * 6364136223846793005) + 1442695040888963407
+  ^ s64((seed >> 33) % u64(n))
+}
+
+; what norm is meant to do, with a list of parts
+@ slow_norm (p %Str) %Str {
+  $ rooted b = (p.n > 0) && (p.p[0] == `/)
+  $~ parts %Vec<%Str> = vnew<%Str>()
+  $~ rest %Str = p
+  $~ done b = 0
+  * 1 {
+    $ t %Str = stok(&rest, `/, &done)
+    ? done {
+      *<
+    }
+    ? (t.n == 0) || (t == ".") {
+      *>
+    }
+    ? t == ".." {
+      ? (parts.n > 0) && (parts.p[(parts.n - 1)] != "..") {
+        parts.n -= 1
+        *>
+      }
+      ? rooted {
+        *>
+      }
+    }
+    vpush(&parts, t)
+  }
+  $~ b %Buf = bnew()
+  ? rooted {
+    bpc(&b, `/)
+  }
+  * i 0 parts.n {
+    ? i > 0 {
+      bpc(&b, `/)
+    }
+    bps(&b, parts.p[i])
+  }
+  ? b.n == 0 {
+    bpc(&b, `.)
+  }
+  vfree(&parts)
+  ^ bstr(&b)
+}
+
+; a path of a few parts drawn from the odd ones
+@ any_path (b *%Buf) %Str {
+  $ pick [8]%Str = ["/", "/", "/", ".", "..", "a", "bc", "..."]
+  b.n = 0
+  * i 0 rnd(9) {
+    bps(b, pick[rnd(8)])
+  }
+  ^ bstr(b)
+}
+
+@ paths () v {
+  $~ bad = 0
+  $~ badj = 0
+  $~ x %Buf = bnew()
+  $~ y %Buf = bnew()
+  * i 0 20000 {
+    $ p %Str = any_path(&x)
+    $ q %Str = any_path(&y)
+    $ want %Str = slow_norm(p)
+    $ got %Str = norm(p)
+    ? (got != want) || (got.p[got.n] != 0) {
+      bad += 1
+    }
+    del(want.p)
+    $~ whole %Str = q
+    ? (p.n > 0) && ((q.n == 0) || (q.p[0] != `/)) {
+      whole = \fmt("{}/{}", p, q)
+    }
+    $ wj %Str = slow_norm(whole)
+    $ gj %Str = pjoin(p, q)
+    ? (gj != wj) || (gj.p[gj.n] != 0) {
+      badj += 1
+    }
+    del(wj.p)
+  }
+  \print("norm {} differences in 20000\n", bad)
+  \print("pjoin {} differences in 20000\n", badj)
+}
+
+; read a file again and again while another process adds to it: each time at least what was there before the call,
+; and every byte right
+@ growing (f %Str, data *u8) %Res<s64, s64> {
+  $~ wrong = 0
+  write_file(f, %Str{ p: data, n: 5000 })!
+  $ kid s64 = fork()
+  ? kid == 0 {
+    $ fd s64 = open_fd(f, O_WRONLY | O_APPEND, 0)!
+    * at 5000 200000 {
+      write_all(fd, &data[at], 1)!
+    }
+    ex(0)
+  }
+  $~ last = 0
+  $~ on b = 1
+  * on {
+    on = \61(kid, 0, 1, 0) == 0
+    $ st %Stat = stat(f)!
+    $ s %Str = read_file(f)!
+    ? (s.n < st.size) || (s.p[s.n] != 0) || !beq(s.p, data, s.n) {
+      wrong += 1
+    }
+    last = s.n
+  }
+  \print("a file that grows: {} wrong, {} bytes at the end\n", wrong, last)
+  ^ %Res|Ok(0)
+}
+
+@ files (top %Str) %Res<s64, s64> {
+  $ f %Str = fs_cat(top, "/f")
+  $~ wrong = 0
+  $ data *u8 = new(1200000)
+  * i 0 1200000 {
+    data[i] = u8(i * 7)
+  }
+  $ sizes [24]s64 = [0, 1, 4094, 4095, 4096, 4097, 4102, 4103, 4104, 4105, 8192, 65534, 65535, 65536, 65537, 131071, 1048558, 1048559, 1048560, 1048575, 1048576, 1048577, 1052671, 1199999]
+  * i 0 24 {
+    $ n s64 = write_file(f, %Str{ p: data, n: sizes[i] })!
+    $ s %Str = read_file(f)!
+    ? (s.n != sizes[i]) || (s.p[s.n] != 0) {
+      wrong += 1
+    } : ? !beq(s.p, data, s.n) {
+      wrong += 1
+    }
+  }
+  \print("read_file {} wrong\n", wrong)
+  growing(f, data)!
+  $~ two [2]s32
+  \22(&two[0])
+  $ kid s64 = fork()
+  ? kid == 0 {
+    write_all(s64(two[1]), data, 300000)
+    ex(0)
+  }
+  fc(s64(two[1]))
+  $ s %Str = read_all(s64(two[0]))!
+  waitpid(kid)
+  \print("read_all of a pipe {} {}\n", s.n, beq(s.p, data, min(s.n, 300000)))
+  $ v %Str = read_file("/proc/self/status")!
+  \print("/proc file read {}\n", sfind(v, "VmRSS") > 0)
+  ^ %Res|Ok(0)
+}
+
+@ trees (top %Str) %Res<s64, s64> {
+  $ many %Str = fs_cat(top, "/many")
+  mkdirp(many)!
+  * i 0 3000 {
+    ; 1789 has no factor in common with 3000: every number once, far from sorted
+    $ k s64 = (i * 1789) % 3000
+    $ name %Str = \fmt("{}/f{}{}{}{}", many, k / 1000, (k / 100) % 10, (k / 10) % 10, k % 10)
+    write_file(name, "")!
+    del(name.p)
+  }
+  $ e %Ents = ls(many)!
+  $~ bad = 0
+  $~ paths = 0
+  * i 0 e.n {
+    ? (i > 0) && (fs_scmp(e.p[(i - 1)].name, e.p[i].name) >= 0) {
+      bad += 1
+    }
+    $ want %Str = \fmt("{}/{}", many, e.p[i].name)
+    ? (e.p[i].path != want) || (e.p[i].path.p[want.n] != 0) || (e.p[i].kind != `f) {
+      paths += 1
+    }
+    del(want.p)
+  }
+  \print("{} names, {} out of order, {} wrong paths\n", e.n, bad, paths)
+  \print("ends {} {}\n", e.p[0].name, e.p[(e.n - 1)].name)
+  rmtree(many)!
+
+  ; from inside the folder "." gives bare names
+  $ rel %Str = fs_cat(top, "/rel")
+  mkdirp(rel)!
+  write_file(fs_cat(rel, "/x"), "")!
+  write_file(fs_cat(rel, "/y"), "")!
+  \80(rel.p)
+  $ r %Ents = ls(".")!
+  ps("relative")
+  * i 0 r.n {
+    \print(" {}:{}", r.p[i].name, r.p[i].path)
+  }
+  nl()
+  \80("/".p)
+
+  $~ deep %Buf = bnew()
+  bps(&deep, top)
+  bps(&deep, "/deep")
+  $ root s64 = deep.n
+  mkdirp(bstr(&deep))!
+  * i 0 1200 {
+    bps(&deep, "/d")
+  }
+  mkdirp(bstr(&deep))!
+  $ gone s64 = err(rmtree(ssub(bstr(&deep), 0, root)))
+  \print("deep tree made 1200 levels, removed {}, there {}\n", gone, exists(ssub(bstr(&deep), 0, root)))
+
+  $ keep %Str = fs_cat(top, "/keep")
+  $ tree %Str = fs_cat(top, "/tree/sub")
+  mkdirp(keep)!
+  mkdirp(tree)!
+  $ kept %Str = fs_cat(keep, "/file")
+  write_file(kept, "here")!
+  \88(keep.p, fs_cat(tree, "/link").p)
+  \88("/no/such/place".p, fs_cat(tree, "/dangling").p)
+  rmtree(fs_cat(top, "/tree"))!
+  \print("link removed, its target kept {} {}\n", !exists(fs_cat(top, "/tree")), exists(kept))
+  $ lone %Str = fs_cat(top, "/lone")
+  \88(keep.p, lone.p)
+  $ r1 s64 = err(rmtree(lone))
+  $ r2 s64 = err(rmtree(kept))
+  \print("a file, a link and nothing {} {} {} {}\n", r2, r1, err(rmtree(kept)), exists(keep))
+  ^ %Res|Ok(0)
+}
+
+@! () s64 {
+  ?? tmpdir("vibe-t212") {
+    |Ok(top) {
+      $ e s64 = err(trees(top))
+      ? e != 0 {
+        \print("trees: errno {}\n", e)
+      }
+      paths()
+      $ f s64 = err(files(top))
+      ? f != 0 {
+        \print("files: errno {}\n", f)
+      }
+      err(rmtree(top))
+      ^ 0
+    }
+    |Err(e) {
+      ^ 1
+    }
+  }
+}

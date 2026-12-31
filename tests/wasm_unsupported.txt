@@ -1,17 +1,54 @@
 # Tests that cannot run on --target=wasm yet. Each line: name  reason
 # tests/run.py --target=wasm reports them as SKIP with the reason.
 t11_sys  fork, wait4 and file open have no browser equivalent
+t232_waitpid  forks children that end and are killed; no browser equivalent
 t20_ffi  calls the C library (printf, pow, strlen)
+t233_nap_signals  naps under timer signals; no browser equivalent
 t22_threads  threads need wasm shared memory and workers; not in this round
+t230_fall  reads pipes, files in memory and /proc; no browser equivalent
 t33_lock  threads need wasm shared memory and workers; not in this round
+t231_nonblock  pipes and sockets set not to wait, and forked children; no browser equivalent
 t50_fs  uses Linux file syscalls (getdents64, newfstatat, unlink, rename); no browser equivalent
+t261_open_signals  uses a FIFO, forked children and timer signals; no browser equivalent
+t234_run_fds  forks children with closed file numbers that run programs; no browser equivalent
+t235_run_limit_signals  runs programs under timer signals; no browser equivalent
 t51_spawn  uses process syscalls (fork, execve, pipe2, poll, wait4); no browser equivalent
+t262_fork_heap  forks a program with threads; no browser equivalent
+t264_check_plain  uses \min, \select and \floor, which wasm does not build yet
+t263_run_shared  runs programs; no browser equivalent
+t260_boxrun  starts programs with closed file numbers and without memory; no browser equivalent
 t70_net  uses Linux socket syscalls (socket, connect, poll); no browser equivalent
 t71_http  serves and fetches over Linux sockets in a forked child; no browser equivalent
 t73_jobs  uses process syscalls (fork, execve, pidfd, wait4); no browser equivalent
+t244_jobs_signals  runs programs under timer signals and an open file limit; no browser equivalent
 t125_jobs_none_start  uses process syscalls (fork, execve, pidfd, wait4); no browser equivalent
 t95_parallel_workers  exercises a Linux kernel thread exit
 t119_syscall_args  uses memfd_create, pread64, pwrite64, lseek and dup2 system calls; no browser equivalent
 macos_layer  tests files, processes, threads and sockets; no browser equivalent
 t204_alloc_threads  uses threads; the wasm target has none yet
 t187_no_memory  uses fork and an address space limit; no browser equivalent
+t211_fs_memory  uses Linux file syscalls; no browser equivalent
+t212_fs_trees  uses Linux file syscalls, a pipe and fork; no browser equivalent
+t213_http_time  serves and fetches over Linux sockets in a forked child; no browser equivalent
+t214_http_broken  uses Linux sockets; no browser equivalent
+t215_http_output  uses Linux sockets; no browser equivalent
+t216_inflate_limit  uses an address space limit and getrusage; no browser equivalent
+t217_proc_memory  uses process syscalls (fork, execve, pidfd, wait4); no browser equivalent
+t218_http_sizes  uses Linux sockets and fork; no browser equivalent
+t219_data_memory  uses fork and an address space limit; no browser equivalent
+t221_ws  uses Linux sockets and fork; no browser equivalent
+t222_cdp  starts a process and talks to it over Linux sockets; no browser equivalent
+t223_net_signals  uses Linux sockets, a timer and signals; no browser equivalent
+t224_http_whole_limit  uses Linux sockets and fork; no browser equivalent
+t225_closed_fds  starts processes; no browser equivalent
+t228_print_once  needs a Unix socket and fork; no browser equivalent
+t209_print_rest  uses process syscalls (fork, wait4, kill) and signals; no browser equivalent
+t226_print_failed  uses fork, threads and files; no browser equivalent
+t242_print_exit  uses process syscalls (fork, execve, wait4); no browser equivalent
+t250_exit_names  uses process syscalls (fork, wait4); no browser equivalent
+t236_write_fails  forks children that write to /dev/full, closed files and broken pipes; no browser equivalent
+t237_short_io  pipes, sockets and forked children; no browser equivalent
+t238_signals_copy  timer signals, pipes, sockets and forked children; no browser equivalent
+t239_signals_wait  sends signals to threads; no browser equivalent
+t240_peer_dies  kills forked children and resets sockets; no browser equivalent
+t241_limits  sets process limits in forked children; no browser equivalent

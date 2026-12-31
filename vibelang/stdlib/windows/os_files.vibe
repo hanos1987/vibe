@@ -6,12 +6,14 @@
 ; 0755 or 0644, and only the "nobody may write" bit can be set (it is the read-only mark).
 
 @< "kernel32" CreateFileW (*u16, u32, u32, s64, u32, u32, s64) s64
+@< "kernel32" ReOpenFile (s64, u32, u32, u32) s64
 @< "kernel32" SetFilePointerEx (s64, s64, *s64, u32) s32
 @< "kernel32" SetEndOfFile (s64) s32
 @< "kernel32" FlushFileBuffers (s64) s32
 @< "kernel32" GetFileInformationByHandle (s64, *%WinInfo) s32
 @< "kernel32" GetFileInformationByHandleEx (s64, u32, *u8, u32) s32
 @< "kernel32" SetFileInformationByHandle (s64, u32, *u8, u32) s32
+@< "kernel32" GetFinalPathNameByHandleW (s64, *u16, u32, u32) u32
 @< "kernel32" GetFileAttributesW (*u16) u32
 @< "kernel32" SetFileAttributesW (*u16, u32) s32
 @< "kernel32" CreateDirectoryW (*u16, s64) s32
@@ -22,6 +24,8 @@
 @< "kernel32" CreateSymbolicLinkW (*u16, *u16, u32) u8
 @< "kernel32" GetCurrentDirectoryW (u32, *u16) u32
 @< "kernel32" SetCurrentDirectoryW (*u16) s32
+@< "kernel32" GetTickCount64 () s64
+@< "ntdll" RtlGetLastNtStatus () u32
 
 ; times are in two halves here, because each starts 4 bytes off an 8-byte step
 %WinInfo { attr u32, made [2]u32, used [2]u32, changed [2]u32, disk u32, size_high u32, size_low u32, links u32, id_high u32, id_low u32 }
@@ -45,14 +49,143 @@ $$ WIN_SHARE u32 = 7            ; others may read, write, rename and remove
 }
 $ __w_nul_name [4]u16 = [78, 85, 76, 0]
 
-; is the error e one that goes away when another program (a virus scanner, a search index)
-; lets go of the file? Waits a little then; tries counts the waits.
-@ __w_busy (e u32, tries s64) b {
-  ? (e != 32) || (tries >= 20) {
+; ---- when somebody else is at the file just now ----
+;
+; Another program or thread (a virus scanner, a search index, one that renames or removes) may hold a
+; file for a moment, and Windows refuses it then. So a call tries again: first at once, then with short sleeps,
+; for WIN_PATIENCE at most. After a call that waited in vain, the calls of the next ten seconds wait for
+; WIN_SHORT only: whoever goes through many files that are held pays the long wait once.
+
+$$ WIN_PATIENCE s64 = 1500       ; milliseconds, as the other two
+$$ WIN_SHORT s64 = 100
+$$ WIN_IN_VAIN s64 = 10000
+
+; the waits of one call: how many there were, and when they are over
+%WinWait { tries s64, until s64 }
+$~ __w_vain s64 = 0              ; when a call last waited in vain
+
+; wait a little; 0 when it has been enough. A slow computer gets some tries in any case
+@ __w_wait (w *%WinWait) b {
+  $ now s64 = GetTickCount64()
+  ? w.tries == 0 {
+    $ vain s64 = \load(&__w_vain)
+    w.until = now + WIN_PATIENCE
+    ? (vain != 0) && ((now - vain) < WIN_IN_VAIN) {
+      w.until = now + WIN_SHORT
+    }
+  }
+  ? (w.tries >= 40) && (now >= w.until) {
+    \store(&__w_vain, now)
     ^ 0
   }
-  Sleep(5)
+  w.tries += 1
+  ; the time is not the same for everyone, so that two programs don't stay in each other's way
+  $~ c s64 = 0
+  QueryPerformanceCounter(&c)
+  ? w.tries < 30 {
+    Sleep(0)
+    * i 0 ((c >> 2) & 1023) {
+      \pause()
+    }
+  } : {
+    Sleep(u32(1 + ((c >> 2) & 3)))
+  }
   ^ 1
+}
+
+; does the error e, of the call just before, say that somebody has the file just now? 32 does. 5, "access
+; denied", does when the file is removed already and goes with the last one that has it open, or went at this
+; moment: only the number of the system below, 0xC0000056 or 0xC0000123, tells that from a right that is missing
+@ __w_held (e u32) b {
+  ? e == 32 {
+    ^ 1
+  }
+  ? e != 5 {
+    ^ 0
+  }
+  $ s u32 = RtlGetLastNtStatus()
+  ^ (s == 0xC0000056) || (s == 0xC0000123)
+}
+
+; the same, and it has waited: try again
+@ __w_busy (e u32, w *%WinWait) b {
+  ^ __w_held(e) && __w_wait(w)
+}
+
+; the number of the open file that p names: "/dev/stdin", "/dev/stdout", "/dev/stderr", and
+; "/proc/self/fd/N" or "/dev/fd/N"; -1 for any other path
+@ __w_named (p *u8) s64 {
+  $ std [3]%Str = ["/dev/stdin", "/dev/stdout", "/dev/stderr"]
+  $ n s64 = __w_len8(p)
+  * i 0 3 {
+    ? (n == std[i].n) && __w_starts(p, std[i]) {
+      ^ i
+    }
+  }
+  $~ at s64 = 0
+  ? __w_starts(p, "/proc/self/fd/") {
+    at = 14
+  } : ? __w_starts(p, "/dev/fd/") {
+    at = 8
+  }
+  ? (at == 0) || (n == at) || (n > (at + 4)) {
+    ^ -1
+  }
+  $~ v s64 = 0
+  * i at n {
+    ? (p[i] < 0x30) || (p[i] > 0x39) {
+      ^ -1
+    }
+    v = (v * 10) + s64(p[i] - 0x30)
+  }
+  ^ v
+}
+
+; open the file fd once more, with the Linux flags: from its start when it is on a disk, and
+; else the same thing by another number
+@ __w_again (fd s64, flags s64) s64 {
+  $ f *%WinFd = __w_fd(fd)
+  ? f == *%WinFd(0) {
+    ^ -2
+  }
+  ? f.kind != WF_FILE {
+    ^ __w_dup(fd, -1, 0)
+  }
+  $ h s64 = ReOpenFile(f.h, __w_access(flags), WIN_SHARE, 0)
+  ? h == -1 {
+    ^ __w_err()
+  }
+  ^ __w_opened(WF_FILE, h, flags)
+}
+
+; what to ask Windows for: to read (0 in flags), to write (1) or both (2)
+@ __w_access (flags s64) u32 {
+  $ way s64 = flags & 3
+  ? way == 1 {
+    ^ 0x40000000
+  }
+  ? way == 2 {
+    ^ 0xC0000000
+  }
+  ^ 0x80000000
+}
+
+; a number for the handle h, which has just been opened with flags. 512 cuts off what is in the file
+@ __w_opened (kind s64, h s64, flags s64) s64 {
+  $ way s64 = __w_min(flags & 3, 2)
+  ? ((flags & 512) != 0) && (way != 0) && (kind == WF_FILE) {
+    ? SetEndOfFile(h) == 0 {
+      $ e s64 = __w_err()
+      CloseHandle(h)
+      ^ e
+    }
+  }
+  $ fd s64 = __w_fd_new(kind, h)
+  ? fd >= 0 {
+    __w_fds[fd].way = way
+    __w_fds[fd].append = ((flags & 1024) != 0) && (kind == WF_FILE)
+  }
+  ^ fd
 }
 
 ; open, with the Linux flags
@@ -60,18 +193,16 @@ $ __w_nul_name [4]u16 = [78, 85, 76, 0]
   ? __w_starts(*u8(path), "/dev/urandom") || __w_starts(*u8(path), "/dev/random") {
     ^ __w_fd_new(WF_RANDOM, 0)
   }
+  $ named s64 = __w_named(*u8(path))
+  ? named >= 0 {
+    ^ __w_again(named, flags)
+  }
   $ w *u16 = __w_path(*u8(path))
   ? w == *u16(0) {
-    ^ -2
+    ^ __w_no_path(*u8(path))
   }
   ~ __w_del(*u8(w))
   $ way s64 = flags & 3
-  $~ access u32 = 0x80000000       ; read
-  ? way == 1 {
-    access = 0x40000000            ; write
-  } : ? way == 2 {
-    access = 0xC0000000
-  }
   $ creat b = (flags & 64) != 0
   $ excl b = (flags & 128) != 0
   $~ how u32 = 3                   ; only a file that exists
@@ -85,45 +216,47 @@ $ __w_nul_name [4]u16 = [78, 85, 76, 0]
   ? creat && ((mode & 128 & ~__w_umask) == 0) {
     attr = 0x02000000 | WA_READONLY
   }
+  ? (flags & 131072) != 0 {
+    attr = attr | 0x00200000       ; a link itself, which is refused below
+  }
   $~ h s64 = -1
-  $~ tries s64 = 0
-  * 1 {
-    h = CreateFileW(w, access, WIN_SHARE, 0, how, attr, 0)
-    ? h != -1 {
-      *<
+  $~ t %WinWait
+  * h == -1 {
+    h = CreateFileW(w, __w_access(flags), WIN_SHARE, 0, how, attr, 0)
+    ? h == -1 {
+      $ e u32 = GetLastError()
+      ; 5 for another reason is a right that is missing, nearly always. A few quick tries, in case the file is
+      ; being replaced
+      $ held b = __w_held(e) || ((e == 5) && (t.tries < 25))
+      ? !(held && __w_wait(&t)) {
+        ^ __w_errno(s64(e))
+      }
     }
-    $ e u32 = GetLastError()
-    ? !__w_busy(e, tries) {
-      ^ __w_errno(s64(e))
-    }
-    tries += 1
   }
   $~ kind s64 = __w_kind(h)
+  $~ link b = 0
   ? kind == WF_FILE {
     $~ info %WinInfo
-    ? (GetFileInformationByHandle(h, &info) != 0) && ((info.attr & WA_DIR) != 0) {
-      kind = WF_DIR
+    ? GetFileInformationByHandle(h, &info) != 0 {
+      link = ((flags & 131072) != 0) && __w_is_link(h, info.attr)
+      ? (info.attr & WA_DIR) != 0 {
+        kind = WF_DIR
+      }
     }
   }
   $~ e s64 = 0
-  ? (kind == WF_DIR) && ((way != 0) || creat) {
-    e = -21
-  } : ? (kind != WF_DIR) && ((flags & 65536) != 0) {
+  ? (link || (kind != WF_DIR)) && ((flags & 65536) != 0) {
     e = -20
-  } : ? ((flags & 512) != 0) && (way != 0) && (kind == WF_FILE) {
-    ? SetEndOfFile(h) == 0 {
-      e = __w_err()
-    }
+  } : ? link {
+    e = -40
+  } : ? (kind == WF_DIR) && ((way != 0) || creat) {
+    e = -21
   }
   ? e != 0 {
     CloseHandle(h)
     ^ e
   }
-  $ fd s64 = __w_fd_new(kind, h)
-  ? (fd >= 0) && ((flags & 1024) != 0) && (kind == WF_FILE) {
-    __w_fds[fd].append = 1
-  }
-  ^ fd
+  ^ __w_opened(kind, h, flags)
 }
 
 ; openat, for paths from the current folder and whole paths
@@ -297,9 +430,17 @@ $ __w_nul_name [4]u16 = [78, 85, 76, 0]
   ? dir != -100 {
     ^ -38
   }
+  $ named s64 = __w_named(*u8(path))
+  ? named >= 0 {
+    $ r s64 = __sys5(named, out, 0, 0, 0, 0)
+    ? r == -9 {
+      ^ -2
+    }
+    ^ r
+  }
   $ w *u16 = __w_path(*u8(path))
   ? w == *u16(0) {
-    ^ -2
+    ^ __w_no_path(*u8(path))
   }
   ~ __w_del(*u8(w))
   $~ how u32 = 0x02000000
@@ -307,12 +448,31 @@ $ __w_nul_name [4]u16 = [78, 85, 76, 0]
     how = 0x02200000
   }
   ; 0x80 asks for the facts about the file only, which no other program can keep to itself
-  $ h s64 = CreateFileW(w, 0x80, WIN_SHARE, 0, 3, how, 0)
-  ? h == -1 {
-    ^ __w_err()
+  $~ h s64 = -1
+  $~ shut b = 0
+  $~ t %WinWait
+  * h == -1 {
+    h = CreateFileW(w, 0x80, WIN_SHARE, 0, 3, how, 0)
+    ? h == -1 {
+      ; 1920: a program from the Microsoft Store. Its file can be run and not opened, so the facts
+      ; are those of the file that stands for it, which is empty
+      $ e u32 = GetLastError()
+      ? (e == 1920) && !shut {
+        shut = 1
+        how = 0x02200000
+      } : ? (t.tries >= 40) || !__w_busy(e, &t) {
+        ; no long wait here: whoever looks through a folder asks this for every file, and Windows holds
+        ; some, as pagefile.sys, all the time
+        ^ __w_errno(s64(e))
+      }
+    }
   }
-  $ r s64 = __w_stat(h, w, *%WinStat(out))
+  $ s *%WinStat = *%WinStat(out)
+  $~ r s64 = __w_stat(h, w, s)
   CloseHandle(h)
+  ? shut && (r == 0) && ((s.mode & 0xF000) == 0xA000) {
+    r = -13                        ; a link to one: nothing is known of what it leads to
+  }
   ^ r
 }
 
@@ -456,13 +616,20 @@ $ __w_nul_name [4]u16 = [78, 85, 76, 0]
 @ __sys83 (path s64, mode s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
   $ w *u16 = __w_path(*u8(path))
   ? w == *u16(0) {
-    ^ -2
+    ^ __w_no_path(*u8(path))
   }
   ~ __w_del(*u8(w))
-  ? CreateDirectoryW(w, 0) != 0 {
-    ^ 0
+  $~ e s64 = 0
+  $~ t %WinWait
+  $~ again b = 1
+  * again {
+    ? CreateDirectoryW(w, 0) != 0 {
+      ^ 0
+    }
+    $ no u32 = GetLastError()
+    e = __w_errno(s64(no))
+    again = __w_busy(no, &t)
   }
-  $ e s64 = __w_err()
   ; for the root of a drive Windows says "access denied", not "exists"; and a server alone
   ; (\\name) is no folder it knows, but the shares below it are
   ? (e != -17) && ((__w_attr(w) != WIN_NO_ATTR) || __w_server(w)) {
@@ -485,22 +652,42 @@ $ __w_nul_name [4]u16 = [78, 85, 76, 0]
   ^ bars <= 1
 }
 
+; remove the empty folder w, or a link to a folder. Windows refuses one with the read-only mark, so
+; the mark is taken off first; it comes back when the folder has to stay for another reason
+@ __w_rmdir (w *u16) s64 {
+  $~ t %WinWait
+  $~ marked u32 = WIN_NO_ATTR      ; the attributes with the mark, once it is off
+  * RemoveDirectoryW(w) == 0 {
+    $ e u32 = GetLastError()
+    $ held b = __w_held(e)
+    ? (e == 5) && (marked == WIN_NO_ATTR) {
+      $ attr u32 = __w_attr(w)
+      ? (attr != WIN_NO_ATTR) && ((attr & WA_READONLY) != 0) {
+        ? SetFileAttributesW(w, attr & ~WA_READONLY) != 0 {
+          marked = attr
+          *>
+        }
+      }
+    }
+    ? !(held && __w_wait(&t)) {
+      ? marked != WIN_NO_ATTR {
+        SetFileAttributesW(w, marked)
+      }
+      ^ __w_errno(s64(e))
+    }
+  }
+  ^ 0
+}
+
 ; rmdir
 @ __sys84 (path s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
   $ w *u16 = __w_path(*u8(path))
   ? w == *u16(0) {
-    ^ -2
+    ^ __w_no_path(*u8(path))
   }
-  ~ __w_del(*u8(w))
-  $~ tries s64 = 0
-  * RemoveDirectoryW(w) == 0 {
-    $ e u32 = GetLastError()
-    ? !__w_busy(e, tries) {
-      ^ __w_errno(s64(e))
-    }
-    tries += 1
-  }
-  ^ 0
+  $ r s64 = __w_rmdir(w)
+  __w_del(*u8(w))
+  ^ r
 }
 
 ; remove the file w at once, even while it is open somewhere: its name is gone, and its bytes go
@@ -521,62 +708,87 @@ $ __w_nul_name [4]u16 = [78, 85, 76, 0]
 @ __sys87 (path s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
   $ w *u16 = __w_path(*u8(path))
   ? w == *u16(0) {
-    ^ -2
+    ^ __w_no_path(*u8(path))
   }
   ~ __w_del(*u8(w))
-  $ attr u32 = __w_attr(w)
-  ? attr == WIN_NO_ATTR {
-    ^ __w_err()
-  }
-  ? (attr & WA_DIR) != 0 {
-    ? (attr & WA_LINK) != 0 {
-      ; a link to a folder
-      ? RemoveDirectoryW(w) != 0 {
-        ^ 0
+  $~ t %WinWait
+  $~ marked u32 = WIN_NO_ATTR      ; what it had with the read-only mark, once that is off
+  * 1 {
+    $ attr u32 = __w_attr(w)
+    ? attr == WIN_NO_ATTR {
+      $ no u32 = GetLastError()
+      ? !__w_busy(no, &t) {
+        ^ __w_errno(s64(no))
       }
-      ^ __w_err()
+      *>
     }
-    ^ -21
-  }
-  ? __w_remove_now(w) {
-    ^ 0
-  }
-  ? (attr & WA_READONLY) != 0 {
-    SetFileAttributesW(w, attr & ~WA_READONLY)
-  }
-  $~ tries s64 = 0
-  * DeleteFileW(w) == 0 {
+    ? (attr & WA_DIR) != 0 {
+      ? (attr & WA_LINK) != 0 {
+        ; a link to a folder
+        ^ __w_rmdir(w)
+      }
+      ^ -21
+    }
+    ? __w_remove_now(w) {
+      ^ 0
+    }
+    ? (attr & WA_READONLY) != 0 {
+      ? SetFileAttributesW(w, attr & ~WA_READONLY) != 0 {
+        marked = attr
+      }
+    }
+    ? DeleteFileW(w) != 0 {
+      ^ 0
+    }
     $ e u32 = GetLastError()
-    ? !__w_busy(e, tries) {
+    ; 5: perhaps another program has just put a read-only file there; that is over soon
+    $ held b = __w_held(e) || ((e == 5) && (t.tries < 40))
+    ? !(held && __w_wait(&t)) {
+      ? marked != WIN_NO_ATTR {
+        SetFileAttributesW(w, marked)   ; it stays, so its mark does too
+      }
       ^ __w_errno(s64(e))
     }
-    tries += 1
   }
-  ^ 0
 }
 
-; rename a to b in one step, over an open b too. 0 when this disk cannot do that.
-@ __w_rename_now (a *u16, b *u16) b {
-  $ h s64 = CreateFileW(a, 0x10000, WIN_SHARE, 0, 3, 0x02200000, 0)
-  ? h == -1 {
-    ^ 0
+; the file or folder w, to rename it: 0x10000 is that right, and more is what else is asked for. While
+; it is held nobody else can rename or remove it (error 32). The name of a file follows its handle, so
+; if others might open it too, two programs could rename it one after the other, and both would be told
+; that it went where they wanted it.
+@ __w_hold (w *u16, more u32) s64 {
+  ; 3: others may read and write, 0x02200000 is for a folder, and for a link itself
+  ^ CreateFileW(w, 0x10000 | more, 3, 0, 3, 0x02200000, 0)
+}
+
+; give what h holds the path b. 22 with how 0x43 does it in one step, over an open or read-only b too, and
+; not every disk can; 3 is the older way, and how is then 1 to replace a file, or 0
+@ __w_rename_as (h s64, b *u16, way u32, how s64) s64 {
+  ; FILE_RENAME_INFO: how at 0, a folder at 8, the name's length in bytes at 16, the name at 20
+  $~ n s64 = __w_len16(b)
+  * (n > 3) && (b[n - 1] == 0x5C) {
+    n -= 1
   }
-  ; FILE_RENAME_INFO: flags at 0, a folder at 8, the name's length in bytes at 16, the name at 20
-  $ n s64 = __w_len16(b)
   $ info *u8 = __w_new((n * 2) + 24)
+  ? info == *u8(0) {
+    ^ -12
+  }
   $ q *u32 = *u32(info)
   $ r *s64 = *s64(info)
-  r[0] = 0x43                      ; replace, as Linux does, read-only files too
+  r[0] = how
   r[1] = 0
   q[4] = u32(n * 2)
   $ name *u16 = *u16(info + 20)
-  * i 0 (n + 1) {
+  * i 0 n {
     name[i] = b[i]
   }
-  $ ok b = SetFileInformationByHandle(h, 22, info, u32((n * 2) + 24)) != 0
+  name[n] = 0
+  $~ e s64 = 0
+  ? SetFileInformationByHandle(h, way, info, u32((n * 2) + 24)) == 0 {
+    e = __w_err()
+  }
   __w_del(info)
-  CloseHandle(h)
-  ^ ok
+  ^ e
 }
 
 ; rename
@@ -584,6 +796,9 @@ $ __w_nul_name [4]u16 = [78, 85, 76, 0]
   $ a *u16 = __w_path(*u8(from))
   $ b *u16 = __w_path(*u8(to))
   $~ e s64 = -2
+  ? ((a == *u16(0)) && (__w_no_path(*u8(from)) == -12)) || ((b == *u16(0)) && (__w_no_path(*u8(to)) == -12)) {
+    e = -12
+  }
   ? (a != *u16(0)) && (b != *u16(0)) {
     e = __w_rename(a, b)
   }
@@ -592,41 +807,317 @@ $ __w_nul_name [4]u16 = [78, 85, 76, 0]
   ^ e
 }
 
+; Other programs may do something with a and b at the same time, and then it starts again with what is there now.
 @ __w_rename (a *u16, b *u16) s64 {
+  ; a name that ends with a slash is one for a folder only
+  $~ n s64 = __w_len16(b)
+  $~ slash b = 0
+  * (n > 3) && (b[n - 1] == 0x5C) && (b[n - 2] != 0x3A) {
+    n -= 1
+    b[n] = 0
+    slash = 1
+  }
+  $~ t %WinWait
+  $~ again b = 1
+  * again {
+    $ e s64 = __w_rename_try(a, b, slash)
+    ? e != WIN_AGAIN {
+      ^ e
+    }
+    again = __w_wait(&t)
+  }
+  ; somebody holds one of them all the time, or this user may not. Windows itself may still do it for a file
+  $ aa u32 = __w_attr(a)
+  ? (aa != WIN_NO_ATTR) && ((aa & WA_DIR) != 0) {
+    ^ -13
+  }
+  ^ __w_move(a, b, 3)
+}
+
+$$ WIN_AGAIN s64 = 1             ; somebody else was at it: look again
+
+@ __w_rename_try (a *u16, b *u16, slash b) s64 {
   $ aa u32 = __w_attr(a)
   ? aa == WIN_NO_ATTR {
-    ^ __w_err()
+    $ e u32 = GetLastError()
+    ? __w_held(e) {
+      ^ WIN_AGAIN
+    }
+    ^ __w_errno(s64(e))
   }
   $ ba u32 = __w_attr(b)
-  ? ba != WIN_NO_ATTR {
-    $ adir b = (aa & WA_DIR) != 0
-    $ bdir b = (ba & WA_DIR) != 0
-    ? adir && !bdir {
-      ^ -20
-    }
-    ? !adir && bdir {
-      ^ -21
-    }
+  $ adir b = (aa & WA_DIR) != 0
+  $ over b = (ba != WIN_NO_ATTR) && ((ba & WA_DIR) != 0)
+  ? slash && !adir {
+    ^ -20
   }
-  ? __w_rename_now(a, b) {
-    ^ 0
+  ? (ba != WIN_NO_ATTR) && adir && !over {
+    ^ -20
   }
-  ? (ba != WIN_NO_ATTR) && ((ba & WA_DIR) != 0) {
-    ; an empty folder may be replaced by a folder; take it away first
-    ? RemoveDirectoryW(b) == 0 {
-      ^ __w_err()
-    }
+  ? !adir && over {
+    ^ -21
   }
-  ; 3: replace, and copy when b is on another disk
-  $~ tries s64 = 0
-  * MoveFileExW(a, b, 3) == 0 {
+  $ h s64 = __w_hold(a, 0)
+  ? h == -1 {
     $ e u32 = GetLastError()
-    ? !__w_busy(e, tries) {
+    ? __w_held(e) {
+      ^ WIN_AGAIN
+    }
+    ^ __w_errno(s64(e))
+  }
+  $~ e s64 = __w_rename_as(h, b, 22, 0x43)
+  ? (e == -18) && adir {
+    ; another disk: a folder can't go there
+  } : ? (e < 0) && over {
+    ? __w_same(a, b) {
+      e = __w_rename_same(h, b)
+    } : {
+      e = __w_rename_over(h, a, b)
+    }
+  } : ? (e < 0) && adir {
+    e = __w_rename_as(h, b, 3, 0)
+    ? (e == -17) || (e == -13) {
+      e = WIN_AGAIN                ; b wasn't there before, or a file in a is open
+    }
+  } : ? e < 0 {
+    ; the older way refuses a read-only b, so where a disk knows only that one the mark comes off first
+    $ marked b = (e != -13) && (ba != WIN_NO_ATTR) && ((ba & WA_READONLY) != 0)
+    ? marked {
+      SetFileAttributesW(b, ba & ~WA_READONLY)
+    }
+    e = __w_rename_as(h, b, 3, 1)
+    ? marked && (e < 0) {
+      SetFileAttributesW(b, ba)
+    }
+  }
+  CloseHandle(h)
+  ? (e == -13) && !adir {
+    ^ WIN_AGAIN                    ; another program holds b, or has it open on a disk that minds
+  }
+  ? (e < 0) && !adir {
+    ; 3: replace, and copy when b is on another disk
+    ^ __w_move(a, b, 3)
+  }
+  ^ e
+}
+
+@ __w_move (a *u16, b *u16, how u32) s64 {
+  $~ t %WinWait
+  * MoveFileExW(a, b, how) == 0 {
+    $ e u32 = GetLastError()
+    ? !__w_busy(e, &t) {
       ^ __w_errno(s64(e))
     }
-    tries += 1
   }
   ^ 0
+}
+
+; h holds the folder b: only the capitals of its name can change. -17: it has just this name
+@ __w_rename_same (h s64, b *u16) s64 {
+  $ e s64 = __w_rename_as(h, b, 3, 0)
+  ? e == -17 {
+    ^ 0
+  }
+  ^ e
+}
+
+; rename the folder a, which h holds, to b, where a folder is already. That one may be replaced when it is
+; empty. It waits under another name until a has moved, and comes back when a can't. It is held all that
+; time, so nobody else who wants to replace it can take it for something else.
+@ __w_rename_over (h s64, a *u16, b *u16) s64 {
+  $ old s64 = __w_hold(b, 1)
+  ? old == -1 {
+    $ e u32 = GetLastError()
+    $ held b = __w_held(e)
+    ? (e == 32) && __w_holds(h, b) {
+      ^ __w_rename_same(h, b)      ; one folder after all, and it's us who hold it
+    }
+    ? held || (e == 2) || (e == 3) {
+      ^ WIN_AGAIN
+    }
+    ^ __w_errno(s64(e))
+  }
+  $~ e s64 = __w_empty(old)
+  $~ away *u16 = *u16(0)
+  ? e == 0 {
+    away = __w_aside(old, b, &e)
+  }
+  ? away == *u16(0) {
+    CloseHandle(old)
+    ^ e
+  }
+  ~ __w_del(*u8(away))
+  ; now that nobody finds it any more: did something come into it just before?
+  e = __w_empty(old)
+  ? e == 0 {
+    e = __w_rename_as(h, b, 3, 0)
+  }
+  ? e == 0 {
+    CloseHandle(old)
+    e = __w_rmdir(away)
+    ? e == 0 {
+      ^ 0
+    }
+    ; it can't go, or got something from a program that works inside it, so everything goes back
+    __w_rename_as(h, a, 3, 0)
+    __w_move_back(away, b)
+    ^ e
+  }
+  $~ tries s64 = 0
+  $~ back s64 = -1
+  * (back < 0) && (back != -17) && (tries < 20) {
+    ? tries > 0 {
+      Sleep(5)
+    }
+    back = __w_rename_as(old, b, 3, 0)
+    tries += 1
+  }
+  CloseHandle(old)
+  ? back == -17 {
+    ; somebody else has put something there, as if ours had been replaced already
+    __w_rmdir(away)
+  }
+  ? (back == -17) || (e == -17) {
+    ^ WIN_AGAIN
+  }
+  ^ e
+}
+
+; give the folder away its name b again, unless there is something by now
+@ __w_move_back (away *u16, b *u16) v {
+  * tries 0 20 {
+    $ e s64 = __w_move(away, b, 0)
+    ? (e == 0) || (e == -17) {
+      ^
+    }
+    Sleep(5)
+  }
+}
+
+; is the file or folder that h holds the one at the path w? 0 when Windows can't say
+@ __w_holds (h s64, w *u16) b {
+  $ o s64 = CreateFileW(w, 0x80, WIN_SHARE, 0, 3, 0x02200000, 0)
+  ? o == -1 {
+    ^ 0
+  }
+  $~ x %WinInfo
+  $~ y %WinInfo
+  $ ok b = (GetFileInformationByHandle(h, &x) != 0) && (GetFileInformationByHandle(o, &y) != 0)
+  CloseHandle(o)
+  ^ ok && (x.disk == y.disk) && (x.id_high == y.id_high) && (x.id_low == y.id_low) && ((x.id_high | x.id_low) != 0)
+}
+
+; are a and b two ways to write the path of one file or folder? 0 when that can't be told
+@ __w_same (a *u16, b *u16) b {
+  $ x *u16 = __w_final(a)
+  $ y *u16 = __w_final(b)
+  $~ same b = 0
+  ? (x != *u16(0)) && (y != *u16(0)) {
+    $~ i s64 = 0
+    * (x[i] == y[i]) && (x[i] != 0) {
+      i += 1
+    }
+    same = x[i] == y[i]
+  }
+  __w_del(*u8(x))
+  __w_del(*u8(y))
+  ^ same
+}
+
+; the path w as the disk has it, with its own capitals, as a new string; 0 when Windows can't say
+@ __w_final (w *u16) *u16 {
+  $ h s64 = CreateFileW(w, 0x80, WIN_SHARE, 0, 3, 0x02200000, 0)
+  ? h == -1 {
+    ^ *u16(0)
+  }
+  $~ out *u16 = *u16(__w_new(65536))
+  ? out != *u16(0) {
+    $ n s64 = s64(GetFinalPathNameByHandleW(h, out, 32768, 0))
+    ? (n == 0) || (n >= 32768) {
+      __w_del(*u8(out))
+      out = *u16(0)
+    }
+  }
+  CloseHandle(h)
+  ^ out
+}
+
+; 0 when the folder that h holds has nothing in it, -39 when it has, or another errno. A link is as good
+; as empty
+@ __w_empty (h s64) s64 {
+  $~ info %WinInfo
+  ? GetFileInformationByHandle(h, &info) != 0 {
+    ? __w_is_link(h, info.attr) {
+      ^ 0
+    }
+  }
+  ; every folder lists itself and the one above it, as . and ..; see __sys217 for an entry
+  $~ buf [1024]s64
+  $~ from u32 = 11                 ; from the start, then 10: go on
+  * GetFileInformationByHandleEx(h, from, *u8(&buf[0]), 8192) != 0 {
+    from = 10
+    $~ p *u8 = *u8(&buf[0])
+    * 1 {
+      $ q *u32 = *u32(p)
+      $ name *u16 = *u16(p + 104)
+      $ units u32 = q[15] / 2
+      ? (units > 2) || (name[0] != 0x2E) || (name[units - 1] != 0x2E) {
+        ^ -39
+      }
+      ? q[0] == 0 {
+        *<
+      }
+      p += s64(q[0])
+    }
+  }
+  $ e s64 = s64(GetLastError())
+  ? (e == 18) || (e == 2) {
+    ^ 0
+  }
+  ^ __w_errno(e)
+}
+
+; give the folder w, which h holds, a free name in the folder it is in. The new path, as a new string, or
+; 0 and the errno in e'
+$~ __w_asides s64 = 0
+@ __w_aside (h s64, w *u16, e *s64) *u16 {
+  ; where its own name starts
+  $~ n s64 = __w_len16(w)
+  * (n > 0) && (w[n - 1] == 0x5C) {
+    n -= 1
+  }
+  * (n > 0) && (w[n - 1] != 0x5C) {
+    n -= 1
+  }
+  ; the name is short, because a path without \\?\ in front may not grow past 260
+  $ out *u16 = *u16(__w_new((n + 9) * 2))
+  ? out == *u16(0) {
+    e' = -12
+    ^ out
+  }
+  * i 0 n {
+    out[i] = w[i]
+  }
+  __w_put(out + n, "v~")
+  out[n + 8] = 0
+  * tries 0 100 {
+    $~ now s64 = 0
+    QueryPerformanceCounter(&now)
+    $~ v s64 = (now ^ (__sys39(0, 0, 0, 0, 0, 0) << 12)) + (\xadd(&__w_asides, 1) * 7919)
+    * i 2 8 {
+      out[n + i] = u16(0x61 + ((v & 0x7FFFFFFF) % 26))
+      v = (v & 0x7FFFFFFF) / 26
+    }
+    e' = __w_rename_as(h, out, 3, 0)
+    ? e' == 0 {
+      ^ out
+    }
+    ? e' != -17 {
+      *<
+    }
+  }
+  __w_del(*u8(out))
+  ^ *u16(0)
 }
 
 ; link: a second name for a file
@@ -634,10 +1125,18 @@ $ __w_nul_name [4]u16 = [78, 85, 76, 0]
   $ a *u16 = __w_path(*u8(from))
   $ b *u16 = __w_path(*u8(to))
   $~ e s64 = -2
+  ? ((a == *u16(0)) && (__w_no_path(*u8(from)) == -12)) || ((b == *u16(0)) && (__w_no_path(*u8(to)) == -12)) {
+    e = -12
+  }
   ? (a != *u16(0)) && (b != *u16(0)) {
     e = 0
-    ? CreateHardLinkW(b, a, 0) == 0 {
-      e = __w_err()
+    $~ t %WinWait
+    * CreateHardLinkW(b, a, 0) == 0 {
+      $ no u32 = GetLastError()
+      ? !__w_busy(no, &t) {
+        e = __w_errno(s64(no))
+        *<
+      }
     }
   }
   __w_del(*u8(a))
@@ -649,11 +1148,14 @@ $ __w_nul_name [4]u16 = [78, 85, 76, 0]
 @ __sys88 (target s64, link s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
   $ w *u16 = __w_path(*u8(link))
   ? w == *u16(0) {
-    ^ -2
+    ^ __w_no_path(*u8(link))
   }
   ~ __w_del(*u8(w))
   ; the target stays as it is written: it is read from the folder of the link
   $ t *u16 = __w_wide(*u8(target))
+  ? t == *u16(0) {
+    ^ -12
+  }
   ~ __w_del(*u8(t))
   * i 0 (__w_len16(t)) {
     ? t[i] == 0x2F {
@@ -673,11 +1175,17 @@ $ __w_nul_name [4]u16 = [78, 85, 76, 0]
   }
   $ nt s64 = __w_len8(tp)
   $ full *u8 = __w_new(last + nt + 1)
+  ? full == *u8(0) {
+    ^ -12
+  }
   __w_copy(full, lp, last)
   __w_copy(full + last, tp, nt + 1)
   $ fw *u16 = __w_path(full)
   __w_del(full)
   $~ how u32 = 2
+  ? (fw == *u16(0)) && (nt > 0) {
+    ^ -12
+  }
   ? fw != *u16(0) {
     $ attr u32 = __w_attr(fw)
     ? (attr != WIN_NO_ATTR) && ((attr & WA_DIR) != 0) {
@@ -697,8 +1205,15 @@ $ __w_nul_name [4]u16 = [78, 85, 76, 0]
     ^ -22
   }
   $ w *u16 = *u16(__w_new(65536))
+  ? w == *u16(0) {
+    ^ -12
+  }
   $ k s64 = __w_exe(w)
   $ text *u8 = __w_new((k * 3) + 1)
+  ? text == *u8(0) {
+    __w_del(*u8(w))
+    ^ -12
+  }
   $ m s64 = __w_min(__w_back(w, k, text), n)
   __w_copy(*u8(buf), text, m)
   __w_del(text)
@@ -751,7 +1266,7 @@ $~ __w_umask s64 = 18
 @ __sys90 (path s64, mode s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
   $ w *u16 = __w_path(*u8(path))
   ? w == *u16(0) {
-    ^ -2
+    ^ __w_no_path(*u8(path))
   }
   ~ __w_del(*u8(w))
   $ attr u32 = __w_attr(w)
@@ -776,8 +1291,15 @@ $~ __w_umask s64 = 18
 @ __sys79 (buf s64, n s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
   $ need s64 = s64(GetCurrentDirectoryW(0, *u16(0))) + 1
   $ w *u16 = *u16(__w_new(need * 2))
+  ? w == *u16(0) {
+    ^ -12
+  }
   $ k s64 = s64(GetCurrentDirectoryW(u32(need), w))
   $ text *u8 = __w_new((k * 3) + 1)
+  ? text == *u8(0) {
+    __w_del(*u8(w))
+    ^ -12
+  }
   $ m s64 = __w_back(w, k, text)
   text[m] = 0
   $~ r s64 = -34
@@ -794,7 +1316,7 @@ $~ __w_umask s64 = 18
 @ __sys80 (path s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
   $ w *u16 = __w_path(*u8(path))
   ? w == *u16(0) {
-    ^ -2
+    ^ __w_no_path(*u8(path))
   }
   $~ r s64 = 0
   ? SetCurrentDirectoryW(w) == 0 {

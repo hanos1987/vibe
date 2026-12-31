@@ -195,7 +195,7 @@ $$ WA_NONE s64 = -1
 ; of vreg base, mode 1 of base + ix * scale. Returns the memarg offset (wasm.py mem_addr).
 @ wa_mem_addr (fg *%WF, mode s64, base s64, ix s64, scale s64, disp s64) s64 {
   wa_push_addr(fg, mode, base, ix, scale)
-  ? (disp >= 0) && (disp < 2147483648) {
+  ? (disp >= 0) && (disp <= W_DATA_BASE) {
     ^ disp
   }
   bpc(&fg.out, u8(W_I32_CONST))
@@ -422,7 +422,12 @@ $$ WA_NONE s64 = -1
   } : ? seq(op, "bin") {
     wa_get(fg, cb_iv(f, i.o3))
     wa_get(fg, cb_iv(f, i.o4))
-    wa_binop(fg, ivt(f, i.o2), cb_ty(f, i.o5))
+    $ t s64 = cb_ty(f, i.o5)
+    ? seq(ivt(f, i.o2), "/") && cb_signed(f, t) && (f.tys.p[t].size == 8) && wa_may_m1(fg, cb_iv(f, i.o4)) {
+      wa_call_helper(fg, "sdiv")
+    } : {
+      wa_binop(fg, ivt(f, i.o2), t)
+    }
     wa_put(fg, a)
   } : ? seq(op, "bini") {
     wa_get(fg, cb_iv(f, i.o3))
@@ -646,7 +651,7 @@ $$ WA_NONE s64 = -1
     }
   } : ? seq(o, "%") {
     ? sg {
-      wa_call_helper(fg, "srem")
+      wa_op(fg, W_I64_REM_S)
     } : {
       wa_op(fg, W_I64_REM_U)
     }
@@ -662,6 +667,14 @@ $$ WA_NONE s64 = -1
   }
   wa_narrow(fg, t)
   ^
+}
+
+; may the divisor y be -1: it may unless it is another constant
+@ wa_may_m1 (fg *%WF, y s64) b {
+  ? fg.notm1.n == 0 {
+    fg.notm1 = opt_not_m1(fg.f, &fg.f.funcs.p[fg.fi])
+  }
+  ^ fg.notm1.p[y] == 0
 }
 
 ; call a helper function by name (wasm.py call_helper)

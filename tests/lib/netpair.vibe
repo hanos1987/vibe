@@ -1,0 +1,56 @@
+; for the network tests: a connection within one process, and what a call returned as a number
+<<"net.vibe"
+
+; the error of r, or 0
+@ err<T> (r %Res<T, s64>) s64 {
+  ?? r {
+    |Ok(v) {
+      ^ 0
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+}
+
+; two connections that are each other's far end, with ms for both
+@ net_pair (a *%Conn, b *%Conn, ms s64) v {
+  $~ two [2]s32
+  \53(1, (SOCK_STREAM | SOCK_NONBLOCK) | SOCK_CLOEXEC, 0, &two[0])
+  ?? conn_open(s64(two[0]), ms) {
+    |Ok(x) {
+      a' = x
+    }
+    |Err(e) {
+      ex(90)
+    }
+  }
+  ?? conn_open(s64(two[1]), ms) {
+    |Ok(x) {
+      b' = x
+    }
+    |Err(e) {
+      ex(90)
+    }
+  }
+}
+
+; a connection on which the bytes of s come in, and then the end of the stream
+@ net_given (s %Str, ms s64) %Conn {
+  $~ a %Conn
+  $~ b %Conn
+  net_pair(&a, &b, ms)
+  err(conn_send(&a, s.p, s.n))
+  conn_close(&a)
+  ^ b
+}
+
+; resident memory in KB
+@ net_rss () s64 {
+  $~ t [200]u8
+  $ fd s64 = fo("/proc/self/statm".p, O_RDONLY, 0)
+  $ n s64 = rd(fd, &t[0], 200)
+  fc(fd)
+  $ s %Str = %Str{ p: &t[0], n: n }
+  ^ nat(ssub(s, sidx(s, ` ) + 1, n)) * 4
+}

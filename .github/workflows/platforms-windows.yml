@@ -20,6 +20,14 @@ jobs:
           ./vibec compiler/vibec.vibe --target=windows -o dist/again.exe
           cmp dist/vibec.exe dist/again.exe
           sha256sum bin/vibec dist/vibec.exe
+      - name: The Windows tests can be built
+        run: |
+          bad=0
+          for f in tests/windows/w*.vibe; do
+            ./vibec "$f" --target=windows -o test.exe || { echo "$f does not build"; bad=1; }
+          done
+          rm -f test.exe
+          exit $bad
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with: { name: vibec-exe, path: dist/vibec.exe }
   # five computers, because faults between threads show up only now and then
@@ -35,9 +43,11 @@ jobs:
       - run: |
           python3 tests/run.py > log.txt; r=$?
           python3 tests/run.py -O0 >> log.txt || r=1
+          python3 tests/run.py --check >> log.txt || r=1
           grep -v '^PASS' log.txt
           python3 tests/test_output_mode.py || r=1
           python3 tests/test_library_version.py || r=1
+          python3 tests/test_compiler_crashes.py || r=1
           exit $r
         shell: bash {0}
   windows:
@@ -79,6 +89,13 @@ jobs:
           .\bin\stage2.exe compiler\vibec.vibe -o stage3.exe
           Get-FileHash bin\vibec.exe, stage2.exe, stage3.exe | Format-Table Hash, Path -AutoSize
           if ((Get-FileHash bin\vibec.exe).Hash -ne (Get-FileHash stage3.exe).Hash) { throw "different bytes" }
+      - name: Very deep nesting ends with a message
+        if: always()
+        timeout-minutes: 5
+        working-directory: a folder
+        run: |
+          python tests/deep_halving.py bin\vibec.exe
+          exit $LASTEXITCODE
       - name: The tests
         if: always()
         working-directory: a folder
@@ -100,6 +117,28 @@ jobs:
           $PSVersionTable.PSVersion.ToString()
           pwsh -NoProfile -ExecutionPolicy RemoteSigned -File tests\install_windows.ps1 -Vibec bin\vibec.exe
           exit $LASTEXITCODE
+      - name: The install line of the README, with the newest published version
+        if: always()
+        working-directory: a folder
+        shell: powershell
+        run: |
+          $line = (Get-Content README.md | Select-String -Pattern '^irm .*install\.ps1 \| iex$').Line
+          if (-not $line) { throw "the README has no install line" }
+          # over this version, so that it is also the way back to the published one
+          powershell -NoProfile -ExecutionPolicy RemoteSigned -File install.ps1
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1: exit $LASTEXITCODE" }
+          & "$env:LOCALAPPDATA\Programs\vibe\bin\vibec.exe" --version
+          $line
+          powershell -NoProfile -Command $line
+          if ($LASTEXITCODE -ne 0) { throw "the install line: exit $LASTEXITCODE" }
+          $vibec = "$env:LOCALAPPDATA\Programs\vibe\bin\vibec.exe"
+          & $vibec --version
+          if ($LASTEXITCODE -ne 0) { throw "vibec.exe: exit $LASTEXITCODE" }
+          cd $env:TEMP
+          Set-Content installed.vibe "<<`"std.vibe`"`r`n<<`"heap.vibe`"`r`n`r`n@! () s64 {`r`n  \print(`"hello, world\n`")`r`n  ^ 0`r`n}"
+          & $vibec installed.vibe -o installed.exe
+          if ((.\installed.exe) -ne "hello, world") { throw "the installed compiler made a wrong program" }
+          "installed, and it says hello"
       - name: What Windows Defender says
         if: always() && matrix.os == 'windows-2025'
         working-directory: a folder

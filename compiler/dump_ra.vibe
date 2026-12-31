@@ -20,6 +20,7 @@
   $~ ast %Ast = ast_new()
   $ root %Str = sc_abs(src)
   $~ f %Front = fe_new(&ast, incs, root, json)
+  deep_from(&f.file)
   f.check = check
   ; the --dump=ir and --dump=ra text of a shader program is the CPU code of the native build (12.2)
   f.shcpu = !check
@@ -49,6 +50,7 @@
   $~ ast %Ast = ast_new()
   $ root %Str = sc_abs(src)
   $~ f %Front = fe_new(&ast, incs, root, json)
+  deep_from(&f.file)
   f.check = check
   $~ grp %Vec<%Decl> = vnew<%Decl>()
   fe_load(&f, root, "", 0, &grp, 0)
