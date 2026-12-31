@@ -1,0 +1,162 @@
+; deep.vibe: stops a very deeply nested source with a message before it runs the compiler off
+; its stack. There is no fixed number of levels: @! notes where the stack is and how much the
+; system gives, and each function that goes down by recursion asks whether the stack is nearly
+; used up. Include it where you use it: <<"deep.vibe".
+;
+;   deep_init()          once, first thing in @!
+;   deep_at(src, json)   the source file and --json, for the messages
+;   deep_from(&file)     where the front end keeps the file in work, after each fe_new
+;   deep_low()           is the stack nearly used up
+;   deep_node(a, n)      "file:line:col: nested too deep" at node n, when it is
+;   deep_here()          "file: nested too deep", where there is no line, when it is
+;
+; Without deep_init the floor is 0 and nothing ever stops.
+
+<<"std.vibe"
+<<"heap.vibe"
+<<"host.vibe"
+<<"ast.vibe"
+<<"parser.vibe"
+
+; kept free below the floor: the largest step from one check to the next, and the message
+$$ DEEP_KEEP s64 = 262144
+; on Windows and macOS a call into a system library needs room too
+$$ DEEP_KEEP_OS s64 = 524288
+$$ DEEP_MAIN s64 = 8388608          ; the main thread's usual stack, 8 MB
+$$ DEEP_MOST s64 = 1073741824       ; "no limit" counts as 1 GB
+
+$~ deep_floor u64 = 0
+$~ deep_file %Str = ""
+$~ deep_json s64 = 0
+$~ deep_cur *%Str
+
+; the highest address after p that the string at p reaches, when it lies on the stack above here
+@ deep_top (p *u8, here u64, top u64) u64 {
+  $ a u64 = u64(p)
+  ? (a > here) && (a < (here + u64(DEEP_MOST))) {
+    $ e u64 = a + u64(ln(p) + 1)
+    ? e > top {
+      ^ e
+    }
+  }
+  ^ top
+}
+
+; the bytes of stack the system gives the main thread
+@ deep_size () s64 {
+  ? HOST_OS == 1 {
+    ; PE_STACK in pe.vibe
+    ^ DEEP_MAIN
+  }
+  $~ rl [2]u64
+  rl[0] = 0
+  ? (\302(0, 3, 0, &rl) != 0) || (rl[0] == 0) {
+    ^ DEEP_MAIN
+  }
+  $~ most s64 = DEEP_MOST
+  ? HOST_OS == 2 {
+    most = DEEP_MAIN
+  }
+  ? rl[0] > u64(most) {
+    ^ most
+  }
+  ^ s64(rl[0])
+}
+
+@ deep_init () v {
+  $~ x u8 = 0
+  $ here u64 = u64(&x)
+  $~ top u64 = here
+  $~ keep s64 = DEEP_KEEP_OS
+  ? HOST_OS == 1 {
+    ; little is above @! on Windows; counting more than is there keeps more free
+    top = here + u64(65536)
+  } : {
+    ; the arguments and the environment lie above @! and come off the stack too
+    $~ i s64 = 0
+    * i < argc() {
+      top = deep_top(argp(i), here, top)
+      i += 1
+    }
+    i = 0
+    * envp(i) != *u8(0) {
+      top = deep_top(envp(i), here, top)
+      i += 1
+    }
+    ; and the system keeps a little above them
+    top = top + u64(8192)
+  }
+  ? HOST_OS == 0 {
+    keep = DEEP_KEEP
+  }
+  $ size s64 = deep_size()
+  ? keep > (size / 4) {
+    keep = size / 4
+  }
+  deep_floor = (top - u64(size)) + u64(keep)
+  ^
+}
+
+@ deep_at (src %Str, json s64) v {
+  deep_file = src
+  deep_json = json
+  ^
+}
+
+@ deep_from (file *%Str) v {
+  deep_cur = file
+  ^
+}
+
+; the file for a message: the one in work, else the program's own
+@ deep_where () %Str {
+  ? (deep_cur != *%Str(0)) && (deep_cur.n > 0) {
+    ^ deep_cur[0]
+  }
+  ^ deep_file
+}
+
+@ deep_low () b {
+  $~ x u8 = 0
+  ^ u64(&x) < deep_floor
+}
+
+@ deep_fail (msg %Str) v {
+  $~ o = bnew()
+  bps(&o, msg)
+  pa_report(&o, deep_json)
+  ^
+}
+
+; the message with its place; apart, so that the check itself stays small
+@ deep_node_fail (a *%Ast, n s64) v {
+  $~ file %Str = deep_where()
+  ? a.nodes.p[n].hasfile == 1 {
+    file = a.nodes.p[n].file
+  }
+  deep_fail(\fmt("{}:{}:{}: nested too deep", file, a.nodes.p[n].line, a.nodes.p[n].col))
+  ^
+}
+
+@ deep_node (a *%Ast, n s64) v {
+  ? deep_low() {
+    deep_node_fail(a, n)
+  }
+  ^
+}
+
+@ deep_here_fail () v {
+  $ file %Str = deep_where()
+  ? file.n == 0 {
+    deep_fail("nested too deep")
+  }
+  deep_fail(\fmt("{}: nested too deep", file))
+  ^
+}
+
+@ deep_here () v {
+  ? deep_low() {
+    deep_here_fail()
+  }
+  ^
+}

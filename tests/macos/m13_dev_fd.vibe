@@ -1,0 +1,110 @@
+; /dev/fd, /dev/stdout and a link to them, where the open file is a pipe. A program with signal handlers opens a named
+; pipe in its own way (os_files.vibe), and must not take these for one: a Mac gives them other numbers than the pipe.
+; Details of what is wrong go to stderr.
+; out: no handler: open 2, write_file 2, link 2, stdout 2, read 2, read a link 2, still without waiting: 1
+; out: a handler: open 2, write_file 2, link 2, stdout 2, read 2, read a link 2, still without waiting: 1
+; exit: 0
+<<"room.vibe"
+<<"heap.vibe"
+<<"fs.vibe"
+
+$~ dir %Str = ""
+
+@ wrong (what %Str, r s64) v {
+  \eprint("{}: {}\n", what, r)
+}
+
+@ on_signal (sig s64) v {
+}
+
+; what comes through the pipe p, at most 8 bytes: is it want?
+@ comes (fd s64, want %Str) b {
+  $~ b [8]u8
+  $~ p s64 = fd | (1 << 32)
+  ? \7(*u8(&p), 1, 3000) != 1 {
+    ^ 0
+  }
+  $ n s64 = \0(fd, &b[0], 8)
+  ^ (n > 0) && seq(%Str{ p: &b[0], n: n }, want)
+}
+
+@ open_and_write (path %Str, back s64) s64 {
+  $ fd s64 = \2(path.p, 1, 0)
+  ? fd < 0 {
+    wrong(path, fd)
+    ^ 0
+  }
+  \1(fd, "text".p, 4)
+  \3(fd)
+  ^ 1 + s64(comes(back, "text"))
+}
+
+; opened for reading, with "text" in the pipe and nobody left who writes
+@ reads (path %Str) s64 {
+  ?? read_file(path) {
+    |Ok(t) {
+      ^ 1 + s64(seq(t, "text"))
+    }
+    |Err(e) {
+      wrong(path, e)
+      ^ 0
+    }
+  }
+}
+
+@ full (n *s32) v {
+  os_pipe(n, 0)
+  \1(s64(n[1]), "text".p, 4)
+  \3(s64(n[1]))
+}
+
+@ all (what %Str) v {
+  $~ p [2]s32
+  os_pipe(&p[0], 0)
+  $ to %Str = \fmt("/dev/fd/{}", p[1])
+  $ link %Str = \fmt("{}/{}", dir, what.n)
+  \88(to.p, link.p)
+  $ a s64 = open_and_write(to, s64(p[0]))
+  $~ b s64 = 0
+  ?? write_file(to, "text") {
+    |Ok(n) {
+      b = 1 + s64(comes(s64(p[0]), "text"))
+    }
+    |Err(e) {
+      wrong("write_file", e)
+    }
+  }
+  $ c s64 = open_and_write(link, s64(p[0]))
+  $ keep s64 = \32(1)
+  \33(s64(p[1]), 1)
+  $ d s64 = open_and_write("/dev/stdout", s64(p[0]))
+  \33(keep, 1)
+  \3(keep)
+  ; the pipe itself is as it was: it doesn't wait
+  $ was s64 = \72(s64(p[1]), 3, 0)
+  \72(s64(p[1]), 4, was | OS_NONBLOCK)
+  $ again s64 = \2(to.p, 1, 0)
+  $ still b = (\72(s64(p[1]), 3, 0) & OS_NONBLOCK) != 0
+  \3(again)
+  $~ q [2]s32
+  full(&q[0])
+  $ e s64 = reads(\fmt("/dev/fd/{}", q[0]))
+  $~ s [2]s32
+  full(&s[0])
+  $ from %Str = \fmt("/dev/fd/{}", s[0])
+  $ other %Str = \fmt("{}/r{}", dir, what.n)
+  \88(from.p, other.p)
+  $ f s64 = reads(other)
+  \print("{}: open {}, write_file {}, link {}, stdout {}, read {}, read a link {}, still without waiting: {}\n", what, a, b, c, d, e, f, still)
+}
+
+@! () s64 {
+  os_dog(60)
+  dir = folder()
+  all("no handler")
+  $~ act %OsAct = %OsAct{ h: @on_signal, flags: 0x04000000, back: os_back(), mask: 0 }
+  \13(OS_SIGTICK, &act, 0, 8)
+  all("a handler")
+  num(rmtree(dir))
+  ^ 0
+}

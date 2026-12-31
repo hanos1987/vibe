@@ -1,0 +1,256 @@
+; boxrun when the system says no, and a named pipe that opens while signals arrive. t260 and t261 check
+; it on Linux with files in memory, /proc and mknod; here a file without a name, a file opened only for
+; reading and mkfifo stand in for them, and the results are the same.
+; For each set of closed numbers: the code, the bytes of text ("input empty" and its line end), and cut.
+; out: closed 0: 5 12 0
+; out: closed 1: 5 12 0
+; out: closed 2: 5 12 1
+; out: closed 3: 5 12 1
+; out: closed 4: 5 12 0
+; out: closed 5: 5 12 0
+; out: closed 6: 5 12 1
+; out: closed 7: 5 12 1
+; out: no memory for 300 arguments: -12
+; out: no memory for the buffer: -12
+; out: stdout takes nothing: 5 12 1, print_failed 9
+; out: stdout set not to wait: 0 300000 0, print_failed 0
+; out: arrived 300000 whole
+; out: read_file: over the pipe
+; out: arrived: over the pipe
+; out: write_file: 13
+; out: fall: over the pipe
+; out: read_file, a writer with nothing to say: nothing
+; exit: 0
+<<"room.vibe"
+<<"boxrun.vibe"
+
+@< "System" c_mkfifo = mkfifo (*u8, u32) s32
+
+$ LOOK %Str = "cat && echo input empty; exit 5"
+$ TEXT %Str = "over the pipe"
+
+$~ dir %Str = ""
+
+; ---- boxrun -------------------------------------------------------------------------------------------
+
+; run script with n arguments: the code, the bytes of text and cut as one number, or the error
+@ boxed (script %Str, n s64) s64 {
+  $~ a [300]%Str
+  * i 0 300 {
+    a[i] = "x"
+  }
+  a[0] = "/bin/sh"
+  a[1] = "-c"
+  a[2] = script
+  $~ x %Box = box(&a[0], n)
+  x.secs = 30
+  x.mem = 1 << 32
+  ?? boxrun(&x) {
+    |Ok(e) {
+      ^ (((e.code * 10) + s64(e.cut)) * 1000000) + e.text
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+}
+
+@ show (label %Str, r s64) v {
+  ps(label)
+  ps(": ")
+  ? r < 0 {
+    pn(r)
+    ^
+  }
+  pn(r / 10000000)
+  ps(" ")
+  pn(r % 1000000)
+  ps(" ")
+  pn((r / 1000000) % 10)
+}
+
+; what f gives in a child of its own
+@ apart (f @(s64) s64, arg s64) s64 {
+  $~ p [2]s32
+  os_pipe(&p[0], 0)
+  ; far above 0, 1 and 2, which the child closes
+  $ to s64 = \72(s64(p[1]), 0, 20)
+  $ k s64 = os_kid()
+  ? k == 0 {
+    $~ r s64 = f(arg)
+    \1(to, *u8(&r), 8)
+    ex(0)
+  }
+  os_shut(s64(p[1]))
+  os_shut(to)
+  $~ r s64 = -1
+  \0(s64(p[0]), *u8(&r), 8)
+  os_shut(s64(p[0]))
+  os_end(k)
+  ^ r
+}
+
+; without the numbers in mask, and with a file as the stdout that stays
+@ closed (mask s64) s64 {
+  \33(no_name(dir), 1)
+  * i 0 3 {
+    ? ((mask >> i) & 1) == 1 {
+      os_shut(i)
+    }
+  }
+  ^ boxed(LOOK, 3)
+}
+
+; with n arguments when about 1000 bytes are left and no more can be had
+@ poor (n s64) s64 {
+  alloc(16)
+  alloc(s64((u64(arena) >> 48) << 4) - 1000)
+  os_limit(9, 4096)
+  ^ boxed(LOOK, n)
+}
+
+@ boxes () v {
+  $ names [8]%Str = ["closed 0", "closed 1", "closed 2", "closed 3", "closed 4", "closed 5", "closed 6", "closed 7"]
+  * mask 0 8 {
+    show(names[mask], apart(@closed, mask))
+    nl()
+  }
+  show("no memory for 300 arguments", apart(@poor, 300))
+  nl()
+  show("no memory for the buffer", apart(@poor, 3))
+  nl()
+
+  ; a stdout that can only be read
+  $ save s64 = \32(1)
+  $ shut s64 = fo("/bin/sh".p, O_RDONLY, 0)
+  \33(shut, 1)
+  $~ r s64 = boxed(LOOK, 3)
+  $~ failed s64 = print_failed()
+  \33(save, 1)
+  os_shut(shut)
+  show("stdout takes nothing", r)
+  ps(", print_failed ")
+  pnl(failed)
+
+  ; a full pipe that doesn't wait, and a slow reader
+  $~ p [2]s32
+  os_pipe(&p[0], 0)
+  $ k s64 = os_kid()
+  ? k == 0 {
+    \33(s64(p[1]), 1)
+    os_shut(s64(p[0]))
+    os_shut(s64(p[1]))
+    \72(1, 4, \72(1, 3, 0) | OS_NONBLOCK)
+    ; the pattern comes from a file, which the program finds open as number 9
+    $ f s64 = no_name(dir)
+    \1(f, os_fill(300000), 300000)
+    \8(f, 0, 0)
+    \33(f, 9)
+    r = boxed("cat <&9", 3)
+    failed = print_failed()
+    \33(save, 1)
+    show("stdout set not to wait", r)
+    ps(", print_failed ")
+    pnl(failed)
+    ex(0)
+  }
+  os_shut(s64(p[1]))
+  $~ s %OsSum = os_new()
+  os_take(s64(p[0]), &s, 5000, 200)
+  os_end(k)
+  os_tell("arrived", &s, 300000)
+  os_shut(s64(p[0]))
+  os_shut(save)
+}
+
+; ---- a named pipe ---------------------------------------------------------------------------------------
+
+; what a call gave: its text, or the error as a number
+@ told (label %Str, r %Res<%Str, s64>) v {
+  ps(label)
+  ?? r {
+    |Ok(s) {
+      println(s)
+    }
+    |Err(e) {
+      pnl(e)
+    }
+  }
+}
+
+; a child that comes to the other side of f after 100 ms: it writes to it, or passes on what it reads
+@ late (f %Str, reads b) s64 {
+  $ k s64 = os_kid()
+  ? k == 0 {
+    os_rest(100000)
+    ? reads {
+      told("arrived: ", read_file(f))
+    } : {
+      write_file(f, TEXT)
+    }
+    ex(0)
+  }
+  ^ k
+}
+
+@ pipes () v {
+  $ f %Str = fs_cat(dir, "/fifo")
+  ? c_mkfifo(f.p, 384) != 0 {
+    ps("no named pipe\n")
+    ^
+  }
+  os_tick_on()
+
+  $~ k s64 = late(f, 0)
+  $~ t s64 = os_tick(300)
+  told("read_file: ", read_file(f))
+  os_tock(t)
+  \62(k, 9)
+  os_end(k)
+
+  k = late(f, 1)
+  t = os_tick(300)
+  $ r s64 = num(write_file(f, TEXT))
+  os_tock(t)
+  ; the child prints first; without a writer it would wait for ever
+  ? r < 0 {
+    \62(k, 9)
+  }
+  os_end(k)
+  ps("write_file: ")
+  pnl(r)
+
+  k = late(f, 0)
+  t = os_tick(300)
+  $ s %Str = fall(f.p)
+  os_tock(t)
+  ps("fall: ")
+  println(\select("nothing", s, s.p != *u8(0)))
+  \62(k, 9)
+  os_end(k)
+
+  ; no signals here: a writer that comes, writes nothing and goes
+  k = os_kid()
+  ? k == 0 {
+    os_rest(100000)
+    num(write_file(f, ""))
+    ex(0)
+  }
+  ps("read_file, a writer with nothing to say: ")
+  $ n s64 = snum(read_file(f))
+  ? n == 0 {
+    ps("nothing\n")
+  } : {
+    pnl(n)
+  }
+  os_end(k)
+}
+
+@! () s64 {
+  os_dog(OS_DOG)
+  dir = folder()
+  boxes()
+  pipes()
+  num(rmtree(dir))
+  ^ 0
+}

@@ -1,0 +1,364 @@
+; a named pipe opened for writing while nobody reads, in a program with signal handlers. A Mac's own open can lose the
+; other side when a signal ends it, so the layer asks again and again there (__m_fifo_write in os_files.vibe). A signal
+; has to end that whenever it comes, one with SA_RESTART must not, and when the name of the pipe goes to something
+; else, that must not be touched. The program that opens says what it does over a pipe, so nothing here depends
+; on how fast the computer is. Details of what is wrong go to stderr.
+; out: one signal for each open: 500 of 500 ended with -4
+; out: signals with SA_RESTART: 5 of 5 waited on for the reader
+; out: a handler that opens a pipe itself: -4 there, and the open it came into goes on
+; out: a handler that makes a child: the open goes on
+; out: threads: -4 for a signal of its own, and one for another thread changes nothing
+; out: open, the pipe is removed: -2, no file
+; out: write_file, the pipe is removed: -2, no file
+; out: open, a file takes its name: -2, "keep"
+; out: write_file, a file takes its name: -2, "keep"
+; exit: 0
+<<"room.vibe"
+<<"heap.vibe"
+<<"fs.vibe"
+<<"thread.vibe"
+
+@< "System" c_mkfifo = mkfifo (*u8, u32) s32
+
+; what the program that opens says, next to the result of the open, which is 1 when it has the pipe
+$$ STARTS s64 = 1000             ; the open comes next
+$$ HERE   s64 = 1001             ; a handler ran, and that was in the open
+$$ EARLY  s64 = 1002             ; it ran before the open
+
+$$ RESTART s64 = 0x10000000
+$$ SIG_INNER s64 = 12            ; SIGUSR2
+
+$~ dir %Str = ""
+$~ pipe %Str = ""
+$~ inner %Str = ""
+$~ said [2]s32
+$~ asked [2]s32
+$~ inside s64 = 0                ; in the open of pipe
+$~ within s64 = 0                ; in the open of inner, which a handler does
+
+@ tell (x s64) v {
+  $~ word s64 = x
+  \1(s64(said[1]), *u8(&word), 8)
+}
+
+; the next word, or -110 when none comes for ms
+@ hear (ms s64) s64 {
+  $~ word s64 = -110
+  ? pready(s64(said[0]), ms) {
+    \0(s64(said[0]), *u8(&word), 8)
+  }
+  ^ word
+}
+
+; is there something to read in fd, within ms?
+@ pready (fd s64, ms s64) b {
+  $~ p s64 = fd | (1 << 32)      ; struct pollfd: the number, then POLLIN
+  $ stop s64 = now_ns() + (ms * 1000000)
+  $~ r s64 = OS_EINTR
+  * r == OS_EINTR {
+    r = \7(*u8(&p), 1, max((stop - now_ns()) / 1000000, 0))
+  }
+  ^ r == 1
+}
+
+@ handle (sig s64, h @(s64) v, flags s64) v {
+  $~ a %OsAct = %OsAct{ h: h, flags: 0x04000000 | flags, back: os_back(), mask: 0 }
+  \13(sig, &a, 0, 8)
+}
+
+; ---- the program that opens ------------------------------------------------------------------------------------
+
+@ on_signal (sig s64) v {
+  tell(\select(EARLY, HERE, inside != 0))
+}
+
+@ on_inner (sig s64) v {
+  tell(\select(EARLY, HERE, within != 0))
+}
+
+@ on_opens (sig s64) v {
+  ? inside == 0 {
+    tell(EARLY)
+    ^
+  }
+  tell(HERE)
+  within = 1
+  $ r s64 = \2(inner.p, 1, 0)
+  within = 0
+  tell(r)
+}
+
+@ on_forks (sig s64) v {
+  ? inside == 0 {
+    tell(EARLY)
+    ^
+  }
+  $ k s64 = os_kid()
+  ? k == 0 {
+    \60(0)
+  }
+  os_end(k)
+  tell(HERE)
+}
+
+; open pipe each time it is asked to, and say how that went
+@ opens (file b) v {
+  * 1 {
+    $~ c u8 = 0
+    $~ r s64 = OS_EINTR
+    * r == OS_EINTR {
+      r = \0(s64(asked[0]), &c, 1)
+    }
+    ? r != 1 {
+      ^
+    }
+    tell(STARTS)
+    inside = 1
+    ? file {
+      ?? write_file(pipe, "important text") {
+        |Ok(n) {
+          r = 1
+        }
+        |Err(e) {
+          r = e
+        }
+      }
+    } : {
+      r = \2(pipe.p, 1, 0)
+    }
+    inside = 0
+    ? !file && (r >= 0) {
+      \3(r)
+      r = 1
+    }
+    tell(r)
+  }
+}
+
+; ---- the other side ----------------------------------------------------------------------------------------------
+
+; a child that opens pipe, with the handler h for SIGUSR1
+@ opener (h @(s64) v, flags s64, file b) s64 {
+  os_pipe(&said[0], 0)
+  os_pipe(&asked[0], 0)
+  $ k s64 = os_kid()
+  ? k == 0 {
+    os_dog(100)
+    \3(s64(said[0]))
+    \3(s64(asked[1]))
+    handle(OS_SIGTICK, h, flags)
+    handle(SIG_INNER, @on_inner, 0)
+    opens(file)
+    ex(0)
+  }
+  \3(s64(said[1]))
+  \3(s64(asked[0]))
+  ^ k
+}
+
+@ over (k s64) v {
+  \62(k, 9)
+  os_end(k)
+  \3(s64(said[0]))
+  \3(s64(asked[1]))
+}
+
+; let the child begin an open
+@ begin () v {
+  \1(s64(asked[1]), "x".p, 1)
+  $ w s64 = hear(20000)
+  ? w != STARTS {
+    \eprint("in place of the start: {}\n", w)
+  }
+}
+
+; a signal after us, and again until one came into the open: what the child says then
+@ poke (k s64, sig s64, us s64) s64 {
+  $~ w s64 = EARLY
+  * w == EARLY {
+    os_rest(us)
+    \62(k, sig)
+    w = hear(20000)
+  }
+  ^ w
+}
+
+; now somebody reads: does the open that waits get the pipe?
+@ goes_on () b {
+  $ fd s64 = \2(pipe.p, OS_NONBLOCK, 0)
+  $ w s64 = hear(5000)
+  \3(fd)
+  ? w != 1 {
+    \eprint("with a reader: {}\n", w)
+  }
+  ^ w == 1
+}
+
+@ one_each () v {
+  $ k s64 = opener(@on_signal, 0, 0)
+  $~ good s64 = 0
+  $~ hung s64 = 0
+  * i 0 500 {
+    ? hung > 1 {
+      *<
+    }
+    begin()
+    $ w s64 = poke(k, OS_SIGTICK, 2000 + ((i * 377) % 1000))
+    $~ r s64 = hear(4000)
+    good += s64((w == HERE) && (r == -4))
+    ? r != -4 {
+      \eprint("open {}: the handler says {}, the open {}\n", i, w, r)
+    }
+    ? r == -110 {
+      hung += 1
+      poke(k, OS_SIGTICK, 2000)
+      hear(4000)
+    }
+  }
+  over(k)
+  \print("one signal for each open: {} of 500 ended with -4\n", good)
+}
+
+@ restarts () v {
+  $ k s64 = opener(@on_signal, RESTART, 0)
+  $~ good s64 = 0
+  * i 0 5 {
+    begin()
+    $~ n s64 = 0
+    * (n < 20) && (poke(k, OS_SIGTICK, 2000 + (n * 77)) == HERE) {
+      n += 1
+    }
+    ? n == 20 {
+      good += s64(goes_on())
+    } : {
+      \eprint("it ended after {} signals\n", n)
+      *<
+    }
+  }
+  over(k)
+  \print("signals with SA_RESTART: {} of 5 waited on for the reader\n", good)
+}
+
+@ from_handler () v {
+  $ k s64 = opener(@on_opens, RESTART, 0)
+  begin()
+  $ a s64 = poke(k, OS_SIGTICK, 2000)
+  $ b s64 = poke(k, SIG_INNER, 2000)
+  $ r s64 = hear(5000)
+  $ on b = goes_on()
+  over(k)
+  ? (a != HERE) || (b != HERE) {
+    \eprint("the handlers say {} and {}\n", a, b)
+  }
+  \print("a handler that opens a pipe itself: {} there, and the open it came into {}\n", r, \select("ends", "goes on", on))
+}
+
+@ with_child () v {
+  $ k s64 = opener(@on_forks, RESTART, 0)
+  begin()
+  $ w s64 = poke(k, OS_SIGTICK, 2000)
+  $ on b = goes_on() && (w == HERE)
+  over(k)
+  \print("a handler that makes a child: the open {}\n", \select("ends", "goes on", on))
+}
+
+$~ own s64 = 0
+$~ other s64 = 0
+
+@ in_thread (x s64) v {
+  $ t s64 = os_tick(3000)
+  own = \2(pipe.p, 1, 0)
+  os_tock(t)
+  \store(&os_hits, 0)
+  \store(&inside, 1)
+  other = \2(pipe.p, 1, 0)
+}
+
+@ threads () v {
+  os_tick_on()
+  $ t = spawn(@in_thread, 0)
+  * \load(&inside) == 0 {
+    os_rest(1000)
+  }
+  $ id s64 = os_tick(1000)
+  * \load(&os_hits) < 50 {
+    os_rest(1000)
+  }
+  os_tock(id)
+  $ fd s64 = \2(pipe.p, OS_NONBLOCK, 0)
+  join(t)
+  \3(fd)
+  \print("threads: {} for a signal of its own, and one for another thread {}\n", own, \select("ends it too", "changes nothing", other >= 0))
+}
+
+; ---- the name goes ---------------------------------------------------------------------------------------------------
+
+; what is at pipe now, after the open: nothing, or the text of a file
+@ there () %Str {
+  ?? read_file(pipe) {
+    |Ok(t) {
+      ^ \fmt("\"{}\"", t)
+    }
+    |Err(e) {
+      ^ \select("an error", "no file", e == -2)
+    }
+  }
+}
+
+; the pipe is removed, or a file takes its name, while the child waits in the open. A child that is so slow that it
+; hasn't begun by then finds no pipe: so once more, with more time
+@ name_goes (what %Str, file b, taken b, want %Str) v {
+  $~ line %Str = ""
+  $~ ms s64 = 100
+  * ms < 10000 {
+    \87(pipe.p)
+    c_mkfifo(pipe.p, 384)
+    $ k s64 = opener(@on_signal, 0, file)
+    begin()
+    os_rest(ms * 1000)
+    ? taken {
+      $ f %Str = fs_cat(dir, "/new")
+      write_file(f, "keep")
+      \82(f.p, pipe.p)
+    } : {
+      \87(pipe.p)
+    }
+    $ r s64 = hear(5000)
+    over(k)
+    line = \fmt("{}, {}", r, there())
+    ? seq(line, want) {
+      *<
+    }
+    \eprint("{}, after {} ms: {}\n", what, ms, line)
+    ms = ms * 6
+  }
+  \print("{}: {}\n", what, line)
+}
+
+@! () s64 {
+  os_dog(115)
+  dir = folder()
+  pipe = fs_cat(dir, "/pipe")
+  inner = fs_cat(dir, "/inner")
+  c_mkfifo(pipe.p, 384)
+  c_mkfifo(inner.p, 384)
+  one_each()
+  restarts()
+  from_handler()
+  with_child()
+  $ k s64 = os_kid()
+  ? k == 0 {
+    threads()
+    ex(0)
+  }
+  $ e s64 = os_end_ms(k, 20000)
+  ? e != 0 {
+    \print("threads: it ended with {}\n", e)
+  }
+  name_goes("open, the pipe is removed", 0, 0, "-2, no file")
+  name_goes("write_file, the pipe is removed", 1, 0, "-2, no file")
+  name_goes("open, a file takes its name", 0, 1, "-2, \"keep\"")
+  name_goes("write_file, a file takes its name", 1, 1, "-2, \"keep\"")
+  num(rmtree(dir))
+  ^ 0
+}

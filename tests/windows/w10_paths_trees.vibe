@@ -1,0 +1,644 @@
+; fs.vibe on Windows: clean paths against parts put together one by one, for every front a path can have; paths that are
+; too long or have a NUL in them; a folder of 3000 names; a deep tree; links that are not followed; files of every size
+; around the block sizes, and one that grows while it is read; what removing, making and renaming refuse; a folder renamed over
+; another one, which may not be lost when that fails
+; out: norm 0 differences in 20000
+; out: pjoin 0 differences in 20000
+; out: join /a/b C:/a C:x C: C:/
+; out: the current folder of a drive ok
+; out: longest path -2 0
+; out: too long -36 -36 -36 -36 -36 0
+; out: with a NUL -22 -22 -22 -22 -22 0
+; out: temporary folder -36 -22
+; out: 3000 names, 0 out of order, 0 wrong paths
+; out: ends f0000 f2999
+; out: relative x:x y:y
+; out: deep tree removed 0, there 0
+; out: walk a.txt:f b:d b/x.txt:f b.txt:f c:d
+; out: rmdir full -39, a file -20, nothing -2, empty 0, there 0
+; out: unlink a folder -21, mkdirp over a file -17, rename nothing -2
+; out: rmtree a file 0, nothing -2, there 0
+; out: rename over an empty folder 0, whole 1, left over 0
+; out: rename over a full folder -39, whole 1, left over 0
+; out: rename that fails 1, the empty folder is still there 1, left over 0
+; out: rename with a file open in it, whole 1, left over 0
+; out: a slash at the end: a file onto a file -20, onto nothing -20, onto a folder -20; a folder onto a file -20, onto nothing 0, onto a folder 0; whole 1, left over 0
+; out: rename onto another disk -18, whole 1, left over 0
+; or: rename onto another disk 0, whole 1, left over 0 (Wine: both are one disk of Linux)
+; or: rename onto another disk: not tried, there is no other one to write to
+; out: other capitals 0 0, now NEW Two, whole 1, to itself 0, left over 0
+; or: other capitals 0 0, now New two, whole 1, to itself 0, left over 0 (Wine leaves the name as it was)
+; out: links: listed as l 1, not followed 1, rmtree of a link alone 0 0, what they lead to is there 1
+; or: links: not tried, this user can't make them
+; out: read-only files removed 0
+; out: read-only folders: rmdir 0, full -39, still read-only 1, rmtree 0, there 0
+; or: read-only folders: not tried, there is no such mark here
+; out: a read-only file that another program holds: -13, still read-only 1, then removed 0
+; out: read_file 0 wrong
+; out: a file that grows: 0 wrong, 200000 bytes at the end
+; out: clean 0
+; exit: 0
+<<"fs.vibe"
+<<"heap.vibe"
+<<"thread.vibe"
+<<"help.vibe"
+
+@< "kernel32" GetDriveTypeA (*u8) u32
+
+$~ seed u64 = 12345
+
+@ rnd (n s64) s64 {
+  seed = (seed * 6364136223846793005) + 1442695040888963407
+  ^ s64((seed >> 33) % u64(n))
+}
+
+; what norm is meant to do with the tail of a path after its front, with a list of parts
+@ slow (front %Str, tail %Str, rooted b) %Str {
+  $~ parts %Vec<%Str> = vnew<%Str>()
+  $~ i = 0
+  * i < tail.n {
+    $~ e = i
+    * (e < tail.n) && !path_sep(tail.p[e]) {
+      e += 1
+    }
+    $ t %Str = ssub(tail, i, e)
+    i = e + 1
+    ? (t.n == 0) || (t == ".") {
+      *>
+    }
+    ? t == ".." {
+      ? (parts.n > 0) && (parts.p[(parts.n - 1)] != "..") {
+        parts.n -= 1
+        *>
+      }
+      ? rooted {
+        *>
+      }
+    }
+    vpush(&parts, t)
+  }
+  $~ b %Buf = bnew()
+  * j 0 front.n {
+    ? path_sep(front.p[j]) {
+      bpc(&b, `/)
+    } : {
+      bpc(&b, front.p[j])
+    }
+  }
+  * j 0 parts.n {
+    ? j > 0 {
+      bpc(&b, `/)
+    }
+    bps(&b, parts.p[j])
+  }
+  ? b.n == 0 {
+    bpc(&b, `.)
+  }
+  vfree(&parts)
+  ^ bstr(&b)
+}
+
+; a few parts drawn from the odd ones; the first is not a separator, which would make another front
+@ any_tail (b *%Buf) %Str {
+  $ pick [8]%Str = ["/", "\\", "/", ".", "..", "a", "bc", "..."]
+  b.n = 0
+  * i 0 rnd(9) {
+    ? i == 0 {
+      bps(b, pick[3 + rnd(5)])
+    } : {
+      bps(b, pick[rnd(8)])
+    }
+  }
+  ^ bstr(b)
+}
+
+@ paths () v {
+  $ fronts [8]%Str = ["", "/", "\\", "C:/", "c:\\", "D:", "//server/share/", "\\\\server\\share\\"]
+  $~ bad = 0
+  $~ badj = 0
+  $~ x %Buf = bnew()
+  $~ y %Buf = bnew()
+  * i 0 20000 {
+    $ k s64 = rnd(8)
+    $ front %Str = fronts[k]
+    $ rooted b = (k != 0) && (k != 5)
+    $ tail %Str = any_tail(&x)
+    $ more %Str = any_tail(&y)
+    $ p %Str = \fmt("{}{}", front, tail)
+    $ want %Str = slow(front, tail, rooted)
+    $ got %Str = norm(p)
+    ? (got != want) || (got.p[got.n] != 0) {
+      ? bad == 0 {
+        \print("norm {} is {}, not {}\n", p, got, want)
+      }
+      bad += 1
+    }
+    del(want.p)
+    $ both %Str = \fmt("{}/{}", tail, more)
+    $~ wj %Str = slow(front, both, rooted)
+    ? tail.n == 0 {
+      del(wj.p)
+      wj = slow(front, more, rooted)
+    }
+    $ gj %Str = pjoin(p, more)
+    ? (gj != wj) || (gj.p[gj.n] != 0) {
+      ? badj == 0 {
+        \print("pjoin {} and {} is {}, not {}\n", p, more, gj, wj)
+      }
+      badj += 1
+    }
+    del(wj.p)
+    del(both.p)
+    del(p.p)
+  }
+  \print("norm {} differences in 20000\n", bad)
+  \print("pjoin {} differences in 20000\n", badj)
+  \print("join {} {} {} {} {}\n", pjoin("/", "a/b"), pjoin("C:/", "a"), pjoin("C:", "x"), pjoin("C:", ""), pjoin("C:/", "."))
+}
+
+; how a call on the path p ends: stat, open_fd, mkdirp, unlink, rename to it, exists
+@ all (what %Str, p %Str, top %Str) v {
+  \print("{} {} {} {} {} {} {}\n", what, err(stat(p)), err(open_fd(p, O_RDONLY, 0)), err(mkdirp(p)), err(unlink(p)), err(rename(top, p)), exists(p))
+}
+
+$~ long [4096]u8
+
+@ odd (top %Str) v {
+  ; ls of "C:" lists the current folder of the drive, not the top of the drive
+  $ in %Str = pjoin(top, "in")
+  err(mkdirp(in))
+  err(write_file(pjoin(in, "x of w10"), "x"))
+  $~ cwd [4096]u8
+  \79(&cwd[0], 4096)
+  \80(fs_cstr(in))
+  $~ good b = 0
+  ?? ls(ssub(in, 0, 2)) {
+    |Ok(l) {
+      good = (l.n == 1) && exists(l.p[0].path) && (l.p[0].name == "x of w10") && exists(pjoin(ssub(in, 0, 2), "x of w10"))
+    }
+    |Err(e) {
+    }
+  }
+  \80(&cwd[0])
+  ? good {
+    ps("the current folder of a drive ok\n")
+  } : {
+    ps("the current folder of a drive WRONG\n")
+  }
+
+  ; "/" and names of 100 bytes: 4095 bytes are a path that isn't there, 4096 are none
+  * i 0 4096 {
+    long[i] = `x
+    ? (i % 101) == 0 {
+      long[i] = `/
+    }
+  }
+  \print("longest path {} {}\n", err(stat(%Str{ p: &long[0], n: 4095 })), exists(%Str{ p: &long[0], n: 4095 }))
+  all("too long", %Str{ p: &long[0], n: 4096 }, top)
+  all("with a NUL", \fmt("{}/in/x of w10\0.txt", top), top)
+  \print("temporary folder {} {}\n", err(tmpdir(%Str{ p: &long[1], n: 4090 })), err(tmpdir("a\0b")))
+}
+
+; one entry of a walk; ctx is the folder it started in
+@ entry (ctx *u8, e *%Ent) s64 {
+  $ root *%Str = *%Str(ctx)
+  \print(" {}:", ssub(e.path, root.n + 1, e.path.n))
+  pc(e.kind)
+  ^ 0
+}
+
+; the names in dir, or -1
+@ count (dir %Str) s64 {
+  ?? ls(dir) {
+    |Ok(l) {
+      ^ l.n
+    }
+    |Err(e) {
+      ^ -1
+    }
+  }
+}
+
+@ removing (top %Str) %Res<s64, s64> {
+  mkdirp(fs_cat(top, "/c"))!
+  mkdirp(fs_cat(top, "/b"))!
+  $ in %Str = fs_cat(top, "/b/x.txt")
+  $ file %Str = fs_cat(top, "/a.txt")
+  $ empty %Str = fs_cat(top, "/c")
+  $ none %Str = fs_cat(top, "/none")
+  write_file(in, "x")!
+  write_file(fs_cat(top, "/b.txt"), "x")!
+  write_file(file, "x")!
+  $~ root %Str = top
+  ps("walk")
+  walk(top, *u8(&root), @entry)!
+  nl()
+  $ r1 s64 = err(rmdir(top))
+  $ r2 s64 = err(rmdir(file))
+  $ r3 s64 = err(rmdir(none))
+  $ r4 s64 = err(rmdir(empty))
+  \print("rmdir full {}, a file {}, nothing {}, empty {}, there {}\n", r1, r2, r3, r4, exists(empty))
+  $ u s64 = err(unlink(fs_cat(top, "/b")))
+  $ m s64 = err(mkdirp(file))
+  \print("unlink a folder {}, mkdirp over a file {}, rename nothing {}\n", u, m, err(rename(none, fs_cat(top, "/x"))))
+  $ t1 s64 = err(rmtree(file))
+  \print("rmtree a file {}, nothing {}, there {}\n", t1, err(rmtree(file)), exists(file))
+  ^ rmtree(top)
+}
+
+@ is_folder (path %Str) b {
+  ?? lstat(path) {
+    |Ok(st) {
+      ^ (st.mode & S_IFMT) == S_IFDIR
+    }
+    |Err(e) {
+      ^ 0
+    }
+  }
+}
+
+; the letter of the disk that a folder is really on: a letter may stand for a folder of another disk
+@ disk_of (dir %Str) s64 {
+  $ w *u16 = __w_path(fs_cstr(dir))
+  $ f *u16 = __w_final(w)
+  __w_del(*u8(w))
+  ? f == *u16(0) {
+    ^ 0
+  }
+  ; \\?\C:\...
+  $ c s64 = s64(f[4]) | 32
+  __w_del(*u8(f))
+  ^ c
+}
+
+; a new folder on another disk than dir, with a name that nobody else uses, or an empty text
+@ far_folder (dir %Str) %Str {
+  $ here s64 = disk_of(dir)
+  ? on_wine() {
+    ; not at the top of a disk of the computer that Wine runs on, but beside this program
+    $ far %Str = \fmt("{}/vibe w10 {}", dirname(me()), pid())
+    ? ((me().p[0] | 32) != (tmp_root().p[0] | 32)) && (\83(fs_cstr(far), 448) == 0) {
+      ^ far
+    }
+    ^ ""
+  }
+  * d `c (`z + 1) {
+    $ far %Str = \fmt("{}:/vibe w10 {} {}", ssub("abcdefghijklmnopqrstuvwxyz", d - `a, (d - `a) + 1), pid(), now_ns())
+    ; 3: a disk that stays in the computer. mkdir makes it only when there is none with this name
+    ? (d != here) && (GetDriveTypeA(fs_cstr(ssub(far, 0, 3))) == 3) && (\83(fs_cstr(far), 448) == 0) {
+      $ there s64 = disk_of(far)
+      ? (there != here) && (there != 0) {
+        ^ far
+      }
+      rmdir(far)
+    }
+  }
+  ^ ""
+}
+
+; Windows moves no folder from one disk to another: -18, as on Linux, and all stays as it was
+@ other_disk (top %Str) %Res<s64, s64> {
+  $ full %Str = fs_cat(top, "/full")
+  $ in %Str = fs_cat(full, "/in")
+  rmtree(top)!
+  mkdirp(full)!
+  write_file(in, "x")!
+  $ far %Str = far_folder(top)
+  ? far.n == 0 {
+    ps("rename onto another disk: not tried, there is no other one to write to\n")
+    ^ %Res|Ok(0)
+  }
+  ~ rmtree(far)
+  $ there %Str = fs_cat(far, "/empty")
+  mkdirp(there)!
+  $ e s64 = err(rename(full, there))
+  $~ whole b = exists(in) && is_folder(there) && (count(there) == 0)
+  ? e == 0 {
+    whole = exists(fs_cat(there, "/in")) && !exists(full)
+  }
+  \print("rename onto another disk {}, whole {}, left over {}", e, whole, count(far) - 1)
+  ? on_wine() && (e == 0) {
+    ps(" (Wine: both are one disk of Linux)")
+  }
+  nl()
+  ^ %Res|Ok(0)
+}
+
+; a name with a slash at the end is one for a folder only: a file never gets it, and no file is lost to it
+@ slashes (top %Str) %Res<s64, s64> {
+  $ file %Str = fs_cat(top, "/a file")
+  $ other %Str = fs_cat(top, "/other")
+  $ dir %Str = fs_cat(top, "/dir")
+  $ gone %Str = fs_cat(top, "/gone")
+  rmtree(top)!
+  mkdirp(dir)!
+  mkdirp(fs_cat(top, "/empty"))!
+  write_file(file, "mine")!
+  write_file(other, "yours")!
+  $ f1 s64 = err(rename(file, fs_cat(other, "/")))
+  $ f2 s64 = err(rename(file, fs_cat(gone, "/")))
+  $ f3 s64 = err(rename(file, fs_cat(dir, "/")))
+  $~ whole b = (read_file(file)! == "mine") && (read_file(other)! == "yours") && !exists(gone)
+  $ d1 s64 = err(rename(dir, fs_cat(other, "/")))
+  $ d2 s64 = err(rename(dir, fs_cat(gone, "/")))
+  $ d3 s64 = err(rename(gone, fs_cat(top, "/empty/")))
+  whole = whole && (read_file(other)! == "yours") && is_folder(fs_cat(top, "/empty"))
+  \print("a slash at the end: a file onto a file {}, onto nothing {}, onto a folder {}; ", f1, f2, f3)
+  \print("a folder onto a file {}, onto nothing {}, onto a folder {}; whole {}, left over {}\n", d1, d2, d3, whole, count(top) - 3)
+  ^ %Res|Ok(0)
+}
+
+@ renaming (top %Str) %Res<s64, s64> {
+  $ full %Str = fs_cat(top, "/full")
+  $ in %Str = fs_cat(full, "/in")
+  $ empty %Str = fs_cat(top, "/empty")
+  $ moved %Str = fs_cat(empty, "/in")
+  mkdirp(full)!
+  mkdirp(empty)!
+  write_file(in, "x")!
+  $ r1 s64 = err(rename(full, empty))
+  \print("rename over an empty folder {}, whole {}, left over {}\n", r1, exists(moved) && !exists(full), count(top) - 1)
+
+  mkdirp(full)!
+  write_file(in, "x")!
+  $ r2 s64 = err(rename(full, empty))
+  \print("rename over a full folder {}, whole {}, left over {}\n", r2, exists(moved) && exists(in), count(top) - 2)
+  rmtree(empty)!
+
+  ; no folder can move into itself
+  $ sub %Str = fs_cat(full, "/sub")
+  mkdirp(sub)!
+  $ r3 s64 = err(rename(full, sub))
+  \print("rename that fails {}, the empty folder is still there {}, left over {}\n", r3 < 0, is_folder(sub) && (count(sub) == 0), count(full) - 2)
+  rmdir(sub)!
+
+  ; Windows doesn't move a folder while a file in it is open. If it ever does, that is right too
+  mkdirp(empty)!
+  $ fd s64 = open_fd(in, O_RDONLY, 0)!
+  $ r4 s64 = err(rename(full, empty))
+  $~ whole b = (r4 < 0) && exists(in) && is_folder(empty) && (count(empty) == 0) && (count(top) == 2)
+  ? r4 == 0 {
+    whole = exists(moved) && !exists(full) && (count(top) == 1)
+  }
+  fc(fd)
+  \print("rename with a file open in it, whole {}, left over 0\n", whole)
+
+  slashes(top)!
+  other_disk(top)!
+  rmtree(top)!
+
+  ; the same folder with other capitals, one with a file in it and one without
+  mkdirp(fs_cat(top, "/New"))!
+  mkdirp(fs_cat(top, "/two"))!
+  write_file(fs_cat(top, "/New/in"), "x")!
+  $ r5 s64 = err(rename(fs_cat(top, "/New"), fs_cat(top, "/NEW")))
+  $ r6 s64 = err(rename(fs_cat(top, "/two"), fs_cat(top, "/Two")))
+  \print("other capitals {} {}, now", r5, r6)
+  $ e %Ents = ls(top)!
+  * i 0 e.n {
+    \print(" {}", e.p[i].name)
+  }
+  $ two %Str = fs_cat(top, "/Two")
+  $ kept b = exists(fs_cat(top, "/NEW/in")) && is_folder(two)
+  \print(", whole {}, to itself {}, left over {}", kept, err(rename(two, two)), count(top) - 2)
+  ? on_wine() && (e.n == 2) && (e.p[0].name == "New") {
+    ps(" (Wine leaves the name as it was)")
+  }
+  nl()
+  ^ rmtree(top)
+}
+
+; links, where this user may make them: -1 is only Windows' error 1314, a right that the user doesn't have. Wine 9
+; says that it made one, and there is none
+@ links (top %Str) %Res<s64, s64> {
+  $ keep %Str = fs_cat(top, "/keep")
+  $ tree %Str = fs_cat(top, "/tree/sub")
+  mkdirp(keep)!
+  mkdirp(tree)!
+  $ kept %Str = fs_cat(keep, "/file")
+  write_file(kept, "here")!
+  $ link %Str = fs_cat(tree, "/link")
+  $ made s64 = \88(keep.p, link.p)
+  ? (made == -1) || ((made == 0) && on_wine() && !is_there(link)) {
+    ps("links: not tried, this user can't make them\n")
+    ^ rmtree(top)
+  }
+  fs_check(made)!
+  fs_check(\88(kept.p, fs_cat(tree, "/to a file").p))!
+  $ e %Ents = ls(tree)!
+  $ kinds b = (e.n == 2) && (e.p[0].kind == `l) && (e.p[1].kind == `l)
+  $ through s64 = err(ls(link))
+  $ itself s64 = err(open_fd(link, (O_RDONLY | O_DIRECTORY) | O_NOFOLLOW, 0))
+  $~ good b = (through == 0) && (itself == -20) && (err(open_fd(link, O_RDONLY | O_NOFOLLOW, 0)) == -40)
+  fs_check(\88("no such place".p, fs_cat(tree, "/dangling").p))!
+  rmtree(fs_cat(top, "/tree"))!
+  good = good && !exists(fs_cat(top, "/tree")) && exists(kept)
+  ; a link that is itself what rmtree is asked to remove
+  $ one %Str = fs_cat(top, "/one")
+  fs_check(\88(keep.p, one.p))!
+  $ r1 s64 = err(rmtree(one))
+  fs_check(\88(kept.p, one.p))!
+  $ r2 s64 = err(rmtree(one))
+  \print("links: listed as l {}, not followed {}, rmtree of a link alone {} {}, what they lead to is there {}\n", kinds, good, r1, r2, exists(kept) && !is_there(one))
+  ^ rmtree(top)
+}
+
+; is there anything at path, a link too
+@ is_there (path %Str) b {
+  ^ err(lstat(path)) == 0
+}
+
+@ mark_of (path %Str) b {
+  $ w *u16 = __w_path(fs_cstr(path))
+  $ a u32 = GetFileAttributesW(w)
+  __w_del(*u8(w))
+  ^ (a & WA_READONLY) != 0
+}
+
+; put the read-only mark on a folder: git and Windows itself do that, chmod doesn't
+@ mark (path %Str) b {
+  $ w *u16 = __w_path(fs_cstr(path))
+  SetFileAttributesW(w, WA_DIR | WA_READONLY)
+  __w_del(*u8(w))
+  ^ mark_of(path)
+}
+
+; a read-only file that can't be removed, because another program has it open and doesn't share that, keeps its mark
+@ held_mark (f %Str) %Res<s64, s64> {
+  write_file(f, "mine")!
+  \90(fs_cstr(f), 292)
+  $ w *u16 = __w_path(fs_cstr(f))
+  $ h s64 = CreateFileW(w, 0x80000000, 3, 0, 3, 0x80, 0)
+  __w_del(*u8(w))
+  $ e s64 = err(unlink(f))
+  $ still b = mark_of(f)
+  CloseHandle(h)
+  \print("a read-only file that another program holds: {}, still read-only {}, then removed {}\n", e, still, err(unlink(f)))
+  ^ %Res|Ok(0)
+}
+
+@ marked (top %Str) %Res<s64, s64> {
+  $ one %Str = fs_cat(top, "/one")
+  $ full %Str = fs_cat(top, "/full")
+  mkdirp(one)!
+  mkdirp(fs_cat(full, "/in"))!
+  ? on_wine() && !mark(one) {
+    ps("read-only folders: not tried, there is no such mark here\n")
+    ^ rmtree(top)
+  }
+  $ all b = mark(one) && mark(full) && mark(fs_cat(full, "/in"))
+  $ r1 s64 = err(rmdir(one))
+  $ r2 s64 = err(rmdir(full))
+  $ still b = all && mark_of(full)
+  \print("read-only folders: rmdir {}, full {}, still read-only {}, rmtree {}, there {}\n", r1, r2, still, err(rmtree(full)), exists(one) || exists(full))
+  ^ rmtree(top)
+}
+
+@ trees (top %Str) %Res<s64, s64> {
+  $ many %Str = fs_cat(top, "/many")
+  mkdirp(many)!
+  * i 0 3000 {
+    ; 1789 has no factor in common with 3000: every number once, far from sorted
+    $ k s64 = (i * 1789) % 3000
+    $ name %Str = \fmt("{}/f{}{}{}{}", many, k / 1000, (k / 100) % 10, (k / 10) % 10, k % 10)
+    write_file(name, "")!
+    del(name.p)
+  }
+  $ e %Ents = ls(many)!
+  $~ bad = 0
+  $~ paths = 0
+  * i 0 e.n {
+    ? (i > 0) && (fs_scmp(e.p[(i - 1)].name, e.p[i].name) >= 0) {
+      bad += 1
+    }
+    $ want %Str = \fmt("{}/{}", many, e.p[i].name)
+    ? (e.p[i].path != want) || (e.p[i].path.p[want.n] != 0) || (e.p[i].kind != `f) {
+      paths += 1
+    }
+    del(want.p)
+  }
+  \print("{} names, {} out of order, {} wrong paths\n", e.n, bad, paths)
+  \print("ends {} {}\n", e.p[0].name, e.p[(e.n - 1)].name)
+  rmtree(many)!
+
+  ; from inside the folder "." gives bare names
+  $ rel %Str = fs_cat(top, "/rel")
+  mkdirp(rel)!
+  write_file(fs_cat(rel, "/x"), "")!
+  write_file(fs_cat(rel, "/y"), "")!
+  $~ cwd [4096]u8
+  \79(&cwd[0], 4096)
+  \80(rel.p)
+  $ r %Ents = ls(".")!
+  \80(&cwd[0])
+  ps("relative")
+  * i 0 r.n {
+    \print(" {}:{}", r.p[i].name, r.p[i].path)
+  }
+  nl()
+
+  ; Wine looks up every part of a path by itself, so a level costs it more the deeper it is
+  $~ levels = 1200
+  ? on_wine() {
+    levels = 150
+  }
+  $~ deep %Buf = bnew()
+  bps(&deep, top)
+  bps(&deep, "/deep")
+  $ root s64 = deep.n
+  * i 0 levels {
+    bps(&deep, "/d")
+  }
+  mkdirp(bstr(&deep))!
+  err(write_file(fs_cat(bstr(&deep), "/f"), "x"))
+  $ gone s64 = err(rmtree(ssub(bstr(&deep), 0, root)))
+  \print("deep tree removed {}, there {}\n", gone, exists(ssub(bstr(&deep), 0, root)))
+
+  removing(fs_cat(top, "/removing"))!
+  renaming(fs_cat(top, "/renaming"))!
+  links(fs_cat(top, "/links"))!
+
+  $ fixed %Str = fs_cat(top, "/fixed")
+  mkdirp(fixed)!
+  write_file(fs_cat(fixed, "/a"), "a")!
+  \90(fs_cat(fixed, "/a").p, 292)
+  \print("read-only files removed {}\n", err(rmtree(fixed)))
+  marked(fs_cat(top, "/marked"))!
+  held_mark(fs_cat(top, "/held"))!
+  ^ %Res|Ok(0)
+}
+
+$~ grown_fd s64 = 0
+$~ grown_done s64 = 0
+
+@ grow (data s64) v {
+  * at 5000 200000 {
+    err(write_all(grown_fd, *u8(data + at), 1))
+  }
+  \store(&grown_done, 1)
+}
+
+@ files (top %Str) %Res<s64, s64> {
+  $ f %Str = fs_cat(top, "/f")
+  $~ wrong = 0
+  $ data *u8 = new(1200000)
+  * i 0 1200000 {
+    data[i] = u8(i * 7)
+  }
+  $ sizes [24]s64 = [0, 1, 4094, 4095, 4096, 4097, 4102, 4103, 4104, 4105, 8192, 65534, 65535, 65536, 65537, 131071, 1048558, 1048559, 1048560, 1048575, 1048576, 1048577, 1052671, 1199999]
+  * i 0 24 {
+    $ n s64 = write_file(f, %Str{ p: data, n: sizes[i] })!
+    $ s %Str = read_file(f)!
+    ? (s.n != sizes[i]) || (s.p[s.n] != 0) {
+      wrong += 1
+    } : ? !beq(s.p, data, s.n) {
+      wrong += 1
+    }
+  }
+  \print("read_file {} wrong\n", wrong)
+
+  ; read a file again and again while a thread adds to it: each time at least what was there before the call
+  wrong = 0
+  write_file(f, %Str{ p: data, n: 5000 })!
+  grown_fd = open_fd(f, O_WRONLY | O_APPEND, 0)!
+  $ t *%Thread = spawn(@grow, s64(data))
+  $~ last = 0
+  $~ on b = 1
+  * on {
+    on = \load(&grown_done) == 0
+    $ st %Stat = stat(f)!
+    $ s %Str = read_file(f)!
+    ? (s.n < st.size) || (s.p[s.n] != 0) || !beq(s.p, data, s.n) {
+      wrong += 1
+    }
+    last = s.n
+    nap(5)
+  }
+  join(t)
+  fc(grown_fd)
+  \print("a file that grows: {} wrong, {} bytes at the end\n", wrong, last)
+  ^ %Res|Ok(0)
+}
+
+@! () s64 {
+  paths()
+  ?? tmpdir("vibe w10") {
+    |Ok(top) {
+      odd(top)
+      $ e s64 = err(trees(top))
+      ? e != 0 {
+        \print("trees: errno {}\n", e)
+      }
+      $ f s64 = err(files(top))
+      ? f != 0 {
+        \print("files: errno {}\n", f)
+      }
+      \print("clean {}\n", err(rmtree(top)))
+      ^ 0
+    }
+    |Err(e) {
+      \print("no temporary folder: {}\n", e)
+    }
+  }
+  ^ 1
+}

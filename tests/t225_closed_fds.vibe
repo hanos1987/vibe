@@ -1,0 +1,85 @@
+; jobs_run and run in a program that was started with descriptor 0, 1 or 2 closed: the pipe ends and /dev/null then get these numbers
+; themselves, and used to overwrite each other on the way to where the program that is started wants them. Every program here reads its
+; input to the end, writes a line to stdout and one to stderr, and tells how cat ended (0: the input was there, and empty)
+; out: none closed: jobs [o1 0] [e1] 0 [o2 0] [e2] 0 [o3 0] [e3] 0 run [o4 0] [e4] 0
+; out: 0 closed: jobs [o1 0] [e1] 0 [o2 0] [e2] 0 [o3 0] [e3] 0 run [o4 0] [e4] 0
+; out: 1 closed: jobs [o1 0] [e1] 0 [o2 0] [e2] 0 [o3 0] [e3] 0 run [o4 0] [e4] 0
+; out: 2 closed: jobs [o1 0] [e1] 0 [o2 0] [e2] 0 [o3 0] [e3] 0 run [o4 0] [e4] 0
+; out: 0 and 1 closed: jobs [o1 0] [e1] 0 [o2 0] [e2] 0 [o3 0] [e3] 0 run [o4 0] [e4] 0
+; out: 0 and 2 closed: jobs [o1 0] [e1] 0 [o2 0] [e2] 0 [o3 0] [e3] 0 run [o4 0] [e4] 0
+; out: 1 and 2 closed: jobs [o1 0] [e1] 0 [o2 0] [e2] 0 [o3 0] [e3] 0 run [o4 0] [e4] 0
+; out: all closed: jobs [o1 0] [e1] 0 [o2 0] [e2] 0 [o3 0] [e3] 0 run [o4 0] [e4] 0
+; exit: 0
+<<"jobs.vibe"
+<<"heap.vibe"
+
+$ NAMES [8]%Str = ["none", "0", "1", "0 and 1", "2", "0 and 2", "1 and 2", "all"]
+; in the order of the lines above
+$ ORDER [8]s64 = [0, 1, 2, 4, 3, 5, 6, 7]
+
+; what one of them wrote, without the line end
+@ add (b *%Buf, out %Str, errs %Str, code s64) v {
+  $ t %Str = \fmt(" [{}] [{}] {}", strim(out), strim(errs), code)
+  bps(b, t)
+}
+
+@ words (w *%Str, n s64) v {
+  w[0] = "/bin/sh"
+  w[1] = "-c"
+  w[2] = \fmt("cat; echo o{} $?; echo e{} >&2", n, n)
+}
+
+@ child (mask s64) v {
+  ; the way out, with a number that is in nobody's way
+  $ out s64 = \72(1, 1030, 100)
+  * i 0 3 {
+    ? (mask & (1 << i)) != 0 {
+      \3(i)
+    }
+  }
+  $~ b %Buf = bnew()
+  bps(&b, NAMES[mask])
+  bps(&b, " closed: jobs")
+  $~ w [12]%Str
+  $~ jobs [3]%Cmd
+  $~ res [3]%JobRes
+  * i 0 3 {
+    words(&w[i * 3], i + 1)
+    jobs[i] = %Cmd{ argv: &w[i * 3], nargv: 3, cwd: "", envs: *%Str(0), nenvs: 0, timeout_ms: 1000 }
+  }
+  ?? jobs_run(&jobs[0], 3, 2, &res[0]) {
+    |Ok(x) {
+      * i 0 3 {
+        add(&b, res[i].out, res[i].errs, res[i].code + res[i].spawn_err)
+      }
+    }
+    |Err(e) {
+      bps(&b, " error")
+    }
+  }
+  bps(&b, " run")
+  words(&w[9], 4)
+  ?? run(&w[9], 3, 1000) {
+    |Ok(r) {
+      add(&b, r.out, r.err, r.code)
+    }
+    |Err(e) {
+      bps(&b, " error")
+    }
+  }
+  bps(&b, "\n")
+  \1(out, b.p, b.n)
+}
+
+@! () s64 {
+  * i 0 8 {
+    $ kid s64 = \57()
+    ? kid == 0 {
+      child(ORDER[i])
+      ex(0)
+    }
+    $~ st s32 = 0
+    \61(kid, &st, 0, 0)
+  }
+  ^ 0
+}

@@ -16,6 +16,7 @@
 ; sh_fn_set (below) finds the shader functions, the entries and what they call,
 ; known before lowering. Included by lower.vibe after lower_shd.vibe.
 
+<<"deep.vibe"
 <<"heap.vibe"
 <<"front.vibe"
 
@@ -90,6 +91,7 @@
 ; stores the lanes regs[pos ..] into the layout of t at base (an array takes its elements in order, a
 ; vector or matrix its lanes in flat order, a scalar one value). Returns the position after them.
 @ sh_fill (f *%Front, base s64, t s64, regs %Vec<s64>, pos s64) s64 {
+  deep_here()
   $~ k s64 = pos
   ? tk(f, t) == TY_ARR {
     $ el s64 = f.tys.p[t].to
@@ -558,6 +560,7 @@
 
 ; the call names in a tree of nodes (v is a value index), each once, in order, into names
 @ sh_walk (a *%Ast, v s64, seen *%SMap<s64>, names *%Vec<%Str>) v {
+  deep_here()
   $ x %Val = a.vals.p[v]
   ? x.k == V_NODE {
     $ n s64 = x.n

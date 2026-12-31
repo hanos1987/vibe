@@ -13,6 +13,7 @@
 ; and the loop list keep that order too. A loop list is sorted by span with a stable sort, as
 ; list.sort does.
 
+<<"deep.vibe"
 <<"lower.vibe"
 <<"opt_util.vibe"
 
@@ -205,6 +206,7 @@
 }
 
 @ cfg_dfs (c *%Cfg, i s64, seen *%Vec<s64>, order *%Vec<s64>) v {
+  deep_here()
   seen.p[i] = 1
   * q 0 c.nsc.p[i] {
     $ s s64 = c.sc.p[(2 * i) + q]
@@ -426,7 +428,7 @@
     c = 16
   }
   del(*u8(t.ix))
-  t.ix = *s64(new(c * 8))
+  t.ix = *s64(heap_need(c, 8))
   set(*u8(t.ix), 255, (c * 8))
   t.icap = c
   * e 0 t.v.n {
@@ -978,6 +980,13 @@
   ^ changed
 }
 
+; may the counter v, times by, become a running total: an instruction holds a number of 32 bits, and so do the
+; counter's step, the factor and their product, by which the total goes up
+@ opt_step_fits (lsc *%LScr, v s64, by s64) b {
+  $ step s64 = s64(bg_low64(&lsc.big.p[lsc.bix.p[v]]))
+  ^ opt_imm32(step) && opt_imm32(by) && opt_imm32(step * by)
+}
+
 ; strength_reduce: `t = i * K` (or `i * w`) inside a loop whose counter i steps by a constant becomes
 ; a running value u, stepped by step * K next to the counter: one add instead of a multiply
 @ opt_strength (f *%Front, k s64, L *%Vec<%Ins>) b {
@@ -1035,6 +1044,7 @@
             gv = ivn(f, x.o3)
             gisk = 1
             gK = ivbig(f, x.o4)
+            hit = opt_step_fits(&lsc, gv, ivn(f, x.o4))
           } : ? (x.k == OP_BIN) && seq(ivt(f, x.o2), "*") && (whole.p[ivn(f, x.o1)] == 1) {
             ? (lsc.kat.p[ivn(f, x.o3)] != -1) && (whole.p[ivn(f, x.o4)] == 1) && (lsc.dcount.p[ivn(f, x.o4)] == 0) {
               hit = 1
@@ -1046,7 +1056,7 @@
               gw = ivn(f, x.o3)
             }
           }
-          ? hit {
+          ? hit && opt_step_fits(&lsc, gv, 1) {
             opt_rg_strength(&gs, gv, gisk, gK, gw, q, x.o5)
           }
         }
@@ -1169,7 +1179,7 @@
               $ idx s64 = ivn(f, ivitem(f, tup, 0))
               $ ks s64 = ivn(f, ivitem(f, tup, 1))
               ? lsc.kat.p[idx] != -1 {
-                ? q < lsc.kat.p[idx] {
+                ? (q < lsc.kat.p[idx]) && opt_step_fits(&lsc, idx, ks) {
                   opt_rg_reduce(&gs, base, -1, idx, ks, q, 0)
                 }
               } : ? (whole.p[idx] == 1) && (lsc.dcount.p[idx] == 1) {
@@ -1211,7 +1221,7 @@
                     ? mvv > mx {
                       mx = mvv
                     }
-                    ? (aa == vv) || (mx >= stp) {
+                    ? (aa == vv) || (mx >= stp) || !opt_step_fits(&lsc, vv, ks) {
                       *>
                     }
                     opt_rg_reduce(&gs, base, aa, vv, ks, q, dx.o5)

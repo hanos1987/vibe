@@ -12,6 +12,7 @@
 ; The walk goes over every field, in the order the node kinds declare them, as names.py does.
 ; A binding (let, for, match) hides a file-level name only after it, and only in its block.
 
+<<"deep.vibe"
 <<"ast.vibe"
 
 ; refs: only the function addresses (@name) are renamed; a local name never hides those
@@ -92,6 +93,7 @@
 
 ; a node and everything under it
 @ nm_node (cx *%NmCx, n s64) v {
+  deep_node(cx.a, n)
   $ a *%Ast = cx.a
   nm_rename(cx, n)
   $ k s64 = a.nodes.p[n].kind
@@ -103,6 +105,7 @@
 
 ; the statements of a block, in order, with the bindings they add
 @ nm_block (cx *%NmCx, stmts *%Vec<s64>) v {
+  deep_here()
   $ a *%Ast = cx.a
   $ mark s64 = cx.local.n
   * i 0 stmts.n {

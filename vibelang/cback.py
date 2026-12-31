@@ -14,7 +14,28 @@ import tempfile
 
 from .opt import prune
 
+# what the text needs because gcc makes wrong code of right C in three places: compiler/cback.vibe, cb_gcc_faults,
+# says which, and has the same text
 PRELUDE = r"""
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize ("no-tree-loop-distribution", "no-tree-loop-distribute-patterns")
+#pragma GCC optimize ("fp-contract=off")
+#endif
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12
+#define VIBE_SUM(x) __builtin_assoc_barrier(x)
+#else
+#define VIBE_SUM(x) (x)
+#endif
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 14
+#define VIBE_TABLE(g) extern const s64 a_##g __attribute__((visibility("hidden"))); \
+  __asm__(".pushsection .data.rel.ro,\"aw\"\n.balign 8\na_" #g ": .quad " #g "\n.popsection");
+#define VIBE_ADDR(g) a_##g
+#define VIBE_NUM(a) __asm__("" : "+r"(a))
+#else
+#define VIBE_TABLE(g)
+#define VIBE_ADDR(g) ((s64)g)
+#define VIBE_NUM(a)
+#endif
 typedef signed char s8; typedef short s16; typedef int s32; typedef long long s64;
 typedef unsigned char u8; typedef unsigned short u16; typedef unsigned u32;
 typedef unsigned long long u64;
@@ -65,6 +86,8 @@ static inline s64 vibe_f2u(double x) {
 static inline s64 vibe_bits(double d) { s64 r; __builtin_memcpy(&r, &d, 8); return r; }
 static inline double vibe_fbits(s64 x) { double d; __builtin_memcpy(&d, &x, 8); return d; }
 static inline __attribute__((always_inline))
+s64 vibe_num(s64 a) { VIBE_NUM(a); return a; }
+static inline __attribute__((always_inline))
 s64 vibe_sys(s64 n, s64 a, s64 b, s64 c, s64 d, s64 e, s64 f) {
   register s64 rax __asm__("rax") = n;
   register s64 rdi __asm__("rdi") = a; register s64 rsi __asm__("rsi") = b;
@@ -78,15 +101,15 @@ s64 vibe_sys(s64 n, s64 a, s64 b, s64 c, s64 d, s64 e, s64 f) {
 """
 
 ENTRY = r"""
-__asm__(".globl _start\n_start:\n"
+__asm__(".pushsection .text\n.globl _start\n_start:\n"
         "  mov %rsp, SPSYM(%rip)\n"
         "  call vibe_entry\n"
-        "  mov %eax, %edi\n  mov $231, %eax\n  syscall\n  ud2\n");
+        "  mov %eax, %edi\n  mov $231, %eax\n  syscall\n  ud2\n.popsection\n");
 """
 
-CFLAGS = ["-O3", "-fno-math-errno", "-mpopcnt", "-static", "-nostdlib", "-ffreestanding",
+CFLAGS = ["-O3", "-fno-math-errno", "-ffp-contract=off", "-mpopcnt", "-static", "-nostdlib", "-ffreestanding",
           "-fno-stack-protector", "-fno-strict-aliasing", "-fwrapv",
-          "-fno-tree-loop-distribute-patterns", "-fno-pie", "-no-pie",
+          "-fno-pie", "-no-pie",  # what gcc alone needs stands in the text: clang refuses a flag it does not know
           "-fno-asynchronous-unwind-tables", "-w", "-s",
           "-Wl,--build-id=none"]
 
@@ -156,10 +179,13 @@ class CGen:
                 body = " = {%s}" % ",".join(str(b) for b in init)
             o.append("static u8 g_%s[%d] __attribute__((aligned(%d), used))%s;"
                      % (mangle(lbl), max(size, 1), max(align, 1), body))
+            if not self.single(lbl):
+                o.append("VIBE_TABLE(g_%s)" % mangle(lbl))
         for lbl, blob in self.prog.rodata:
-            o.append("static const u8 g_%s[%d] __attribute__((aligned(8))) = {%s};"
+            o.append("static const u8 g_%s[%d] __attribute__((aligned(8), used)) = {%s};"
                      % (mangle(lbl), max(len(blob), 1),
                         ",".join(str(b) for b in blob)))
+            o.append("VIBE_TABLE(g_%s)" % mangle(lbl))
         for f in self.prog.funcs:
             o.append(self.proto(f) + ";")
         for name, (lib, ps, rt, variadic, csym) in self.prog.externs.items():
@@ -177,6 +203,18 @@ class CGen:
         for f in self.prog.funcs:
             self.func(f)
         return "\n".join(o) + "\n"
+
+    def single(self, label):
+        """Is label a global of one number? No loop walks over it, so it keeps its plain address."""
+        g = self.prog.globals.get(label)
+        return g is not None and g[0] <= 8 and g[0] == g[1]
+
+    def ptrdiff(self):
+        """Is this instruction the subtraction of a pointer difference? The next two are then the size of an element
+        and the division by it."""
+        i, rest = self.f.ins[self.k], self.f.ins[self.k + 1:self.k + 3]
+        return (len(rest) == 2 and rest[0].op == "const" and rest[1].op == "bin" and rest[1].b == "/"
+                and rest[1].c == i.a and rest[1].d == rest[0].a)
 
     def proto(self, f):
         def ct(t):
@@ -209,7 +247,7 @@ class CGen:
         for s in f.slots:
             o.append("  u8 sl%d[%d] __attribute__((aligned(%d)));"
                      % (s.idx, max(s.size, 1), max(s.align, 1)))
-        for ins in f.ins:
+        for self.k, ins in enumerate(f.ins):
             self.ins(ins)
         o.append("  __builtin_trap();")
         o.append("}")
@@ -244,7 +282,7 @@ class CGen:
         elif op == "leaf":
             o.append("  v%d = (s64)&%s;" % (i.a, fn_name(i.b)))
         elif op in ("leag", "leas"):
-            o.append("  v%d = (s64)g_%s;" % (i.a, mangle(i.b)))
+            o.append(("  v%d = (s64)g_%s;" if self.single(i.b) else "  v%d = VIBE_ADDR(g_%s);") % (i.a, mangle(i.b)))
         elif op == "bin":
             self.bin(i)
         elif op == "un":
@@ -255,6 +293,9 @@ class CGen:
             o.append("  v%d = ((%s)v%d %s (%s)v%d);" % (i.a, c, i.c, i.b, c, i.d))
         elif op == "fcmp":
             o.append("  v%d = (v%d %s v%d);" % (i.a, i.c, i.b, i.d))
+        elif op == "fbin" and i.b in ("+", "-"):
+            t = ("(double)", "(float)") if i.e == 32 else ("", "")
+            o.append("  v%d = %sVIBE_SUM(%sv%d %s %sv%d);" % (i.a, t[0], t[1], i.c, i.b, t[1], i.d))
         elif op == "fbin":
             if i.e == 32:
                 o.append("  v%d = (double)((float)v%d %s (float)v%d);"
@@ -410,6 +451,8 @@ class CGen:
         elif o == ">>":
             c = "s64" if signed else "u64"
             e = "(s64)((%s)v%d >> (v%d & 63))" % (c, x, y)
+        elif o == "-" and self.ptrdiff():
+            e = "(s64)((u64)v%d - (u64)vibe_num(v%d))" % (x, y)
         else:
             e = "(s64)((u64)v%d %s (u64)v%d)" % (x, o, y)
         self.out.append("  v%d = %s;" % (d, narrow(e, ty)))
@@ -431,6 +474,8 @@ class CGen:
             e = "(double)%s" % src
             if tt.bits == 32:
                 e = "(double)(float)%s" % src
+        elif ft.kind == "ptr" and tt.kind == "int":
+            e = narrow("vibe_num(v%d)" % s, tt)
         else:
             e = narrow("v%d" % s, tt)
         self.out.append("  v%d = %s;" % (d, e))

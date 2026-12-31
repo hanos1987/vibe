@@ -1,0 +1,100 @@
+; The smallest number of a signed type divided by -1 is that number again and leaves 0, for every type: with
+; the divisor known when the program is built and not, both numbers known, in place, and in a loop. Other
+; divisors next to it, and -1 with other numbers.
+; out: -128 0 -128 0 -128 0 -128 0 127 127 -64 64 0
+; out: -32768 0 -32768 0 -32768 0 -32768 0 32767 32767 -16384 16384 0
+; out: -2147483648 0 -2147483648 0 -2147483648 0 -2147483648 0 2147483647 2147483647 -1073741824 1073741824 0
+; out: -9223372036854775808 0 -9223372036854775808 0 -9223372036854775808 0 -9223372036854775808 0 9223372036854775807 9223372036854775807 -4611686018427387904 4611686018427387904 0
+; out: -9223372036854775808 0 -9223372036854775808
+; out: -9223372036854775808 0 -9223372036854775808
+; out: 9223372036854775804 -200002
+; out: -1844674407 -1854775808 1844674407 0
+; out: 3074457345618258602 -9223372036854775808
+; exit: 0
+<<"heap.vibe"
+
+$~ low_s8 s8 = -128
+$~ m1_s8 s8 = -1
+$~ two_s8 s8 = 2
+$~ m2_s8 s8 = -2
+$~ low_s16 s16 = -32768
+$~ m1_s16 s16 = -1
+$~ two_s16 s16 = 2
+$~ m2_s16 s16 = -2
+$~ low_s32 s32 = -2147483648
+$~ m1_s32 s32 = -1
+$~ two_s32 s32 = 2
+$~ m2_s32 s32 = -2
+$~ low_s64 s64 = -9223372036854775808
+$~ m1_s64 s64 = -1
+$~ two_s64 s64 = 2
+$~ m2_s64 s64 = -2
+
+@ q_s8 (x s8, y s8) s8 {
+  ^ x / y
+}
+
+@ r_s8 (x s8, y s8) s8 {
+  ^ x % y
+}
+
+@ q_s16 (x s16, y s16) s16 {
+  ^ x / y
+}
+
+@ r_s16 (x s16, y s16) s16 {
+  ^ x % y
+}
+
+@ q_s32 (x s32, y s32) s32 {
+  ^ x / y
+}
+
+@ r_s32 (x s32, y s32) s32 {
+  ^ x % y
+}
+
+@ q_s64 (x s64, y s64) s64 {
+  ^ x / y
+}
+
+@ r_s64 (x s64, y s64) s64 {
+  ^ x % y
+}
+
+@! () s64 {
+  \print("{} {} {} {} {} {} {} {} {} {} {} {} {}\n", s64(low_s8 / m1_s8), s64(low_s8 % m1_s8), s64(low_s8 / s8(-1)), s64(low_s8 % s8(-1)), s64(q_s8(low_s8, m1_s8)), s64(r_s8(low_s8, m1_s8)), s64(q_s8(low_s8, -1)), s64(r_s8(low_s8, -1)), s64((low_s8 + 1) / m1_s8), s64((low_s8 + 1) / s8(-1)), s64(low_s8 / two_s8), s64(low_s8 / m2_s8), s64(low_s8 % m2_s8))
+  \print("{} {} {} {} {} {} {} {} {} {} {} {} {}\n", s64(low_s16 / m1_s16), s64(low_s16 % m1_s16), s64(low_s16 / s16(-1)), s64(low_s16 % s16(-1)), s64(q_s16(low_s16, m1_s16)), s64(r_s16(low_s16, m1_s16)), s64(q_s16(low_s16, -1)), s64(r_s16(low_s16, -1)), s64((low_s16 + 1) / m1_s16), s64((low_s16 + 1) / s16(-1)), s64(low_s16 / two_s16), s64(low_s16 / m2_s16), s64(low_s16 % m2_s16))
+  \print("{} {} {} {} {} {} {} {} {} {} {} {} {}\n", s64(low_s32 / m1_s32), s64(low_s32 % m1_s32), s64(low_s32 / s32(-1)), s64(low_s32 % s32(-1)), s64(q_s32(low_s32, m1_s32)), s64(r_s32(low_s32, m1_s32)), s64(q_s32(low_s32, -1)), s64(r_s32(low_s32, -1)), s64((low_s32 + 1) / m1_s32), s64((low_s32 + 1) / s32(-1)), s64(low_s32 / two_s32), s64(low_s32 / m2_s32), s64(low_s32 % m2_s32))
+  \print("{} {} {} {} {} {} {} {} {} {} {} {} {}\n", s64(low_s64 / m1_s64), s64(low_s64 % m1_s64), s64(low_s64 / s64(-1)), s64(low_s64 % s64(-1)), s64(q_s64(low_s64, m1_s64)), s64(r_s64(low_s64, m1_s64)), s64(q_s64(low_s64, -1)), s64(r_s64(low_s64, -1)), s64((low_s64 + 1) / m1_s64), s64((low_s64 + 1) / s64(-1)), s64(low_s64 / two_s64), s64(low_s64 / m2_s64), s64(low_s64 % m2_s64))
+  $ a s64 = -9223372036854775808
+  $ c s64 = -1
+  \print("{} {} {}\n", a / c, a % c, a / 1)
+  $~ x s64 = low_s64
+  x /= m1_s64
+  $~ y s64 = low_s64
+  y %= m1_s64
+  $~ z s64 = low_s64
+  z /= -1
+  \print("{} {} {}\n", x, y, z)
+  $~ sum s64 = 0
+  $~ left s64 = 0
+  * d -3 4 {
+    ? d != 0 {
+      sum ^= low_s64 / d
+      left = (left * 10) + (low_s64 % d)
+    }
+  }
+  \print("{} {}\n", sum, left)
+  ; divisors that are constants of more than 32 bits, and an unsigned one with the bits of -1
+  \print("{} {} {} {}\n", low_s64 / 5000000000, low_s64 % 5000000000, low_s64 / -5000000000, s64(u64(low_s64) / u64(m1_s64)))
+  ; the number under a minus is 3 at first and 1 after that
+  $~ part s64 = 3
+  $~ got [2]s64
+  * i 0 2 {
+    got[i] = low_s64 / -part
+    part = 1
+  }
+  \print("{} {}\n", got[0], got[1])
+  ^ 0
+}

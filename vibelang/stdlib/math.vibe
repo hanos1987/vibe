@@ -40,42 +40,52 @@ $$ M_WHOLE f64 = 4503599627370496.0
   ^ i
 }
 
+; what is left of x after taking y away as often as it fits. Always exact, with the sign of x, also for a 0.
+; NaN when x is an infinity, y is 0 or one of the two is NaN
 @ fmod (x f64, y f64) f64 {
-  ? y == 0.0 {
-    ^ 0.0
-  }
-  $ d f64 = x / y
-  ? !(fabs(d) < 9007199254740992.0) {
-    ^ fmod_far(x, y)
-  }
-  ? fabs(y) > 1.7976931348623157e308 {
+  $ a s64 = s64(\bits(x) & 0x7fffffffffffffff)
+  $ b s64 = s64(\bits(y) & 0x7fffffffffffffff)
+  ? (a < b) && (b <= 0x7ff0000000000000) {
     ^ x
   }
-  ^ x - (f64(s64(d)) * y)
+  ^ fmod_steps(x, a, b)
 }
 
-; fmod when x / y is 2^53 or more, so that not even its whole part fits: long division, one binary digit
-; at a time. Every step is exact. NaN when x is infinite or one of the two is NaN
-@ fmod_far (x f64, y f64) f64 {
-  $~ r f64 = fabs(x)
-  $ a f64 = fabs(y)
-  ? !(r < \fbits(0x7ff0000000000000)) || (a != a) {
+; fmod of x when it isn't smaller than y; a and b are the bits of x and y without their signs. Whole numbers do it:
+; the 53 digits of x modulo those of y, 10 more places at a time until x and y have the same power of 2
+@ fmod_steps (x f64, a s64, b s64) f64 {
+  ? (a >= 0x7ff0000000000000) || (b > 0x7ff0000000000000) || (b == 0) {
     ^ \fbits(0x7ff8000000000000)
   }
-  $~ t f64 = a
-  * t <= (r * 0.5) {
-    t *= 2.0
+  $~ ea s64 = a >> 52
+  $~ eb s64 = b >> 52
+  $~ ma s64 = a & 0x000fffffffffffff
+  $~ mb s64 = b & 0x000fffffffffffff
+  ? ea == 0 {
+    ea = 1
+  } : {
+    ma = ma | 0x0010000000000000
   }
-  * t >= a {
-    ? r >= t {
-      r -= t
-    }
-    t *= 0.5
+  ? eb == 0 {
+    eb = 1
+  } : {
+    mb = mb | 0x0010000000000000
   }
-  ? x < 0.0 {
-    ^ -r
+  $~ d s64 = ea - eb
+  $~ k s64 = min(d, 10)
+  ma = (ma << k) % mb
+  d -= k
+  * (d > 0) && (ma != 0) {
+    k = min(d, 10)
+    ma = (ma << k) % mb
+    d -= k
   }
-  ^ r
+  ; one last digit of y, a power of 2. ma is below 2^53 and times this it is a whole number of last digits: exact
+  $~ unit s64 = (eb - 52) << 52
+  ? eb <= 52 {
+    unit = 1 << (eb - 1)
+  }
+  ^ \fbits(\bits(f64(ma) * \fbits(u64(unit))) | (\bits(x) & 0x8000000000000000))
 }
 
 @ fmin (a f64, b f64) f64 {
@@ -99,14 +109,15 @@ $$ M_WHOLE f64 = 4503599627370496.0
 
 ; e^x by range reduction to [-ln2/2, ln2/2] then a Taylor series
 @ exp (x f64) f64 {
-  ? x > 709.0 {
-    ^ 1.0e308
-  }
-  ? x < -745.0 {
-    ^ 0.0
+  ? !(x <= 709.0) || (x < -708.0) {
+    ^ exp_far(x)
   }
   $ k s64 = s64(floor(((x / M_LN2) + 0.5)))
-  $ r f64 = (x - (f64(k) * M_LN2))
+  ^ exp_near((x - (f64(k) * M_LN2))) * \fbits(u64(((k + 1023) << 52)))
+}
+
+; e^r for an r from -ln2/2 to ln2/2
+@ exp_near (r f64) f64 {
   $~ term = 1.0
   $~ sum = 1.0
   $~ i = 1
@@ -115,26 +126,38 @@ $$ M_WHOLE f64 = 4503599627370496.0
     sum += term
     i += 1
   }
-  $~ res f64 = sum
-  $~ j = 0
-  ? k > 0 {
-    * j < k {
-      res *= 2.0
-      j += 1
-    }
-  } : {
-    * j < -k {
-      res /= 2.0
-      j += 1
-    }
+  ^ sum
+}
+
+; e^x where it comes near the largest f64, or below 2^-1021 where an f64 has fewer digits. A NaN stays one
+@ exp_far (x f64) f64 {
+  ? x > 709.782712893384 {
+    ^ \fbits(0x7ff0000000000000)
   }
-  ^ res
+  ? x < -745.2 {
+    ^ 0.0
+  }
+  ? x != x {
+    ^ x
+  }
+  $ k s64 = s64(floor(((x / M_LN2) + 0.5)))
+  ; ln 2 in two parts: k times the first is exact, so nothing is lost for a large k
+  $ r f64 = (x - (f64(k) * 0.6931471805592082)) - (f64(k) * 7.371002565167799e-13)
+  $ e f64 = exp_near(r)
+  ; 2^k doesn't fit in one f64 here. In two steps, and only the second rounds
+  ? k > 0 {
+    ^ (e * \fbits(u64(((k + 1003) << 52)))) * 1048576.0
+  }
+  ^ (e * \fbits(u64(((k + 1123) << 52)))) * 7.888609052210118e-31
 }
 
 ; natural logarithm, by mantissa/exponent split and an atanh series
 @ lg (x f64) f64 {
-  ? x <= 0.0 {
-    ^ -1.0e308
+  ? x == 0.0 {
+    ^ -\fbits(0x7ff0000000000000)
+  }
+  ? x < 0.0 {
+    ^ \fbits(0x7ff8000000000000)
   }
   ; an infinity or a NaN, which would be halved for ever
   ? !(x < \fbits(0x7ff0000000000000)) {
@@ -146,7 +169,8 @@ $$ M_WHOLE f64 = 4503599627370496.0
     m /= 2.0
     k += 1
   }
-  * m < 1.0 {
+  ; from 0.75 to 1 the series takes x as it is: doubling it and taking ln 2 off again would leave few right digits
+  * (m < 0.75) || ((k < 0) && (m < 1.0)) {
     m *= 2.0
     k -= 1
   }
@@ -163,12 +187,47 @@ $$ M_WHOLE f64 = 4503599627370496.0
   ^ (2.0 * sum) + (f64(k) * M_LN2)
 }
 
+; the nearest whole number for every power of ten, so that floor(log10(x)) counts digits
 @ log10 (x f64) f64 {
-  ^ lg(x) / 2.302585092994046
+  $ r f64 = lg(x) / 2.302585092994046
+  $ n f64 = floor((r + 0.5))
+  ? (fabs(r - n) < 1e-10) && (n != 0.0) {
+    ^ n + (log10_beside(x, n) / 2.302585092994046)
+  }
+  ^ r
+}
+
+; x / 10^n - 1 for an x right beside 10^n, n a whole number but not 0
+@ log10_beside (x f64, n f64) f64 {
+  ? n > 0.0 {
+    $ p f64 = pow_whole(10.0, n)
+    ^ (x - p) / p
+  }
+  ? n < -300.0 {
+    ; 10^-n may not fit, so in two parts. The digits of n take the rounding here
+    ^ ((x * 1e60) * pow_whole(10.0, -60.0 - n)) - 1.0
+  }
+  ; 10^n isn't exact in an f64, but 10^-n is down to 10^-22
+  $ t %PowNum = pow_prod(x, pow_whole(10.0, -n))
+  ^ (t.h - 1.0) + t.l
+}
+
+; the angle x without its whole turns, for sin. Rounded from three turns on, and M_TAU isn't 2 pi either: how far sin, cos
+; and tan are off grows with x. fmod would change most of their last digits and cure neither, so this stays until they are
+; written anew
+@ turn_rest (x f64) f64 {
+  ? fabs(x) < M_TAU {
+    ^ x
+  }
+  $ d f64 = x / M_TAU
+  ? !(fabs(d) < 9007199254740992.0) {
+    ^ fmod(x, M_TAU)
+  }
+  ^ x - (f64(s64(d)) * M_TAU)
 }
 
 @ sin (x f64) f64 {
-  $~ r f64 = fmod(x, M_TAU)
+  $~ r f64 = turn_rest(x)
   ? r > M_PI {
     r -= M_TAU
   }
@@ -201,31 +260,14 @@ $$ M_WHOLE f64 = 4503599627370496.0
 }
 
 @ pow (x f64, y f64) f64 {
-  ? y == 0.0 {
+  ? (y == 0.0) || (x == 1.0) {
     ^ 1.0
   }
   ? (floor(x) == x) && (floor(y) == y) {
     ^ pow_whole(x, y)
   }
-  ? x == 0.0 {
-    ^ 0.0
-  }
-  ? x < 0.0 {
-    ; only integer exponents are defined for a negative base
-    ? !(fabs(y) < 1048576.0) {
-      ^ pow_far(x, y)
-    }
-    $ n s64 = s64(y)
-    $~ r = 1.0
-    $~ i = 0
-    * i < abs(n) {
-      r *= x
-      i += 1
-    }
-    ? n < 0 {
-      ^ 1.0 / r
-    }
-    ^ r
+  ? x <= 0.0 {
+    ^ pow_below(x, y)
   }
   ^ exp((y * lg(x)))
 }
@@ -310,7 +352,7 @@ $$ M_WHOLE f64 = 4503599627370496.0
   ^ %PowNum{ h: s * f, l: t * f, e: e + k }
 }
 
-; a * b without rounding, as h + l, for a and b below 2^900 (Dekker)
+; a * b without rounding, as h + l, for a and b up to 10^300 (Dekker)
 @ pow_prod (a f64, b f64) %PowNum {
   $ p f64 = a * b
   $ c f64 = a * 134217729.0
@@ -350,6 +392,45 @@ $$ M_WHOLE f64 = 4503599627370496.0
   ^ \fbits(u64(s64(i)))
 }
 
+; pow of 0 or a negative number when x or y is a fraction or NaN
+@ pow_below (x f64, y f64) f64 {
+  ? x == 0.0 {
+    ? y > 0.0 {
+      ^ 0.0
+    }
+    ? y < 0.0 {
+      ^ \fbits(0x7ff0000000000000)
+    }
+    ^ y
+  }
+  ? floor(y) != y {
+    ; no real number to a fraction gives this, only an infinity goes by its size
+    ? x < -1.7976931348623157e308 {
+      ^ pow(-x, y)
+    }
+    ^ \fbits(0x7ff8000000000000)
+  }
+  ? !(fabs(y) < 1048576.0) {
+    ^ pow_far(x, y)
+  }
+  $ n s64 = s64(y)
+  $~ r = 1.0
+  $~ i = 0
+  * i < abs(n) {
+    r *= x
+    i += 1
+  }
+  $ size f64 = fabs(r)
+  ? (size < 2.2250738585072014e-308) || (size > 1.7976931348623157e308) {
+    ; every step below 2^-1022 lost digits, and 1 / r may still fit when r doesn't
+    ^ pow_far(x, y)
+  }
+  ? n >= 0 {
+    ^ r
+  }
+  ^ 1.0 / r
+}
+
 ; pow for a negative base and an exponent too large to multiply step by step. A NaN stays one
 @ pow_far (x f64, y f64) f64 {
   $ r f64 = pow(-x, y)
@@ -360,5 +441,23 @@ $$ M_WHOLE f64 = 4503599627370496.0
 }
 
 @ hypot (a f64, b f64) f64 {
-  ^ sqrt(((a * a) + (b * b)))
+  $ s f64 = (a * a) + (b * b)
+  ? (s > 1e-280) && (s < \fbits(0x7ff0000000000000)) {
+    ^ sqrt(s)
+  }
+  ^ hypot_far(fabs(a), fabs(b), s)
+}
+
+; hypot when a square is too large or too small for an f64: the same with both sides 2^600 times smaller or larger
+@ hypot_far (a f64, b f64, s f64) f64 {
+  $ inf f64 = \fbits(0x7ff0000000000000)
+  ? (a == inf) || (b == inf) {
+    ^ inf
+  }
+  $ down f64 = \fbits(0x1a70000000000000)
+  $ up f64 = \fbits(0x6570000000000000)
+  ? s > 1.0 {
+    ^ sqrt(((a * down) * (a * down)) + ((b * down) * (b * down))) * up
+  }
+  ^ sqrt(((a * up) * (a * up)) + ((b * up) * (b * up))) * down
 }
