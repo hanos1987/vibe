@@ -52,20 +52,22 @@ $$ BOX_ALL s64 = 0x7FFFFFFFFFFFFFFF
   ^ max(sys + user, sums[0] + sums[1]) * 100
 }
 
-; pass on the text that came, as far as out_max allows
+; pass on n bytes of text, as far as out_max allows
 @ box_show (x *%Box, end *%BoxEnd, p *u8, n s64) v {
   $ room s64 = min(n, x.out_max - min(end.text, x.out_max))
-  $~ done s64 = 0
-  * done < room {
-    $ k s64 = wr(1, &p[done], room - done)
-    ? k <= 0 {
-      *<
-    }
-    done += k
-  }
   end.text += n
   ? room < n {
     end.cut = 1
+  }
+  ?? write_all(1, p, room) {
+    |Ok(k) {
+    }
+    |Err(e) {
+      end.cut = 1
+      ? e != PR_EPIPE {
+        \cas(&print_err, 0, -e)
+      }
+    }
   }
 }
 
@@ -89,20 +91,22 @@ $$ BOX_ALL s64 = 0x7FFFFFFFFFFFFFFF
   $ start s64 = now_ns()
   $~ a %WinPipe
   $ out s64 = pipe_open(&a)
-  ? out == 0 {
-    ^ %Res|Err(-24)
+  ? out < 0 {
+    ^ %Res|Err(out)
   }
   $~ c %Cmd = %Cmd{ argv: x.argv, nargv: x.nargv, envs: *%Str(0), nenvs: 0, cwd: "", timeout_ms: 0 }
   $~ lim %WinLimits = box_limits(x)
-  $ kid s64 = pr_launch(&c, pr_give_nul(), out, pr_give(out), &lim)
+  ; with handles of our own: another thread that waits for any child may take this one
+  $~ k %WinKid
+  $ kid s64 = pr_launch_own(&c, pr_give_nul(), out, pr_give(out), &lim, &k)
   ? kid < 0 {
     pipe_close(&a)
     ^ %Res|Err(kid)
   }
-  $~ k %WinKid = __w_kid(kid, 0)
+  $~ err s64 = 0
   $~ over b = 0
   pipe_ask(&a)
-  * 1 {
+  * err == 0 {
     $~ ms s64 = 1000
     ? x.secs > 0 {
       $ left s64 = (x.secs * 1000) - ((now_ns() - start) / 1000000)
@@ -126,15 +130,20 @@ $$ BOX_ALL s64 = 0x7FFFFFFFFFFFFFFF
     ? a.h != 0 {
       n = 2
     }
-    ? WaitForMultipleObjects(n, &hs[0], 0, u32(ms)) == 0 {
+    $ got u32 = WaitForMultipleObjects(n, &hs[0], 0, u32(ms))
+    ? got == 0 {
+      *<
+    }
+    ? got == WIN_FAILED {
+      err = __w_err()
       *<
     }
     box_take(x, &end, &a, 0)
   }
   ; stop it, and what it left running
-  \62(-kid, SIGKILL)
+  __w_stop(&k, 1, SIGKILL)
   $~ how %WinEnd
-  __w_reap(kid, 0, &how)
+  pr_end(&k, &how)
   box_take(x, &end, &a, 1)
   ? a.h != 0 {
     CancelIoEx(a.h, &a.over)
@@ -152,6 +161,9 @@ $$ BOX_ALL s64 = 0x7FFFFFFFFFFFFFFF
     ? over {
       end.sig = 24
     }
+  }
+  ? err != 0 {
+    ^ %Res|Err(err)
   }
   end.wall_ns = now_ns() - start
   ^ %Res|Ok(end)

@@ -1,0 +1,107 @@
+; math.vibe: exp, lg, pow and hypot where the answer is an infinity, NaN, near the largest number or below 2^-1022.
+; exp ended at 1e308 and lg at -1e308, pow(-8.0, 0.5) was 1, pow(0.0, -0.5) was 0, and hypot(1e200, 1e200) infinite
+; out: exp 1 1 1 1 1 1 1 1 1
+; out: lg 1 1 1 1 1 1
+; out: pow 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+; out: hypot 1 1 1 1 1 1 1
+; out: as before 1 1 1 1
+<<"std.vibe"
+<<"heap.vibe"
+<<"math.vibe"
+
+$$ INF u64 = 0x7ff0000000000000
+$$ NAN u64 = 0x7ff8000000000000
+
+; both the value and the sign of zero; two NaN count as the same
+@ same (x f64, y f64) v {
+  \print(" {}", s64((\bits(x) == \bits(y)) || ((x != x) && (y != y))))
+}
+
+; the same but for at most n last digits
+@ near (x f64, y f64, n s64) v {
+  \print(" {}", s64(abs(s64(\bits(x)) - s64(\bits(y))) <= n))
+}
+
+$~ sum u64 = 14695981039346656037
+$~ seed s64 = 777
+@ rnd (lo f64, hi f64) f64 {
+  seed = ((seed * 6364136223846793005) + 1442695040888963407)
+  ^ lo + ((f64((seed >> 9) & 0xffffffffffff) / 281474976710656.0) * (hi - lo))
+}
+@ add (x f64) v {
+  sum = (sum ^ \bits(x)) * 1099511628211
+}
+@ total (right u64) v {
+  \print(" {}", s64(sum == right))
+  sum = 14695981039346656037
+}
+
+@! () s64 {
+  $ inf f64 = \fbits(INF)
+  $ nan f64 = \fbits(NAN)
+  ps("exp")
+  same(exp(inf), inf)
+  same(exp(-inf), 0.0)
+  same(exp(nan), nan)
+  same(exp(709.79), inf)
+  near(exp(709.5), 1.3549863193146328e308, 8)
+  near(exp(709.782712893384), \fbits(9218868437227405098), 8)
+  near(exp(-745.0), \fbits(1), 0)
+  near(exp(-720.5), \fbits(24948310000), 2)
+  same(exp(-746.0), 0.0)
+  ps("\nlg")
+  same(lg(0.0), -inf)
+  same(lg(-0.0), -inf)
+  same(lg(-1.0), nan)
+  same(lg(inf), inf)
+  same(lg(nan), nan)
+  same(log10(0.0), -inf)
+  ps("\npow")
+  same(pow(-8.0, 0.3333333333333333), nan)
+  same(pow(-2.5, 0.5), nan)
+  same(pow(0.0, -0.5), inf)
+  same(pow(0.0, 0.5), 0.0)
+  same(pow(0.0, nan), nan)
+  same(pow(1.0, nan), 1.0)
+  same(pow(nan, 0.0), 1.0)
+  same(pow(-inf, 0.5), inf)
+  same(pow(1.5, 5000.0), inf)
+  same(pow(-1.5, 5001.0), -inf)
+  same(pow(0.5, inf), 0.0)
+  same(pow(-0.5, -inf), inf)
+  near(pow(-1.5, -1751.0), \fbits(9224306195713503351), 4000)
+  near(pow(-0.4333294168861404, 891.0), -\fbits(1), 0)
+  ps("\nhypot")
+  near(hypot(1e200, 1e200), \fbits(7601389629357644631), 1)
+  near(hypot(3e-200, 4e-200), 5e-200, 1)
+  same(hypot(\fbits(3), \fbits(4)), \fbits(5))
+  same(hypot(1.7976931348623157e308, 1.7976931348623157e308), inf)
+  same(hypot(0.0, -0.0), 0.0)
+  same(hypot(nan, -inf), inf)
+  same(hypot(nan, 1.0), nan)
+
+  ; everywhere else the answers are the ones of 0.5.0, bit for bit
+  ps("\nas before")
+  * i 0 20000 {
+    add(exp(rnd(-708.0, 709.0)))
+  }
+  total(15380179623241490001)
+  ; not from 0.75 to 1, see t156
+  * i 0 10000 {
+    add(lg(exp(rnd(0.0, 700.0))))
+    add(lg(exp(rnd(-700.0, -0.3))))
+  }
+  total(3742220991687055415)
+  * i 0 10000 {
+    add(pow(exp(rnd(0.0, 20.0)), rnd(-34.0, 34.0)))
+    add(pow(exp(rnd(-20.0, -0.3)), rnd(-34.0, 34.0)))
+    add(pow(rnd(-9.0, -0.2), floor(rnd(-300.0, 300.0))))
+  }
+  total(6324396311802271642)
+  * i 0 20000 {
+    add(hypot(rnd(-1000.0, 1000.0), rnd(-1e6, 1e6)))
+  }
+  total(5357878203931572493)
+  pc(10)
+  ^ 0
+}

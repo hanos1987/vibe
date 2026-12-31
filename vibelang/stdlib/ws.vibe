@@ -1,25 +1,34 @@
 ; WebSocket client (RFC 6455), and SHA-1 for its handshake. Include it yourself: <<"ws.vibe"
-; It needs Linux (net.vibe) and /dev/urandom for the handshake key and the frame masks.
+; It needs Linux (net.vibe); the handshake key and the frame masks come from getrandom.
 ;
-;   ws_dial(url %Str, ms s64) %Res<%Ws, s64>      ws://host:port/path: the HTTP upgrade, the accept key checked
+;   ws_dial(url %Str, ms s64) %Res<%Ws, s64>      ws://host:port/path: the HTTP upgrade, the server's answer checked;
+;                                                 ms for all of it
 ;   ws_send(w *%Ws, op s64, p *u8, n s64) %Res<s64, s64>        one masked frame, FIN set
 ;   ws_send_msg(w *%Ws, op s64, p *u8, n s64, chunk s64) %Res<s64, s64>
 ;                                                  a message in continuation frames of chunk bytes (0: one frame)
 ;   ws_wait(w *%Ws, ms s64) s64                   1 when a frame can be read, 0 at the time limit, or -errno
 ;   ws_recv(w *%Ws, ms s64) %Res<%WsMsg, s64>     the next text, binary or close message, fragments joined;
 ;                                                 pings are answered and pongs skipped inside the wait
-;   ws_close(w *%Ws) v                            a close frame (1000), then the socket; safe to call once
+;   ws_close(w *%Ws) v                            a close frame, then the socket; a second call does nothing
 ;   sha1(p *u8, n s64) [20]u8                     the SHA-1 digest of n bytes (FIPS 180-4)
 ;
 ; op is WS_TEXT (1), WS_BIN (2), WS_CLOSE (8), WS_PING (9) or WS_PONG (10); WS_CONT (0) marks a
 ; continuation frame. ms is the wait in milliseconds, 0 for no limit. Err(NET_ETIME) means the limit ran out
-; before a whole message came in; a frame that stalls in the middle gives up after WS_STALL ms.
-; The data of a message is a heap string (alloc-free: it is never freed). Bad frames and bad
-; handshakes give NET_EPROTO; a message over WS_MAX gives NET_EOVER. Errors are negative errnos.
-; Client frames are always masked, as RFC 6455 requires. Server frames must not be masked.
+; before a whole message came in: what has come is kept, and the next ws_recv goes on with it. A frame that has begun and
+; then brings no 64 KiB nor its end in WS_STALL ms ends the connection, with Err(NET_ETIME) as well.
+;
+; The data of a message is a heap string with a NUL after it: del(m.data.p) when done.
+;
+; What RFC 6455 forbids is Err(NET_EPROTO): a masked frame (5.1), reserved bits or operations, a length in more
+; bytes than it needs (5.2), fragments out of order (5.4), a control frame that is in fragments or longer than 125
+; bytes (5.5), a close frame with half a code or a code nobody may send (5.5.1, 7.4), text that is not UTF-8 (8.1), and a bad handshake (4.1).
+; A message over WS_MAX is Err(NET_EOVER), before it is read. After such an error, a close message or the end of the stream
+; (WS_EOF), the connection is over: every later ws_recv gives an error, and ws_close tells the server why. Errors are negative
+; errnos. Client frames are always masked, as RFC 6455 requires.
 
 <<"std.vibe"
 <<"net.vibe"
+<<"http.vibe"
 <<"base64.vibe"
 <<"heap.vibe"
 
@@ -31,13 +40,22 @@ $$ WS_PING  s64 = 9
 $$ WS_PONG  s64 = 10
 $$ WS_MAX   s64 = 268435456   ; the largest message: 256 MB
 $$ WS_STALL s64 = 30000       ; ms a frame may stall on the socket once it has started
-$$ WS_EOF   s64 = -104        ; the peer closed in the middle of a frame (ECONNRESET)
+$$ WS_STEP  s64 = 65536       ; its clock starts again when this many bytes have come
+$$ WS_EOF   s64 = -104        ; the peer closed the stream, or the connection is over (ECONNRESET)
+$$ WS_NEVER s64 = 9223372036854775807   ; a deadline that doesn't come
 
 $ WS_GUID %Str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
-%Ws { cn %Conn, closed b }
+; the connection, whether ws_close has been called, the error that ended it and the close code for that; the
+; fragments so far, and whether there are any and their operation; then the frame that is coming in: its
+; header and how much of that is here, its data, their length and how much of them is here, and when it has stalled
+%Ws {
+  cn %Conn, closed b,
+  bad s64, why s64,
+  acc %Gb, frags b, op s64,
+  h [10]u8, hgot s64, p *u8, n s64, got s64, step s64, stall s64
+}
 %WsMsg { op s64, data %Str }
-%WsFrame { fin s64, op s64, p *u8, n s64 }
 
 ; ---- SHA-1 -----------------------------------------------------------------------
 
@@ -95,20 +113,27 @@ $ WS_GUID %Str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 ; the SHA-1 digest of the n bytes at p, big-endian
 @ sha1 (p *u8, n s64) [20]u8 {
   $~ h [5]u32 = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0]
-  $ blocks s64 = ((n + 8) / 64) + 1
-  $ total s64 = blocks * 64
-  $ m *u8 = new(total)
-  ~ del(m)
-  set(m, 0, total)
-  cp(m, p, n)
-  m[n] = 0x80
+  $ full s64 = n / 64
+  * i 0 full {
+    sha1_block(&h[0], p + (i * 64))
+  }
+  ; the rest, a 1 bit, zeros, and the length in bits at the end of the last block (one or two blocks)
+  $~ t [128]u8
+  $ rest s64 = n - (full * 64)
+  cp(&t[0], p + (full * 64), rest)
+  t[rest] = 0x80
+  $~ total s64 = 64
+  ? rest >= 56 {
+    total = 128
+  }
   $ bits u64 = u64(n) * 8
   * i 0 8 {
     $ sh u64 = u64(8 * i)
-    m[(total - 1) - i] = u8(bits >> sh)
+    t[(total - 1) - i] = u8(bits >> sh)
   }
-  * b 0 blocks {
-    sha1_block(&h[0], &m[b * 64])
+  sha1_block(&h[0], &t[0])
+  ? total == 128 {
+    sha1_block(&h[0], &t[64])
   }
   $~ out [20]u8
   * i 0 5 {
@@ -122,43 +147,86 @@ $ WS_GUID %Str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 ; ---- bytes and frames ---------------------------------------------------------------
 
-; n random bytes into p from /dev/urandom: 0, or an errno
+; n random bytes into p, at most 256: 0, or an errno
 @ ws_rand (p *u8, n s64) s64 {
-  $ fd s64 = fo("/dev/urandom".p, O_RDONLY, 0)
-  ? fd < 0 {
-    ^ fd
+  * 1 {
+    $ k s64 = \318(p, n, 0)
+    ? k == n {
+      ^ 0
+    }
+    ? (k < 0) && (k != EINTR) {
+      ^ k
+    }
   }
-  ~ fc(fd)
-  $ k s64 = rd(fd, p, n)
-  ? k != n {
-    ^ -5
-  }
-  ^ 0
+  ^ EIO
 }
 
-; read exactly n bytes into p: n, or an errno (WS_EOF when the peer closed)
-@ ws_need (w *%Ws, p *u8, n s64) %Res<s64, s64> {
-  $~ got s64 = 0
-  * (got < n) {
-    $ k s64 = conn_read(&w.cn, &p[got], (n - got))!
-    ? k == 0 {
-      ^ %Res|Err(WS_EOF)
+; whether s is well-formed UTF-8 (RFC 3629 4): nothing overlong, no surrogates, nothing past U+10FFFF
+@ ws_utf8 (s %Str) b {
+  $~ i s64 = 0
+  * i < s.n {
+    $ c u8 = s.p[i]
+    i += 1
+    ? c < 128 {
+      *>
     }
-    got += k
+    ; what the second byte may be, and how many bytes follow c
+    $~ lo u8 = 0x80
+    $~ hi u8 = 0xBF
+    $~ more s64 = 1
+    ? (c < 0xC2) || (c > 0xF4) {
+      ^ 0
+    }
+    ? c >= 0xF0 {
+      more = 3
+    } : ? c >= 0xE0 {
+      more = 2
+    }
+    ? c == 0xE0 {
+      lo = 0xA0
+    } : ? c == 0xED {
+      hi = 0x9F
+    } : ? c == 0xF0 {
+      lo = 0x90
+    } : ? c == 0xF4 {
+      hi = 0x8F
+    }
+    ? (i + more) > s.n {
+      ^ 0
+    }
+    * k 0 more {
+      ? (s.p[i + k] < lo) || (s.p[i + k] > hi) {
+        ^ 0
+      }
+      lo = 0x80
+      hi = 0xBF
+    }
+    i += more
   }
-  ^ %Res|Ok(n)
+  ^ 1
 }
 
 ; the socket is readable (or a frame is already buffered): 1, 0 at the time limit, or -errno
 @ ws_wait (w *%Ws, ms s64) s64 {
+  ? w.closed {
+    ^ WS_EOF
+  }
   ? w.cn.pos < w.cn.end {
     ^ 1
   }
-  ^ net_wait(w.cn.fd, NET_POLLIN, net_ms(ms))
+  $~ until s64 = 0
+  ^ net_ready(w.cn.fd, NET_POLLIN, ms, &until)
 }
 
-; one frame, masked, with the payload p (n bytes): fin 1 or 0, the opcode, and the count sent
+; one frame, masked, with the payload p (n bytes): fin 1 or 0, the opcode, and the count sent.
+; Err(FS_EINVAL) for a control frame of more than 125 bytes (RFC 6455 5.5)
 @ ws_put (w *%Ws, fin s64, op s64, p *u8, n s64) %Res<s64, s64> {
+  ? w.closed {
+    ^ %Res|Err(WS_EOF)
+  }
+  ? (n < 0) || ((op >= 8) && (n > 125)) {
+    ^ %Res|Err(FS_EINVAL)
+  }
   $~ hd [14]u8
   hd[0] = u8(op)
   ? fin != 0 {
@@ -182,14 +250,18 @@ $ WS_GUID %Str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
   }
   hd[1] = hd[1] | 0x80
   $~ key [4]u8
-  ? ws_rand(&key[0], 4) != 0 {
-    ^ %Res|Err(-5)
+  $ e s64 = ws_rand(&key[0], 4)
+  ? e != 0 {
+    ^ %Res|Err(e)
   }
   * i 0 4 {
     hd[hn + i] = key[i]
   }
   hn += 4
   $ out *u8 = new(hn + n)
+  ? out == *u8(0) {
+    ^ %Res|Err(NET_ENOMEM)
+  }
   ~ del(out)
   cp(out, &hd[0], hn)
   * i 0 n {
@@ -230,181 +302,250 @@ $ WS_GUID %Str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
   ^ %Res|Ok(n)
 }
 
-; the next frame, unmasked by the server's rules: its fin bit, opcode and payload (heap)
-@ ws_frame (w *%Ws) %Res<%WsFrame, s64> {
-  $~ h [2]u8
-  $ k2 s64 = ws_need(w, &h[0], 2)!
-  ? (h[1] & 0x80) != 0 {
-    ^ %Res|Err(NET_EPROTO)
+; end the connection because of the error e; code is what ws_close will say (RFC 6455 7.4.1)
+@ ws_fail (w *%Ws, e s64, code s64) s64 {
+  w.bad = e
+  w.why = code
+  gb_free(&w.acc)
+  del(w.p)
+  w.p = *u8(0)
+  ^ e
+}
+
+; read until got' is n, by the deadline until: 0 or the errno. After a timeout the same call goes on, unless the frame has stalled
+@ ws_fill (w *%Ws, p *u8, got *s64, n s64, until s64) s64 {
+  * got' < n {
+    $ begun b = (w.hgot > 0)
+    $~ by s64 = until
+    ? begun {
+      by = min(by, w.stall)
+    }
+    ?? conn_take(&w.cn, p + got', n - got', &by) {
+      |Ok(k) {
+        ? k == 0 {
+          ^ ws_fail(w, WS_EOF, 1000)
+        }
+        got' += k
+        w.step += k
+        ? (!begun) || (w.step >= WS_STEP) {
+          w.step = 0
+          w.stall = now_ns() + (WS_STALL * 1000000)
+        }
+      }
+      |Err(e) {
+        ? (e == NET_ETIME) && ((!begun) || (by < w.stall)) {
+          ^ e
+        }
+        ^ ws_fail(w, e, 1002)
+      }
+    }
   }
-  $~ n s64 = s64(h[1] & 127)
-  ? n == 126 {
-    $~ e2 [2]u8
-    $ k3 s64 = ws_need(w, &e2[0], 2)!
-    n = (s64(e2[0]) << 8) | s64(e2[1])
-  } : ? n == 127 {
-    $~ e8 [8]u8
-    $ k4 s64 = ws_need(w, &e8[0], 8)!
-    ? (e8[0] & 0x80) != 0 {
-      ^ %Res|Err(NET_EPROTO)
+  ^ 0
+}
+
+; the next frame into w.h, w.p and w.n, by the deadline until: 0 or the errno
+@ ws_frame (w *%Ws, until s64) s64 {
+  $ e1 s64 = ws_fill(w, &w.h[0], &w.hgot, 2, until)
+  ? e1 != 0 {
+    ^ e1
+  }
+  $ op s64 = s64(w.h[0] & 15)
+  $ fin b = ((w.h[0] & 0x80) != 0)
+  $~ n s64 = s64(w.h[1] & 127)
+  ; no reserved bits, since no extension was asked for, and no mask from a server
+  $~ ok b = ((w.h[0] & 0x70) == 0) && ((w.h[1] & 0x80) == 0)
+  ? op >= WS_CLOSE {
+    ok = ok && (op <= WS_PONG) && fin && (n <= 125)
+  } : {
+    ; a message begins with its operation and goes on with 0
+    ok = ok && (op <= WS_BIN) && ((op == WS_CONT) == w.frags)
+  }
+  ? !ok {
+    ^ ws_fail(w, NET_EPROTO, 1002)
+  }
+  ? n >= 126 {
+    $~ k s64 = 2
+    $~ least s64 = 126
+    ? n == 127 {
+      k = 8
+      least = 65536
+    }
+    $ e2 s64 = ws_fill(w, &w.h[0], &w.hgot, 2 + k, until)
+    ? e2 != 0 {
+      ^ e2
     }
     n = 0
-    * i 0 8 {
-      n = (n << 8) | s64(e8[i])
+    * i 0 k {
+      n = (n << 8) | s64(w.h[2 + i])
+    }
+    ; negative with the top bit set, which must be 0
+    ? n < least {
+      ^ ws_fail(w, NET_EPROTO, 1002)
     }
   }
-  ? n > WS_MAX {
-    ^ %Res|Err(NET_EOVER)
+  ? (op < WS_CLOSE) && (n > (WS_MAX - w.acc.n)) {
+    ^ ws_fail(w, NET_EOVER, 1009)
   }
-  $ p *u8 = new(n + 1)
-  $ got %Res<s64, s64> = ws_need(w, p, n)
-  ?? got {
-    |Ok(x) {
+  ? w.p == *u8(0) {
+    w.p = new(n + 1)
+    ? w.p == *u8(0) {
+      ^ ws_fail(w, NET_ENOMEM, 1011)
     }
-    |Err(e) {
-      del(p)
-      ^ %Res|Err(e)
-    }
+    w.n = n
+    w.got = 0
   }
-  ^ %Res|Ok(%WsFrame{ fin: s64(h[0] >> 7), op: s64(h[0] & 15), p: p, n: n })
+  $ e3 s64 = ws_fill(w, w.p, &w.got, n, until)
+  ? e3 == 0 {
+    w.p[n] = 0
+  }
+  ^ e3
+}
+
+; whether s may be the data of a close frame: nothing, or a code and a reason in UTF-8. 0, or the code to answer with
+@ ws_close_bad (s %Str) s64 {
+  ? s.n == 0 {
+    ^ 0
+  }
+  ? s.n == 1 {
+    ^ 1002
+  }
+  $ c s64 = (s64(s.p[0]) << 8) | s64(s.p[1])
+  ; 1004 to 1006 and 1015 are never sent, and 1016 to 2999 have no meaning yet
+  ? (c < 1000) || (c > 4999) || ((c >= 1004) && (c <= 1006)) || ((c >= 1015) && (c <= 2999)) {
+    ^ 1002
+  }
+  ? !ws_utf8(ssub(s, 2, s.n)) {
+    ^ 1007
+  }
+  ^ 0
 }
 
 ; ---- messages -------------------------------------------------------------------------
 
 ; the next data message. Pings are answered and pongs dropped; fragments are joined.
 @ ws_recv (w *%Ws, ms s64) %Res<%WsMsg, s64> {
-  $~ until s64 = 0
-  ? ms > 0 {
-    until = now_ns() + (ms * 1000000)
+  ? w.closed {
+    ^ %Res|Err(WS_EOF)
   }
-  $~ acc %Buf = bnew()
-  $~ op s64 = -1
+  ? w.bad != 0 {
+    ^ %Res|Err(w.bad)
+  }
+  $~ until s64 = net_until(ms)
+  ? until == 0 {
+    until = WS_NEVER
+  }
+  $~ first b = 1
   * 1 {
-    $~ left s64 = 0
-    ? ms > 0 {
-      left = (until - now_ns()) / 1000000
-      ? left <= 0 {
-        bfree(&acc)
-        ^ %Res|Err(NET_ETIME)
-      }
-    }
-    $ ready s64 = ws_wait(w, left)
-    ? ready < 0 {
-      bfree(&acc)
-      ^ %Res|Err(ready)
-    }
-    ? ready == 0 {
-      bfree(&acc)
+    ; a server that sends nothing but pings or empty fragments can't hold the caller
+    ? (!first) && (until != WS_NEVER) && (now_ns() >= until) {
       ^ %Res|Err(NET_ETIME)
     }
-    $ fr %Res<%WsFrame, s64> = ws_frame(w)
-    ?? fr {
-      |Err(e) {
-        bfree(&acc)
-        ^ %Res|Err(e)
-      }
-      |Ok(f) {
-        ? (f.op == WS_PING) {
-          $ pr %Res<s64, s64> = ws_put(w, 1, WS_PONG, f.p, f.n)
-          del(f.p)
-          *>
-        }
-        ? (f.op == WS_PONG) {
-          del(f.p)
-          *>
-        }
-        ? f.op == WS_CLOSE {
-          bfree(&acc)
-          ^ %Res|Ok(%WsMsg{ op: WS_CLOSE, data: %Str{ p: f.p, n: f.n } })
-        }
-        ? (f.op == WS_TEXT) || (f.op == WS_BIN) {
-          ? op != -1 {
-            del(f.p)
-            bfree(&acc)
-            ^ %Res|Err(NET_EPROTO)
-          }
-          op = f.op
-        } : ? f.op != WS_CONT {
-          del(f.p)
-          bfree(&acc)
-          ^ %Res|Err(NET_EPROTO)
-        } : ? op == -1 {
-          del(f.p)
-          bfree(&acc)
-          ^ %Res|Err(NET_EPROTO)
-        }
-        ? (acc.n + f.n) > WS_MAX {
-          del(f.p)
-          bfree(&acc)
-          ^ %Res|Err(NET_EOVER)
-        }
-        bpb(&acc, f.p, f.n)
-        del(f.p)
-        ? f.fin != 0 {
-          ^ %Res|Ok(%WsMsg{ op: op, data: bstr(&acc) })
-        }
-      }
+    first = 0
+    $ e s64 = ws_frame(w, until)
+    ? e != 0 {
+      ^ %Res|Err(e)
     }
+    $ op s64 = s64(w.h[0] & 15)
+    $ fin b = ((w.h[0] & 0x80) != 0)
+    $ d %Str = %Str{ p: w.p, n: w.n }
+    ; the next frame starts anew
+    w.p = *u8(0)
+    w.hgot = 0
+    ? op == WS_CLOSE {
+      $ code s64 = ws_close_bad(d)
+      ? code != 0 {
+        del(d.p)
+        ^ %Res|Err(ws_fail(w, NET_EPROTO, code))
+      }
+      ws_fail(w, WS_EOF, 1000)
+      ^ %Res|Ok(%WsMsg{ op: WS_CLOSE, data: d })
+    }
+    ? op > WS_CLOSE {
+      ? op == WS_PING {
+        ; if this fails the next read does as well
+        ws_put(w, 1, WS_PONG, d.p, d.n)
+      }
+      del(d.p)
+      *>
+    }
+    $~ all %WsMsg = %WsMsg{ op: op, data: d }
+    ? w.frags || (!fin) {
+      ? !w.frags {
+        w.frags = 1
+        w.op = op
+      }
+      gb_room(&w.acc, d.n + 1)
+      gb_str(&w.acc, d)
+      del(d.p)
+      ? gb_full(&w.acc) {
+        ^ %Res|Err(ws_fail(w, NET_ENOMEM, 1011))
+      }
+      ? !fin {
+        *>
+      }
+      w.acc.p[w.acc.n] = 0
+      all = %WsMsg{ op: w.op, data: %Str{ p: w.acc.p, n: w.acc.n } }
+      w.acc = gb_new()
+      w.frags = 0
+    }
+    ? (all.op == WS_TEXT) && (!ws_utf8(all.data)) {
+      del(all.data.p)
+      ^ %Res|Err(ws_fail(w, NET_EPROTO, 1007))
+    }
+    ^ %Res|Ok(all)
   }
   ^ %Res|Err(NET_EPROTO)
 }
 
 ; ---- the connection ----------------------------------------------------------------
 
-; the value of header `name` in line when the name matches (ASCII case ignored), trimmed; n -1 otherwise
-@ ws_header_value (line %Str, name %Str) %Str {
-  ? line.n <= name.n {
-    ^ %Str{ p: *u8(0), n: -1 }
-  }
-  * i 0 name.n {
-    ? lo8(line.p[i]) != lo8(name.p[i]) {
-      ^ %Str{ p: *u8(0), n: -1 }
+; whether the list v (its items between commas) has the item name, ignoring case
+@ ws_has (v %Str, name %Str) b {
+  $~ rest %Str = v
+  $~ done b = 0
+  * !done {
+    ? sieq(strim(stok(&rest, `,, &done)), name) {
+      ^ 1
     }
   }
-  ? line.p[name.n] != `: {
-    ^ %Str{ p: *u8(0), n: -1 }
-  }
-  $~ v %Str = ssub(line, name.n + 1, line.n)
-  * (v.n > 0) && (v.p[0] == 32) {
-    v = ssub(v, 1, v.n)
-  }
-  ^ v
+  ^ 0
 }
 
-; the HTTP upgrade on w: the request, then the 101 reply with the right accept key
-@ ws_handshake (w *%Ws, hostport %Str, path %Str) %Res<s64, s64> {
+; the HTTP upgrade on w by the deadline until': the request, then the 101 reply with what RFC 6455 4.1 asks of it: the
+; right accept key, the upgrade, and no extension or protocol, since none was offered
+@ ws_handshake (w *%Ws, hostport %Str, path %Str, until *s64) %Res<s64, s64> {
+  ? (!http_word(path)) || (!http_word(hostport)) {
+    ^ %Res|Err(FS_EINVAL)
+  }
   $~ kb [16]u8
-  ? ws_rand(&kb[0], 16) != 0 {
-    ^ %Res|Err(-5)
+  $ e s64 = ws_rand(&kb[0], 16)
+  ? e != 0 {
+    ^ %Res|Err(e)
   }
   $ key %Str = b64_enc(%Str{ p: &kb[0], n: 16 })
-  $ req %Str = \fmt("GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n", path, hostport, key)
-  $ sent s64 = conn_send(&w.cn, req.p, req.n)!
-  $ first %Str = conn_line(&w.cn)!
-  ? !sstarts(first, "HTTP/1.1 101") {
-    ^ %Res|Err(NET_EPROTO)
-  }
-  $~ accept %Str = %Str{ p: *u8(0), n: -1 }
-  * 1 {
-    $ line %Str = conn_line(&w.cn)!
-    ? line.n == 0 {
-      *<
-    }
-    $ v %Str = ws_header_value(line, "Sec-WebSocket-Accept")
-    ? v.n >= 0 {
-      accept = v
-    }
-  }
-  ? accept.n < 0 {
-    ^ %Res|Err(NET_EPROTO)
-  }
-  $~ bb %Buf = bnew()
-  bps(&bb, key)
-  bps(&bb, WS_GUID)
-  $ dg [20]u8 = sha1(bb.p, bb.n)
-  bfree(&bb)
+  ~ del(key.p)
+  $~ g %Gb = gb_new()
+  gb_str(&g, "GET ")
+  gb_str(&g, path)
+  gb_str(&g, " HTTP/1.1\r\nHost: ")
+  gb_str(&g, hostport)
+  gb_str(&g, "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
+  gb_str(&g, key)
+  gb_str(&g, "\r\nSec-WebSocket-Version: 13\r\n\r\n")
+  gb_send(&w.cn, &g, until')!
+  ; 24 characters and the GUID's 36
+  $~ both [60]u8
+  cp(&both[0], key.p, 24)
+  cp(&both[24], WS_GUID.p, 36)
+  $ dg [20]u8 = sha1(&both[0], 60)
   $ want %Str = b64_enc(%Str{ p: &dg[0], n: 20 })
-  ? !seq(accept, want) {
+  ~ del(want.p)
+  $~ r %Resp = http_answer(&w.cn, 1, until)!
+  ~ resp_free(&r)
+  $~ ok b = (r.status == 101) && seq(hdr_get(r.head, "Sec-WebSocket-Accept"), want)
+  ok = ok && sieq(hdr_get(r.head, "Upgrade"), "websocket") && ws_has(hdr_get(r.head, "Connection"), "upgrade")
+  ok = ok && (hdr_get(r.head, "Sec-WebSocket-Extensions").n == 0) && (hdr_get(r.head, "Sec-WebSocket-Protocol").n == 0)
+  ? !ok {
     ^ %Res|Err(NET_EPROTO)
   }
   ^ %Res|Ok(0)
@@ -428,15 +569,33 @@ $ WS_GUID %Str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
     ^ %Res|Err(-22)
   }
   $ host %Str = ssub(hp, 0, colon)
-  $ port s64 = nat(ssub(hp, colon + 1, hp.n))
-  $~ cn %Conn = conn_dial(host, port, ms)!
-  $~ w %Ws = %Ws{ cn: cn, closed: 0 }
-  $ hs %Res<s64, s64> = ws_handshake(&w, hp, path)
+  $~ port s64 = 0
+  ?? sint_chk(ssub(hp, colon + 1, hp.n)) {
+    |Ok(x) {
+      port = x
+    }
+    |Err(e) {
+    }
+  }
+  ? (port < 1) || (port > 65535) {
+    ^ %Res|Err(-22)
+  }
+  $~ until s64 = net_until(ms)
+  $ fd s64 = net_dial(host, port, ms, &until)!
+  ; TCP_NODELAY: without it a small message after a pong waits 40 ms for the server to acknowledge the pong
+  $~ one s32 = 1
+  \54(fd, 6, 1, &one, 4)
+  $~ w %Ws
+  w.cn = conn_open(fd, ms)!
+  $ hs %Res<s64, s64> = ws_handshake(&w, hp, path, &until)
   ?? hs {
     |Ok(x) {
     }
     |Err(e) {
       conn_close(&w.cn)
+      ? e == CONN_EOF {
+        ^ %Res|Err(WS_EOF)
+      }
       ^ %Res|Err(e)
     }
   }
@@ -444,15 +603,18 @@ $ WS_GUID %Str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
   ^ %Res|Ok(w)
 }
 
-; a close frame (1000) when the socket is open, then the socket is closed
+; a close frame when the socket is open (1000, or the code of the error that ended the connection), then the socket is closed
 @ ws_close (w *%Ws) v {
   ? !w.closed {
-    $~ code [2]u8
-    code[0] = 3
-    code[1] = 232
-    $ r %Res<s64, s64> = ws_put(w, 1, WS_CLOSE, &code[0], 2)
+    $~ code s64 = 1000
+    ? w.bad != 0 {
+      code = w.why
+    }
+    $ two [2]u8 = [u8(code >> 8), u8(code & 255)]
+    ws_put(w, 1, WS_CLOSE, &two[0], 2)
     w.closed = 1
     conn_close(&w.cn)
+    ws_fail(w, WS_EOF, 1000)
   }
   ^
 }

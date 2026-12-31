@@ -1,0 +1,93 @@
+; math.vibe: fmod is exact. It was x - whole(x / y) * y, rounded three times: fmod(1.0, 0.1) was 0
+; out: everyday 1 1 1 1 1 1 1
+; out: edges 1 1 1 1 1 1 1 1
+; out: 60324 exact 1
+; out: angles as before 1 1 1
+<<"std.vibe"
+<<"heap.vibe"
+<<"math.vibe"
+
+$$ INF u64 = 0x7ff0000000000000
+
+; both the value and the sign of zero
+@ same (x f64, y f64) v {
+  \print(" {}", s64(\bits(x) == \bits(y)))
+}
+
+$~ sum u64 = 14695981039346656037
+$~ many s64 = 0
+@ add (x f64, y f64) v {
+  $ r f64 = fmod(x, y)
+  $~ b u64 = \bits(r)
+  ? r != r {
+    b = 1
+  }
+  sum = (sum ^ b) * 1099511628211
+  many += 1
+}
+
+@! () s64 {
+  $ inf f64 = \fbits(INF)
+  ps("everyday")
+  same(fmod(1.0, 0.1), 0.09999999999999995)
+  same(fmod(0.37, 0.1), 0.06999999999999998)
+  same(fmod(5.5, 2.0), 1.5)
+  same(fmod(-5.5, 2.0), -1.5)
+  same(fmod(5.5, -2.0), 1.5)
+  same(fmod(100.0, 6.283185307179586), 5.7522203923062065)
+  same(fmod(0.3, 1.0), 0.3)
+  ps("\nedges")
+  same(fmod(-6.0, 3.0), -0.0)
+  same(fmod(-0.0, 3.0), -0.0)
+  same(fmod(5.5, inf), 5.5)
+  same(fmod(1.7976931348623157e308, \fbits(3)), \fbits(2))
+  same(fmod(\fbits(7), \fbits(3)), \fbits(1))
+  $ zero f64 = fmod(5.5, 0.0)
+  \print(" {}", s64(zero != zero))
+  $ far f64 = fmod(inf, 2.0)
+  \print(" {}", s64(far != far))
+  $ nan f64 = fmod(1.0, \fbits(0x7ff8000000000000))
+  \print(" {}", s64(nan != nan))
+
+  ; random bits, everyday numbers and every pair of 18 odd ones: a checksum of the answers, worked out by an exact fmod elsewhere
+  $~ s s64 = 12345
+  * i 0 30000 {
+    s = ((s * 6364136223846793005) + 1442695040888963407)
+    $ r s64 = s
+    s = ((s * 6364136223846793005) + 1442695040888963407)
+    $~ b s64 = ((r & 0x7ff0000000000000) ^ (((s >> 5) & 63) << 52)) | ((s >> 11) & 0x000fffffffffffff)
+    ? (i % 8) == 0 {
+      b = s
+    }
+    ? (i % 8) == 1 {
+      b = s & -0x0000100000000000
+    }
+    add(\fbits(u64(r)), \fbits(u64(b)))
+    add(f64((s >> 9) & 0xffffff) / 100.0, f64((i % 997) + 1) / 10.0)
+  }
+  $ odd [18]f64 = [0.0, -0.0, 1.0, -1.0, 0.1, 5.5, \fbits(1), -\fbits(3), 2.2250738585072014e-308, 2.225e-308, 1.7976931348623157e308, 1e290, 9007199254740992.0, 4503599627370497.5, 3.0, inf, -inf, \fbits(0x7ff8000000000000)]
+  * i 0 18 {
+    * j 0 18 {
+      add(odd[i], odd[j])
+    }
+  }
+  \print("\n{} exact {}\n", many, s64(sum == 8469194529559254571))
+
+  ; sin, cos and tan don't go through it: the answers of 0.5.0, bit for bit
+  ps("angles as before")
+  $ tops [3]f64 = [13.0, 1000.0, 1e9]
+  $ right [3]u64 = [2945969578325967348, 7703346719249634754, 3530633067330384781]
+  * t 0 3 {
+    sum = 14695981039346656037
+    * i 0 4000 {
+      s = ((s * 6364136223846793005) + 1442695040888963407)
+      $ x f64 = ((f64((s >> 9) & 0xffffffffffff) / 140737488355328.0) - 1.0) * tops[t]
+      sum = (sum ^ \bits(sin(x))) * 1099511628211
+      sum = (sum ^ \bits(cos(x))) * 1099511628211
+      sum = (sum ^ \bits(tan(x))) * 1099511628211
+    }
+    \print(" {}", s64(sum == right[t]))
+  }
+  pc(10)
+  ^ 0
+}

@@ -1,0 +1,55 @@
+; q is a place in fm: p points into fm, and r - &fa[0] is a plain number. gcc 13.3 took q for a place in fa (gcc bug
+; 113255) and lost the store before it
+; out: 5 5 5
+<<"std.vibe"
+
+$~ fa [64]f64
+$~ fm [64]f64
+$~ ba [64]u8
+$~ bm [64]u8
+$~ one s64 = 1
+$~ cur [3]u64
+
+; the difference of two pointers
+@ f1 (p *f64, r *f64, a f64) f64 {
+  $ q *f64 = p + (r - &fa[0])
+  p[0] = a
+  $ x f64 = q[0]
+  p[0] = a + 1.0
+  ^ x
+}
+
+; the difference of two addresses as numbers
+@ f2 (p *f64, r *f64, a f64) f64 {
+  $ q *f64 = *f64(u64(p) + (u64(r) - u64(&fa[0])))
+  p[0] = a
+  $ x f64 = q[0]
+  p[0] = a + 1.0
+  ^ x
+}
+
+; bytes, where the size of an element is 1
+@ f3 (p *u8, r *u8, a u8) s64 {
+  $ q *u8 = p + (r - &ba[0])
+  p[0] = a
+  $ x s64 = s64(q[0])
+  p[0] = a + 1
+  ^ x
+}
+
+@! () s64 {
+  fa[0] = 7.0
+  ba[0] = 7
+  cur[0] = u64(&fa[0])
+  cur[1] = u64(&fa[0])
+  cur[2] = u64(&ba[0])
+  pid()
+  $ i s64 = one
+  pn(s64(f1(&fm[i], *f64(cur[0]), 5.0)))
+  ps(" ")
+  pn(s64(f2(&fm[i], *f64(cur[1]), 5.0)))
+  ps(" ")
+  pn(f3(&bm[i], *u8(cur[2]), 5))
+  nl()
+  ^ 0
+}

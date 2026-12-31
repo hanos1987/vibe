@@ -1,0 +1,61 @@
+; waitpid: the exit status of a child, 128 + the signal for one that a signal ended (it was 0, the
+; code for success), and -1 when there is no such child. A signal that comes while it waits
+; doesn't end the wait and leaves no child behind.
+; out: ended with 0: 0
+; out: ended with 7: 7
+; out: ended with 255: 255
+; out: killed: 137
+; out: a wild pointer: 139
+; out: asked to end: 143
+; out: any child: 5
+; out: no child: -1
+; out: under signals: 7
+; out: killed, under signals: 137
+; out: the waits were interrupted 1
+; out: children left behind 0
+; exit: 0
+<<"lib/os_no.vibe"
+
+@ say (what %Str, x s64) v {
+  ps(what)
+  ps(" ")
+  pnl(x)
+  ^
+}
+
+; a child that ends after us microseconds: with the code how, or by the signal how - 1000
+@ child (how s64, us s64) s64 {
+  $ k s64 = os_kid()
+  ? k == 0 {
+    ; a core limit of 1 byte: no core file, and no crash report either
+    os_limit(4, 1)
+    os_rest(us)
+    ? how >= 1000 {
+      \62(\39(), how - 1000)
+    }
+    ex(how)
+  }
+  ^ k
+}
+
+@! () s64 {
+  os_dog(OS_DOG)
+  say("ended with 0:", waitpid(child(0, 0)))
+  say("ended with 7:", waitpid(child(7, 0)))
+  say("ended with 255:", waitpid(child(255, 0)))
+  say("killed:", waitpid(child(1009, 0)))
+  say("a wild pointer:", waitpid(child(1011, 0)))
+  say("asked to end:", waitpid(child(1015, 0)))
+  child(5, 0)
+  say("any child:", waitpid(-1))
+  say("no child:", waitpid(-1))
+
+  os_tick_on()
+  $ t s64 = os_tick(2000)
+  say("under signals:", waitpid(child(7, 60000)))
+  say("killed, under signals:", waitpid(child(1009, 60000)))
+  os_tock(t)
+  say("the waits were interrupted", s64(\load(&os_hits) > 0))
+  say("children left behind", s64(os_end(-1) != -10))
+  ^ 0
+}

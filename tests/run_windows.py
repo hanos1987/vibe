@@ -8,7 +8,10 @@
 
 It builds every tests/t*.vibe and tests/windows/*.vibe with --target=windows, runs the program,
 and compares its text and exit status with the comments at the top of the test, as tests/run.py
-does. Each tests/err/*.vibe must fail to compile with the message it names. A few programs are
+does. A line `; or: text` below an `; out:` line is what the test prints there on a computer where it
+can't try that part, such as a user who may not make links: the test is then reported as PART, not
+as PASS, with those lines. With VIBE_TEST_ALL=1 set, for a computer where everything can be tried,
+such a test fails. Each tests/err/*.vibe must fail to compile with the message it names. A few programs are
 built once more from a copy with Windows line endings (crlf/NAME).
 
 It also checks that stdlib/windows/fs.vibe still has the same text as stdlib/fs.vibe, except
@@ -38,7 +41,12 @@ C_TEXT = ("t20_ffi",)
 LIMIT = 120
 
 
+class NotTried(list):
+    """The lines of a test that is right as far as it went, but left something out."""
+
+
 def expectations(path):
+    """The lines to print, each as a list of what it may be, the exit status and the error."""
     out, code, err = [], 0, None
     with open(path, encoding="utf-8") as fh:
         for line in fh:
@@ -49,7 +57,9 @@ def expectations(path):
                 continue
             s = s[1:].strip()
             if s.startswith("out:"):
-                out.append(s[4:].strip())
+                out.append([s[4:].strip()])
+            elif s.startswith("or:"):
+                out[-1].append(s[3:].strip())
             elif s.startswith("exit:"):
                 code = int(s[5:].strip())
             elif s.startswith("err:"):
@@ -89,6 +99,16 @@ def call(cmd):
     return code, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
 
 
+def hold_wine():
+    """Keep one program open in Wine while the tests run. The first one of all starts Wine's own
+    services, and they hold its output open for as long as Wine runs: a test that was the first
+    looked as if it never ended."""
+    p = subprocess.Popen(["wine", "cmd", "/q", "/k", "echo ready"], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+    p.stdout.readline()
+    return p
+
+
 def build(vibec, src, exe):
     return call([vibec, src, "-o", exe, "--target=windows"])
 
@@ -105,11 +125,12 @@ def run_ok(vibec, src, exe, expect_from=None):
         out = out.replace("\r\n", "\n")
     got = [x for x in out.split("\n") if x != ""]
     tail = "\n  stderr: " + err.strip() if err.strip() else ""
-    if got != want:
-        return "stdout mismatch\n  want: %r\n  got:  %r%s" % (want, got, tail)
+    if len(got) != len(want) or any(g not in w for g, w in zip(got, want)):
+        return "stdout mismatch\n  want: %r\n  got:  %r%s" % ([w[0] for w in want], got, tail)
     if code != want_code:
         return "exit %d, want %d%s" % (code, want_code, tail)
-    return None
+    left = NotTried(g for g, w in zip(got, want) if g != w[0])
+    return left or None
 
 
 def run_crlf(vibec, src, exe):
@@ -205,17 +226,29 @@ def main():
         except Exception as e:  # a broken test must not hide the others
             return name, "%s: %s" % (type(e).__name__, e)
 
-    failed = 0
+    held = None if WINDOWS or not jobs else hold_wine()
+    all_of_it = os.environ.get("VIBE_TEST_ALL") == "1"
+    failed = parts = 0
     with ThreadPoolExecutor(max(1, a.j)) as pool:
         for name, why in pool.map(one, jobs):
+            if isinstance(why, NotTried) and all_of_it:
+                why = "not tried, and VIBE_TEST_ALL=1 asks for all of it:\n" + "\n".join(why)
+            elif isinstance(why, NotTried):
+                print("PART " + name + "".join("\n    " + line for line in why), flush=True)
+                parts += 1
+                continue
             print(("PASS " + name) if why is None else
                   ("FAIL " + name + "\n    " + why.replace("\n", "\n    ")), flush=True)
             failed += why is not None
+    if held:
+        held.stdin.close()
+        held.wait()
     if not a.keep:
         shutil.rmtree(work, ignore_errors=True)
-    print("\n%d passed, %d failed, %d skipped --target=windows" %
-          (len(jobs) - failed, failed, len(skipped)))
-    print("compiler: " + vibec)
+    print("\ncompiler: " + vibec)
+    print("%d passed, %d failed, %d skipped --target=windows%s" %
+          (len(jobs) - failed, failed, len(skipped),
+           ", %d of the passed left something out (PART)" % parts if parts else ""))
     return 1 if failed or not jobs else 0
 
 

@@ -1,0 +1,451 @@
+; http.vibe with servers on threads: ms is the limit for a whole call. A server that sends one byte every 100 ms, in the status
+; line, a header, the body, a chunk or the chunks' sizes, can't hold the caller past it. What comes in time is whole, a large body
+; or an event stream may take longer than ms in all, and a call whose time was over goes on afterwards. Bodies and heads
+; without end are stopped by their limits
+; out: status line -110 in time 1
+; out: header -110 in time 1
+; out: body -110 in time 1
+; out: body to the end of the connection -110 in time 1
+; out: chunk -110 in time 1
+; out: size of a chunk -110 in time 1
+; out: lines after the last chunk -110 in time 1
+; out: head after 300 ms, then the body -110 in time 1
+; out: no answer -110 in time 1
+; out: slow, without a limit 7 bytes
+; out: large, in time 3000000 bytes
+; out: head after 1200 ms of 1500, then the body: -110, no answer: -110, over at the same time 1
+; out: conn_line -110 in time 1
+; out: http_req, slow request -110 in time 1
+; out: a slow chunk size -110, then 5 bytes and the end 0
+; out: a slow large body 0 bytes 327680, longer than ms 1
+; out: sse 0 events 8, longer than ms 1
+; out: endless body -75
+; out: endless head -75
+; out: endless lines after the last chunk -75
+; out: a head of 250 KB 0
+; out: HEAD 200 [] 10
+; exit: 0
+<<"sse.vibe"
+<<"heap.vibe"
+<<"thread.vibe"
+<<"help.vibe"
+
+$ CASES s64 = 11
+$ NAMES [11]%Str = ["status line", "header", "body", "body to the end of the connection", "chunk", "size of a chunk", "lines after the last chunk",
+  "head after 300 ms, then the body", "no answer", "slow, without a limit", "large, in time"]
+$ BEGIN [11]%Str = ["", "HTTP/1.1 200 OK\r\nX: ", "HTTP/1.1 200 OK\r\nContent-Length: 90\r\n\r\n", "HTTP/1.1 200 OK\r\n\r\n",
+  "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5a\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+  "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 90\r\n\r\n", "",
+  "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 3000000\r\n\r\n"]
+$ DRIP [11]%Str = ["H", "x", "x", "x", "x", "0", "x", "x", "", "x", ""]
+
+; a server on a thread, for one connection
+%Serve { f @(*%Conn, s64) v, i s64, lfd s64, port s64, t *%Thread }
+
+@ serve_on (arg s64) v {
+  $ s *%Serve = *%Serve(arg)
+  ?? conn_accept(s.lfd, 20000) {
+    |Ok(x) {
+      $~ c %Conn = x
+      s.f(&c, s.i)
+      conn_close(&c)
+    }
+    |Err(e) {
+    }
+  }
+}
+
+@ serve (s *%Serve, f @(*%Conn, s64) v, i s64) v {
+  s.f = f
+  s.i = i
+  ?? tcp_listen("127.0.0.1", 0) {
+    |Ok(l) {
+      s.lfd = l
+    }
+    |Err(e) {
+      ex(90)
+    }
+  }
+  s.port = sock_port(s.lfd)
+  s.t = spawn(@serve_on, s64(s))
+}
+
+@ over (s *%Serve) v {
+  join(s.t)
+  fc(s.lfd)
+}
+
+; ---- the whole limit ----------------------------------------------------------
+
+@ s_case (c *%Conn, i s64) v {
+  err(http_req(c))
+  ? i == 7 {
+    nap(300)
+  }
+  err(conn_send(c, BEGIN[i].p, BEGIN[i].n))
+  ? i == 10 {
+    err(conn_send(c, mm(3000000), 3000000))
+    ^
+  }
+  $~ n s64 = 40
+  ? i == 9 {
+    n = 7
+  }
+  ; an error once the client has gone
+  * k 0 n {
+    nap(100)
+    ? i != 8 {
+      ? err(conn_send(c, DRIP[i].p, 1)) != 0 {
+        ^
+      }
+    } : ? k == 20 {
+      ^
+    }
+  }
+}
+
+%Case { i s64, s %Serve, r %Res<%Http, s64>, took s64 }
+
+@ ask (arg s64) v {
+  $ c *%Case = *%Case(arg)
+  $~ ms s64 = 400
+  ? c.i == 9 {
+    ms = 0
+  } : ? c.i == 10 {
+    ms = 60000
+  }
+  $ t0 s64 = now_ns()
+  ? c.i == 2 {
+    c.r = http_post("127.0.0.1", c.s.port, "/", "", "a", ms)
+  } : {
+    c.r = http_get("127.0.0.1", c.s.port, "/", ms)
+  }
+  c.took = (now_ns() - t0) / 1000000
+}
+
+; the servers need 4 s for what they send, so 2 s still tell a limit that held from one that did not
+@ in_time (took s64, ms s64) b {
+  ^ (took >= (ms - 1)) && (took < (ms + 2000))
+}
+
+@ whole () v {
+  $~ cases [11]%Case
+  $~ t [11]*%Thread
+  * i 0 CASES {
+    cases[i].i = i
+    serve(&cases[i].s, @s_case, i)
+    t[i] = spawn(@ask, s64(&cases[i]))
+  }
+  * i 0 CASES {
+    join(t[i])
+    ?? cases[i].r {
+      |Ok(h) {
+        \print("{} {} bytes\n", NAMES[i], h.body.n)
+      }
+      |Err(e) {
+        \print("{} {} in time {}\n", NAMES[i], e, in_time(cases[i].took, 400))
+      }
+    }
+    over(&cases[i].s)
+  }
+}
+
+; The time that the head took is gone for the body. A limit that starts again for the body would be over 1200 ms later
+; than one of the same length that is used up in one go, so the two are measured side by side: a slow computer
+; holds up both. One of three times is enough, because the fault would be there each time
+$~ asked s64 = 0
+
+@ s_late (c *%Conn, i s64) v {
+  err(http_req(c))
+  ? i == 1 {
+    nap(1200)
+    err(conn_send(c, BEGIN[7].p, BEGIN[7].n))
+  }
+  ; until both have given up
+  * \load(&asked) < 2 {
+    nap(100)
+    ? i == 1 {
+      err(conn_send(c, "x".p, 1))
+    }
+  }
+}
+
+@ ask_late (arg s64) v {
+  $ c *%Case = *%Case(arg)
+  $ t0 s64 = now_ns()
+  c.r = http_get("127.0.0.1", c.s.port, "/", 1500)
+  c.took = (now_ns() - t0) / 1000000
+  \xadd(&asked, 1)
+}
+
+@ late_head () v {
+  $~ c [2]%Case
+  $~ near b = 0
+  * tries 0 3 {
+    ? !near {
+      asked = 0
+      $~ t [2]*%Thread
+      * i 0 2 {
+        serve(&c[i].s, @s_late, i)
+        t[i] = spawn(@ask_late, s64(&c[i]))
+      }
+      * i 0 2 {
+        join(t[i])
+        over(&c[i].s)
+      }
+      near = (c[1].took >= 1499) && (c[1].took < (c[0].took + 600))
+    }
+  }
+  \print("head after 1200 ms of 1500, then the body: {}, no answer: {}, over at the same time {}\n", err(c[1].r), err(c[0].r), near)
+}
+
+; ---- single calls -------------------------------------------------------------------
+
+@ drip (c *%Conn, s %Str) v {
+  * i 0 s.n {
+    ? err(conn_send(c, s.p + i, 1)) != 0 {
+      ^
+    }
+    nap(50)
+  }
+}
+
+@ s_line (c *%Conn, i s64) v {
+  drip(c, "a line that takes nearly three seconds, a byte at a time\n")
+}
+
+@ dial (s *%Serve, ms s64) %Conn {
+  ?? conn_dial("127.0.0.1", s.port, 20000) {
+    |Ok(c) {
+      $~ x %Conn = c
+      x.ms = ms
+      ^ x
+    }
+    |Err(e) {
+      ex(91)
+    }
+  }
+  $~ none %Conn
+  ^ none
+}
+
+@ s_chunk (c *%Conn, i s64) v {
+  err(http_req(c))
+  $ h %Str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n"
+  err(conn_send(c, h.p, h.n))
+  drip(c, "0000005\r\n")
+  $ r %Str = "cdefg\r\n0\r\n\r\n"
+  err(conn_send(c, r.p, r.n))
+}
+
+; the head of the answer to a request on c
+@ head (c *%Conn) %Resp {
+  $ ms s64 = c.ms
+  c.ms = 20000
+  err(http_send(c, "GET", "h", "/", "", ""))
+  ?? http_head(c) {
+    |Err(e) {
+      ex(92)
+    }
+    |Ok(x) {
+      $~ r %Resp = x
+      r.body.c = c
+      c.ms = ms
+      ^ r
+    }
+  }
+  $~ none %Resp
+  ^ none
+}
+
+@ chunks () v {
+  $~ s %Serve
+  serve(&s, @s_chunk, 0)
+  $~ c %Conn = dial(&s, 150)
+  $~ r %Resp = head(&c)
+  $~ t [9]u8
+  err(resp_read(&r, &t[0], 9))
+  $ e s64 = err(resp_read(&r, &t[0], 9))
+  ; a timeout is not the end: wait for the rest
+  $~ got s64 = 0
+  $~ last s64 = NET_ETIME
+  c.ms = 20000
+  * (last == NET_ETIME) || (last == 0) {
+    ?? resp_read(&r, &t[0], 9) {
+      |Ok(k) {
+        got += k
+        last = 0
+        ? k == 0 {
+          *<
+        }
+      }
+      |Err(x) {
+        last = x
+      }
+    }
+  }
+  \print("a slow chunk size {}, then {} bytes and the end {}\n", e, got, last)
+  conn_close(&c)
+  over(&s)
+}
+
+@ s_large (c *%Conn, i s64) v {
+  err(http_req(c))
+  $ h %Str = "HTTP/1.1 200 OK\r\nContent-Length: 327680\r\n\r\n"
+  err(conn_send(c, h.p, h.n))
+  $ part *u8 = mm(65536)
+  * k 0 5 {
+    nap(150)
+    err(conn_send(c, part, 65536))
+  }
+}
+
+@ large () v {
+  $~ s %Serve
+  serve(&s, @s_large, 0)
+  $~ c %Conn = dial(&s, 500)
+  $~ r %Resp = head(&c)
+  $ t0 s64 = now_ns()
+  ?? body_all(&r.body) {
+    |Ok(b) {
+      \print("a slow large body 0 bytes {}", b.n)
+    }
+    |Err(e) {
+      \print("a slow large body {}", e)
+    }
+  }
+  \print(", longer than ms {}\n", (now_ns() - t0) > 500000000)
+  conn_close(&c)
+  over(&s)
+}
+
+@ s_sse (c *%Conn, i s64) v {
+  err(http_req(c))
+  err(sse_start(c))
+  * k 0 8 {
+    nap(100)
+    err(sse_event(c, "tick", "", "x"))
+  }
+  err(sse_end(c))
+}
+
+$~ events s64 = 0
+@ count (ctx *u8, e *%SseEv) v {
+  events += 1
+}
+
+@ stream () v {
+  $~ s %Serve
+  serve(&s, @s_sse, 0)
+  $~ c %Conn = dial(&s, 500)
+  $~ r %Resp = head(&c)
+  $~ x %Sse
+  $ t0 s64 = now_ns()
+  $ e s64 = err(sse_stream(&r, &x, @count, *u8(0)))
+  \print("sse {} events {}, longer than ms {}\n", e, events, (now_ns() - t0) > 500000000)
+  conn_close(&c)
+  over(&s)
+}
+
+; ---- no end ---------------------------------------------------------------------------
+
+$~ line [1024]u8
+
+; what the server says first, then a line of 1 KB again and again, then the last words
+%Flood { first %Str, n s64, last %Str }
+$~ flood %Flood
+
+@ s_flood (c *%Conn, i s64) v {
+  err(conn_send(c, flood.first.p, flood.first.n))
+  * k 0 flood.n {
+    ? err(conn_send(c, &line[0], 1024)) != 0 {
+      ^
+    }
+  }
+  err(conn_send(c, flood.last.p, flood.last.n))
+}
+
+@ endless (what %Str, first %Str, n s64, last %Str, most s64) v {
+  flood = %Flood{ first: first, n: n, last: last }
+  $~ s %Serve
+  serve(&s, @s_flood, 0)
+  $~ c %Conn = dial(&s, 20000)
+  $~ e s64 = 0
+  ?? http_head(&c) {
+    |Ok(x) {
+      $~ r %Resp = x
+      ? most > 0 {
+        r.body.max = most
+      }
+      ?? body_all(&r.body) {
+        |Ok(b) {
+          del(b.p)
+        }
+        |Err(k) {
+          e = k
+        }
+      }
+      resp_free(&r)
+    }
+    |Err(k) {
+      e = k
+    }
+  }
+  conn_close(&c)
+  over(&s)
+  \print("{} {}\n", what, e)
+}
+
+@ s_head (c *%Conn, i s64) v {
+  err(http_req(c))
+  $ t %Str = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n"
+  err(conn_send(c, t.p, t.n))
+}
+
+@! () s64 {
+  whole()
+  late_head()
+
+  $~ s %Serve
+  serve(&s, @s_line, 0)
+  $~ c %Conn = dial(&s, 200)
+  $~ t0 s64 = now_ns()
+  $ e1 s64 = err(conn_line(&c))
+  \print("conn_line {} in time {}\n", e1, in_time((now_ns() - t0) / 1000000, 200))
+  conn_close(&c)
+  over(&s)
+
+  ; the other way round: a client that sends its request slowly
+  serve(&s, @s_line, 0)
+  c = dial(&s, 200)
+  t0 = now_ns()
+  $ e2 s64 = err(http_req(&c))
+  \print("http_req, slow request {} in time {}\n", e2, in_time((now_ns() - t0) / 1000000, 200))
+  conn_close(&c)
+  over(&s)
+
+  chunks()
+  large()
+  stream()
+
+  set(&line[0], `x, 1024)
+  endless("endless body", "HTTP/1.1 200 OK\r\n\r\n", 1000000, "", 5000000)
+  line[1] = `:
+  line[1022] = `\r
+  line[1023] = `\n
+  endless("endless head", "HTTP/1.1 200 OK\r\n", 1000000, "", 0)
+  endless("endless lines after the last chunk", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n", 1000000, "", 0)
+  endless("a head of 250 KB", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n", 250, "\r\n", 0)
+
+  serve(&s, @s_head, 0)
+  ?? http_call("HEAD", "127.0.0.1", s.port, "/", "", "", 20000) {
+    |Ok(h) {
+      \print("HEAD {} [{}] {}\n", h.status, h.body, hdr_get(h.head, "Content-Length"))
+    }
+    |Err(e) {
+      \print("HEAD {}\n", e)
+    }
+  }
+  over(&s)
+  ^ 0
+}

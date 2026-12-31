@@ -1,0 +1,312 @@
+; A printed float is the decimal nearest to the exact value of the f64, a half away from 0, for every float
+; and every number of decimals. The right text is worked out here in another way: the decimal digits of
+; m * 2**x by doubling and halving the digits of m, rounded by looking at the next digit.
+; The first lines are Python's exact values. The lines after them end with the number of wrong texts.
+; out: 24999999999999.99609 5000000000000001 4503599627370497 0 1 3
+; out: 0.10000000000000001 0.9 1.4 1.00 -0.00 0.00 0.000 -1
+; out: 0.100000000000000005551115123126 12345678.09999999963
+; out: 1e+18 999999999999999872 1e+22 2e+22 1.00e+21 9.99e+20 1.79769313486231570815e+308
+; out: 0.10000000000000001 0.29999999999999999 0.69999999999999996 0.10000000000000000555 1234567.100000000093 0.09999999999999995
+; out: 9.99999999999999916e+22 1.23456789012345675e+200 6.02214075999999987024e+23
+; out: inf -inf nan
+; out: 0.00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000494065645841246544176568792868221372365059802614324764425585682500675507270208751865299836361635992379796564695445717730926656710355939796398774796010781878126300713190311404527845817167848982103688718636056998730723050006387409153564984387312473397273169615140031715385398074126238565591171026658556686768187039560310624931945271591492455329305456544401127480129709999541931989409080416563324524757147869014726780159355238611550134803526493472019379026810710749170333222684475333572083243193609238289345836806010601150616980975307834227731832924790498252473077637592724787465608477820373446969953364701797267771758512566055119913150489110145103786273816725095583738973359899366480994116420570263709027924276754456522908753868250641971826553344726562500
+; out: any bits 0
+; out: near a half 0
+; out: halves 0
+; out: as near to a half as they come 0
+; out: smallest 0
+; out: largest 0
+; out: near powers of ten 0
+; out: near powers of two 0
+; out: with an exponent 0
+; out: everyday 0
+<<"heap.vibe"
+<<"math.vibe"
+
+$~ dice_at u64 = 88172645463325252
+
+@ dice () u64 {
+  dice_at ^= dice_at << 13
+  dice_at ^= dice_at >> 7
+  dice_at ^= dice_at << 17
+  ^ dice_at * 0x9E3779B97F4A7C15
+}
+
+; 0 up to but not including n
+@ roll (n s64) s64 {
+  ^ s64(dice() >> 33) % n
+}
+
+$~ bad s64 = 0
+
+@ say (what %Str) v {
+  ps(what)
+  pc(` )
+  pnl(bad)
+  bad = 0
+}
+
+; the exact digits of a number: t[st] to t[en - 1], the point in front of t[pt]
+$~ t [2048]u8
+$~ st s64 = 0
+$~ pt s64 = 0
+$~ en s64 = 0
+
+@ expand (bits u64) v {
+  $~ e s64 = s64((bits >> 52) & 0x7FF)
+  $~ m u64 = bits & 0x000FFFFFFFFFFFFF
+  ? e == 0 {
+    e = 1
+  } : {
+    m |= 0x0010000000000000
+  }
+  $~ x s64 = e - 1075
+  st = 400
+  pt = 400
+  en = 400
+  * (m > 0) || (st == pt) {
+    st -= 1
+    t[st] = u8(m % 10)
+    m /= 10
+  }
+  * x > 0 {
+    $ s = min(x, 30)
+    $~ c u64 = 0
+    $~ i = pt - 1
+    * i >= st {
+      c += u64(t[i]) << u64(s)
+      t[i] = u8(c % 10)
+      c /= 10
+      i -= 1
+    }
+    * c > 0 {
+      st -= 1
+      t[st] = u8(c % 10)
+      c /= 10
+    }
+    x -= s
+  }
+  * x < 0 {
+    $ s = min(-x, 30)
+    * i en (en + s) {
+      t[i] = 0
+    }
+    en += s
+    $~ r u64 = 0
+    * i st en {
+      r = (r * 10) + u64(t[i])
+      t[i] = u8(r >> u64(s))
+      r &= (u64(1) << u64(s)) - 1
+    }
+    x += s
+  }
+}
+
+$~ u [2048]u8
+
+; the digits from t[from] to t[to - 1] in u from u[1] on, rounded; u[0] takes a carry. Gives their number
+@ rounded (from s64, to s64) s64 {
+  $~ n = 1
+  u[0] = 0
+  * i from to {
+    u[n] = 0
+    ? i < en {
+      u[n] = t[i]
+    }
+    n += 1
+  }
+  ? (to < en) && (t[to] >= 5) {
+    $~ i = n - 1
+    * u[i] == 9 {
+      u[i] = 0
+      i -= 1
+    }
+    u[i] += 1
+  }
+  ^ n - 1
+}
+
+; bpf as it should be
+@ slow (o *%Buf, bits u64, dp s64) v {
+  expand(bits)
+  $ x = \fbits(bits)
+  ? x < 0.0 {
+    bpc(o, `-)
+  }
+  ? (x < 1.0e18) && (x > -1.0e18) {
+    $ n = rounded(st, pt + dp)
+    $~ i = 0
+    * (u[i] == 0) && ((n - i) > dp) {
+      i += 1
+    }
+    * k i (n + 1) {
+      ? (dp > 0) && (k == ((n + 1) - dp)) {
+        bpc(o, `.)
+      }
+      bpc(o, u[k] + `0)
+    }
+    ^
+  }
+  $~ first = st
+  * t[first] == 0 {
+    first += 1
+  }
+  $~ ex = (pt - first) - 1
+  rounded(first, first + dp + 1)
+  $~ i = 1
+  ? u[0] != 0 {
+    i = 0
+    ex += 1
+  }
+  bpc(o, u[i] + `0)
+  * k 0 dp {
+    ? k == 0 {
+      bpc(o, `.)
+    }
+    bpc(o, u[i + 1 + k] + `0)
+  }
+  bps(o, "e+")
+  bpn(o, ex)
+}
+
+$~ want %Buf = %Buf{}
+$~ have %Buf = %Buf{}
+
+@ check (bits u64, dp s64) v {
+  want.n = 0
+  have.n = 0
+  slow(&want, bits, dp)
+  bpf(&have, \fbits(bits), dp)
+  ? !seq(bstr(&want), bstr(&have)) {
+    bad += 1
+  }
+  ; and no more bytes than bpf and pf set aside for a short one
+  ? (dp <= 18) && (fabs(\fbits(bits)) < 1.0e18) && (have.n > (F64_SHORT + 1)) {
+    bad += 1
+  }
+  ; and all the digits of a large one, which pf shows
+  ? ((bits >> 52) & 0x7FF) > 1082 {
+    $~ d [F64_TEXT]u8
+    $ n = f64_text(&d[0], \fbits(bits & 0x7FFFFFFFFFFFFFFF), dp)
+    $ whole = pt - st
+    ? n < whole {
+      bad += 1
+    } : {
+      * i 0 whole {
+        bad += s64(d[i] != (t[st + i] + `0))
+      }
+    }
+  }
+}
+
+; some decimals: mostly few, now and then very many
+@ places () s64 {
+  $ how = roll(8)
+  ? how == 0 {
+    ^ roll(1101)
+  }
+  ? how == 1 {
+    ^ 15 + roll(40)
+  }
+  ^ roll(21)
+}
+
+@ ten_to (n s64) f64 {
+  $~ r f64 = 1.0
+  * i 0 n {
+    r *= 10.0
+  }
+  * i n 0 {
+    r /= 10.0
+  }
+  ^ r
+}
+
+@! () s64 {
+  want = bnew()
+  have = bnew()
+  \print("{.5} {.0} {.0} {.0} {.0} {.0}\n", 24999999999999.99609375, 5000000000000001.0, 4503599627370497.0, 0.49999999999999994, 0.5, 2.5)
+  \print("{.17} {.1} {.1} {.2} {.2} {.2} {.3} {.-3}\n", 0.1, 0.95, 1.45, 0.995000000000000106581, -0.001, -0.0, 0.0, -0.75)
+  \print("{.30} {.11}\n", 0.1, 12345678.1)
+  \print("{.0} {.0} {.0} {.0} {.2} {.2} {.20}\n", 1.0e18, 999999999999999872.0, 1.0e22, 2.5e22, 9.9951e20, 9.9949e20, \fbits(0x7FEFFFFFFFFFFFFF))
+  \print("{.17} {.17} {.17} {.20} {.12} {.17}\n", 0.1, 0.3, 0.7, 0.1, 1234567.1, fmod(1.0, 0.1))
+  \print("{.17} {.17} {.20}\n", 1.0e23, 1.2345678901234567e200, 6.02214076e23)
+  \print("{.3} {.0} {.20}\n", 1.0 / 0.0, -1.0 / 0.0, \fbits(0x7FF8000000000000))
+  pfl(\fbits(1), 1076)                                ; the smallest, and two decimals more than it has
+  * k 0 3000 {
+    $ b = dice()
+    ? ((b >> 52) & 0x7FF) != 0x7FF {
+      check(b, places())
+    }
+  }
+  say("any bits")
+  ; the f64 nearest to a half in the last place, and those next to it
+  * k 0 1500 {
+    $ dp = roll(19)
+    $ x = (f64(roll(2000000000)) + 0.5) / ten_to(dp)
+    * j 0 5 {
+      check((\bits(x) + u64(j)) - 2, dp)
+    }
+  }
+  say("near a half")
+  ; odd / 2**k ends with a 5 in decimal k
+  * k 1 60 {
+    * j 0 40 {
+      $ x = f64(s64((dice() >> 12) >> u64(roll(52))) | 1) / f64(1 << k)
+      check(\bits(x), k - 1)
+      check(\bits(-x), k - 1)
+      check(\bits(x), max(k - 2, 0))
+    }
+  }
+  say("halves")
+  ; x = m / 2**(dp + 53) has m * 5**dp / 2**53 behind decimal dp. The m that leaves 1/2 + j / 2**53 there
+  ; comes from dividing by 5 dp times, modulo 2**53
+  $~ part u64 = 1
+  * dp 0 900 {
+    * j -4 5 {
+      $ m = (((u64(1) << 52) + u64(j)) * part) & 0x001FFFFFFFFFFFFF
+      check(\bits(f64(s64(m)) * \fbits(u64(970 - dp) << 52)), dp)
+    }
+    part *= 0xCCCCCCCCCCCCCCCD
+  }
+  say("as near to a half as they come")
+  * k 0 200 {
+    $ b = dice() >> u64(12 + roll(52))
+    check(b, 1060 + roll(40))
+    check(b, 300 + roll(50))
+    check(b, roll(20))
+  }
+  say("smallest")
+  * k 0 400 {
+    check(0x7FEFFFFFFFFFFFFF - (dice() >> u64(4 + roll(60))), places())
+  }
+  say("largest")
+  * p -20 23 {
+    * k 0 50 {
+      check((\bits(ten_to(p)) + 5) - u64(k), roll(40))
+    }
+  }
+  check(\bits(-999999999999999872.0), 18)           ; the longest one with 18 decimals
+  say("near powers of ten")
+  * e 1 2047 {
+    $ b = u64(e) << 52
+    check(b, roll(20))
+    check(b - 1, 17 + roll(3))
+    check(b + 1, max(0, min(1074, (1074 - e) + roll(3))))
+  }
+  say("near powers of two")
+  * k 0 1500 {
+    $ x = f64(1 + roll(100000)) * ten_to(14 + roll(12))
+    check((\bits(x) + 2) - u64(roll(5)), roll(25))
+  }
+  say("with an exponent")
+  * k 0 6000 {
+    $~ x = f64(s64(dice() >> u64(11 + roll(50)))) / ten_to(roll(10))
+    ? roll(2) == 0 {
+      x = -x
+    }
+    check(\bits(x), roll(16))
+  }
+  say("everyday")
+  ^ 0
+}

@@ -1,0 +1,116 @@
+; for the tests in this folder that have no Linux twin: what this program holds of the system, and how
+; to leave it without memory. err and net_pair come from ../lib/netpair.vibe
+<<"std.vibe"
+<<"../lib/netpair.vibe"
+<<"os_layer.vibe"
+
+@< "kernel32" GetProcessHandleCount (s64, *u32) s32
+
+; Wine, which the runner uses away from Windows
+@ on_wine () b {
+  ^ env("VIBE_TEST_WINE").n > 0
+}
+
+; this program's file
+$~ me_buf [4096]u8
+@ me () %Str {
+  $ n s64 = \89("/proc/self/exe".p, &me_buf[0], 4095)
+  me_buf[n] = 0
+  ^ %Str{ p: &me_buf[0], n: n }
+}
+
+; the memory this program has asked for, in KB: everything from mm, and what the system layer took for itself
+@ mem_kb () s64 {
+  $~ m [9]s64
+  ? K32GetProcessMemoryInfo(-1, &m[0], 72) == 0 {
+    ^ -1
+  }
+  ^ m[7] / 1024
+}
+
+; how many files, sockets, threads and programs of the system this program holds
+@ handles () s64 {
+  $~ n u32 = 0
+  GetProcessHandleCount(-1, &n)
+  ^ s64(n)
+}
+
+; the word of alloc(), which moves with every block that can't be given back
+@ kept () s64 {
+  ^ \load(&arena)
+}
+
+; Wine keeps a byte for each page of the address space that is taken, so taking all of it is too much there.
+; But a program in Wine can still ask Linux itself, with the instruction, for a limit: RLIMIT_AS
+$ ask_code [6]u8 = [0x48, 0x89, 0xC8, 0x0F, 0x05, 0xC3]      ; mov rax, rcx; syscall; ret
+
+$~ ask_at s64 = 0
+
+@ ask_linux (a s64, b s64, c s64, n s64) s64 {
+  ? ask_at == 0 {
+    ask_at = VirtualAlloc(0, 4096, 0x3000, 0x40)
+    cp(*u8(ask_at), &ask_code[0], 6)
+  }
+  $ f = *@(s64, s64, s64, s64) s64(&ask_at)
+  $ call @(s64, s64, s64, s64) s64 = f'
+  ^ call(a, b, c, n)
+}
+
+; room bytes more than there are now, or no limit when room is -1
+@ linux_limit (room s64) v {
+  $~ l [2]s64 = [0, -1]
+  ask_linux(9, s64(&l[0]), 0, 97)
+  l[0] = l[1]
+  ? room >= 0 {
+    ; the first number of statm: the address space in pages
+    $~ t [100]u8
+    $ fd s64 = ask_linux(s64("/proc/self/statm".p), 0, 0, 2)
+    $ n s64 = ask_linux(fd, s64(&t[0]), 100, 0)
+    ask_linux(fd, 0, 0, 3)
+    l[0] = (nat(%Str{ p: &t[0], n: n }) * 4096) + room
+  }
+  ask_linux(9, s64(&l[0]), 0, 160)
+}
+
+; what is left of the address space is taken away, but for one piece of room bytes. Nothing of it is
+; used, so it costs no memory. mem_back gives it back
+$~ mem_took [8192]s64
+$~ mem_n s64 = 0
+
+@ mem_leave (room s64) v {
+  $~ keep s64 = 0
+  ? (room > 0) && !on_wine() {
+    keep = VirtualAlloc(0, room, 0x2000, 1)
+  }
+  $~ size s64 = 1 << 46
+  ? on_wine() {
+    ; nothing new from Linux; what Wine had set aside before can still be given, and is taken here
+    linux_limit(0)
+    size = 1 << 31
+  }
+  * (size >= 65536) && (mem_n < 8192) {
+    $ p s64 = VirtualAlloc(0, size, 0x2000, 1)
+    ? p == 0 {
+      size /= 2
+    } : {
+      mem_took[mem_n] = p
+      mem_n += 1
+    }
+  }
+  ? on_wine() {
+    linux_limit(room)
+  }
+  ? keep != 0 {
+    VirtualFree(keep, 0, 0x8000)
+  }
+}
+
+@ mem_back () v {
+  ? on_wine() {
+    linux_limit(-1)
+  }
+  * i 0 mem_n {
+    VirtualFree(mem_took[i], 0, 0x8000)
+  }
+  mem_n = 0
+}
