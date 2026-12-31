@@ -1,0 +1,660 @@
+; bytes through pipes, files and connections in odd pieces, with a slow end on either side: nothing is
+; lost, doubled or moved. fall reads a pipe to its end, and names of open files work as paths. The other
+; end closes, resets the connection, or is a program that is killed
+; out: write_all, a slow reader 1000003 whole
+; out: read_all, a slow writer 60000 whole
+; out: read_all of nothing 0 whole
+; out: ps to a slow reader 500000 whole
+; out: print to a slow reader 500000 whole
+; out: pn, pnl, pc and px 40000
+; out: fall, a pipe: hello
+; out: fall, an empty pipe: read 1, 0 bytes
+; out: fall, a long pipe in pieces 300000 whole
+; out: fall, just one block 4095 whole
+; out: fall, one byte more 4096 whole
+; out: fall, a file by its number 300000 whole
+; out: fall, standard input 4096 whole
+; out: fall, an empty file: read 1, 0 bytes
+; out: fall, no such file: read 0, 0 bytes
+; out: fall, a folder: read 0, 0 bytes
+; out: NUL at the end 1, earlier data is still there 1
+; out: tcp_send 2000003, tcp_read 2000003 whole
+; out: conn_read 100000 whole
+; out: lines 2000 bytes 101000, the last one without its end 1
+; out: closed: tcp_read 1000 whole
+; out: closed: tcp_read again 0
+; out: closed: conn_line one, then tw, then 0
+; out: reset: tcp_read -104, conn_line -104
+; out: reset: tcp_send fails 1, again 1
+; out: a killed program: tcp_send fails 1, tcp_read ends 1
+; out: a killed program: what it had written, in place 1, signal 9
+; out: a program that ends itself: signal 9, timed out 0, 50000 whole
+; out: write_all to a pipe that nobody reads any more: signal 13
+; out: nobody listens any more -111
+; out: arguments: seek 0 3 7, the same number twice 0 -9, memory 1, a bad offset -22
+; out: a loop of calls with many values 1203 4560 288 abc
+; out: files of the system left as they were 1
+; exit: 0
+<<"../lib/os_no.vibe"
+<<"proc.vibe"
+<<"heap.vibe"
+<<"thread.vibe"
+<<"help.vibe"
+
+$~ data *u8
+$~ ends b = 1                       ; every text of fall so far ended with a NUL
+
+@ num (r %Res<s64, s64>) s64 {
+  ?? r {
+    |Ok(n) {
+      ^ n
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+}
+
+; ---- the other end, on a thread ----------------------------------------------------
+
+%Far { fd s64, n s64, piece s64, us s64, shut b, sum %OsSum, t *%Thread }
+
+@ far_reads (arg s64) v {
+  $ f *%Far = *%Far(arg)
+  f.sum = os_new()
+  os_take(f.fd, &f.sum, f.piece, f.us)
+}
+
+; n bytes in pieces of up to piece, of very different sizes; then the end
+@ far_writes (arg s64) v {
+  $ f *%Far = *%Far(arg)
+  $~ at s64 = 0
+  $~ k s64 = 1
+  * at < f.n {
+    at += max(0, \1(f.fd, &data[at], min(k, f.n - at)))
+    k = ((k * 7) + 3) % f.piece
+    os_rest(f.us)
+  }
+  os_shut(f.fd)
+}
+
+@ reads (f *%Far, fd s64, piece s64, us s64) v {
+  f.fd = fd
+  f.piece = piece
+  f.us = us
+  f.t = spawn(@far_reads, s64(f))
+}
+
+@ writes (f *%Far, fd s64, n s64, piece s64, us s64) v {
+  f.fd = fd
+  f.n = n
+  f.piece = piece
+  f.us = us
+  f.t = spawn(@far_writes, s64(f))
+}
+
+; ---- pipes ---------------------------------------------------------------------------
+
+@ take_all (label %Str, fd s64, n s64) v {
+  $~ s %OsSum = os_new()
+  ?? read_all(fd) {
+    |Ok(t) {
+      os_feed(&s, t.p, t.n)
+    }
+    |Err(e) {
+      \print("read_all {}\n", e)
+    }
+  }
+  os_tell(label, &s, n)
+}
+
+@ pipes () v {
+  $~ p [2]s32
+  $~ f %Far
+  os_pipe(&p[0], 0)
+  reads(&f, s64(p[0]), 3001, 0)
+  $ n s64 = num(write_all(s64(p[1]), data, 1000003))
+  os_shut(s64(p[1]))
+  join(f.t)
+  os_shut(s64(p[0]))
+  os_tell("write_all, a slow reader", &f.sum, 1000003)
+
+  os_pipe(&p[0], 0)
+  writes(&f, s64(p[1]), 60000, 2003, 200)
+  take_all("read_all, a slow writer", s64(p[0]), 60000)
+  take_all("read_all of nothing", s64(p[0]), 0)
+  join(f.t)
+  os_shut(s64(p[0]))
+}
+
+; standard output is a pipe while kind prints
+@ prints () v {
+  $ screen s64 = \32(1)
+  * kind 0 3 {
+    $~ p [2]s32
+    $~ f %Far
+    os_pipe(&p[0], 0)
+    ? kind < 2 {
+      reads(&f, s64(p[0]), 30001, 1000)
+    } : {
+      f.fd = s64(p[0])
+      f.t = spawn(@counts, s64(&f))
+    }
+    dup2(s64(p[1]), 1)
+    os_shut(s64(p[1]))
+    $ long %Str = %Str{ p: data, n: 500000 }
+    ? kind == 0 {
+      ps(long)
+    } : ? kind == 1 {
+      \print("{}", long)
+    } : {
+      ; "12" "-34\n" "x" "f": 8 bytes
+      * i 0 5000 {
+        pn(12)
+        pnl(-34)
+        pc(`x)
+        px(15)
+      }
+    }
+    dup2(screen, 1)
+    join(f.t)
+    os_shut(s64(p[0]))
+    ? kind == 0 {
+      os_tell("ps to a slow reader", &f.sum, 500000)
+    } : ? kind == 1 {
+      os_tell("print to a slow reader", &f.sum, 500000)
+    } : {
+      \print("pn, pnl, pc and px {}\n", f.n)
+    }
+  }
+  os_shut(screen)
+}
+
+; how many bytes of the small prints are in place
+@ counts (arg s64) v {
+  $ f *%Far = *%Far(arg)
+  $~ b [997]u8
+  $ want %Str = "12-34\nxf"
+  f.n = 0
+  * 1 {
+    $ n s64 = \0(f.fd, &b[0], 997)
+    ? n <= 0 {
+      ^
+    }
+    * i 0 n {
+      f.n += s64(b[i] == want.p[f.n % 8])
+    }
+  }
+}
+
+; ---- fall ----------------------------------------------------------------------------------
+
+@ take (path %Str) %Str {
+  $ t %Str = fall(path.p)
+  ? t.p != *u8(0) {
+    ends = ends && (t.p[t.n] == 0)
+  }
+  ^ t
+}
+
+@ shape (label %Str, t %Str) v {
+  \print("{}: read {}, {} bytes\n", label, t.p != *u8(0), t.n)
+}
+
+@ whole (label %Str, t %Str, n s64) v {
+  $~ s %OsSum = os_new()
+  os_feed(&s, t.p, t.n)
+  os_tell(label, &s, n)
+}
+
+@ piped (n s64) %Str {
+  $~ p [2]s32
+  $~ f %Far
+  os_pipe(&p[0], 0)
+  writes(&f, s64(p[1]), n, 7001, 500)
+  $ t %Str = take(os_path(s64(p[0])))
+  join(f.t)
+  os_shut(s64(p[0]))
+  ^ t
+}
+
+@ falls () v {
+  $ mine *u8 = alloc(16)
+  set(mine, `A, 16)
+  $~ p [2]s32
+  os_pipe(&p[0], 0)
+  \1(s64(p[1]), "hello".p, 5)
+  os_shut(s64(p[1]))
+  \print("fall, a pipe: {}\n", take(os_path(s64(p[0]))))
+  os_shut(s64(p[0]))
+  shape("fall, an empty pipe", piped(0))
+  whole("fall, a long pipe in pieces", piped(300000), 300000)
+  whole("fall, just one block", piped(4095), 4095)
+  whole("fall, one byte more", piped(4096), 4096)
+
+  ?? tmpdir("vibe-w15") {
+    |Ok(dir) {
+      $ path %Str = pjoin(dir, "file")
+      err(write_file(path, %Str{ p: data, n: 300000 }))
+      $ fd s64 = fo(path.p, O_RDONLY, 0)
+      whole("fall, a file by its number", take(os_path(fd)), 300000)
+      os_shut(fd)
+      ; standard input is a pipe for the moment
+      $~ f %Far
+      $ keep s64 = \32(0)
+      os_pipe(&p[0], 0)
+      dup2(s64(p[0]), 0)
+      os_shut(s64(p[0]))
+      writes(&f, s64(p[1]), 4096, 1000, 100)
+      whole("fall, standard input", take("/dev/stdin"), 4096)
+      join(f.t)
+      dup2(keep, 0)
+      os_shut(keep)
+      err(write_file(path, ""))
+      shape("fall, an empty file", take(path))
+      err(rmtree(dir))
+      shape("fall, no such file", take(path))
+      shape("fall, a folder", take(tmp_root()))
+    }
+    |Err(e) {
+      \print("tmpdir {}\n", e)
+    }
+  }
+  \print("NUL at the end {}, earlier data is still there {}\n", ends, (mine[0] == `A) && (mine[15] == `A))
+}
+
+; ---- connections ------------------------------------------------------------------------------
+
+$~ port s64 = 0
+$~ sent s64 = 0
+
+@ sender (arg s64) v {
+  $ fd s64 = num(tcp_dial("127.0.0.1", port, OS_LONG))
+  $~ small s32 = 4096
+  \54(fd, 1, 7, &small, 4)
+  sent = num(tcp_send(fd, data, 2000003, OS_LONG))
+  fc(fd)
+  ?? conn_dial("127.0.0.1", port, OS_LONG) {
+    |Ok(x) {
+      $~ c %Conn = x
+      err(conn_send(&c, data, 100000))
+      ; 2000 lines whose lengths run from 1 to 100, and a last one without its end
+      $~ line [128]u8
+      * i 0 2000 {
+        $ n s64 = (i % 100) + 1
+        set(&line[0], `a + u8(i % 26), n)
+        line[n] = `\n
+        err(conn_send(&c, &line[0], n + 1))
+      }
+      err(conn_send(&c, "end".p, 3))
+      conn_close(&c)
+    }
+    |Err(e) {
+      \print("conn_dial {}\n", e)
+    }
+  }
+}
+
+@ sockets () %Res<s64, s64> {
+  $ l s64 = tcp_listen("127.0.0.1", 0)!
+  $~ small s32 = 4096
+  \54(l, 1, 8, &small, 4)
+  port = tcp_port(l)!
+  $ t *%Thread = spawn(@sender, 0)
+  $ fd s64 = tcp_accept(l, OS_LONG)!
+  $~ b [5000]u8
+  $~ s %OsSum = os_new()
+  * 1 {
+    $ n s64 = tcp_read(fd, &b[0], 4999, OS_LONG)!
+    ? n == 0 {
+      *<
+    }
+    os_feed(&s, &b[0], n)
+    ? (s.n % 16) == 0 {
+      os_rest(1000)
+    }
+  }
+  fc(fd)
+  \print("tcp_send {}, ", sent)
+  os_tell("tcp_read", &s, 2000003)
+
+  $~ c %Conn = conn_accept(l, OS_LONG)!
+  s = os_new()
+  * s.n < 100000 {
+    $ n s64 = conn_read(&c, &b[0], min(777, 100000 - s.n))!
+    ? n == 0 {
+      *<
+    }
+    os_feed(&s, &b[0], n)
+  }
+  os_tell("conn_read", &s, 100000)
+  $~ lines s64 = 0
+  $~ bytes s64 = 0
+  $~ ended b = 0
+  $~ more b = 1
+  * more {
+    ?? conn_line(&c) {
+      |Ok(x) {
+        ; the letter and the length say which line it is
+        ? (lines < 2000) && (x.n == ((lines % 100) + 1)) && (x.p[x.n - 1] == (`a + u8(lines % 26))) {
+          lines += 1
+          bytes += x.n
+        } : ? (lines == 2000) && (x == "end") {
+          ended = 1
+        } : {
+          \print("wrong line {}\n", lines)
+          more = 0
+        }
+      }
+      |Err(e) {
+        ? e != CONN_EOF {
+          \print("conn_line {}\n", e)
+        }
+        more = 0
+      }
+    }
+  }
+  \print("lines {} bytes {}, the last one without its end {}\n", lines, bytes, ended)
+  conn_close(&c)
+  join(t)
+  fc(l)
+  ^ %Res|Ok(0)
+}
+
+; ---- the other end goes away ----------------------------------------------------------------------
+
+; close fd so that the other end gets a reset
+@ reset (fd s64) v {
+  $~ now [2]s32 = [1, 0]
+  \54(fd, 1, 13, &now, 8)
+  fc(fd)
+}
+
+@ line (c *%Conn) %Str {
+  ?? conn_line(c) {
+    |Ok(t) {
+      ^ \fmt("{}", t)
+    }
+    |Err(e) {
+      ^ \fmt("{}", e)
+    }
+  }
+}
+
+; this program as the other end: it talks to the port, writes a line and is killed at its time limit
+%Kid { what %Str, port s64, ms s64, r %Res<%Run, s64>, t *%Thread }
+
+@ kid_runs (arg s64) v {
+  $ k *%Kid = *%Kid(arg)
+  $~ a [3]%Str = [me(), k.what, \fmt("{}", k.port)]
+  k.r = run(&a[0], 3, k.ms)
+}
+
+@ kid (k *%Kid, what %Str, to s64, ms s64) v {
+  k.what = what
+  k.port = to
+  k.ms = ms
+  k.t = spawn(@kid_runs, s64(k))
+}
+
+; what the program does that is killed
+@ doomed (what %Str, to s64) s64 {
+  $~ b [3000]u8
+  ? what == "dies" {
+    err(write_all(1, data, 50000))
+    \62(pid(), 9)
+  }
+  ? what == "alone" {
+    $~ p [2]s32
+    $~ f %Far
+    os_pipe(&p[0], 0)
+    f.fd = s64(p[0])
+    f.t = spawn(@reads_a_little, s64(&f))
+    \print("{}\n", num(write_all(s64(p[1]), data, 1000000)))
+    ^ 0
+  }
+  ? what == "endless" {
+    ; the pattern on standard output until it is stopped
+    $~ at s64 = 0
+    * at < 4000000 {
+      at += max(0, \1(1, &data[at], min(7001, 4000000 - at)))
+      ? at > 1000000 {
+        nap(1)
+      }
+    }
+  } : {
+    $ fd s64 = num(tcp_dial("127.0.0.1", to, OS_LONG))
+    ? what == "takes" {
+      err(tcp_read(fd, &b[0], 3000, OS_LONG))
+    } : {
+      err(tcp_send(fd, data, 3000, OS_LONG))
+    }
+  }
+  nap(60000)
+  ^ 0
+}
+
+@ gone () %Res<s64, s64> {
+  $ l s64 = tcp_listen("127.0.0.1", 0)!
+  $ to s64 = tcp_port(l)!
+  $~ b [3000]u8
+
+  ; an orderly close: every byte, then 0, again and again
+  $~ a s64 = tcp_dial("127.0.0.1", to, OS_LONG)!
+  $~ far s64 = tcp_accept(l, OS_LONG)!
+  err(tcp_send(far, data, 1000, OS_LONG))
+  fc(far)
+  $~ s %OsSum = os_new()
+  * 1 {
+    $ n s64 = tcp_read(a, &b[0], 3000, OS_LONG)!
+    ? n == 0 {
+      *<
+    }
+    os_feed(&s, &b[0], n)
+  }
+  os_tell("closed: tcp_read", &s, 1000)
+  \print("closed: tcp_read again {}\n", num(tcp_read(a, &b[0], 3000, OS_LONG)))
+  fc(a)
+  $~ c %Conn = conn_dial("127.0.0.1", to, OS_LONG)!
+  far = tcp_accept(l, OS_LONG)!
+  err(tcp_send(far, "one\ntw".p, 6, OS_LONG))
+  fc(far)
+  $ l1 %Str = line(&c)
+  $ l2 %Str = line(&c)
+  \print("closed: conn_line {}, then {}, then {}\n", l1, l2, line(&c))
+  conn_close(&c)
+
+  a = tcp_dial("127.0.0.1", to, OS_LONG)!
+  reset(tcp_accept(l, OS_LONG)!)
+  $ r1 s64 = num(tcp_read(a, &b[0], 3000, OS_LONG))
+  fc(a)
+  c = conn_dial("127.0.0.1", to, OS_LONG)!
+  reset(tcp_accept(l, OS_LONG)!)
+  \print("reset: tcp_read {}, conn_line {}\n", r1, line(&c))
+  conn_close(&c)
+  a = tcp_dial("127.0.0.1", to, OS_LONG)!
+  reset(tcp_accept(l, OS_LONG)!)
+  $ e1 s64 = num(tcp_send(a, data, 1000, OS_LONG))
+  $ e2 s64 = num(tcp_send(a, data, 1000, OS_LONG))
+  \print("reset: tcp_send fails {}, again {}\n", (e1 == -104) || (e1 == -32), (e2 == -104) || (e2 == -32))
+  fc(a)
+
+  ; a program that is killed while this one sends, and one while this one reads
+  $~ k %Kid
+  kid(&k, "takes", to, 1500)
+  far = tcp_accept(l, OS_LONG)!
+  $~ e s64 = 0
+  * i 0 3 {
+    e = num(tcp_send(far, data, 4000000, OS_LONG))
+  }
+  fc(far)
+  join(k.t)
+  kid(&k, "gives", to, 1500)
+  far = tcp_accept(l, OS_LONG)!
+  $~ got s64 = 0
+  $~ n s64 = 1
+  * n > 0 {
+    n = num(tcp_read(far, &b[0], 3000, OS_LONG))
+    got += max(n, 0)
+  }
+  fc(far)
+  join(k.t)
+  ; Windows closes the connection of a program that is killed with a reset
+  \print("a killed program: tcp_send fails {}, tcp_read ends {}\n", (e == -104) || (e == -32), ((n == 0) || (n == -104)) && (got == 3000))
+
+  kid(&k, "endless", 0, 1500)
+  join(k.t)
+  $ r %Run = k.r!
+  s = os_new()
+  os_feed(&s, r.out.p, r.out.n)
+  \print("a killed program: what it had written, in place {}, signal {}\n", (s.bad < 0) && (s.n > 100000), r.sig)
+
+  kid(&k, "dies", 0, 60000)
+  join(k.t)
+  $ dead %Run = k.r!
+  s = os_new()
+  os_feed(&s, dead.out.p, dead.out.n)
+  \print("a program that ends itself: signal {}, timed out {}", dead.sig, dead.timed_out)
+  os_tell(",", &s, 50000)
+
+  ; that ends the program, as on Linux
+  kid(&k, "alone", 0, 0)
+  join(k.t)
+  $ alone %Run = k.r!
+  \print("write_all to a pipe that nobody reads any more: signal {}\n", alone.sig)
+  fc(l)
+  \print("nobody listens any more {}\n", num(tcp_dial("127.0.0.1", to, OS_LONG)))
+  ^ %Res|Ok(0)
+}
+
+@ reads_a_little (arg s64) v {
+  $ f *%Far = *%Far(arg)
+  $~ b [5000]u8
+  \0(f.fd, &b[0], 5000)
+  os_rest(20000)
+  os_shut(f.fd)
+}
+
+; ---- what t119_syscall_args asks, with a file on a disk -------------------------------------------
+
+; recursive so that it stays a function: its parameters arrive in another order than the call needs them, and v
+; is two of its arguments
+@ twice (v s64, fd s64, again s64) s64 {
+  ? again > 0 {
+    ^ twice(v, fd, again - 1)
+  }
+  $ a s64 = \8(fd, v, v)
+  $ b s64 = \33(fd, fd)
+  ? b != fd {
+    ^ b
+  }
+  ^ a + v
+}
+
+@ map (off s64, fd s64, flags s64, prot s64, len s64, hint s64, again s64) s64 {
+  ? again > 0 {
+    ^ map(off, fd, flags, prot, len, hint, again - 1)
+  }
+  ^ \9(hint, len, prot, flags, fd, off)
+}
+
+; more values than there are registers live across the calls
+@ rounds (fd s64, p *u8, n s64) v {
+  $~ a s64 = 1
+  $~ b s64 = 2
+  $~ c s64 = 3
+  $~ d s64 = 4
+  $~ e s64 = 5
+  $~ f s64 = 6
+  $~ g s64 = 7
+  $~ h s64 = 8
+  $~ j s64 = 9
+  $~ k s64 = 10
+  $~ l s64 = 11
+  $~ m s64 = 12
+  $~ sum s64 = 0
+  * i 0 n {
+    \8(fd, i, 0)
+    $ w s64 = \1(fd, p, 3)
+    \8(fd, i, 0)
+    $ r s64 = \0(fd, p, w)
+    $ z s64 = \8(fd, i, 0)
+    a += b & 1
+    b += c & 1
+    c += d & 1
+    d += e & 1
+    e += f & 1
+    f += g & 1
+    g += h & 1
+    h += j & 1
+    j += k & 1
+    k += l & 1
+    l += m & 1
+    m += a & 1
+    sum += w + r + (z - i)
+  }
+  \print("a loop of calls with many values {} {} {} {}\n", a + b + c + d + e + f + g + h + j + k + l + m + sum, (n * (n - 1)) / 2, sum / 2, %Str{ p: p, n: 3 })
+}
+
+@ arguments () %Res<s64, s64> {
+  $ dir %Str = tmpdir("vibe-w15")!
+  ~ rmtree(dir)
+  $ path %Str = pjoin(dir, "file")
+  write_file(path, "hello world")!
+  $ fd s64 = open_fd(path, O_RDWR, 0)!
+  ~ fc(fd)
+  $ s0 s64 = \8(fd, 0, 0)
+  $ s3 s64 = \8(fd, 3, 0)
+  $ s7 s64 = \8(fd, 4, 1)
+  $ t0 s64 = twice(0, fd, 2)
+  $ p s64 = map(0, -1, 34, 3, 4096, 0, 2)
+  $~ kept b = 0
+  ? (p > 0) || (p < -4096) {
+    $ q *u8 = *u8(p)
+    q[4095] = 77
+    kept = (q[0] == 0) && (q[4095] == 77) && (\11(p, 4096) == 0)
+  }
+  \print("arguments: seek {} {} {}, the same number twice {} {}, memory {}, a bad offset {}\n", s0, s3, s7, t0, twice(3, -1, 1), kept, map(1, -1, 34, 3, 4096, 0, 1))
+  $~ text [8]u8
+  cp(&text[0], "abc".p, 3)
+  rounds(fd, &text[0], 96)
+  ^ %Res|Ok(0)
+}
+
+@! () s64 {
+  data = os_fill(4000000)
+  ? argc() > 2 {
+    ^ doomed(arg(1), nat(arg(2)))
+  }
+  ; the first use of threads, sockets and children makes things that stay
+  pipes()
+  $~ first [1]%Str = ["no-such-program-of-vibe"]
+  err(run(&first[0], 1, 0))
+  fc(num(tcp_listen("127.0.0.1", 0)))
+  $ free s64 = os_free_fd()
+  prints()
+  falls()
+  ?? sockets() {
+    |Ok(n) {
+    }
+    |Err(e) {
+      \print("sockets {}\n", e)
+    }
+  }
+  ?? gone() {
+    |Ok(n) {
+    }
+    |Err(e) {
+      \print("gone {}\n", e)
+    }
+  }
+  ?? arguments() {
+    |Ok(n) {
+    }
+    |Err(e) {
+      \print("arguments {}\n", e)
+    }
+  }
+  \print("files of the system left as they were {}\n", os_free_fd() == free)
+  ^ 0
+}

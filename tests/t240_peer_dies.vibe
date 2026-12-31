@@ -1,0 +1,264 @@
+; the other side goes away in the middle: a child killed while it writes, a child that run()
+; started and that dies by itself, a reader that is killed, and socket peers that close, reset
+; the connection or are killed
+; out: before the kill, in place 1
+; out: after the kill, in place 1
+; out: how the writer ended 9
+; out: waiting for it again -10
+; out: read_all after the kill, in place 1
+; out: run: sig 9 code 0 timed_out 0
+; out: run: its output 50000 whole
+; out: write_all to a killed reader -32
+; out: closed: tcp_read 1000 whole
+; out: closed: tcp_read again 0
+; out: closed: conn_line one
+; out: closed: conn_line tw
+; out: closed: conn_line 0
+; out: reset: tcp_read -104
+; out: reset: conn_line -104
+; out: reset: tcp_send fails 1
+; out: reset: tcp_send again -32
+; out: killed peer: tcp_send fails 1
+; out: killed peer: tcp_read ends 1
+; out: nobody listens any more -111
+; out: all of it 0
+; exit: 0
+<<"lib/os_no.vibe"
+<<"net.vibe"
+<<"proc.vibe"
+
+@ num (r %Res<s64, s64>) s64 {
+  ?? r {
+    |Ok(n) {
+      ^ n
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+  ^ 0
+}
+
+@ say (what %Str, x s64) v {
+  ps(what)
+  ps(" ")
+  pnl(x)
+  ^
+}
+
+; a child that writes the pattern to a new pipe until it is stopped; the pipe's reading end
+@ endless (d *u8, kid *s64) s64 {
+  $~ p [2]s32
+  os_pipe(&p[0], 0)
+  $ k s64 = os_kid()
+  ? k == 0 {
+    os_shut(s64(p[0]))
+    $~ at s64 = 0
+    * at < 4000000 {
+      at += \1(s64(p[1]), &d[at], min(7001, 4000000 - at))
+    }
+    ex(0)
+  }
+  os_shut(s64(p[1]))
+  kid' = k
+  ^ s64(p[0])
+}
+
+@ pipes (d *u8) %Res<s64, s64> {
+  $~ k s64 = 0
+  $ fd s64 = endless(d, &k)
+  $~ s %OsSum = os_new()
+  $~ buf [5000]u8
+  * s.n < 100000 {
+    $ n s64 = rd(fd, &buf[0], 5000)
+    ? n <= 0 {
+      ^ %Res|Err(-1)
+    }
+    os_feed(&s, &buf[0], n)
+  }
+  say("before the kill, in place", s64(s.bad < 0))
+  \62(k, 9)
+  ; what was in the pipe still comes, then the end of file
+  $ e s64 = os_take(fd, &s, 5000, 0)
+  say("after the kill, in place", s64((e == 0) && (s.bad < 0) && (s.n > 100000) && (s.n < 4000000)))
+  $ w %Waited = wait4(k, 0)!
+  say("how the writer ended", w.sig + (w.code * 1000))
+  say("waiting for it again", num(waited(k)))
+  os_shut(fd)
+
+  ; the same with read_all: it gives what had arrived
+  $ fd2 s64 = endless(d, &k)
+  net_wait(fd2, NET_POLLIN, OS_LONG)
+  \62(k, 9)
+  $ t %Str = read_all(fd2)!
+  s = os_new()
+  os_feed(&s, t.p, t.n)
+  say("read_all after the kill, in place", s64((s.n > 0) && (s.bad < 0)))
+  os_end(k)
+  os_shut(fd2)
+
+  ; a program that dies by itself after 50000 bytes
+  $~ a [2]%Str = ["/proc/self/exe", "die"]
+  $ r %Run = run(&a[0], 2, OS_LONG)!
+  ps("run: sig ")
+  pn(r.sig)
+  ps(" code ")
+  pn(r.code)
+  ps(" timed_out ")
+  pnl(s64(r.timed_out))
+  s = os_new()
+  os_feed(&s, r.out.p, r.out.n)
+  os_tell("run: its output", &s, 50000)
+
+  ; the reader is killed while write_all waits for room; the signal is ignored
+  $~ p [2]s32
+  os_pipe(&p[0], 4096)
+  $ rk s64 = os_kid()
+  ? rk == 0 {
+    os_shut(s64(p[1]))
+    \0(s64(p[0]), &buf[0], 5000)
+    os_rest(20000)
+    \62(\39(), 9)
+  }
+  os_shut(s64(p[0]))
+  os_plain(13, 1)
+  say("write_all to a killed reader", num(write_all(s64(p[1]), d, 1000000)))
+  os_plain(13, 0)
+  os_shut(s64(p[1]))
+  os_end(rk)
+  ^ %Res|Ok(0)
+}
+
+@ waited (k s64) %Res<s64, s64> {
+  $ w %Waited = wait4(k, 0)!
+  ^ %Res|Ok(w.code)
+}
+
+; close fd so that the peer gets a reset
+@ reset (fd s64) v {
+  $~ now [2]s32 = [1, 0]
+  \54(fd, 1, 13, &now, 8)
+  fc(fd)
+  ^
+}
+
+@ line (c *%Conn) v {
+  ps("closed: conn_line ")
+  ?? conn_line(c) {
+    |Ok(t) {
+      ps(t)
+      nl()
+    }
+    |Err(e) {
+      pnl(e)
+    }
+  }
+  ^
+}
+
+@ sockets (d *u8) %Res<s64, s64> {
+  $ l s64 = tcp_listen("127.0.0.1", 0)!
+  $ port s64 = tcp_port(l)!
+  $~ buf [3000]u8
+
+  ; an orderly close: every byte, then 0, again and again
+  $~ a s64 = tcp_dial("127.0.0.1", port, OS_LONG)!
+  $~ b0 s64 = tcp_accept(l, OS_LONG)!
+  tcp_send(b0, d, 1000, OS_LONG)!
+  fc(b0)
+  $~ s %OsSum = os_new()
+  * 1 {
+    $ n s64 = tcp_read(a, &buf[0], 3000, OS_LONG)!
+    ? n == 0 {
+      *<
+    }
+    os_feed(&s, &buf[0], n)
+  }
+  os_tell("closed: tcp_read", &s, 1000)
+  say("closed: tcp_read again", num(tcp_read(a, &buf[0], 3000, OS_LONG)))
+  fc(a)
+  $~ c %Conn = conn_dial("127.0.0.1", port, OS_LONG)!
+  b0 = tcp_accept(l, OS_LONG)!
+  tcp_send(b0, "one\ntw".p, 6, OS_LONG)!
+  fc(b0)
+  line(&c)
+  line(&c)
+  line(&c)
+  conn_close(&c)
+
+  ; a reset
+  a = tcp_dial("127.0.0.1", port, OS_LONG)!
+  reset(tcp_accept(l, OS_LONG)!)
+  say("reset: tcp_read", num(tcp_read(a, &buf[0], 3000, OS_LONG)))
+  fc(a)
+  c = conn_dial("127.0.0.1", port, OS_LONG)!
+  reset(tcp_accept(l, OS_LONG)!)
+  line_err(&c)
+  conn_close(&c)
+  a = tcp_dial("127.0.0.1", port, OS_LONG)!
+  reset(tcp_accept(l, OS_LONG)!)
+  $ e1 s64 = num(tcp_send(a, d, 1000, OS_LONG))
+  say("reset: tcp_send fails", s64((e1 == -104) || (e1 == -32)))
+  say("reset: tcp_send again", num(tcp_send(a, d, 1000, OS_LONG)))
+  fc(a)
+
+  ; a peer that is killed while this side sends, and one killed while this side reads
+  * side 0 2 {
+    $ k s64 = os_kid()
+    ? k == 0 {
+      $ fd s64 = tcp_dial("127.0.0.1", port, OS_LONG)!
+      ? side == 0 {
+        tcp_read(fd, &buf[0], 3000, OS_LONG)!
+      } : {
+        tcp_send(fd, d, 3000, OS_LONG)!
+      }
+      os_rest(20000)
+      \62(\39(), 9)
+    }
+    b0 = tcp_accept(l, OS_LONG)!
+    ? side == 0 {
+      ; more than the two buffers hold, so it is still sending when the peer dies
+      $ e s64 = num(tcp_send(b0, d, 4000000, OS_LONG))
+      $ e2 s64 = num(tcp_send(b0, d, 4000000, OS_LONG))
+      $ e3 s64 = num(tcp_send(b0, d, 4000000, OS_LONG))
+      say("killed peer: tcp_send fails", s64((e3 == -104) || (e3 == -32)))
+    } : {
+      $~ got s64 = 0
+      $~ n s64 = 1
+      * n > 0 {
+        n = num(tcp_read(b0, &buf[0], 3000, OS_LONG))
+        got += max(n, 0)
+      }
+      say("killed peer: tcp_read ends", s64((n == 0) && (got == 3000)))
+    }
+    fc(b0)
+    os_end(k)
+  }
+  fc(l)
+  say("nobody listens any more", num(tcp_dial("127.0.0.1", port, OS_LONG)))
+  ^ %Res|Ok(0)
+}
+
+@ line_err (c *%Conn) v {
+  ?? conn_line(c) {
+    |Ok(t) {
+      say("reset: conn_line gave a line of", t.n)
+    }
+    |Err(e) {
+      say("reset: conn_line", e)
+    }
+  }
+  ^
+}
+
+@! () s64 {
+  os_dog(OS_DOG)
+  $ d *u8 = os_fill(4000000)
+  ? argc() == 2 {
+    write_all(1, d, 50000)
+    \62(\39(), 9)
+  }
+  $ e s64 = num(pipes(d))
+  say("all of it", e + num(sockets(d)))
+  ^ 0
+}

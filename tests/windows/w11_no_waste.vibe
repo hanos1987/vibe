@@ -1,0 +1,267 @@
+; what is used once is given back: calls on files that give the program nothing to keep, 400 children and 400 jobs, requests,
+; replies, events and messages. alloc() has no free, so its word may not move at all; nor may the number of things
+; of the system that are held; and the memory that Windows counts stays the same but for a little
+; out: files: kept 0, open 0, grown 0
+; out: read_file of 1 byte: 2000 times in less than 1 MB 1
+; out: a tree made and removed: kept 0, open 0, grown 0
+; out: children: kept 0, open 0, grown 0
+; out: children that do not start: kept 0, open 0, grown 0
+; out: jobs: kept 0, open 0, grown 0
+; out: run_shared: kept 0, open 0, grown 0
+; out: requests and replies: kept 0, open 0, grown 0
+; out: events: kept 0, open 0, grown 0
+; out: messages: kept 0, open 0, grown 0
+; out: all of them right 1
+; exit: 0
+<<"fs.vibe"
+<<"jobs.vibe"
+<<"sse.vibe"
+<<"ws.vibe"
+<<"heap.vibe"
+<<"help.vibe"
+
+$~ top %Str = ""
+$~ file %Str = ""
+$~ wrong s64 = 0
+
+; f may not hold on to anything once it has run a few times
+@ grow (what %Str, n s64, f @() v) v {
+  ; Wine takes about 50 ms to start a program and 1 ms for a file
+  $~ times = n
+  ? on_wine() {
+    times = n / 4
+  }
+  * i 0 (min(times, 100) + 10) {
+    f()
+  }
+  $ k s64 = kept()
+  $ h s64 = handles()
+  $ m s64 = mem_kb()
+  * i 0 times {
+    f()
+  }
+  ; steps of 256 KB: a hundred calls that each lose 4 KB would show
+  $ k2 s64 = kept() - k
+  $~ h2 s64 = 1
+  $~ m2 s64 = 0
+  ; a thread is still on its way out for a moment after join
+  * i 0 40 {
+    ? (h2 + m2) > 0 {
+      h2 = max(handles() - h, 0)
+      m2 = max(mem_kb() - m, 0) / 256
+      ? (h2 + m2) > 0 {
+        nap(50)
+      }
+    }
+  }
+  \print("{}: kept {}, open {}, grown {}\n", what, k2, h2, m2)
+}
+
+@ on_files () v {
+  $ no %Str = "/no/such/folder/at/all"
+  exists(file)
+  err(stat(file))
+  err(lstat(no))
+  ?? open_fd(file, O_RDONLY, 0) {
+    |Ok(fd) {
+      fc(fd)
+    }
+    |Err(e) {
+      wrong += 1
+    }
+  }
+  err(mkdirp(top))
+  wrong += s64(err(write_file(file, "x")) != 0)
+  wrong += s64(err(rename(file, file)) != 0)
+  err(rmdir(no))
+  err(unlink(no))
+  err(read_file(top))
+}
+
+; what read_file gives is kept, but only that: it used to be a block of 4 KB or more for each file
+@ small () v {
+  * i 0 100 {
+    wrong += s64(err(read_file(file)) != 0)
+  }
+  $ m s64 = mem_kb()
+  * i 0 2000 {
+    err(read_file(file))
+  }
+  \print("read_file of 1 byte: 2000 times in less than 1 MB {}\n", (mem_kb() - m) < 1024)
+}
+
+$~ one %Str = ""
+$~ three %Str = ""
+
+@ on_trees () v {
+  wrong += s64(err(mkdirp(three)) != 0)
+  wrong += s64(err(rmtree(one)) != 0)
+}
+
+$~ long [8000]u8
+$~ words [3]%Str
+$~ gone [2]%Str
+
+@ command () %Cmd {
+  words[0] = me()
+  words[1] = "say"
+  words[2] = %Str{ p: &long[0], n: 8000 }
+  ^ %Cmd{ argv: &words[0], nargv: 3, envs: *%Str(0), nenvs: 0, cwd: top, timeout_ms: 60000 }
+}
+
+@ on_children () v {
+  ?? pspawn(command()) {
+    |Ok(r) {
+      wrong += s64((r.code != 3) || (r.out.n != 5000) || (r.err.n != 3))
+      del(r.out.p)
+      del(r.err.p)
+    }
+    |Err(e) {
+      wrong += 1
+    }
+  }
+}
+
+@ on_nobody () v {
+  gone[0] = "no-such-program-of-vibe"
+  gone[1] = words[2]
+  wrong += s64(err(run(&gone[0], 2, 0)) != -2)
+  gone[0] = words[0]
+  gone[1] = "a\0b"
+  wrong += s64(err(run(&gone[0], 2, 0)) != -22)
+}
+
+@ on_jobs () v {
+  $~ jobs [4]%Cmd
+  $~ res [4]%JobRes
+  * i 0 4 {
+    jobs[i] = command()
+  }
+  jobs[3].argv = &gone[0]
+  gone[0] = "no-such-program-of-vibe"
+  gone[1] = "x"
+  jobs[3].nargv = 2
+  err(jobs_run(&jobs[0], 4, 3, &res[0]))
+  * i 0 4 {
+    ? i < 3 {
+      wrong += s64((res[i].code != 3) || (res[i].out.n != 5000) || (res[i].spawn_err != 0))
+    }
+    del(res[i].out.p)
+    del(res[i].errs.p)
+  }
+  wrong += s64(res[3].spawn_err != -2)
+}
+
+@ on_shared () v {
+  wrong += s64(run_shared("no such file of w11") != -2)
+}
+
+@ round () %Res<b, s64> {
+  $~ a %Conn
+  $~ b %Conn
+  net_pair(&a, &b, 20000)
+  ~ conn_close(&a)
+  ~ conn_close(&b)
+  http_send(&a, "POST", "example.org", "/a/path/of/some/length?with=a&query=too", "X-One: 1\r\nX-Two: 2\r\n", "the body")!
+  $~ q %Req = http_req(&b)!
+  $ got %Str = body_all(&q.body)!
+  http_reply(&b, 200, "OK", "X-Kind: test\r\n", got)!
+  $~ r %Resp = http_head(&a)!
+  $ back %Str = body_all(&r.body)!
+  $ ok b = (back == "the body") && (q.path == "/a/path/of/some/length?with=a&query=too") && (r.reason == "OK")
+  del(got.p)
+  del(back.p)
+  req_free(&q)
+  resp_free(&r)
+  ^ %Res|Ok(ok)
+}
+
+@ on_requests () v {
+  ?? round() {
+    |Ok(ok) {
+      wrong += s64(!ok)
+    }
+    |Err(e) {
+      wrong += 1
+    }
+  }
+}
+
+$~ here %Conn
+$~ far %Conn
+$~ sse %Sse
+$~ web %Ws
+
+@ nothing (ctx *u8, e *%SseEv) v {
+}
+
+@ on_events () v {
+  $~ t [4096]u8
+  err(sse_event(&here, "name", "12", "some data of an event"))
+  ?? conn_read(&far, &t[0], 4096) {
+    |Ok(k) {
+      sse_feed(&sse, &t[0], k, @nothing, *u8(0))
+    }
+    |Err(e) {
+      wrong += 1
+    }
+  }
+}
+
+; a message in fragments with a ping between them, and an answer
+@ on_messages () v {
+  $ s %Str = "\x01\x03hel\x89\x02hi\x80\x02lo"
+  err(conn_send(&far, s.p, s.n))
+  ?? ws_recv(&web, 20000) {
+    |Ok(m) {
+      wrong += s64(!seq(m.data, "hello"))
+      del(m.data.p)
+    }
+    |Err(e) {
+      wrong += 1
+    }
+  }
+  err(ws_send(&web, WS_TEXT, "answer".p, 6))
+  $~ t [100]u8
+  err(conn_read(&far, &t[0], 100))
+}
+
+@! () s64 {
+  ? argc() > 1 {
+    $~ t [5000]u8
+    set(&t[0], `a, 5000)
+    wr(1, &t[0], 5000)
+    wr(2, &t[0], 3)
+    ^ 3
+  }
+  ?? tmpdir("vibe-w11") {
+    |Ok(d) {
+      top = d
+    }
+    |Err(e) {
+      ^ 1
+    }
+  }
+  set(&long[0], `x, 8000)
+  file = pjoin(top, "a file with a name that is long enough to fill a lot of memory in a few hundred calls")
+  one = pjoin(top, "one")
+  three = pjoin(top, "one/two/three")
+  err(write_file(file, "x"))
+  grow("files", 2000, @on_files)
+  small()
+  grow("a tree made and removed", 1000, @on_trees)
+  grow("children", 400, @on_children)
+  grow("children that do not start", 400, @on_nobody)
+  grow("jobs", 100, @on_jobs)
+  grow("run_shared", 400, @on_shared)
+  grow("requests and replies", 3000, @on_requests)
+  net_pair(&here, &far, 20000)
+  grow("events", 20000, @on_events)
+  conn_close(&far)
+  net_pair(&here, &far, 20000)
+  web.cn = here
+  grow("messages", 20000, @on_messages)
+  err(rmtree(top))
+  \print("all of them right {}\n", wrong == 0)
+  ^ 0
+}

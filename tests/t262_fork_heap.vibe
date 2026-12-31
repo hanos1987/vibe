@@ -1,0 +1,168 @@
+; Two threads ask for memory and give it back all the time while the main thread forks; then one thread does that
+; while a signal handler forks. A child has only the thread that forked, and may use new and del like its parent.
+; Before, a child that was forked while the heap's lock was held waited for it forever.
+; out: threads: 0 bad children
+; out: handler: 0 bad children
+; out: memory in the parent: good
+; exit: 0
+<<"lib/os_no.vibe"
+<<"heap.vibe"
+<<"thread.vibe"
+
+$~ stop s64 = 0
+$~ rounds s64 = 0
+
+; the lists hold free blocks of their size and end, and new blocks don't overlap
+@ heap_good () b {
+  * i 0 HCLASSES {
+    $~ p *u8 = hfree[i]
+    $~ n = 0
+    * p != *u8(0) {
+      n += 1
+      ? (*s64(p)[0] != i) || (n > 1000000) {
+        ^ 0
+      }
+      p = *u8(*s64(p + 16)[0])
+    }
+  }
+  $~ at [60]*u8
+  * i 0 60 {
+    $ n = 8 << (i % 10)
+    at[i] = new(n)
+    ? at[i] == *u8(0) {
+      ^ 0
+    }
+    set(at[i], u8(i + 1), n)
+  }
+  * i 0 60 {
+    * k 0 (8 << (i % 10)) {
+      ? at[i][k] != u8(i + 1) {
+        ^ 0
+      }
+    }
+    del(at[i])
+  }
+  ^ 1
+}
+
+@ churn (x s64) v {
+  $ p = new(40)
+  $ q = new(500 + (x & 4095))
+  p[0] = 1
+  q[0] = 2
+  del(p)
+  del(q)
+}
+
+@ busy (a s64) v {
+  $~ x = a
+  * \load(&stop) == 0 {
+    x = (x * 6364136223846793005) + 1
+    churn(x >> 40)
+    \xadd(&rounds, 1)
+  }
+}
+
+; a child ends with 0 when its heap works, and with 1 when it had to start with empty lists
+@ kid_ends () v {
+  os_dog(20)                         ; so that one that hangs is gone soon after its parent
+  $~ some b = 0
+  * i 0 HCLASSES {
+    some = some || (hfree[i] != *u8(0))
+  }
+  ? !heap_good() {
+    ex(2)
+  }
+  ex(\select(1, 0, some))
+}
+
+$~ bad s64 = 0
+$~ fresh s64 = 0
+
+@ kid_done (k s64) v {
+  ; a child needs a few ms
+  $ c = os_end_ms(k, 5000)
+  bad += s64((c != 0) && (c != 1))
+  fresh += s64(c == 1)
+}
+
+@ told (label %Str) v {
+  ps(label)
+  pn(bad)
+  println(" bad children")
+  ? argc() > 1 {
+    ps("empty lists: ")
+    pnl(fresh)
+  }
+  bad = 0
+  fresh = 0
+}
+
+$$ FORKS s64 = 200
+$~ kids [FORKS]s64
+$~ made s64 = 0
+$~ is_kid s64 = 0
+
+@ on_tick (sig s64) v {
+  ? (is_kid != 0) || (made == FORKS) {
+    ^
+  }
+  $ k = fork()
+  ? k == 0 {
+    ; one half ends here, the other half goes on with the call that the signal came into
+    ? (made & 1) == 0 {
+      kid_ends()
+    }
+    is_kid = 1
+    os_dog(20)
+    ^
+  }
+  kids[made] = k
+  \store(&made, made + 1)
+}
+
+@! () s64 {
+  os_dog(OS_DOG)
+  $ a = spawn(@busy, 1)
+  $ b = spawn(@busy, 2)
+  * \load(&rounds) < 1000 {
+    \24()
+  }
+  * i 0 FORKS {
+    ? bad < 3 {
+      $ k = fork()
+      ? k == 0 {
+        kid_ends()
+      }
+      kid_done(k)
+    }
+  }
+  \store(&stop, 1)
+  join(a)
+  join(b)
+  told("threads: ")
+
+  os_on(OS_SIGTICK, @on_tick)
+  $ t = os_tick(1000)
+  $~ x = 1
+  * \load(&made) < FORKS {
+    x = (x * 6364136223846793005) + 1
+    churn(x >> 40)
+    ? \load(&is_kid) != 0 {
+      kid_ends()
+    }
+  }
+  os_tock(t)
+  * i 0 FORKS {
+    ? bad < 3 {
+      kid_done(kids[i])
+    } : {
+      \62(kids[i], 9)
+      os_end(kids[i])
+    }
+  }
+  told("handler: ")
+  ps("memory in the parent: ")
+  println(\select("bad", "good", heap_good()))
+  ^ 0
+}
