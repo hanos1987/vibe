@@ -81,7 +81,8 @@
   ^ bstr(&b)
 }
 
-; the folder of the runtime files: vibelang/web next to this binary's checkout, else /opt/vibe
+; the folder of the runtime files: vibelang/web next to this binary, else the one
+; beside the library, which VIBE_LIB can name
 @ cw_webdir () %Str {
   $ exe %Str = sc_self()
   ? exe.n > 0 {
@@ -90,7 +91,7 @@
       ^ cand
     }
   }
-  ^ "/opt/vibe/vibelang/web"
+  ^ norm(pjoin(sc_stdlib(), "../web"))
 }
 
 ; the page: the template with the head, the canvas and the script put in, in that order

@@ -21,7 +21,7 @@ if [ ! -f "$native" ] || [ ! -x "$native" ]; then
     trap 'exit 130' INT
     trap 'exit 143' TERM
     if ! (
-        export VIBE_LIB="$root/vibelang/stdlib"
+        export VIBE_LIB="$root/vibelang/stdlib" VIBE_LIB_ANY=1
         "$root/bootstrap/vibec-seed" "$root/bootstrap/bootstrap.vibe" -o "$work/bootstrap" &&
         "$work/bootstrap" --root "$root" --work "$work"
     ) > "$work/build.log" 2>&1; then

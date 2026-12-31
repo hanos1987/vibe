@@ -178,13 +178,14 @@ $ sha_k [64]u32 = [
 
 ; ---- running compilers -----------------------------------------------------
 
-; run av[0] with the rest of av, this process's environment and VIBE_LIB set to lib
+; run av[0] with the rest of av, this process's environment and VIBE_LIB set to lib. The seed is an older compiler
+; than the library, so VIBE_LIB_ANY is set, too
 @ run_vibe (av *%Str, nav s64, lib %Str) %Res<%Run, s64> {
   $~ ne s64 = 0
   * envp(ne) != *u8(0) {
     ne += 1
   }
-  $~ ev *%Str = *%Str(alloc(((ne + 1) * #%Str)))
+  $~ ev *%Str = *%Str(alloc(((ne + 2) * #%Str)))
   $~ k s64 = 0
   * i 0 ne {
     $ e *u8 = envp(i)
@@ -195,7 +196,8 @@ $ sha_k [64]u32 = [
     }
   }
   ev[k] = fs_cat("VIBE_LIB=", lib)
-  k += 1
+  ev[k + 1] = "VIBE_LIB_ANY=1"
+  k += 2
   ^ pspawn(%Cmd{ argv: av, nargv: nav, envs: ev, nenvs: k, cwd: %Str{ p: *u8(0), n: 0 }, timeout_ms: BOOT_TIMEOUT_MS })
 }
 

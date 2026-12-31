@@ -344,10 +344,36 @@ $~ os_lib %Str = ""
   ^ %Str{ p: buf, n: n }
 }
 
+; the version of this compiler; vibelang/stdlib/VERSION has the same text
+@ vibec_version () %Str {
+  ^ "0.6.0"
+}
+
+; stops when lib isn't the library of this compiler: with another one a program can build and then crash.
+; VIBE_LIB_ANY=1 lets it through, to build the next compiler with this one
+@ sc_lib_check (lib %Str) %Str {
+  ? env("VIBE_LIB_ANY").n > 0 {
+    ^ lib
+  }
+  $~ have = "no version"
+  ?? read_file(pjoin(lib, "VERSION")) {
+    |Ok(t) {
+      have = strim(t)
+    }
+    |Err(e) {
+    }
+  }
+  ? have != vibec_version() {
+    \eprint("vibec: this is vibec {}, but its library is another one ({}): {}\n", vibec_version(), have, lib)
+    ex(2)
+  }
+  ^ lib
+}
+
 ; the standard library folder: VIBE_LIB when it is set, and it must then be a folder (the
 ; compile stops otherwise; an empty value counts as unset); else the vibelang/stdlib folder
-; next to this binary (<dir of /proc/self/exe>/../vibelang/stdlib); else the checkout at
-; /opt/vibe; else the system folders. The last one is returned even when it is missing.
+; next to this binary (<dir of /proc/self/exe>/../vibelang/stdlib); else the system folders. When
+; there is none, the one next to the binary is returned, and the first include says it isn't there.
 @ sc_stdlib () %Str {
   $ lib %Str = env("VIBE_LIB")
   ? (lib.p != *u8(0)) && (lib.n > 0) {
@@ -355,23 +381,21 @@ $~ os_lib %Str = ""
       \eprint("vibec: VIBE_LIB is not a folder: {}\n", lib)
       ex(2)
     }
-    ^ lib
+    ^ sc_lib_check(lib)
   }
+  $~ own = "/usr/lib/vibe/lib"
   $ exe %Str = sc_self()
   ? exe.n > 0 {
-    $ cand %Str = norm(pjoin(dirname(exe), "../vibelang/stdlib"))
-    ? sc_isdir(cand) {
-      ^ cand
+    own = norm(pjoin(dirname(exe), "../vibelang/stdlib"))
+    ? sc_isdir(own) {
+      ^ sc_lib_check(own)
     }
   }
-  ? sc_isdir("/opt/vibe/vibelang/stdlib") {
-    ^ "/opt/vibe/vibelang/stdlib"
-  }
   ? sc_isdir("/usr/lib/vibe/lib") {
-    ^ "/usr/lib/vibe/lib"
+    ^ sc_lib_check("/usr/lib/vibe/lib")
   }
   ? sc_isdir("/usr/local/lib/vibe/lib") {
-    ^ "/usr/local/lib/vibe/lib"
+    ^ sc_lib_check("/usr/local/lib/vibe/lib")
   }
-  ^ "/opt/vibe/vibelang/stdlib"
+  ^ own
 }
