@@ -1,0 +1,69 @@
+; Shared part of the tests in this folder: what a Mac has in place of /dev/full and of a file in
+; memory. Everything else comes from tests/lib/os_no.vibe.
+<<"../lib/os_no.vibe"
+<<"fs.vibe"
+
+; from now on no file of this process and its children can grow past n bytes: a write that would
+; gives EFBIG (-27). Pipes, sockets and /dev/null are not files that grow; the test's own output has
+; to be a pipe, as tests/run_macos.py has it
+@ room (n s64) v {
+  os_plain(25, 1)
+  os_limit(1, n)
+}
+
+; a folder of its own for the test, or the end of the program. /tmp is a link to /private/tmp on a
+; Mac, and the kernel counts what the link says as a part of the path: the longest path only fits
+; without it
+@ folder () %Str {
+  ?? tmpdir("vibe-mac") {
+    |Ok(d) {
+      ? exists("/private/tmp") {
+        ^ fs_cat("/private", d)
+      }
+      ^ d
+    }
+    |Err(e) {
+      \eprint("no folder: {}\n", e)
+      ex(90)
+    }
+  }
+  ^ ""
+}
+
+; a new file that has no name any more: it goes away with the last file number for it
+@ no_name (dir %Str) s64 {
+  $ p %Str = fs_cat(dir, "/no_name")
+  $ fd s64 = \2(p.p, O_RDWR | O_CREAT | O_TRUNC, 384)
+  \87(p.p)
+  ^ fd
+}
+
+@ num (r %Res<s64, s64>) s64 {
+  ?? r {
+    |Ok(n) {
+      ^ n
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+  ^ 0
+}
+
+@ snum (r %Res<%Str, s64>) s64 {
+  ?? r {
+    |Ok(s) {
+      ^ s.n
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+  ^ 0
+}
+
+@ say (what %Str, x s64) v {
+  ps(what)
+  ps(" ")
+  pnl(x)
+}

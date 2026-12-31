@@ -1,0 +1,95 @@
+; A named pipe opens when its other side comes. Signals that arrive meanwhile, one every 0.3 ms and
+; none restarting the call, don't end the wait of read_file, write_file and fall. Before, read_file and
+; write_file gave Err(-4), and fall looked as if the file were missing.
+; out: read_file: over the pipe
+; out: arrived: over the pipe
+; out: write_file: 13
+; out: fall: over the pipe
+; exit: 0
+<<"lib/os_no.vibe"
+<<"fs.vibe"
+
+$ TEXT %Str = "over the pipe"
+
+; what a call gave: its text, or the error as a number
+@ told (label %Str, r %Res<%Str, s64>) v {
+  ps(label)
+  ?? r {
+    |Ok(s) {
+      println(s)
+    }
+    |Err(e) {
+      pnl(e)
+    }
+  }
+}
+
+; a child that comes to the other side of f after 100 ms: it writes to it, or passes on what it reads
+@ late (f %Str, reads b) s64 {
+  $ k s64 = os_kid()
+  ? k == 0 {
+    os_rest(100000)
+    ? reads {
+      told("arrived: ", read_file(f))
+    } : {
+      write_file(f, TEXT)
+    }
+    ex(0)
+  }
+  ^ k
+}
+
+@! () s64 {
+  os_dog(OS_DOG)
+  ?? tmpdir("t261") {
+    |Ok(d) {
+      $ f %Str = pjoin(d, "fifo")
+      \133(f.p, 4480, 0)                ; mknod: a FIFO, mode 600
+      os_tick_on()
+
+      $~ k s64 = late(f, 0)
+      $~ t s64 = os_tick(300)
+      told("read_file: ", read_file(f))
+      os_tock(t)
+      \62(k, 9)
+      os_end(k)
+
+      k = late(f, 1)
+      t = os_tick(300)
+      $ r %Res<s64, s64> = write_file(f, TEXT)
+      os_tock(t)
+      ; the child prints first; without a writer it would wait for ever
+      ?? r {
+        |Ok(n) {
+        }
+        |Err(e) {
+          \62(k, 9)
+        }
+      }
+      os_end(k)
+      ps("write_file: ")
+      ?? r {
+        |Ok(n) {
+          pnl(n)
+        }
+        |Err(e) {
+          pnl(e)
+        }
+      }
+
+      k = late(f, 0)
+      t = os_tick(300)
+      $ s %Str = fall(f.p)
+      os_tock(t)
+      ps("fall: ")
+      println(\select("nothing", s, s.p != *u8(0)))
+      \62(k, 9)
+      os_end(k)
+      rmtree(d)
+    }
+    |Err(_) {
+      println("tmpdir gave an error")
+    }
+  }
+  ^ 0
+}

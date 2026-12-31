@@ -1,0 +1,212 @@
+; no more file numbers, no more processes, no more memory: each limit is set in a child of its
+; own. Every call must say so with its error, give back what it had already opened, and work
+; again once there is room.
+; out: no file numbers: read_file -24
+; out: no file numbers: write_file -24
+; out: no file numbers: ls -24
+; out: no file numbers: tcp_listen -24
+; out: no file numbers: tcp_dial -24
+; out: no file numbers: tcp_accept -24
+; out: room again: the connection was kept 1
+; out: one file number: read_file, five times 1
+; out: run with 0 file numbers -24, free as before 1
+; out: run with 1 file numbers -24, free as before 1
+; out: run with 2 file numbers -24, free as before 1
+; out: run with 3 file numbers -24, free as before 1
+; out: run with 4 file numbers -24, free as before 1
+; out: run with 5 file numbers 7, free as before 1
+; out: children left over 0
+; out: no processes: fork -11
+; out: no processes: run -11, free as before 1
+; out: no processes: spawn gives 0 1
+; out: no processes: parallel_blocks 0, blocks done 40
+; out: no memory: mm gives 0 1
+; out: no memory: spawn gives 0 1
+; out: no memory: conn_open -12, free as before 1
+; out: children 0 0 0
+; exit: 0
+<<"lib/os_no.vibe"
+<<"net.vibe"
+<<"proc.vibe"
+<<"parallel.vibe"
+
+@ num (r %Res<s64, s64>) s64 {
+  ?? r {
+    |Ok(n) {
+      ^ n
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+  ^ 0
+}
+
+@ snum (r %Res<%Str, s64>) s64 {
+  ?? r {
+    |Ok(t) {
+      ^ t.n
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+  ^ 0
+}
+
+@ say (what %Str, x s64) v {
+  ps(what)
+  ps(" ")
+  pnl(x)
+  ^
+}
+
+; the exit code of a small program that ends with 7, or the error
+@ run7 () s64 {
+  $~ a [3]%Str = ["/bin/sh", "-c", "exit 7"]
+  ?? run(&a[0], 3, OS_LONG) {
+    |Ok(r) {
+      ^ r.code + (r.sig * 1000)
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+  ^ 0
+}
+
+@ and_free (x s64, free s64) v {
+  pn(x)
+  ps(", free as before ")
+  pnl(s64(os_free_fd() == free))
+  ^
+}
+
+@ file_numbers () %Res<s64, s64> {
+  $ l s64 = tcp_listen("127.0.0.1", 0)!
+  $ port s64 = tcp_port(l)!
+  $ mem s64 = os_memfile()
+  $ out %Str = os_path(mem)
+  ; a connection that waits to be accepted
+  $ far s64 = tcp_dial("127.0.0.1", port, OS_LONG)!
+  tcp_send(far, "x".p, 1, OS_LONG)!
+  ; no holes in the numbers, so the limit says exactly how many are left
+  $ free s64 = os_free_fd()
+  \436(free, 0x7fffffff, 0)
+  os_limit(7, free)
+  say("no file numbers: read_file", snum(read_file("/proc/version")))
+  say("no file numbers: write_file", num(write_file(out, "x")))
+  ?? ls("/proc/self") {
+    |Ok(e) {
+      say("no file numbers: ls", e.n)
+    }
+    |Err(e) {
+      say("no file numbers: ls", e)
+    }
+  }
+  say("no file numbers: tcp_listen", num(tcp_listen("127.0.0.1", 0)))
+  say("no file numbers: tcp_dial", num(tcp_dial("127.0.0.1", port, OS_LONG)))
+  say("no file numbers: tcp_accept", num(tcp_accept(l, OS_LONG)))
+  os_limit(7, free + 1)
+  $ near s64 = tcp_accept(l, OS_LONG)!
+  $~ buf [8]u8
+  say("room again: the connection was kept", tcp_read(near, &buf[0], 8, OS_LONG)!)
+  fc(near)
+  $~ fine s64 = 0
+  * i 0 5 {
+    fine += s64(snum(read_file("/proc/version")) > 0)
+  }
+  say("one file number: read_file, five times", s64(fine == 5))
+  * room 0 6 {
+    os_limit(7, free + room)
+    $ r s64 = run7()
+    ps("run with ")
+    pn(room)
+    ps(" file numbers ")
+    ; os_free_fd needs a number itself
+    os_limit(7, free + 6)
+    and_free(r, free)
+  }
+  $~ st s32 = 0
+  say("children left over", s64(\61(-1, &st, 1, 0) != -10))
+  ^ %Res|Ok(0)
+}
+
+$~ blocks_done s64 = 0
+
+@ block (context s64, i s64, worker s64) b {
+  \xadd(&blocks_done, 1)
+  ^ 1
+}
+
+@ processes () s64 {
+  ; root has no such limit: become a user that has nothing running. As another user this fails,
+  ; and the limit holds anyway.
+  \105(61234)
+  ? os_limit(6, 0) < 0 {
+    ^ 1
+  }
+  $ free s64 = os_free_fd()
+  $ k s64 = fork()
+  ? k == 0 {
+    ex(0)
+  }
+  say("no processes: fork", k)
+  ps("no processes: run ")
+  and_free(run7(), free)
+  say("no processes: spawn gives 0", s64(spawn(@nothing, 0) == *%Thread(0)))
+  ps("no processes: parallel_blocks ")
+  pn(parallel_blocks(40, 4, 0, @block))
+  ps(", blocks done ")
+  pnl(blocks_done)
+  ^ 0
+}
+
+@ nothing (x s64) v {
+  ^
+}
+
+@ memory () s64 {
+  $ free s64 = os_free_fd()
+  $ fd s64 = \32(0)
+  ; what is mapped stays, nothing more can be
+  os_limit(9, 0)
+  say("no memory: mm gives 0", s64(mm(4096) == *u8(0)))
+  say("no memory: spawn gives 0", s64(spawn(@nothing, 0) == *%Thread(0)))
+  ps("no memory: conn_open ")
+  $~ r s64 = 0
+  ?? conn_open(fd, 100) {
+    |Ok(c) {
+    }
+    |Err(e) {
+      r = e
+    }
+  }
+  and_free(r, free)
+  ^ 0
+}
+
+@! () s64 {
+  os_dog(OS_DOG)
+  $~ e [3]s64
+  * i 0 3 {
+    $ k s64 = os_kid()
+    ? k == 0 {
+      ? i == 0 {
+        ex(-num(file_numbers()))
+      }
+      ? i == 1 {
+        ex(processes())
+      }
+      ex(memory())
+    }
+    e[i] = os_end(k)
+  }
+  ps("children ")
+  pn(e[0])
+  ps(" ")
+  pn(e[1])
+  ps(" ")
+  pnl(e[2])
+  ^ 0
+}

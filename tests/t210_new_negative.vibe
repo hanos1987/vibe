@@ -1,0 +1,40 @@
+; heap.vibe: a block of a negative size can't be had: new and renew give 0, as for a size that is out of reach. new(-100)
+; used to be a block of 16 bytes, which the caller then wrote past. renew never makes a block smaller, so a negative
+; size leaves a block that is there as it is
+; out: new 1 1 1 1 1
+; out: small 1 1
+; out: renew of nothing 1 1
+; out: renew of a block 1 7 1
+<<"heap.vibe"
+
+@ none (n s64) v {
+  ps(" ")
+  pn(s64(new(n) == *u8(0)))
+}
+
+@! () s64 {
+  ps("new")
+  none(-1)
+  none(-15)
+  none(-16)
+  none(-100)
+  none(1 << 63)
+  ps("\nsmall ")
+  pn(s64(new(0) != *u8(0)))
+  ps(" ")
+  pnl(s64(new(1) != *u8(0)))
+  ps("renew of nothing ")
+  pn(s64(renew(*u8(0), -1) == *u8(0)))
+  ps(" ")
+  pnl(s64(renew(*u8(0), 1 << 63) == *u8(0)))
+  $ p *u8 = new(8)
+  p[7] = 7
+  $ q *u8 = renew(p, -5)
+  ps("renew of a block ")
+  pn(s64(p == q))
+  ps(" ")
+  pn(s64(q[7]))
+  ps(" ")
+  pnl(s64(cap_of(q) >= 8))
+  ^ 0
+}

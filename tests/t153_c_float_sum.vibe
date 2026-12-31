@@ -1,0 +1,57 @@
+; A float sum in a loop is rounded at each step. gcc 13.3 -O2 worked it out as start + n * step, rounded once, when it knew
+; all three and the loop stood in another loop
+; out: 40135fa8928a2ae5 bfefffffffffffff 4004000000000003 4003333320000000
+; out: 40135fa8928a2ae5 bfefffffffffffff 4004000000000003 4003333320000000
+<<"std.vibe"
+
+$~ n s64 = 2
+$~ r [16]u64
+
+; the bits of x, or 1 when it is no number: the test is what made gcc ask for the range of the sum
+@ fb (x f64) u64 {
+  ? x != x {
+    ^ 1
+  }
+  ^ \bits(x)
+}
+
+; the sums, for each j, into r
+@ sums (p *u64) v {
+  * j 0 n {
+    $~ v f64 = 0.1
+    * i 0 15 {
+      v += \sqrt(0.1)
+    }
+    p[j * 4] = fb(v)
+    $~ x f64 = 0.7
+    * i 0 17 {
+      x -= 0.1
+    }
+    p[(j * 4) + 1] = fb(x)
+    $~ y f64 = 1.0
+    * i 0 15 {
+      y += 0.1
+    }
+    p[(j * 4) + 2] = fb(y)
+    $~ z f32 = 0.7
+    * i 0 17 {
+      z += 0.1
+    }
+    p[(j * 4) + 3] = fb(f64(z))
+  }
+  ^
+}
+
+@! () s64 {
+  sums(&r[0])
+  * j 0 n {
+    * k 0 4 {
+      px(r[(j * 4) + k])
+      ? k < 3 {
+        ps(" ")
+      }
+    }
+    nl()
+  }
+  ^ 0
+}

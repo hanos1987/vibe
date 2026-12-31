@@ -1,0 +1,117 @@
+; fall reads what has no size as well: a pipe and a file of /proc, whole, also when it comes in
+; pieces and under signals. A pipe gave the null pointer before, as for a missing file, and a file
+; of /proc an empty text. What can't be read at all gives the null pointer.
+; out: a pipe: hello
+; out: an empty pipe: read 1, 0 bytes
+; out: a long pipe in pieces, under signals 300000 whole
+; out: just one block 4095 whole
+; out: one byte more 4096 whole
+; out: a file of /proc has text 1
+; out: a file 300000 whole
+; out: an empty file: read 1, 0 bytes
+; out: NUL at the end 1
+; out: no such file: read 0, 0 bytes
+; out: a folder: read 0, 0 bytes
+; out: a folder of /proc: read 0, 0 bytes
+; out: earlier data is still there 1
+; out: file numbers left as they were 1
+; exit: 0
+<<"lib/os_no.vibe"
+
+$~ ends b = 1      ; every text so far ended with a NUL
+
+@ take (path %Str) %Str {
+  $ t %Str = fall(path.p)
+  ? t.p != *u8(0) {
+    ends = ends && (t.p[t.n] == 0)
+  }
+  ^ t
+}
+
+@ shape (label %Str, t %Str) v {
+  ps(label)
+  ps(": read ")
+  pn(s64(t.p != *u8(0)))
+  ps(", ")
+  pn(t.n)
+  ps(" bytes\n")
+  ^
+}
+
+@ whole (label %Str, t %Str, n s64) v {
+  $~ s %OsSum = os_new()
+  os_feed(&s, t.p, t.n)
+  os_tell(label, &s, n)
+  ^
+}
+
+; fall on a pipe that a child fills with n bytes, 7001 at a time, with rests
+@ piped (d *u8, n s64) %Str {
+  $~ p [2]s32
+  os_pipe(&p[0], 0)
+  $ k s64 = os_kid()
+  ? k == 0 {
+    $~ at s64 = 0
+    * at < n {
+      at += max(0, \1(s64(p[1]), &d[at], min(7001, n - at)))
+      os_rest(500)
+    }
+    ex(0)
+  }
+  os_shut(s64(p[1]))
+  $ t %Str = take(os_path(s64(p[0])))
+  os_shut(s64(p[0]))
+  os_end(k)
+  ^ t
+}
+
+@! () s64 {
+  os_dog(OS_DOG)
+  $ free s64 = os_free_fd()
+  $ d *u8 = os_fill(300000)
+  $ mine *u8 = alloc(16)
+  set(mine, `A, 16)
+
+  ps("a pipe: ")
+  $~ p [2]s32
+  os_pipe(&p[0], 0)
+  \1(s64(p[1]), "hello".p, 5)
+  os_shut(s64(p[1]))
+  ps(take(os_path(s64(p[0]))))
+  nl()
+  os_shut(s64(p[0]))
+  shape("an empty pipe", piped(d, 0))
+  os_tick_on()
+  $ tick s64 = os_tick(300)
+  $ long %Str = piped(d, 300000)
+  os_tock(tick)
+  whole("a long pipe in pieces, under signals", long, 300000)
+  whole("just one block", piped(d, 4095), 4095)
+  whole("one byte more", piped(d, 4096), 4096)
+
+  ps("a file of /proc has text ")
+  pnl(s64(sstarts(take("/proc/self/status"), "Name:")))
+  $ fd s64 = os_memfile()
+  $~ at s64 = 0
+  * at < 300000 {
+    at += \1(fd, &d[at], 300000 - at)
+  }
+  whole("a file", take(os_path(fd)), 300000)
+  os_shut(fd)
+  $ none s64 = os_memfile()
+  shape("an empty file", take(os_path(none)))
+  os_shut(none)
+  ps("NUL at the end ")
+  pnl(s64(ends))
+
+  shape("no such file", take("/proc/no_such_file"))
+  shape("a folder", take("/"))
+  shape("a folder of /proc", take("/proc"))
+
+  set(alloc(16), `B, 16)
+  ps("earlier data is still there ")
+  pnl(s64(mine[0] == `A))
+  ps("file numbers left as they were ")
+  pnl(s64(os_free_fd() == free))
+  ^ 0
+}

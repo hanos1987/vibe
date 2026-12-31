@@ -1,0 +1,545 @@
+; nothing left: no memory, or no file numbers. Every call says so with its error, gives back what it had
+; made, and works again once there is room. The calls that have no error to give end the program with a
+; line on stderr and 1. The limit is one of Windows, taken off again after each call; w24 does it without
+; addresses
+; out: mm 1, new 1, spawn 1
+; out: parallel_blocks without a thread 0, blocks done 40
+; out: inflate: inflate: out of memory
+; out: jparse, many values: out of memory, afterwards 1
+; out: jparse, many members: out of memory, afterwards 1
+; out: jparse, one long string: out of memory, afterwards 1
+; out: jparse, one long number: out of memory, afterwards 1
+; out: jlines: out of memory, afterwards 1
+; out: b64_dec: base64: out of memory, afterwards 1
+; out: body_all -12
+; out: ws_recv -12
+; out: ws_send -12
+; out: run, too much output -12
+; out: jobs_run, too much output -12
+; out: read_file -12
+; out: read_all -12
+; out: conn_open -12
+; out: with memory again: run 7, body [0123456789], message [hello]
+; out: jstr: 1 out of memory
+; out: b64_enc: 1 out of memory
+; out: hexenc: 1 out of memory
+; out: vec: 1 out of memory
+; out: vec of large items: 1 out of memory
+; out: buf: 1 out of memory
+; out: map: 1 out of memory
+; out: imap: 1 out of memory
+; out: omap: 1 out of memory
+; out: intern: 1 out of memory
+; out: no file numbers: read_file -24, write_file -24, ls -24
+; out: no file numbers: tcp_listen -24, tcp_dial -24, tcp_accept -24, run 7
+; out: room again: the connection was kept 1
+; out: one file number: read_file, five times 1
+; out: files of the system left as they were 1
+; exit: 0
+<<"http.vibe"
+<<"ws.vibe"
+<<"jobs.vibe"
+<<"inflate.vibe"
+<<"json.vibe"
+<<"base64.vibe"
+<<"sha256.vibe"
+<<"parallel.vibe"
+<<"coll.vibe"
+<<"no_memory.vibe"
+
+$ BOMB %Str = \embed("../zlib/bomb.z")
+$$ ROOM s64 = 40000000
+
+$~ text %Str = ""
+
+@ num (r %Res<s64, s64>) s64 {
+  ?? r {
+    |Ok(n) {
+      ^ n
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+}
+
+; text n bytes long: head, then unit over and over, then tail
+@ made (n s64, head %Str, unit %Str, tail %Str) %Str {
+  $ p *u8 = mm(n + 100)
+  $~ m s64 = head.n
+  cp(p, head.p, head.n)
+  * m < (n - (unit.n + tail.n)) {
+    cp(p + m, unit.p, unit.n)
+    m += unit.n
+  }
+  cp(p + m, tail.p, tail.n)
+  ^ %Str{ p: p, n: m + tail.n }
+}
+
+; ---- values ---------------------------------------------------------------------------
+
+; what is left can be used: the memory that was given back is enough for small work
+@ after () b {
+  ?? jparse("[1, \"two\", {\"three\": null}]") {
+    |Ok(v) {
+      $ s %Str = jstr(v)
+      $ ok b = (s == "[1,\"two\",{\"three\":null}]")
+      del(s.p)
+      jfree(v)
+      ; 8 MB is there again, in blocks as small as a value
+      $~ all **u8 = **u8(0)
+      $~ got s64 = 0
+      * i 0 250000 {
+        $ q **u8 = **u8(new(32))
+        ? q != **u8(0) {
+          q' = *u8(all)
+          all = q
+          got += 1
+        }
+      }
+      * all != **u8(0) {
+        $ q **u8 = all
+        all = **u8(q')
+        del(*u8(q))
+      }
+      ^ ok && (got == 250000)
+    }
+    |Err(e) {
+      ^ 0
+    }
+  }
+}
+
+@ parse (what %Str, s %Str) v {
+  $~ msg %Str = "parsed"
+  $~ ok b = 0
+  mem_leave(ROOM)
+  ?? jparse(s) {
+    |Ok(v) {
+    }
+    |Err(e) {
+      msg = e.msg
+      ok = after()
+    }
+  }
+  mem_back()
+  \print("jparse, {}: {}, afterwards {}\n", what, msg, ok)
+}
+
+@ values () v {
+  mem_leave(0)
+  $ a b = (mm(65536) == *u8(0))
+  $ b1 b = (new(1000000) == *u8(0))
+  $ c b = (spawn(@nothing, 0) == *%Thread(0))
+  mem_back()
+  \print("mm {}, new {}, spawn {}\n", a, b1, c)
+  mem_leave(0)
+  $ r s64 = parallel_blocks(40, 4, 0, @block)
+  mem_back()
+  \print("parallel_blocks without a thread {}, blocks done {}\n", r, blocks_done)
+  $~ msg %Str = "inflated"
+  mem_leave(5000000)
+  ?? zlib_inflate(BOMB) {
+    |Ok(d) {
+    }
+    |Err(e) {
+      msg = e
+    }
+  }
+  mem_back()
+  \print("inflate: {}\n", msg)
+  parse("many values", made(6000000, "[", "1,", "1]"))
+  parse("many members", made(6000000, "{", "\"k\":[],", "\"k\":[]}"))
+  parse("one long string", made(50000000, "\"", "a", "\""))
+  parse("one long number", made(50000000, "1", "0", ""))
+  $ lines %Str = made(6000000, "", "1\n", "")
+  $~ ok b = 0
+  msg = "parsed"
+  mem_leave(ROOM)
+  ?? jlines(lines) {
+    |Ok(v) {
+    }
+    |Err(e) {
+      msg = e.msg
+      ok = after()
+    }
+  }
+  mem_back()
+  \print("jlines: {}, afterwards {}\n", msg, ok)
+  $ b %Str = made(80000000, "", "AAAA", "")
+  msg = "decoded"
+  ok = 0
+  mem_leave(ROOM)
+  ?? b64_dec(ssub(b, 0, b.n - (b.n % 4))) {
+    |Ok(v) {
+    }
+    |Err(e) {
+      msg = e
+      ok = after()
+    }
+  }
+  mem_back()
+  \print("b64_dec: {}, afterwards {}\n", msg, ok)
+}
+
+@ nothing (arg s64) v {
+}
+
+$~ blocks_done s64 = 0
+
+@ block (context s64, i s64, worker s64) b {
+  \xadd(&blocks_done, 1)
+  ^ 1
+}
+
+; ---- what comes in --------------------------------------------------------------------------
+
+; sends text on a connection, over and over, until it is refused
+@ floods (arg s64) v {
+  $ c *%Conn = *%Conn(arg)
+  $ h %Str = text
+  ? err(conn_send(c, h.p, h.n)) == 0 {
+    $ kb *u8 = mm(65536)
+    * err(conn_send(c, kb, 65536)) == 0 {
+    }
+  }
+}
+
+@ body (c *%Conn) %Res<%Str, s64> {
+  $~ r %Resp = http_head(c)!
+  $ b %Str = body_all(&r.body)!
+  resp_free(&r)
+  ^ %Res|Ok(b)
+}
+
+@ message (c *%Conn) %Res<%Str, s64> {
+  $~ w %Ws
+  w.cn = c'
+  $ m %WsMsg = ws_recv(&w, 20000)!
+  ^ %Res|Ok(m.data)
+}
+
+; f with a connection on which head comes, and then more than there is memory for
+@ comes (what %Str, head %Str, f @(*%Conn) %Res<%Str, s64>) v {
+  $~ a %Conn
+  $~ b %Conn
+  net_pair(&a, &b, 20000)
+  text = head
+  $ t *%Thread = spawn(@floods, s64(&a))
+  nap(100)
+  mem_leave(ROOM / 4)
+  $ e s64 = err(f(&b))
+  mem_back()
+  conn_close(&b)
+  join(t)
+  conn_close(&a)
+  \print("{} {}\n", what, e)
+}
+
+@ inputs () v {
+  comes("body_all", "HTTP/1.1 200 OK\r\n\r\n", @body)
+  ; a binary message of 100 MB to a client
+  comes("ws_recv", "\x82\x7f\0\0\0\0\x05\xf5\xe1\0", @message)
+
+  $~ p0 %Conn
+  $~ q0 %Conn
+  net_pair(&p0, &q0, 20000)
+  $~ out %Ws
+  out.cn = p0
+  mem_leave(ROOM)
+  $ e0 s64 = err(ws_send(&out, WS_BIN, BOMB.p, 100000000))
+  mem_back()
+  \print("ws_send {}\n", e0)
+  ws_close(&out)
+  conn_close(&q0)
+
+  $~ a [2]%Str = [me(), "much"]
+  mem_leave(ROOM / 4)
+  $ e1 s64 = err(run(&a[0], 2, 0))
+  $~ job %Cmd = %Cmd{ argv: &a[0], nargv: 2, envs: *%Str(0), nenvs: 0, cwd: "", timeout_ms: 0 }
+  mem_back()
+  \print("run, too much output {}\n", e1)
+  $~ res %JobRes
+  ; the thread of a job needs room for its stack
+  mem_leave(ROOM)
+  err(jobs_run(&job, 1, 1, &res))
+  mem_back()
+  del(res.out.p)
+  \print("jobs_run, too much output {}\n", res.spawn_err)
+
+  ?? tmpdir("vibe-w18") {
+    |Ok(dir) {
+      $ path %Str = pjoin(dir, "large")
+      err(write_file(path, made(50000000, "", "x", "")))
+      mem_leave(ROOM)
+      $ e2 s64 = err(read_file(path))
+      mem_back()
+      \print("read_file {}\n", e2)
+      err(rmtree(dir))
+    }
+    |Err(e) {
+      \print("tmpdir {}\n", e)
+    }
+  }
+  $~ p %Conn
+  $~ q %Conn
+  net_pair(&p, &q, 20000)
+  text = ""
+  $ t *%Thread = spawn(@floods, s64(&p))
+  mem_leave(ROOM / 4)
+  $ e3 s64 = err(read_all(q.fd))
+  mem_back()
+  conn_close(&q)
+  join(t)
+  conn_close(&p)
+  \print("read_all {}\n", e3)
+
+  ; what is free on the heap is used up as well
+  $ sock s64 = num(tcp_listen("127.0.0.1", 0))
+  $~ all **u8 = **u8(0)
+  mem_leave(0)
+  $~ size s64 = 65536
+  * size >= 64 {
+    $ x **u8 = **u8(new(size))
+    ? x == **u8(0) {
+      size /= 2
+    } : {
+      x' = *u8(all)
+      all = x
+    }
+  }
+  $ e4 s64 = err(conn_open(sock, 100))
+  * all != **u8(0) {
+    $ x **u8 = all
+    all = **u8(x')
+    del(*u8(x))
+  }
+  mem_back()
+  \print("conn_open {}\n", e4)
+
+  $~ c %Conn = net_given("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789", 5000)
+  $ s1 %Str = text_of(body(&c))
+  conn_close(&c)
+  c = net_given("\x81\x05hello", 5000)
+  \print("with memory again: run {}, body [{}], message [{}]\n", run7(), s1, text_of(message(&c)))
+  conn_close(&c)
+}
+
+@ text_of (r %Res<%Str, s64>) %Str {
+  ?? r {
+    |Ok(s) {
+      ^ s
+    }
+    |Err(e) {
+      ^ \fmt("{}", e)
+    }
+  }
+}
+
+; the exit code of a small program that ends with 7, or the error
+@ run7 () s64 {
+  $~ a [2]%Str = [me(), "seven"]
+  ?? run(&a[0], 2, 0) {
+    |Ok(r) {
+      ^ r.code + (r.sig * 1000)
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+}
+
+; ---- no error to give -------------------------------------------------------------------------------
+
+%Large { a [1000]s64 }
+
+$~ key [8]u8
+
+@ name (i s64) %Str {
+  *s64(&key[0])' = i
+  ^ %Str{ p: &key[0], n: 8 }
+}
+
+; what grows until there is no memory left. Each of them must end the program; it goes on to 3 if one doesn't
+@ fills (what %Str) v {
+  $ most s64 = 8000000
+  ; mset keeps the key it is given, so these are there before
+  $ keys *s64 = *s64(mm(most * 8))
+  $~ v %Vec<s64> = vnew<s64>()
+  $~ large %Vec<%Large> = vnew<%Large>()
+  $~ one %Large
+  $~ b %Buf = bnew()
+  $~ m %Map<s64> = mnew<s64>()
+  $~ im %IMap<s64> = inew<s64>()
+  $~ om %OMap<s64> = omnew<s64>()
+  $~ names %Intern = intern_new()
+  mem_leave(ROOM)
+  * i 0 most {
+    ? what == "vec" {
+      v.vpush(-1)
+    } : ? what == "vec of large items" {
+      large.vpush(one)
+    } : ? what == "buf" {
+      bps(&b, "eight by")
+    } : ? what == "map" {
+      keys[i] = i
+      mset(&m, %Str{ p: *u8(&keys[i]), n: 8 }, i)
+    } : ? what == "imap" {
+      iset(&im, i, i)
+    } : ? what == "omap" {
+      omset(&om, name(i), i)
+    } : {
+      intern(&names, name(i))
+    }
+  }
+}
+
+$ FILLS [7]%Str = ["vec", "vec of large items", "buf", "map", "imap", "omap", "intern"]
+
+@ child (what %Str) s64 {
+  ? what == "seven" {
+    ^ 7
+  }
+  ? what == "much" {
+    $ p *u8 = mm(65536)
+    * i 0 1000 {
+      wr(1, p, 65536)
+    }
+    ^ 0
+  }
+  * i 0 7 {
+    ? what == FILLS[i] {
+      fills(what)
+      ^ 3
+    }
+  }
+  $ s %Str = made(50000000, "1", "0", "")
+  mem_leave(ROOM)
+  ? what == "jstr" {
+    $~ v %JV = %JV|Str(s)
+    jstr(&v)
+  }
+  ? what == "b64_enc" {
+    b64_enc(s)
+  }
+  ? what == "hexenc" {
+    hexenc(s.p, s.n)
+  }
+  ^ 0
+}
+
+@ end_of (what %Str) v {
+  $~ a [2]%Str = [me(), what]
+  ?? run(&a[0], 2, 0) {
+    |Ok(r) {
+      \print("{}: {} {}\n", what, r.code + (r.sig * 1000), strim(r.err))
+    }
+    |Err(e) {
+      \print("{}: {}\n", what, e)
+    }
+  }
+}
+
+@ ends () v {
+  $ names [3]%Str = ["jstr", "b64_enc", "hexenc"]
+  * i 0 3 {
+    end_of(names[i])
+  }
+  * i 0 7 {
+    end_of(FILLS[i])
+  }
+}
+
+; ---- file numbers --------------------------------------------------------------------------------------
+
+; uses up all numbers, and gives them back. How many more things of the system this program holds after that; say: print
+; what the calls gave
+@ numbers (say b) %Res<s64, s64> {
+  $ l s64 = tcp_listen("127.0.0.1", 0)!
+  $ port s64 = tcp_port(l)!
+  ; a connection that waits to be accepted
+  $ far s64 = tcp_dial("127.0.0.1", port, 20000)!
+  tcp_send(far, "x".p, 1, 20000)!
+  $ held s64 = handles()
+  $ first s64 = \32(0)
+  $~ last s64 = first
+  $~ d s64 = first
+  * d >= 0 {
+    last = d
+    d = \32(0)
+  }
+  $ e1 s64 = err(read_file(me()))
+  $ e2 s64 = err(write_file(pjoin(tmp_root(), "vibe-w18-none"), "x"))
+  $ e3 s64 = err(ls(tmp_root()))
+  $ e4 s64 = num(tcp_listen("127.0.0.1", 0))
+  $ e5 s64 = num(tcp_dial("127.0.0.1", port, 20000))
+  $ e6 s64 = num(tcp_accept(l, 20000))
+  $ ran s64 = run7()
+  fc(last)
+  $ near s64 = tcp_accept(l, 20000)!
+  $~ t [8]u8
+  $ came s64 = tcp_read(near, &t[0], 8, 20000)!
+  fc(near)
+  $~ good s64 = 0
+  * i 0 5 {
+    ?? read_file(me()) {
+      |Ok(s) {
+        good += s64(s.n > 0)
+      }
+      |Err(e) {
+      }
+    }
+  }
+  * i first last {
+    fc(i)
+  }
+  ? say {
+    \print("no file numbers: read_file {}, write_file {}, ls {}\n", e1, e2, e3)
+    \print("no file numbers: tcp_listen {}, tcp_dial {}, tcp_accept {}, run {}\n", e4, e5, e6, ran)
+    \print("room again: the connection was kept {}\n", came)
+    \print("one file number: read_file, five times {}\n", good == 5)
+  }
+  $~ more s64 = handles() - held
+  ; Windows closes some a moment later
+  * i 0 40 {
+    ? more > 0 {
+      nap(50)
+      more = handles() - held
+    }
+  }
+  fc(far)
+  fc(l)
+  ^ %Res|Ok(more)
+}
+
+; Windows may open something once, for itself. What a call of ours leaves open it leaves open every time
+@ all_numbers () %Res<s64, s64> {
+  $~ more s64 = 1
+  $~ turn s64 = 0
+  * (more > 0) && (turn < 3) {
+    more = numbers(turn == 0)!
+    turn += 1
+    ? timing() {
+      \eprint("time: file numbers, turn {}: {} more open, {} in all\n", turn, more, handles())
+    }
+  }
+  \print("files of the system left as they were {}\n", more <= 0)
+  ^ %Res|Ok(0)
+}
+
+@! () s64 {
+  ? argc() > 1 {
+    ^ child(arg(1))
+  }
+  values()
+  inputs()
+  ends()
+  ?? all_numbers() {
+    |Ok(n) {
+    }
+    |Err(e) {
+      \print("stopped with {}\n", e)
+    }
+  }
+  ^ 0
+}

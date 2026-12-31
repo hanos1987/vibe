@@ -1,0 +1,156 @@
+; for the tests in this folder: to leave this program without memory, or without addresses for it
+<<"help.vibe"
+<<"proc.vibe"
+
+; Wine keeps a byte for each page of the address space that is taken, so taking all of it is too much there.
+; But a program in Wine can still ask Linux itself, with the instruction, for a limit: RLIMIT_AS
+$ ask_code [6]u8 = [0x48, 0x89, 0xC8, 0x0F, 0x05, 0xC3]      ; mov rax, rcx; syscall; ret
+
+$~ ask_at s64 = 0
+
+@ ask_linux (a s64, b s64, c s64, n s64) s64 {
+  ? ask_at == 0 {
+    ask_at = VirtualAlloc(0, 4096, 0x3000, 0x40)
+    cp(*u8(ask_at), &ask_code[0], 6)
+  }
+  $ f = *@(s64, s64, s64, s64) s64(&ask_at)
+  $ call @(s64, s64, s64, s64) s64 = f'
+  ^ call(a, b, c, n)
+}
+
+; room bytes more than there are now, or no limit when room is -1
+@ linux_limit (room s64) v {
+  $~ l [2]s64 = [0, -1]
+  ask_linux(9, s64(&l[0]), 0, 97)
+  l[0] = l[1]
+  ? room >= 0 {
+    ; the first number of statm: the address space in pages
+    $~ t [100]u8
+    $ fd s64 = ask_linux(s64("/proc/self/statm".p), 0, 0, 2)
+    $ n s64 = ask_linux(fd, s64(&t[0]), 100, 0)
+    ask_linux(fd, 0, 0, 3)
+    l[0] = (nat(%Str{ p: &t[0], n: n }) * 4096) + room
+  }
+  ask_linux(9, s64(&l[0]), 0, 160)
+}
+
+; the job this program is in from the first limit on
+$~ mem_job s64 = 0
+
+; this program may ask for no more than most bytes, or for as much as it wants when most is -1. The limit is one of a job.
+; 0x1000: what this program starts is not in that job, so a child has no limit
+@ job_limit (most s64) v {
+  $~ l %WinLimits
+  l.flags = 0x1000
+  ? most >= 0 {
+    l.flags = 0x1100
+    l.one_mem = max(most, 4096)
+  }
+  $ first b = (mem_job == 0)
+  ? first {
+    mem_job = CreateJobObjectW(0, 0)
+  }
+  $~ ok b = SetInformationJobObject(mem_job, 9, &l, u32(#%WinLimits)) != 0
+  ? ok && first {
+    ok = AssignProcessToJobObject(mem_job, -1) != 0
+  }
+  ? !ok {
+    \eprint("no limit for the memory: {}\n", __w_err())
+  }
+}
+
+; from now on the system gives this program room bytes more, and then says no (Windows: error 1455). mem_back ends
+; that. Wine has no such limit, so all addresses are taken there
+@ mem_leave (room s64) v {
+  ? on_wine() {
+    addresses_leave(room)
+    ^
+  }
+  ; nothing at all: a limit below what it has already. So what is given back meanwhile can't be had again
+  ? room == 0 {
+    job_limit(0)
+    ^
+  }
+  $~ m [9]s64
+  K32GetProcessMemoryInfo(-1, &m[0], 72)
+  job_limit(m[7] + room)
+}
+
+@ mem_back () v {
+  ? on_wine() {
+    addresses_back()
+    ^
+  }
+  job_limit(-1)
+}
+
+$~ mem_took [8192]s64
+$~ mem_n s64 = 0
+
+@ mem_take (at s64, size s64) b {
+  $ p s64 = VirtualAlloc(at, size, 0x2000, 1)
+  ? p == 0 {
+    ^ 0
+  }
+  mem_took[mem_n] = p
+  mem_n += 1
+  ^ 1
+}
+
+; take the free addresses from at to end, which Windows may refuse as a whole when the last ones are its own
+@ gap_take (at s64, end s64) v {
+  $~ p s64 = at
+  $~ size s64 = end - at
+  * (size >= 65536) && (mem_n < 8192) {
+    ? mem_take(p, size) {
+      p += size
+      size = min(size, end - p)
+    } : {
+      size = (size / 2) & -65536
+    }
+  }
+}
+
+; what is left of the address space is taken away, but for one piece of room bytes. Nothing of it is used, so
+; it costs no memory; but Windows needs many seconds for it, once in a program, and each call that finds no
+; room after that takes long. addresses_back gives it back
+@ addresses_leave (room s64) v {
+  $~ keep s64 = 0
+  ? on_wine() {
+    ; nothing new from Linux; what Wine had set aside before can still be given, and is taken here
+    linux_limit(0)
+    $~ size s64 = 1 << 31
+    * (size >= 65536) && (mem_n < 8192) {
+      ? !mem_take(0, size) {
+        size /= 2
+      }
+    }
+    linux_limit(room)
+    ^
+  }
+  ? room > 0 {
+    keep = VirtualAlloc(0, room, 0x2000, 1)
+  }
+  $~ at s64 = 65536
+  $~ m %WinMem
+  * VirtualQuery(at, &m, #%WinMem) != 0 {
+    $ end s64 = m.base + m.size
+    ? m.state == 0x10000 {
+      gap_take((at + 65535) & -65536, end)
+    }
+    at = end
+  }
+  ? keep != 0 {
+    VirtualFree(keep, 0, 0x8000)
+  }
+}
+
+@ addresses_back () v {
+  ? on_wine() {
+    linux_limit(-1)
+  }
+  * i 0 mem_n {
+    VirtualFree(mem_took[i], 0, 0x8000)
+  }
+  mem_n = 0
+}

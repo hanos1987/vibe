@@ -128,6 +128,14 @@ $$ CG_INT_MIN s64 = -9223372036854775807 - 1
   ^ seq(o, "+") || seq(o, "-") || seq(o, "&") || seq(o, "|") || seq(o, "^")
 }
 
+; may the divisor y be -1: it may unless it is another constant
+@ cg_may_m1 (cg *%CG, y s64) b {
+  ? cg.notm1.n == 0 {
+    cg.notm1 = opt_not_m1(cg.fr, &cg.cf)
+  }
+  ^ cg.notm1.p[y] == 0
+}
+
 ; d = x op y on integers: / and % (signed or unsigned), << and >>, then + - * & | ^ (gen_bin)
 @ gen_bin (cg *%CG, ins %Ins) v {
   $ a *%Asm = &cg.asm
@@ -145,7 +153,20 @@ $$ CG_INT_MIN s64 = -9223372036854775807 - 1
     }
     $ x s64 = cg_rd(cg, cg_int(cg, ins.o3), RAX)
     a_mov_rr(a, RAX, x, 1)
-    ? signed {
+    ? signed && cg_whole(cg, ty) && cg_may_m1(cg, cg_int(cg, ins.o4)) {
+      ; idiv stops the program at the smallest number divided by -1, which is to give that number and 0
+      $ usual %Str = \fmt(".div{}_u", a.buf.n)
+      $ end %Str = \fmt(".div{}_e", a.buf.n)
+      a_cmp_ri(a, R10, -1)
+      a_jcc(a, CC_NE, usual)
+      a_neg(a, RAX)
+      a_mov_ri(a, RDX, 0)
+      a_jmp(a, end)
+      a_label(a, usual)
+      a_cqo(a)
+      a_idiv(a, R10)
+      a_label(a, end)
+    } : ? signed {
       a_cqo(a)
       a_idiv(a, R10)
     } : {
