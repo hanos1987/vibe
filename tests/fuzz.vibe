@@ -32,6 +32,8 @@ $ TYPES [8]%Str = ["s64", "u64", "s32", "u32", "s16", "u16", "s8", "u8"]
 $ CMPS [6]%Str = ["==", "!=", "<", "<=", ">", ">="]
 $ BOPS [13]%Str = ["+", "-", "*", "&", "|", "^", "<<", ">>", "/", "%", "+", "-", "*"]
 $ SHUF [2]%Str = ["*<", "*>"]
+; what a flag of a loop is set to before the loop
+$ FLAG [3]%Str = ["1", "0 < 1", "0"]
 
 ; a new generator state with no variables, indented one level as fuzz.py starts
 @ g_new (r *%Rng) %G {
@@ -245,7 +247,15 @@ $ SHUF [2]%Str = ["*<", "*>"]
   g.n += 1
   $ cname %Str = \fmt("c{}", cn)
   emit(g, \fmt("$~ {} s64 = 0", cname))
-  emit(g, \fmt("* ({} < {}) {{", cname, rrange(g.r, 1, 6)))
+  $ turns s64 = rrange(g.r, 1, 6)
+  ; one loop in three turns on a flag that is set before it and at the end of its body
+  $ flag b = rfloat(g.r) < 0.33
+  ? flag {
+    emit(g, \fmt("$~ w{} b = {}", cname, FLAG[rnd(g.r, 3)]))
+    emit(g, \fmt("* w{} {{", cname))
+  } : {
+    emit(g, \fmt("* ({} < {}) {{", cname, turns))
+  }
   g.ind += 1
   g.depth += 1
   emit(g, \fmt("{} = ({} + 1)", cname, cname))
@@ -256,9 +266,15 @@ $ SHUF [2]%Str = ["*<", "*>"]
     ? rfloat(g.r) < 0.1 {
       $ jc %Str = cond(g, 0)
       emit(g, \fmt("? {} {{", jc))
-      emit(g, \fmt("  {}", SHUF[rnd(g.r, 2)]))
+      ; a flag loop has to reach its end to stop
+      $~ way s64 = rnd(g.r, 2)
+      ? flag { way = 0 }
+      emit(g, \fmt("  {}", SHUF[way]))
       emit(g, "}")
     }
+  }
+  ? flag {
+    emit(g, \fmt("w{} = {} < {}", cname, cname, turns))
   }
   g.ind -= 1
   g.vars.n = saved_v

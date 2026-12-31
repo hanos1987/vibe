@@ -53,7 +53,7 @@
 }
 
 ; the vector intrinsics (cback.py vec): vload, vstore, vsplat, vconst, vzero, vbin, vsum,
-; vget, vsqrt, vmin and vmax
+; vget, vsqrt, vneg, vmin and vmax
 @ cb_vec (f *%Front, i %Ins, o *%Buf) v {
   $ name %Str = cb_str(f, i.o2)
   $ t s64 = cb_ty(f, i.o5)
@@ -81,6 +81,8 @@
     e = \fmt("((m_{}*)g_{})->x", tn, cb_mangle(cb_str(f, i.o4)))
   } : ? seq(name, "vzero") {
     e = fs_cat(fs_cat("(", tn), "){0}")
+  } : ? seq(name, "vneg") {
+    e = \fmt("-{}", xv0)
   } : ? seq(name, "vbin") {
     e = \fmt("{} {} {}", xv0, cb_str(f, i.o4), xv1)
   } : ? seq(name, "vsum") {
@@ -391,7 +393,7 @@
 
 ; the vector intrinsics, by name
 @ cb_isvec (name %Str) b {
-  ? seq(name, "vload") || seq(name, "vstore") || seq(name, "vsplat") || seq(name, "vconst") || seq(name, "vzero") || seq(name, "vbin") || seq(name, "vsum") || seq(name, "vget") || seq(name, "vsqrt") || seq(name, "vmin") || seq(name, "vmax") {
+  ? seq(name, "vload") || seq(name, "vstore") || seq(name, "vsplat") || seq(name, "vconst") || seq(name, "vzero") || seq(name, "vbin") || seq(name, "vsum") || seq(name, "vget") || seq(name, "vsqrt") || seq(name, "vneg") || seq(name, "vmin") || seq(name, "vmax") {
     ^ 1
   }
   ^ 0

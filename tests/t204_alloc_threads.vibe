@@ -1,0 +1,72 @@
+; alloc from several threads never hands out the same memory twice, across arenas and for blocks
+; bigger than one, and a size that can't be had gives a null pointer
+; out: overlaps 0 not zeroed 0 null 0
+; out: limits 1 1 1 1 1
+; out: negative 1 huge 1
+<<"std.vibe"
+<<"thread.vibe"
+<<"heap.vibe"
+
+$$ N s64 = 30000
+$$ W s64 = 4
+
+$~ got [120000]*s64
+$~ dirty [4]s64
+$~ nulls [4]s64
+
+@ size_of (k s64) s64 {
+  ? (k % 5000) == 77 {
+    ^ 1048560 + ((k % 7) * 16)
+  }
+  ^ 16 + ((k % 11) * 24)
+}
+
+@ worker (w s64) v {
+  * i 0 N {
+    $ k = (w * N) + i
+    $ n = size_of(k)
+    $ p *s64 = *s64(alloc(n))
+    ? p == *s64(0) {
+      nulls[w] += 1
+    } : {
+      $ last = (n / 8) - 1
+      ? (p[0] != 0) || (p[last] != 0) {
+        dirty[w] += 1
+      }
+      p[0] = k + 1
+      p[last] = k + 1
+    }
+    got[k] = p
+  }
+}
+
+; is a block of n bytes there, clear and writable to its end
+@ fine (n s64) b {
+  $ p = alloc(n)
+  ? (p == *u8(0)) || ((s64(p) & 15) != 0) || (p[n - 1] != 0) {
+    ^ 0
+  }
+  p[n - 1] = 1
+  ^ 1
+}
+
+@! () s64 {
+  $~ th [4]*%Thread
+  * w 0 W {
+    th[w] = spawn(@worker, w)
+  }
+  * w 0 W {
+    join(th[w])
+  }
+  $~ bad = 0
+  * k 0 (N * W) {
+    $ p = got[k]
+    ? (p != *s64(0)) && ((p[0] != (k + 1)) || (p[(size_of(k) / 8) - 1] != (k + 1))) {
+      bad += 1
+    }
+  }
+  \print("overlaps {} not zeroed {} null {}\n", bad, (dirty[0] + dirty[1]) + (dirty[2] + dirty[3]), (nulls[0] + nulls[1]) + (nulls[2] + nulls[3]))
+  \print("limits {} {} {} {} {}\n", fine(1), fine(1048559), fine(1048560), fine(1048561), fine(3000000))
+  \print("negative {} huge {}\n", alloc(-100) == *u8(0), alloc(1 << 62) == *u8(0))
+  ^ 0
+}

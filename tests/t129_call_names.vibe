@@ -1,0 +1,132 @@
+; a function pointer in a variable is what a call by its name calls, whatever functions share the
+; name; other variables hide no function, and @name is always the function
+; out: param 101 local 101 inferred 101
+; out: generic 101 typed 8 library 101 libgen 101
+; out: number 6 inner 109 after 2
+; out: apply 101 2
+; out: loop 201 match 101
+; out: field 101 2
+; out: global 101 2 1 1 std 2 names 2
+<<"std.vibe"
+<<"heap.vibe"
+<<"coll.vibe"
+
+@ work (x s64) s64 {
+  ^ x + 1
+}
+
+@ other (x s64) s64 {
+  ^ x + 100
+}
+
+@ gen<T> (x T) T {
+  ^ x + x
+}
+
+@ apply<T> (work @(T) T, x T) T {
+  ^ work(x)
+}
+
+@ byparam (work @(s64) s64) s64 {
+  ^ work(1)
+}
+
+@ bygen (gen @(s64) s64) s64 {
+  ^ gen(1)
+}
+
+@ typed (gen @(s64) s64) s64 {
+  ^ gen<s64>(4)
+}
+
+@ bylib (ln @(s64) s64) s64 {
+  ^ ln(1)
+}
+
+@ bylibgen (vpush @(s64) s64) s64 {
+  ^ vpush(1)
+}
+
+@ num (work s64) s64 {
+  ^ work(work)
+}
+
+@ inner (work @(s64) s64) s64 {
+  $~ s = 0
+  ? s == 0 {
+    $ work = 7
+    s = work(work)
+  }
+  ^ s + work(1)
+}
+
+@ after () s64 {
+  ? 1 == 1 {
+    $ work = @other
+    ? work(0) != 100 {
+      ^ 0
+    }
+  }
+  ^ work(1)
+}
+
+@ loops () s64 {
+  $~ s = 0
+  * i 0 2 {
+    $ work @(s64) s64 = @other
+    s += work(i)
+  }
+  ^ s
+}
+
+@ matched (o %Opt<@(s64) s64>) s64 {
+  ?? o {
+    |Some(work) { ^ work(1) }
+    |None { ^ 0 }
+  }
+}
+
+%Box { work @(s64) s64 }
+
+; global function pointers with the names of library functions: the library keeps its own
+$~ seq @(s64) s64 = @other
+$~ ln @(*u8) s64 = @ln
+$~ wr @(s64) s64 = @work
+
+; a global that isn't one hides nothing
+$~ gen s64 = 5
+
+; the library calls its own vpush, not this
+@ vpush<T> (a *%Vec<T>, x T) v {
+  ^
+}
+
+@! () s64 {
+  $ one @(s64) s64 = @other
+  $ work = @other
+  \print("param {} local {} inferred {}\n", byparam(@other), one(1), work(1))
+  \print("generic {} typed {} library {} libgen {}\n", bygen(@other), typed(@other), bylib(@other), bylibgen(@other))
+  \print("number {} inner {} after {}\n", num(5), inner(@other), after())
+  \print("apply {} {}\n", apply(@other, 1), apply(@work, 1))
+  \print("loop {} match {}\n", loops(), matched(%Opt|Some(@other)))
+  $ bx %Box = %Box{ work: @other }
+  $ by %Box = %Box{ work: @work }
+  \print("field {} {}\n", bx.work(1), by.work(1))
+  $ g @(s64) s64 = @gen_s
+  $~ v = vnew<s64>()
+  vpush(&v, 1)
+  \print("global {} {} {} {} std {} names {}\n", seq(1), wr(1), "ab" == "ab", (g(1) == 2) && (v.n == 0), ln("ab".p), strs2())
+  ^ 0
+}
+
+@ gen_s (x s64) s64 {
+  ^ gen(x)
+}
+
+; the library's intern grows its list with its own vpush
+@ strs2 () s64 {
+  $~ it = intern_new()
+  $ x = intern(&it, "one")
+  $ y = intern(&it, "two")
+  ^ it.names.n
+}

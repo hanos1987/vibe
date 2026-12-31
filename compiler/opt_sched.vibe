@@ -1,0 +1,122 @@
+; opt_sched.vibe: the order of float operations in a block, native only.
+; Included by opt.vibe; opt_all (opt_inline.vibe) calls it after opt_join.
+;
+;   opt_sched(f, k, L) v    a float operation at the head of a longer chain goes before one at the
+;                           head of a shorter chain
+;
+; When more additions are ready than the processor has adders, it takes the oldest first (the same
+; for multiplications). The longest chain sets the pace of a loop, so its operations must be the
+; older ones. Only operations for the same units change places, and only when they do not depend on
+; each other, so no result changes; and only one that writes a variable it reads moves, so no more
+; values are live at once.
+
+<<"heap.vibe"
+<<"opt_util.vibe"
+<<"opt_tail.vibe"
+
+; about how many cycles until the result can be used
+@ sched_cost (f *%Front, x %Ins) s64 {
+  ? x.k == OP_FBIN {
+    ? seq(ivt(f, x.o2), "/") {
+      ^ 13
+    }
+    ^ 3
+  }
+  ? x.k == OP_MOV {
+    ^ 0
+  }
+  ? (x.k == OP_LOAD) || (x.k == OP_LOADD) || (x.k == OP_LOADX) || (x.k == OP_CVT) {
+    ^ 4
+  }
+  ? (x.k == OP_BIN) && seq(ivt(f, x.o2), "*") {
+    ^ 3
+  }
+  ^ 1
+}
+
+; do two operations wait for the same units: both add or subtract, or both do not
+@ sched_same_unit (f *%Front, p %Ins, x %Ins) b {
+  ? p.k != OP_FBIN {
+    ^ 0
+  }
+  $ a %Str = ivt(f, p.o2)
+  $ c %Str = ivt(f, x.o2)
+  ^ (seq(a, "+") || seq(a, "-")) == (seq(c, "+") || seq(c, "-"))
+}
+
+; may x go before p, the instruction right in front of it
+@ sched_free (f *%Front, p %Ins, x %Ins, w *%Vec<s64>) b {
+  ? !opt_pure(p.k) || (p.o1 == 0) {
+    ^ 0
+  }
+  $ pd s64 = ivn(f, p.o1)
+  $ xd s64 = ivn(f, x.o1)
+  ? pd == xd {
+    ^ 0
+  }
+  w.n = 0
+  uses_of(f, x, w)
+  ? opt_has(w, pd) {
+    ^ 0
+  }
+  w.n = 0
+  uses_of(f, p, w)
+  ^ !opt_has(w, xd)
+}
+
+@ opt_sched (f *%Front, k s64, L *%Vec<%Ins>) v {
+  ; left.p[v]: the length of the chain that waits for v below the current place in the block
+  $~ left %Vec<s64> = ivec(f.funcs.p[k].nvreg, 0)
+  $~ len %Vec<s64> = ivec(L.n, 0)
+  $~ w %Vec<s64> = vnew<s64>()
+  $~ seen %Vec<s64> = vnew<s64>()
+  $~ any b = 0
+  $~ i s64 = L.n - 1
+  * i >= 0 {
+    $ x %Ins = L.p[i]
+    ? (x.k == OP_LABEL) || opt_ends_block(x.k) {
+      * q 0 seen.n {
+        left.p[seen.p[q]] = 0
+      }
+      seen.n = 0
+    }
+    $~ h s64 = sched_cost(f, x)
+    w.n = 0
+    defs_of(f, x, &w)
+    ? w.n > 0 {
+      h += left.p[w.p[0]]
+      left.p[w.p[0]] = 0
+    }
+    len.p[i] = h
+    any = any || (x.k == OP_FBIN)
+    w.n = 0
+    uses_of(f, x, &w)
+    * q 0 w.n {
+      left.p[w.p[q]] = max(left.p[w.p[q]], h)
+      vpush(&seen, w.p[q])
+    }
+    i -= 1
+  }
+  ? any {
+    * j 1 L.n {
+      $ x %Ins = L.p[j]
+      ? (x.k != OP_FBIN) || ((ivn(f, x.o1) != ivn(f, x.o3)) && (ivn(f, x.o1) != ivn(f, x.o4))) {
+        *>
+      }
+      $ h s64 = len.p[j]
+      $~ at s64 = j
+      * (at > 0) && (len.p[at - 1] < h) && sched_same_unit(f, L.p[at - 1], x) && sched_free(f, L.p[at - 1], x, &w) {
+        L.p[at] = L.p[at - 1]
+        len.p[at] = len.p[at - 1]
+        at -= 1
+      }
+      L.p[at] = x
+      len.p[at] = h
+    }
+  }
+  vfree(&left)
+  vfree(&len)
+  vfree(&w)
+  vfree(&seen)
+  ^
+}

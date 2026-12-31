@@ -254,12 +254,17 @@
   ^ sc_search_for(incdirs, "native")
 }
 
-; the standard library folder: VIBE_LIB when it is a folder; else the vibelang/stdlib folder
+; the standard library folder: VIBE_LIB when it is set, and it must then be a folder (the
+; compile stops otherwise; an empty value counts as unset); else the vibelang/stdlib folder
 ; next to this binary (<dir of /proc/self/exe>/../vibelang/stdlib); else the checkout at
 ; /opt/vibe; else the system folders. The last one is returned even when it is missing.
 @ sc_stdlib () %Str {
   $ lib %Str = env("VIBE_LIB")
-  ? (lib.p != *u8(0)) && sc_isdir(lib) {
+  ? (lib.p != *u8(0)) && (lib.n > 0) {
+    ? !sc_isdir(lib) {
+      \eprint("vibec: VIBE_LIB is not a folder: {}\n", lib)
+      ex(2)
+    }
     ^ lib
   }
   $ buf *u8 = alloc(4096)

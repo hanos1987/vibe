@@ -1,0 +1,35 @@
+; a global lies on a multiple of its type's alignment at every level, whatever stands before it:
+; a futex on a misaligned one fails, and a waiting lock then spins instead of sleeping
+; out: 0 0 0 0 0 0 0
+; out: 21
+; exit: 0
+<<"heap.vibe"
+
+%Pair { a s32, b s64 }
+
+$~ B b = 1
+$~ G s64 = 5
+$~ C [3]u8 = [1, 2, 3]
+$~ H s32 = 7
+$~ D u8 = 6
+$~ F f64 = 0.5
+$~ Z [5]u8
+$~ L s64
+$~ Y u8
+$~ P %Pair
+$~ W u8 = 3
+$~ V f32x4
+
+@ off (p s64, a s64) s64 {
+  ^ p & (a - 1)
+}
+
+@! () s64 {
+  \print("{} {} {} {} {} {} {}\n", off(s64(&G), 8), off(s64(&H), 4), off(s64(&F), 8), off(s64(&L), 8), off(s64(&P), 8), off(s64(&P.b), 8), off(s64(&V), 8))
+  L = G + s64(H)
+  Y = D
+  P.b = L + s64(C[1])
+  Z[2] = Y
+  \print("{}\n", (P.b + s64(Z[2])) + s64(B))
+  ^ 0
+}

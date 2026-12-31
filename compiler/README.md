@@ -39,13 +39,15 @@ installs by rename, so a compiler that is running is never written to. `bin/` is
 
 ## Standard library folder
 
-The stdlib is found in this order. The first folder that exists wins:
+If `VIBE_LIB` is set and not empty, it is the stdlib. It must be a folder: otherwise the
+compiler stops with `vibec: VIBE_LIB is not a folder: <value>` and exit 2.
 
-1. `VIBE_LIB`, if it is set to a folder
-2. `vibelang/stdlib` next to the binary (`<dir of /proc/self/exe>/../vibelang/stdlib`)
-3. `/opt/vibe/vibelang/stdlib`
-4. `/usr/lib/vibe/lib`
-5. `/usr/local/lib/vibe/lib`
+Without it, the first folder that exists wins:
+
+1. `vibelang/stdlib` next to the binary (`<dir of /proc/self/exe>/../vibelang/stdlib`)
+2. `/opt/vibe/vibelang/stdlib`
+3. `/usr/lib/vibe/lib`
+4. `/usr/local/lib/vibe/lib`
 
 If none exists, the last path, `/opt/vibe/vibelang/stdlib`, is used anyway.
 

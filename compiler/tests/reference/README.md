@@ -1,7 +1,7 @@
 # Frozen compiler reference
 
 The reference was first captured from the Python stage 0 compiler on Linux x86-64. It has been
-re-recorded since, when a change in compiler output was accepted. There are 153 CLI cases and
+re-recorded since, when a change in compiler output was accepted. There are 155 CLI cases and
 8,879 hashes for 683 corpus programs in 13 modes. The corpus uses seed 0, and the CLI cases
 that invoke a C compiler were captured with GCC 13.3.0.
 

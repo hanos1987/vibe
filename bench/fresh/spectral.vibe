@@ -1,0 +1,41 @@
+<<"std.vibe"
+@ a (i s64, j s64) f64 {
+  $ k = i + j
+  ^ 1.0 / f64((((k * (k + 1)) / 2) + i) + 1)
+}
+@ multiply (src *f64, dst *f64, n s64, transpose s64) v {
+  * i 0 n {
+    $~ sum = 0.0
+    * j 0 n {
+      ? transpose == 0 {
+        sum += a(i, j) * src[j]
+      } : {
+        sum += a(j, i) * src[j]
+      }
+    }
+    dst[i] = sum
+  }
+}
+@! () s64 {
+  $ n = 2500
+  $ u = *f64(mm(n * 8))
+  $ v = *f64(mm(n * 8))
+  $ t = *f64(mm(n * 8))
+  * i 0 n {
+    u[i] = 1.0
+  }
+  * k 0 10 {
+    multiply(u, t, n, 0)
+    multiply(t, v, n, 1)
+    multiply(v, t, n, 0)
+    multiply(t, u, n, 1)
+  }
+  $~ uv = 0.0
+  $~ vv = 0.0
+  * i 0 n {
+    uv += u[i] * v[i]
+    vv += v[i] * v[i]
+  }
+  pnl(s64(\sqrt(uv / vv) * 1000000000.0))
+  ^ 0
+}

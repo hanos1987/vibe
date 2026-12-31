@@ -36,6 +36,7 @@ $$ CG_INT_MIN s64 = -9223372036854775807 - 1
   $~ gp %Vec<%PMove> = vnew<%PMove>()
   $~ xm %Vec<%PMove> = vnew<%PMove>()
   $~ stk %Vec<%PLate> = vnew<%PLate>()
+  $~ used s64 = 0
   $ nargs s64 = ivlen(cg.fr, ins.o3)
   * k 0 nargs {
     $ v s64 = cg_li(cg, ins.o3, k)
@@ -49,21 +50,26 @@ $$ CG_INT_MIN s64 = -9223372036854775807 - 1
       vpush(&gp, %PMove{ d: CG_INT_ARGS[ints], k: pv.k, v: pv.v })
       ints += 1
     } : {
-      vpush(&stk, %PLate{ pv: v, isf: isf, m: mem_base(RBP, 0) })
+      vpush(&stk, %PLate{ pv: v, isf: isf, m: mem_base(RSP, used) })
+      used += cg_home_size(cg, v)
     }
   }
-  ; arguments past the registers go on the stack, first one lowest, in a block kept 16-byte
-  ; aligned; r10 and xmm0 are pure scratch here
-  $ room s64 = ((stk.n * 8) + 15) & ~15
+  ; arguments past the registers go on the stack, first one lowest, 16 bytes for a vector and 8 for
+  ; anything else, in a block kept 16-byte aligned; r10 and xmm0 are pure scratch here
+  $ room s64 = (used + 15) & ~15
   ? room != 0 {
     a_alu_ri(a, "-", RSP, room)
     * k 0 stk.n {
       ? stk.p[k].isf {
         $ x s64 = cg_rdf(cg, stk.p[k].pv, CG_XT0)
-        a_movsd_store_m(a, mem_base(RSP, 8 * k), x, 64)
+        ? cg_is_vec(cg, stk.p[k].pv) {
+          a_movups_store(a, stk.p[k].m, x)
+        } : {
+          a_movsd_store_m(a, stk.p[k].m, x, 64)
+        }
       } : {
         $ r s64 = cg_rd(cg, stk.p[k].pv, R10)
-        a_mov_mr(a, mem_base(RSP, 8 * k), r, 1)
+        a_mov_mr(a, stk.p[k].m, r, 1)
       }
     }
   }
@@ -88,6 +94,34 @@ $$ CG_INT_MIN s64 = -9223372036854775807 - 1
 }
 
 ; ---- arithmetic --------------------------------------------------------------------
+
+; is v in memory at -O: its home can then be an operand
+@ cg_inmem (cg *%CG, v s64) b {
+  ^ cg.opt && (cg.loc.p[v].kind == RL_MEM)
+}
+
+; may the result of type ty stay as computed: 64 bits wide, or no narrowing asked for
+@ cg_whole (cg *%CG, ty s64) b {
+  ^ (ty < 0) || ((cg.fr.tys.p[ty].k != TY_BOOL) && (cg.fr.tys.p[ty].size == 8))
+}
+
+; may the operation o of type ty be one of 32 bits
+@ cg_half (cg *%CG, o %Str, ty s64) b {
+  ^ cg.opt && (ty >= 0) && (cg.fr.tys.p[ty].k == TY_INT) && (cg.fr.tys.p[ty].size == 4) && (cg_mem_op(o) || seq(o, "*"))
+}
+
+; the width of a result r of type ty after an operation that was one of 32 bits (half) or not
+@ cg_narrow_half (cg *%CG, r s64, ty s64, half b) v {
+  cg.asm.w = 1
+  ? !half || cg.fr.tys.p[ty].signed {
+    cg_narrow(cg, r, ty)
+  }
+  ^
+}
+
+@ cg_mem_op (o %Str) b {
+  ^ seq(o, "+") || seq(o, "-") || seq(o, "&") || seq(o, "|") || seq(o, "^")
+}
 
 ; d = x op y on integers: / and % (signed or unsigned), << and >>, then + - * & | ^ (gen_bin)
 @ gen_bin (cg *%CG, ins %Ins) v {
@@ -144,16 +178,67 @@ $$ CG_INT_MIN s64 = -9223372036854775807 - 1
       kind = ">>u"
     }
     a_shift_cl(a, kind, r)
-    cg_narrow(cg, r, ty)
+    ? !cg.opt || seq(o, "<<") {
+      cg_narrow(cg, r, ty)
+    }
     cg_done(cg, d, r)
     ^
   }
-  $ x2 s64 = cg_rd(cg, cg_int(cg, ins.o3), R10)
-  $ y s64 = cg_rd(cg, cg_int(cg, ins.o4), R11)
+  $ xv s64 = cg_int(cg, ins.o3)
+  $ half b = cg_half(cg, o, ty)
+  ? ra_folded(cg.fr, ins.o4) {
+    ; the second input is in memory, addressed by p and perhaps q
+    $ m %Mem = cg_folded_mem(cg, ins.o4)
+    $ x0 s64 = cg_rd(cg, xv, RAX)
+    $~ r0 s64 = cg_wreg(cg, d, RAX)
+    ? (r0 != x0) && ((r0 == m.base) || (r0 == m.index)) {
+      r0 = RAX
+    }
+    ? r0 != x0 {
+      a_mov_rr(a, r0, x0, 1)
+    }
+    a.w = s64(!half)
+    ? seq(o, "*") {
+      a_imul_rr_m(a, r0, m)
+    } : {
+      a_alu_rm(a, o, r0, m)
+      cg_flags(cg, r0)
+    }
+    cg_narrow_half(cg, r0, ty, half)
+    cg_done(cg, d, r0)
+    ^
+  }
+  $ yv s64 = cg_int(cg, ins.o4)
+  ? cg_inmem(cg, d) && (d == xv) && cg_mem_op(o) && cg_whole(cg, ty) {
+    ; a value in memory is stepped in place
+    a_alu_rr_m(a, o, cg_va(cg, d), cg_rd(cg, yv, R11))
+    ^
+  }
+  $ x2 s64 = cg_rd(cg, xv, R10)
+  ? cg_inmem(cg, yv) && (seq(o, "*") || cg_mem_op(o)) {
+    ; the second input is read where it is
+    $ r1 s64 = cg_wreg(cg, d, R10)
+    ? r1 != x2 {
+      a_mov_rr(a, r1, x2, 1)
+    }
+    a.w = s64(!half)
+    ? seq(o, "*") {
+      a_imul_rr_m(a, r1, cg_va(cg, yv))
+    } : {
+      a_alu_rm(a, o, r1, cg_va(cg, yv))
+      cg_flags(cg, r1)
+    }
+    cg_narrow_half(cg, r1, ty, half)
+    cg_done(cg, d, r1)
+    ^
+  }
+  $ y s64 = cg_rd(cg, yv, R11)
   $~ r2 s64 = cg_wreg(cg, d, R10)
-  ? seq(o, "+") && (r2 != x2) && (r2 != y) && (cg.loc.p[d].kind == RL_REG) && (x2 != RSP) && (y != RSP) && ((ty < 0) || (cg.fr.tys.p[ty].size == 8)) {
+  ? seq(o, "+") && (r2 != x2) && (r2 != y) && (cg.loc.p[d].kind == RL_REG) && (x2 != RSP) && (y != RSP) && ((ty < 0) || (cg.fr.tys.p[ty].size == 8) || half) {
     ; three-operand add: one lea instead of a copy and an add
+    a.w = s64(!half)
     a_lea(a, r2, mem_index(x2, 0, y, 1))
+    cg_narrow_half(cg, r2, ty, half)
     cg_done(cg, d, r2)
     ^
   }
@@ -170,13 +255,101 @@ $$ CG_INT_MIN s64 = -9223372036854775807 - 1
   ? r2 != x2 {
     a_mov_rr(a, r2, x2, 1)
   }
+  a.w = s64(!half)
   ? seq(o, "*") {
     a_imul_rr_r(a, r2, y)
   } : {
     a_alu_rr_r(a, o, r2, y)
+    cg_flags(cg, r2)
   }
-  cg_narrow(cg, r2, ty)
+  cg_narrow_half(cg, r2, ty, half)
   cg_done(cg, d, r2)
+  ^
+}
+
+; d = x / k for a constant k of at least 3 that is no power of two (opt_div.vibe has the numbers).
+; x is a register. rax, r10 and r11 are free, and rdx when div_uses_rdx says so.
+@ gen_divi (cg *%CG, d s64, x0 s64, k s64, ty s64) v {
+  $ a *%Asm = &cg.asm
+  $ z s64 = cg.fr.tys.p[ty].size
+  $~ x s64 = x0
+  ? x == RDX {
+    a_mov_rr(a, R10, x, 1)
+    x = R10
+  }
+  ? !cg.fr.tys.p[ty].signed {
+    ? z <= 2 {
+      ; the product fits 64 bits and the multiplier an imm32
+      a_imul_ri(a, RAX, x, (4294967296 / k) + 1)
+      a_shift_imm(a, ">>u", RAX, 32)
+      cg_done(cg, d, RAX)
+      ^
+    }
+    ? z == 4 {
+      ; 2^64 / k rounded up is exact for every 32-bit dividend
+      $ g %Magic = div_magic(k, 32, 64)
+      a_mov_ri(a, RAX, s64(g.m))
+      a_mul1(a, x)
+      a_shift_imm(a, ">>u", RDX, g.p - 64)
+      cg_done(cg, d, RDX)
+      ^
+    }
+    $~ g %Magic = div_magic(k, 64, 64)
+    ? g.big && ((k & 1) == 0) {
+      ; an even divisor: its twos go first, and the smaller dividend needs a smaller multiplier
+      $~ odd s64 = k
+      $~ twos s64 = 0
+      * (odd & 1) == 0 {
+        odd = odd >> 1
+        twos += 1
+      }
+      g = div_magic(odd, 64 - twos, 64)
+      a_mov_rr(a, R11, x, 1)
+      a_shift_imm(a, ">>u", R11, twos)
+      x = R11
+    }
+    a_mov_ri(a, RAX, s64(g.m))
+    a_mul1(a, x)
+    ? g.big {
+      ; rdx is short of x: add it, halving first so that nothing is lost
+      a_mov_rr(a, RAX, x, 1)
+      a_alu_rr_r(a, "-", RAX, RDX)
+      a_shift_imm(a, ">>u", RAX, 1)
+      a_alu_rr_r(a, "+", RDX, RAX)
+      a_shift_imm(a, ">>u", RDX, g.p - 65)
+    } : {
+      a_shift_imm(a, ">>u", RDX, g.p - 64)
+    }
+    cg_done(cg, d, RDX)
+    ^
+  }
+  ? z <= 4 {
+    $ g %Magic = div_magic(k, 31, 32)
+    ? g.m <= 0x7FFFFFFF {
+      a_imul_ri(a, RAX, x, s64(g.m))
+    } : {
+      a_mov_ri(a, RAX, s64(g.m))
+      a_imul_rr_r(a, RAX, x)
+    }
+    a_mov_rr(a, R11, x, 1)
+    a_shift_imm(a, ">>", RAX, g.p)
+    a_shift_imm(a, ">>", R11, 63)
+    a_alu_rr_r(a, "-", RAX, R11)
+    cg_done(cg, d, RAX)
+    ^
+  }
+  $ g %Magic = div_magic(k, 63, 64)
+  a_mov_ri(a, RAX, s64(g.m))
+  a_imul1(a, x)
+  ? s64(g.m) < 0 {
+    ; the multiplier was taken as m - 2^64
+    a_alu_rr_r(a, "+", RDX, x)
+  }
+  a_mov_rr(a, RAX, x, 1)
+  a_shift_imm(a, ">>", RDX, g.p - 64)
+  a_shift_imm(a, ">>", RAX, 63)
+  a_alu_rr_r(a, "-", RDX, RAX)
+  cg_done(cg, d, RDX)
   ^
 }
 
@@ -187,17 +360,32 @@ $$ CG_INT_MIN s64 = -9223372036854775807 - 1
   $ o %Str = cg_str(cg, ins.o2)
   $ k s64 = cg_int(cg, ins.o4)
   $ ty s64 = cg_tyof(cg, ins.o5)
+  ? cg_inmem(cg, d) && (d == cg_int(cg, ins.o3)) && cg_mem_op(o) && cg_whole(cg, ty) {
+    a_alu_mi(a, o, cg_va(cg, d), k)
+    ^
+  }
   $ x s64 = cg_rd(cg, cg_int(cg, ins.o3), R10)
+  ; with 0, and * 1, there may be no instruction to clear the upper half
+  $ half b = (k != 0) && ((cg_half(cg, o, ty) && (!seq(o, "*") || (k != 1))) || (seq(o, "<<") && (k > 0) && (k < 32) && cg_half(cg, "+", ty)))
   ? (seq(o, "+") || seq(o, "-")) && (cg.loc.p[d].kind == RL_REG) {
-    ; a single lea covers add/sub-with-constant without touching flags
+    ; a single lea covers add/sub-with-constant to another register
     $~ disp s64 = k
     ? seq(o, "-") {
       disp = -k
     }
     ? (disp >= -2147483648) && (disp <= 2147483647) {
       $ r0 s64 = cg.loc.p[d].reg
-      a_lea(a, r0, mem_base(x, disp))
-      cg_narrow(cg, r0, ty)
+      a.w = s64(!half)
+      ? a.tight && (disp == 0) {
+        a_mov_rr(a, r0, x, 1)
+      } : ? cg.opt && (disp != 0) && (r0 == x) && (cg_whole(cg, ty) || half) {
+        ; the same size as the lea, and the flags tell of the result
+        a_alu_ri(a, "+", r0, disp)
+        cg_flags(cg, r0)
+      } : {
+        a_lea(a, r0, mem_base(x, disp))
+      }
+      cg_narrow_half(cg, r0, ty, half)
       ^
     }
   }
@@ -209,6 +397,10 @@ $$ CG_INT_MIN s64 = -9223372036854775807 - 1
   ? seq(o, "/") {
     ? k == 1 {
       cg_done(cg, d, x)
+      ^
+    }
+    ? !is_pow2(k) {
+      gen_divi(cg, d, x, k, ty)
       ^
     }
     $ count s64 = log2(k)
@@ -234,32 +426,59 @@ $$ CG_INT_MIN s64 = -9223372036854775807 - 1
     ? seq(o, ">>") && !signed {
       kind = ">>u"
     }
+    a.w = s64(!half)
     a_shift_imm(a, kind, r, k)
   } : ? seq(o, "*") {
     ? is_pow2(k) {
       ? r != x {
         a_mov_rr(a, r, x, 1)
       }
+      a.w = s64(!half)
       a_shift_imm(a, "<<", r, log2(k))
+    } : ? (k == 3) || (k == 5) || (k == 9) {
+      a.w = s64(!half)
+      a_lea(a, r, mem_index(x, 0, x, k - 1))
     } : {
+      a.w = s64(!half)
       a_imul_ri(a, r, x, k)
     }
   } : {
     ? r != x {
       a_mov_rr(a, r, x, 1)
     }
+    a.w = s64(!half)
     a_alu_ri(a, o, r, k)
+    ; with 0 there may be no instruction
+    ? k != 0 {
+      cg_flags(cg, r)
+    }
   }
-  cg_narrow(cg, r, ty)
+  ; a right shift of a number of type ty is one, and so is what a small enough mask leaves of anything
+  ? !cg.opt || !(seq(o, ">>") || (seq(o, "&") && cg_fits(cg, k, ty))) {
+    cg_narrow_half(cg, r, ty, half)
+  }
+  a.w = 1
   cg_done(cg, d, r)
   ^
+}
+
+; is k from 0 up to the largest number of the integer type ty
+@ cg_fits (cg *%CG, k s64, ty s64) b {
+  ? (ty < 0) || (cg.fr.tys.p[ty].k != TY_INT) || (k < 0) {
+    ^ 0
+  }
+  $~ bits s64 = cg.fr.tys.p[ty].size * 8
+  ? cg.fr.tys.p[ty].signed {
+    bits -= 1
+  }
+  ^ (bits >= 63) || ((k >> bits) == 0)
 }
 
 ; ---- SIMD (128-bit vectors in xmm registers) ---------------------------------------
 
 ; the intrinsics that gen_intr hands to gen_vec
 @ is_vec_intr (name %Str) b {
-  ^ seq(name, "vload") || seq(name, "vstore") || seq(name, "vzero") || seq(name, "vsplat") || seq(name, "vconst") || seq(name, "vbin") || seq(name, "vmin") || seq(name, "vmax") || seq(name, "vsqrt") || seq(name, "vsum") || seq(name, "vget")
+  ^ seq(name, "vload") || seq(name, "vstore") || seq(name, "vzero") || seq(name, "vsplat") || seq(name, "vconst") || seq(name, "vbin") || seq(name, "vmin") || seq(name, "vmax") || seq(name, "vsqrt") || seq(name, "vneg") || seq(name, "vsum") || seq(name, "vget")
 }
 
 ; the low lane of xmm0 becomes the scalar d (a 32-bit lane of an i32 vector is sign extended)
@@ -305,6 +524,7 @@ $$ CG_INT_MIN s64 = -9223372036854775807 - 1
     ; a constant splat: 16 bytes read from the rodata label in ins.o4
     $ x4 s64 = cg_wregf(cg, d, CG_XT0)
     $ source %Mem = mem_rip(cg_str(cg, ins.o4))
+    smset(&cg.ro_align, cg_str(cg, ins.o4), 16)
     ? cg.opt {
       a_movups_load(a, x4, source)
     } : {
@@ -362,6 +582,18 @@ $$ CG_INT_MIN s64 = -9223372036854775807 - 1
     $ r7 s64 = cg_wregf(cg, d, CG_XT0)
     a_vop_r(a, "sqrt", kind, r7, x7)
     cg_donef(cg, d, r7)
+  } : ? seq(name, "vneg") {
+    ; the sign bits of all lanes, then xor: as fun - does for one number
+    $ xn s64 = cg_rdf(cg, cg_li(cg, ins.o3, 0), CG_XT1)
+    ? seq(kind, "ps") {
+      a_mov_ri(a, RAX, -9223372034707292160)
+    } : {
+      a_mov_ri(a, RAX, -9223372036854775807 - 1)
+    }
+    a_movq_xr_r(a, CG_XT0, RAX)
+    a_unpcklpd_r(a, CG_XT0, CG_XT0)
+    a_xorps_r(a, CG_XT0, xn)
+    cg_donef(cg, d, CG_XT0)
   } : ? seq(name, "vsum") {
     $ x8 s64 = cg_rdf(cg, cg_li(cg, ins.o3, 0), CG_XT1)
     a_movaps_r(a, CG_XT0, x8)
@@ -574,6 +806,10 @@ $$ CG_INT_MIN s64 = -9223372036854775807 - 1
   ? tk == TY_FLOAT {
     $ rs s64 = cg_rd(cg, s, RAX)
     $ t2 s64 = cg_wregf(cg, d, CG_XT0)
+    ? cg.opt {
+      ; cvtsi2sd keeps the upper half of its register, so it would wait for the last value there
+      a_xorps_r(a, t2, t2)
+    }
     ? (fk == TY_INT) && !cg.fr.tys.p[ft].signed && (cg.fr.tys.p[ft].size == 8) {
       ; u64 with the top bit set: halve (keeping the sticky low bit for correct rounding), convert, double
       a_mov_rr(a, RAX, rs, 1)

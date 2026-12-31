@@ -359,6 +359,12 @@ as a direct call.
 }
 ```
 
+A variable that holds a function pointer hides a function of the same name:
+`f(x)` then calls through the variable. Any other variable leaves the function
+callable, so `$ n = n(x)` works. `@name` is always the function. A global
+function pointer may take the name of a library function, but not of one of the
+program's own: calling that name is an error.
+
 Function pointers are scalars, so they live in struct fields and arrays,
 which is all a dispatch table needs. They compare by identity with `==` and
 `!=`. There is no capture: VIBE has function pointers, not closures.
@@ -959,7 +965,7 @@ read from it. Everything else below is ordinary VIBE.
 | `arg` | `(i s64) %Str` | argument i |
 | `argp` | `(i s64) *u8` | argument i as a C string |
 | `env` | `(name %Str) %Str` | environment variable, empty if unset |
-| `alloc` | `(n s64) *u8` | arena allocation; no free |
+| `alloc` | `(n s64) *u8` | arena allocation; no free; thread-safe |
 | `nat` | `(s %Str) s64` | decimal to integer |
 | `pf` `pfl` | `(x f64, dp s64) v` | print a float, rounded to dp places |
 | `fo` `fc` `fsz` | file descriptor calls | open, close, size |

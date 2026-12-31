@@ -15,7 +15,7 @@
 ;   f.funcs  the functions, in the order the program gets them.
 ; The function being lowered keeps its state in the f.cur_... fields of %Front.
 ;
-;   iv_none() is 0; kint, kbool, kbig, kflt, kstr, kbytes, kty, kslot, klist, kfn make the others
+;   0 is no value; kint, kbool, kbig, kflt, kstr, kbytes, kty, kslot, klist make the others
 ;   em(f, op, a, b, c, d, e)               one instruction; a..e are pool indexes (0 for none)
 ;   fv_new(f, flt) s64                     a new vreg (local number); fv_vec(f, t) s64 a vector one
 ;   fs_new(f, size, align, name) s64       a new slot (local number)
@@ -122,6 +122,7 @@ $$ OP_RET s64 = 34
 $$ OP_LABEL s64 = 35
 $$ OP_TRAP s64 = 36
 $$ OP_RAWBYTES s64 = 37
+$$ OP_SEL s64 = 38
 
 @ opc_of (t %Str) s64 {
   ? seq(t, "const") {
@@ -198,6 +199,8 @@ $$ OP_RAWBYTES s64 = 37
     ^ OP_TRAP
   } : ? seq(t, "rawbytes") {
     ^ OP_RAWBYTES
+  } : ? seq(t, "sel") {
+    ^ OP_SEL
   }
   ^ OP_NONE
 }
@@ -212,10 +215,6 @@ $$ OP_RAWBYTES s64 = 37
   f.ivs.p[f.ivs.n] = x
   f.ivs.n += 1
   ^ f.ivs.n - 1
-}
-
-@ iv_none () s64 {
-  ^ 0
 }
 
 @ kint (f *%Front, x s64) s64 {
@@ -279,11 +278,6 @@ $$ OP_RAWBYTES s64 = 37
   }
   f.litems.n += items.n
   ^ f.lstart.n - 1
-}
-
-@ kfn (f *%Front, name %Str) s64 {
-  vpush(&f.strs, name)
-  ^ iv_add(f, %IV{ k: IV_FUNC, n: f.strs.n - 1 })
 }
 
 ; ---- reading an operand -----------------------------------------------------------------
@@ -431,7 +425,7 @@ $$ OP_RAWBYTES s64 = 37
   ^ (f.slots.n - 1) - f.cur_sbase
 }
 
-; Func.label(hint): ".<hint><n>_<function name>", the entry function's name being "start"
+; Func.label(hint): ".<hint><n>_<function name>", the entry function's name being "start" and that of a function called start "start-"
 @ lab_new (f *%Front, hint %Str) %Str {
   ? f.dead {
     ^ ""
@@ -440,6 +434,9 @@ $$ OP_RAWBYTES s64 = 37
   $~ who %Str = f.cur_name
   ? seq(who, "@!") {
     who = "start"
+  } :? seq(who, "start") {
+    ; a function of that name can't share the main program's labels
+    who = "start-"
   }
   ^ \fmt(".{}{}_{}", hint, f.cur_nlab, who)
 }

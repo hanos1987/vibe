@@ -1,0 +1,43 @@
+<<"std.vibe"
+%Body { x f64, y f64, z f64, vx f64, vy f64, vz f64, mass f64 }
+@! () s64 {
+  $ bodies = *%Body(mm(5 * # %Body))
+  * i 0 5 {
+    bodies[i].x = f64(i) * 2.0
+    bodies[i].y = f64(i % 2) * 0.5
+    bodies[i].z = f64(i % 3) * 0.25
+    bodies[i].vx = 0.0
+    bodies[i].vy = f64(i) * 0.01
+    bodies[i].vz = 0.0
+    bodies[i].mass = 0.001 + (f64(i) * 0.0001)
+  }
+  * step 0 2000000 {
+    * i 0 5 {
+      $ start = i + 1
+      * j start 5 {
+        $ dx = bodies[i].x - bodies[j].x
+        $ dy = bodies[i].y - bodies[j].y
+        $ dz = bodies[i].z - bodies[j].z
+        $ d2 = (dx * dx) + (dy * dy) + (dz * dz)
+        $ mag = 0.01 / (d2 * \sqrt(d2))
+        bodies[i].vx -= (dx * bodies[j].mass) * mag
+        bodies[i].vy -= (dy * bodies[j].mass) * mag
+        bodies[i].vz -= (dz * bodies[j].mass) * mag
+        bodies[j].vx += (dx * bodies[i].mass) * mag
+        bodies[j].vy += (dy * bodies[i].mass) * mag
+        bodies[j].vz += (dz * bodies[i].mass) * mag
+      }
+    }
+    * i 0 5 {
+      bodies[i].x += 0.01 * bodies[i].vx
+      bodies[i].y += 0.01 * bodies[i].vy
+      bodies[i].z += 0.01 * bodies[i].vz
+    }
+  }
+  $~ sum = 0.0
+  * i 0 5 {
+    sum += (bodies[i].x + bodies[i].y + bodies[i].z) * f64(i + 1)
+  }
+  pnl(s64(sum * 1000.0))
+  ^ 0
+}

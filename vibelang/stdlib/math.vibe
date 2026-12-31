@@ -15,7 +15,13 @@ $ M_LN2 = 0.6931471805599453
   ^ \fbits((\bits(x) & 0x7fffffffffffffff))
 }
 
+; from 2^52 on every f64 is a whole number. Such an x, an infinity or a NaN is its own floor and ceil
+$$ M_WHOLE f64 = 4503599627370496.0
+
 @ floor (x f64) f64 {
+  ? !(fabs(x) < M_WHOLE) {
+    ^ x
+  }
   $ i f64 = f64(s64(x))
   ? i > x {
     ^ i - 1.0
@@ -24,6 +30,9 @@ $ M_LN2 = 0.6931471805599453
 }
 
 @ ceil (x f64) f64 {
+  ? !(fabs(x) < M_WHOLE) {
+    ^ x
+  }
   $ i f64 = f64(s64(x))
   ? i < x {
     ^ i + 1.0
@@ -35,8 +44,38 @@ $ M_LN2 = 0.6931471805599453
   ? y == 0.0 {
     ^ 0.0
   }
-  $ q f64 = f64(s64((x / y)))
-  ^ x - (q * y)
+  $ d f64 = x / y
+  ? !(fabs(d) < 9007199254740992.0) {
+    ^ fmod_far(x, y)
+  }
+  ? fabs(y) > 1.7976931348623157e308 {
+    ^ x
+  }
+  ^ x - (f64(s64(d)) * y)
+}
+
+; fmod when x / y is 2^53 or more, so that not even its whole part fits: long division, one binary digit
+; at a time. Every step is exact. NaN when x is infinite or one of the two is NaN
+@ fmod_far (x f64, y f64) f64 {
+  $~ r f64 = fabs(x)
+  $ a f64 = fabs(y)
+  ? !(r < \fbits(0x7ff0000000000000)) || (a != a) {
+    ^ \fbits(0x7ff8000000000000)
+  }
+  $~ t f64 = a
+  * t <= (r * 0.5) {
+    t *= 2.0
+  }
+  * t >= a {
+    ? r >= t {
+      r -= t
+    }
+    t *= 0.5
+  }
+  ? x < 0.0 {
+    ^ -r
+  }
+  ^ r
 }
 
 @ fmin (a f64, b f64) f64 {
@@ -96,6 +135,10 @@ $ M_LN2 = 0.6931471805599453
 @ lg (x f64) f64 {
   ? x <= 0.0 {
     ^ -1.0e308
+  }
+  ; an infinity or a NaN, which would be halved for ever
+  ? !(x < \fbits(0x7ff0000000000000)) {
+    ^ x
   }
   $~ m f64 = x
   $~ k = 0
@@ -161,11 +204,17 @@ $ M_LN2 = 0.6931471805599453
   ? y == 0.0 {
     ^ 1.0
   }
+  ? (floor(x) == x) && (floor(y) == y) {
+    ^ pow_whole(x, y)
+  }
   ? x == 0.0 {
     ^ 0.0
   }
   ? x < 0.0 {
     ; only integer exponents are defined for a negative base
+    ? !(fabs(y) < 1048576.0) {
+      ^ pow_far(x, y)
+    }
     $ n s64 = s64(y)
     $~ r = 1.0
     $~ i = 0
@@ -179,6 +228,135 @@ $ M_LN2 = 0.6931471805599453
     ^ r
   }
   ^ exp((y * lg(x)))
+}
+
+; pow of a whole number (or an infinity) to a whole power that isn't 0: the f64 nearest to the exact answer,
+; an infinity when that is too large, 0 when it is too small
+@ pow_whole (x f64, y f64) f64 {
+  $ a f64 = fabs(x)
+  $ m f64 = fabs(y)
+  $ up b = y > 0.0
+  $~ r f64 = 1.0
+  ? (a == 0.0) || (a > 1.7976931348623157e308) || ((m > 1100.0) && (a > 1.0)) {
+    ; 0 to a power, infinity to a power, or at least 2^1101 or 2^-1101
+    r = 0.0
+    ? up == (a > 0.0) {
+      r = \fbits(0x7ff0000000000000)
+    }
+  } :? a > 1.0 {
+    r = pow_steps(a, s64(m), up)
+  }
+  ; the sign of x stays when y is odd. From 2^53 on every y is even
+  ? (m < 9007199254740992.0) && ((s64(m) & 1) == 1) {
+    ^ \fbits(\bits(r) | (\bits(x) & 0x8000000000000000))
+  }
+  ^ r
+}
+
+; a^n, or 1 / a^n when up is false, for a whole a > 1 and n from 1 to 1100, by squaring
+@ pow_steps (a f64, n s64, up b) f64 {
+  $~ r f64 = 1.0
+  $~ q f64 = a
+  $~ k s64 = n
+  * k > 0 {
+    ? (k & 1) == 1 {
+      r *= q
+    }
+    k = k >> 1
+    ? k > 0 {
+      q *= q
+    }
+  }
+  ; every factor of a whole number below 2^53 is below 2^53 too, so nothing was rounded
+  ? r < 9007199254740992.0 {
+    ? up {
+      ^ r
+    }
+    ^ 1.0 / r
+  }
+  ; the same steps with twice the digits
+  $~ t %PowNum = %PowNum{ h: 1.0, l: 0.0, e: 0 }
+  ; half of a, and one more in e: pow_num's scale would be 0 for an a from 2^1023 on
+  $~ s %PowNum = pow_num(a * 0.5, 0.0, 1)
+  k = n
+  * k > 0 {
+    ? (k & 1) == 1 {
+      t = pow_mul(t, s)
+    }
+    k = k >> 1
+    ? k > 0 {
+      s = pow_mul(s, s)
+    }
+  }
+  ? !up {
+    ; 1 / (h + l): the quotient, then what is missing from it
+    $ d f64 = 1.0 / t.h
+    $ p %PowNum = pow_prod(d, t.h)
+    $ w f64 = ((1.0 - p.h) - p.l) - (d * t.l)
+    t = pow_num(d, w / t.h, -t.e)
+  }
+  ^ pow_round(t)
+}
+
+; a number with twice the digits of an f64: (h + l) * 2^e, h from 1 to below 2, and l at most half a last digit of h
+%PowNum { h f64, l f64, e s64 }
+
+; (h + l) * 2^e in that form, for an h > 0 that isn't tiny and an l that is small beside it
+@ pow_num (h f64, l f64, e s64) %PowNum {
+  $ s f64 = h + l
+  $ t f64 = l - (s - h)
+  $ k s64 = s64((\bits(s) >> 52)) - 1023
+  $ f f64 = \fbits(u64(1023 - k) << 52)
+  ^ %PowNum{ h: s * f, l: t * f, e: e + k }
+}
+
+; a * b without rounding, as h + l, for a and b below 2^900 (Dekker)
+@ pow_prod (a f64, b f64) %PowNum {
+  $ p f64 = a * b
+  $ c f64 = a * 134217729.0
+  $ ah f64 = c - (c - a)
+  $ al f64 = a - ah
+  $ d f64 = b * 134217729.0
+  $ bh f64 = d - (d - b)
+  $ bl f64 = b - bh
+  ^ %PowNum{ h: p, l: (((ah * bh) - p) + (ah * bl) + (al * bh)) + (al * bl), e: 0 }
+}
+
+@ pow_mul (a %PowNum, b %PowNum) %PowNum {
+  $ p %PowNum = pow_prod(a.h, b.h)
+  ^ pow_num(p.h, p.l + ((a.h * b.l) + (a.l * b.h)), a.e + b.e)
+}
+
+; the f64 nearest to t
+@ pow_round (t %PowNum) f64 {
+  ? t.e > 1023 {
+    ^ \fbits(0x7ff0000000000000)
+  }
+  ? t.e >= -1022 {
+    ^ t.h * \fbits(u64(t.e + 1023) << 52)
+  }
+  ? t.e < -1075 {
+    ^ 0.0
+  }
+  ; below 2^-1022 an f64 has fewer digits: count the steps of 2^-1074 and round only once
+  $ u f64 = \fbits(u64(((t.e + 1074) + 1023)) << 52)
+  $ v f64 = t.h * u
+  $ w f64 = t.l * u
+  $~ i f64 = floor(v)
+  $ g f64 = (v - i) - 0.5
+  ? (g > -w) || ((g == -w) && ((s64(i) & 1) == 1)) {
+    i += 1.0
+  }
+  ^ \fbits(u64(s64(i)))
+}
+
+; pow for a negative base and an exponent too large to multiply step by step. A NaN stays one
+@ pow_far (x f64, y f64) f64 {
+  $ r f64 = pow(-x, y)
+  ? fabs(fmod(y, 2.0)) == 1.0 {
+    ^ -r
+  }
+  ^ r
 }
 
 @ hypot (a f64, b f64) f64 {

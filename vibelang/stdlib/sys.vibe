@@ -54,29 +54,38 @@
 ; Bump allocation out of mmap'd arenas. There is no free: an arena lives
 ; until the process exits. Call mm/mu directly to manage a lifetime yourself.
 
+; Any thread may call it, and so may a child after fork: there is no lock to be left held. One
+; word says where the next block starts (low 48 bits) and how many 16-byte units follow it in the
+; arena (high 16 bits), and a block is taken by moving both at once.
+
 $$ ARENA s64 = 1048576
 
-$~ ap *u8
-$~ aleft = 0
+$~ arena s64 = 0
 
 @ alloc (n s64) *u8 {
   $ need s64 = ((n + 15) & -16)
-  ? need > aleft {
-    $~ sz s64 = ARENA
-    ? need > sz {
-      sz = (need + 4095) & -4096
-    }
-    $ blk *u8 = mm(sz)
-    ? blk == *u8(0) {
-      ^ *u8(0)
-    }
-    ap = blk
-    aleft = sz
+  ; too big for an arena, or a negative size, which no mapping can have
+  ? u64(need) > u64(ARENA - 16) {
+    ^ mm((need + 4095) & -4096)
   }
-  $ r *u8 = ap
-  ap += need
-  aleft -= need
-  ^ r
+  * 1 == 1 {
+    $ a s64 = \load(&arena)
+    ? need <= s64((u64(a) >> 48) << 4) {
+      ? \cas(&arena, a, (a + need) - (need << 44)) {
+        ^ *u8(a & 0xffffffffffff)
+      }
+    } : {
+      $ blk *u8 = mm(ARENA)
+      ? blk == *u8(0) {
+        ^ blk
+      }
+      ; another thread may have been first: then its arena is the one, and this goes back
+      ? !\cas(&arena, a, s64(blk) | (65535 << 48)) {
+        \11(blk, ARENA)
+      }
+    }
+  }
+  ^ *u8(0)
 }
 
 ; ---- parsing ---------------------------------------------------------------

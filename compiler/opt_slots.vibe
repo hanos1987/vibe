@@ -1,0 +1,478 @@
+; opt_slots.vibe: native only pass that keeps structs and small arrays in registers.
+; Included by opt.vibe; opt_all (opt_inline.vibe) calls it before the
+; other passes of a function.
+;
+;   opt_slots(f, k, L) b   the parts of a stack slot whose address goes nowhere become vregs
+;
+; An address of a slot is a lea, or a constant added to one. A slot whose addresses only serve loads,
+; stores, copies and clears of known size is cut into pieces, one for each part that is loaded or
+; stored. The pieces must not overlap, and each has one size and kind. A copy between two such slots
+; gives both the same cuts, and becomes a mov per piece. A copy from or to other memory becomes a load
+; or a store per piece, with pieces added for the bytes that nothing else reads.
+; A piece of less than 8 bytes holds its value extended the way its loads ask for.
+
+<<"heap.vibe"
+<<"opt_util.vibe"
+
+$$ SLOT_PIECES s64 = 12           ; the most pieces of one slot
+$$ SLOT_ROUNDS s64 = 24           ; how often to start again after giving up a slot
+
+; one piece: its slot, its offset and size in bytes, whether it is a float, its loads' sign (1 or 0,
+; -1 for none seen), its vreg
+%Piece { slot s64, off s64, size s64, isf b, sg s64, v s64 }
+
+; one access: a load, a store, a copy or a clear, with the slots (-1 for other memory) and offsets of
+; its two addresses (b only for the source of a copy)
+%Acc { at s64, k s64, a s64, ao s64, b s64, bo s64, n s64, isf b, sg s64 }
+
+; the work on one function: what each vreg points into (slot and offset), the slots given up, the
+; accesses and the pieces
+%Slots { sl %Vec<s64>, of %Vec<s64>, out %Vec<s64>, acc %Vec<%Acc>, ps %Vec<%Piece> }
+
+@ sl_free (s *%Slots) v {
+  vfree(&s.sl)
+  vfree(&s.of)
+  vfree(&s.out)
+  vfree(&s.acc)
+  vfree(&s.ps)
+  ^
+}
+
+; is slot t one that still can be cut
+@ sl_on (s *%Slots, t s64) b {
+  ^ (t != -1) && (s.out.p[t] == 0)
+}
+
+; a piece of slot t is needed: gives the slot up when it overlaps another one or is one too many
+@ sl_piece (s *%Slots, t s64, off s64, size s64, isf b, sg s64) v {
+  $~ count s64 = 0
+  * i 0 s.ps.n {
+    $ p *%Piece = &s.ps.p[i]
+    ? p.slot != t {
+      *>
+    }
+    count += 1
+    ? (p.off == off) && (p.size == size) && (p.isf == isf) {
+      ? p.sg == -1 {
+        p.sg = sg
+      } : ? (sg != -1) && (sg != p.sg) {
+        s.out.p[t] = 1
+      }
+      ^
+    }
+    ? (p.off < (off + size)) && (off < (p.off + p.size)) {
+      s.out.p[t] = 1
+      ^
+    }
+  }
+  ? count >= SLOT_PIECES {
+    s.out.p[t] = 1
+    ^
+  }
+  vpush(&s.ps, %Piece{ slot: t, off: off, size: size, isf: isf, sg: sg, v: -1 })
+  ^
+}
+
+; the cuts of the n bytes from offset ao of slot a, made at offset bo of slot b as well (b is -1 when
+; there is no other slot to cut). A piece must be inside the n bytes or outside.
+@ sl_carry (s *%Slots, a s64, ao s64, b s64, bo s64, n s64) v {
+  * i 0 s.ps.n {
+    $ p %Piece = s.ps.p[i]
+    ? (p.slot != a) || (p.off >= (ao + n)) || ((p.off + p.size) <= ao) {
+      *>
+    }
+    ? (p.off < ao) || ((p.off + p.size) > (ao + n)) {
+      s.out.p[a] = 1
+      ^
+    }
+    ? sl_on(s, b) {
+      sl_piece(s, b, (p.off - ao) + bo, p.size, p.isf, -1)
+    }
+  }
+  ^
+}
+
+; pieces for the bytes from off up to end of slot t that no piece covers
+@ sl_fill (s *%Slots, t s64, off s64, end s64) v {
+  $~ at s64 = off
+  * (at < end) && (s.out.p[t] == 0) {
+    ; the piece that covers at, or the first one after it
+    $~ next s64 = end
+    $~ skip s64 = 0
+    * i 0 s.ps.n {
+      $ p %Piece = s.ps.p[i]
+      ? p.slot != t {
+        *>
+      }
+      ? (p.off <= at) && (at < (p.off + p.size)) {
+        skip = p.size - (at - p.off)
+      } : ? (p.off > at) && (p.off < next) {
+        next = p.off
+      }
+    }
+    ? skip > 0 {
+      at += skip
+      *>
+    }
+    $~ size s64 = 8
+    * ((at % size) != 0) || ((at + size) > next) {
+      size = size / 2
+    }
+    sl_piece(s, t, at, size, 0, -1)
+    at += size
+  }
+  ^
+}
+
+; the pieces of all slots still on
+@ sl_cut (s *%Slots) v {
+  s.ps.n = 0
+  * i 0 s.acc.n {
+    $ x %Acc = s.acc.p[i]
+    ? ((x.k == OP_LOAD) || (x.k == OP_STORE)) && sl_on(s, x.a) {
+      sl_piece(s, x.a, x.ao, x.n, x.isf, x.sg)
+    }
+  }
+  $~ was s64 = -1
+  * was != s.ps.n {
+    was = s.ps.n
+    * i 0 s.acc.n {
+      $ x %Acc = s.acc.p[i]
+      ? (x.k != OP_MEMCPY) && (x.k != OP_MEMZERO) {
+        *>
+      }
+      ? sl_on(s, x.a) {
+        sl_carry(s, x.a, x.ao, x.b, x.bo, x.n)
+      }
+      ? sl_on(s, x.b) {
+        sl_carry(s, x.b, x.bo, x.a, x.ao, x.n)
+      }
+      ? (x.k == OP_MEMCPY) && (sl_on(s, x.a) != sl_on(s, x.b)) {
+        ? sl_on(s, x.a) {
+          sl_fill(s, x.a, x.ao, x.ao + x.n)
+        } : {
+          sl_fill(s, x.b, x.bo, x.bo + x.n)
+        }
+      }
+    }
+  }
+  ^
+}
+
+; what each vreg points into, and the accesses. A slot whose address does anything else is given up.
+@ sl_find (f *%Front, k s64, L *%Vec<%Ins>, s *%Slots) v {
+  $ cnt %Vec<s64> = opt_defcnt(f, k, L)
+  $ cv %Vec<s64> = opt_consts(f, L, &cnt)
+  * i 0 L.n {
+    $ x %Ins = L.p[i]
+    ? (x.k == OP_LEA) && (cnt.p[ivn(f, x.o1)] == 1) {
+      s.sl.p[ivn(f, x.o1)] = ivnum(f, x.o2)
+      *>
+    }
+    $~ from s64 = -1
+    $~ plus s64 = 0
+    ? x.k == OP_MOV {
+      from = ivn(f, x.o2)
+    } : ? (x.k == OP_BIN) && seq(ivt(f, x.o2), "+") && (cv.p[ivn(f, x.o4)] != OPT_NOV) {
+      from = ivn(f, x.o3)
+      plus = ivn(f, cv.p[ivn(f, x.o4)])
+    } : ? (x.k == OP_BINI) && seq(ivt(f, x.o2), "+") {
+      from = ivn(f, x.o3)
+      plus = ivn(f, x.o4)
+    }
+    ? (from != -1) && (s.sl.p[from] != -1) && opt_imm32(plus) && (cnt.p[ivn(f, x.o1)] == 1) {
+      s.sl.p[ivn(f, x.o1)] = s.sl.p[from]
+      s.of.p[ivn(f, x.o1)] = s.of.p[from] + plus
+    }
+  }
+  $~ uv %Vec<s64> = vnew<s64>()
+  ~ vfree(&uv)
+  * i 0 L.n {
+    $ x %Ins = L.p[i]
+    $~ c %Acc = %Acc{ at: i, k: 0, a: -1, ao: 0, b: -1, bo: 0, n: 0, isf: 0, sg: -1 }
+    $~ aa s64 = -1
+    $~ ba s64 = -1
+    $~ val s64 = -1
+    ? x.k == OP_LOAD {
+      c.k = OP_LOAD
+      aa = ivn(f, x.o2)
+      c.n = ivn(f, x.o3)
+      c.sg = ivnum(f, x.o4)
+      c.isf = ivnum(f, x.o5) == 1
+    } : ? x.k == OP_LOADD {
+      c.k = OP_LOAD
+      aa = ivn(f, x.o2)
+      c.ao = ivn(f, x.o3)
+      c.n = ivn(f, ivitem(f, x.o4, 0))
+      c.sg = ivnum(f, ivitem(f, x.o4, 1))
+      c.isf = ivnum(f, ivitem(f, x.o4, 2)) == 1
+    } : ? x.k == OP_STORE {
+      c.k = OP_STORE
+      aa = ivn(f, x.o1)
+      val = ivn(f, x.o2)
+      c.n = ivn(f, x.o3)
+      c.isf = ivnum(f, x.o4) == 1
+    } : ? x.k == OP_STORED {
+      c.k = OP_STORE
+      aa = ivn(f, x.o1)
+      c.ao = ivn(f, x.o2)
+      val = ivn(f, x.o3)
+      c.n = ivn(f, ivitem(f, x.o4, 0))
+      c.isf = ivnum(f, ivitem(f, x.o4, 1)) == 1
+    } : ? x.k == OP_MEMCPY {
+      c.k = OP_MEMCPY
+      aa = ivn(f, x.o1)
+      ba = ivn(f, x.o2)
+      c.n = ivn(f, x.o3)
+    } : ? x.k == OP_MEMZERO {
+      c.k = OP_MEMZERO
+      aa = ivn(f, x.o1)
+      c.n = ivn(f, x.o2)
+    } : {
+      uv.n = 0
+      defs_of(f, x, &uv)
+      ? (uv.n == 1) && (s.sl.p[uv.p[0]] != -1) {
+        ; an address made from an address
+        *>
+      }
+      uv.n = 0
+      uses_of(f, x, &uv)
+      * j 0 uv.n {
+        ? s.sl.p[uv.p[j]] != -1 {
+          s.out.p[s.sl.p[uv.p[j]]] = 1
+        }
+      }
+      ? x.k == OP_LEA {
+        s.out.p[ivnum(f, x.o2)] = 1
+      }
+      *>
+    }
+    ? c.isf || (c.sg == -1) || (c.n == 8) {
+      ; the sign says nothing here
+      c.sg = -1
+    }
+    ? (val != -1) && (s.sl.p[val] != -1) {
+      s.out.p[s.sl.p[val]] = 1
+    }
+    c.a = s.sl.p[aa]
+    ? c.a != -1 {
+      c.ao += s.of.p[aa]
+      ? (c.ao < 0) || ((c.ao + c.n) > f.slots.p[f.funcs.p[k].sbase + c.a].size) || (((c.k == OP_LOAD) || (c.k == OP_STORE)) && (c.n > 8)) {
+        s.out.p[c.a] = 1
+      }
+    }
+    ? ba != -1 {
+      c.b = s.sl.p[ba]
+      ? c.b != -1 {
+        c.bo = s.of.p[ba]
+        ? (c.bo < 0) || ((c.bo + c.n) > f.slots.p[f.funcs.p[k].sbase + c.b].size) || (c.a == c.b) {
+          s.out.p[c.b] = 1
+        }
+      }
+    }
+    ? (c.a != -1) || (c.b != -1) {
+      vpush(&s.acc, c)
+    }
+  }
+  ^
+}
+
+; the piece of slot t at off
+@ sl_at (s *%Slots, t s64, off s64) *%Piece {
+  * i 0 s.ps.n {
+    ? (s.ps.p[i].slot == t) && (s.ps.p[i].off == off) {
+      ^ &s.ps.p[i]
+    }
+  }
+  x_die("opt_slots: a part of a slot is missing\n")
+  ^ &s.ps.p[0]
+}
+
+; the integer type that a piece holds
+@ sl_type (f *%Front, size s64, sg b) s64 {
+  $~ name %Str = "u8"
+  ? size == 1 {
+    ? sg {
+      name = "s8"
+    }
+  } : ? size == 2 {
+    name = "u16"
+    ? sg {
+      name = "s16"
+    }
+  } : ? size == 4 {
+    name = "u32"
+    ? sg {
+      name = "s32"
+    }
+  } : {
+    name = "u64"
+  }
+  ^ smget(&f.prims, name, -1)
+}
+
+; does the instruction d leave its result extended from size bytes the way sg says
+@ sl_extended (f *%Front, d %Ins, size s64, sg b) b {
+  ? d.k == OP_LOAD {
+    ^ (ivn(f, d.o3) == size) && ((ivnum(f, d.o4) == 1) == sg)
+  }
+  ? (d.k == OP_LOADD) || (d.k == OP_LOADX) {
+    ^ (ivn(f, ivitem(f, d.o4, 0)) == size) && ((ivnum(f, ivitem(f, d.o4, 1)) == 1) == sg)
+  }
+  ? (d.k == OP_CMP) || (d.k == OP_CMPI) || (d.k == OP_FCMP) {
+    ^ 1
+  }
+  ? d.k == OP_CONST {
+    $ c s64 = ivn(f, d.o2)
+    $ half s64 = 1 << ((size * 8) - 1)
+    ? sg {
+      ^ (c >= -half) && (c < half)
+    }
+    ^ (c >= 0) && (c < (2 * half))
+  }
+  $~ ty s64 = -1
+  ? d.k == OP_CVT {
+    ty = ivty(f, d.o4)
+  } : ? (d.k == OP_BIN) || (d.k == OP_BINI) {
+    ty = ivty(f, d.o5)
+  }
+  ^ (ty >= 0) && (f.tys.p[ty].k == TY_INT) && (f.tys.p[ty].size == size) && (f.tys.p[ty].signed == sg)
+}
+
+; the value of vreg from goes into piece p; ext says that it is extended as p wants
+@ sl_put (f *%Front, out *%Vec<%Ins>, p *%Piece, from s64, ext b) v {
+  ? p.isf || (p.size == 8) || ext {
+    vpush(out, ins_new("mov", kint(f, p.v), kint(f, from), 0, 0, 0))
+  } : {
+    vpush(out, ins_new("cvt", kint(f, p.v), kint(f, from), kty(f, sl_type(f, 8, 0)), kty(f, sl_type(f, p.size, p.sg == 1)), 0))
+  }
+  ^
+}
+
+; the instructions in place of access x, whose instruction is ins
+@ sl_write (f *%Front, L *%Vec<%Ins>, s *%Slots, x %Acc, ins %Ins, def *%Vec<s64>, out *%Vec<%Ins>) v {
+  $ on b = sl_on(s, x.a)
+  ? x.k == OP_LOAD {
+    vpush(out, ins_new("mov", ins.o1, kint(f, sl_at(s, x.a, x.ao).v), 0, 0, 0))
+    ^
+  }
+  ? x.k == OP_STORE {
+    $~ val s64 = ins.o2
+    ? ins.k == OP_STORED {
+      val = ins.o3
+    }
+    $ p *%Piece = sl_at(s, x.a, x.ao)
+    $ d s64 = def.p[ivn(f, val)]
+    sl_put(f, out, p, ivn(f, val), (d >= 0) && sl_extended(f, L.p[d], p.size, p.sg == 1))
+    ^
+  }
+  $~ t s64 = x.a
+  $~ to s64 = x.ao
+  ? !on {
+    t = x.b
+    to = x.bo
+  }
+  * i 0 s.ps.n {
+    $ p *%Piece = &s.ps.p[i]
+    ? (p.slot != t) || (p.off < to) || (p.off >= (to + x.n)) {
+      *>
+    }
+    ? x.k == OP_MEMZERO {
+      ? p.isf {
+        vpush(out, ins_new("fconst", kint(f, p.v), kflt(f, 0.0), kint(f, p.size * 8), 0, 0))
+      } : {
+        vpush(out, ins_new("const", kint(f, p.v), kint(f, 0), 0, 0, 0))
+      }
+      *>
+    }
+    ? on && sl_on(s, x.b) {
+      $ q *%Piece = sl_at(s, x.b, (p.off - to) + x.bo)
+      sl_put(f, out, p, q.v, (q.sg == 1) == (p.sg == 1))
+      *>
+    }
+    $~ parts %Vec<s64> = vnew<s64>()
+    vpush(&parts, kint(f, p.size))
+    ? on {
+      vpush(&parts, kbool(f, p.sg == 1))
+      vpush(&parts, kbool(f, p.isf))
+      vpush(out, ins_new("loadd", kint(f, p.v), ins.o2, kint(f, p.off - to), ktup(f, parts), 0))
+    } : {
+      vpush(&parts, kbool(f, p.isf))
+      vpush(out, ins_new("stored", ins.o1, kint(f, p.off - to), kint(f, p.v), ktup(f, parts), 0))
+    }
+    vfree(&parts)
+  }
+  ^
+}
+
+@ opt_slots (f *%Front, k s64, L *%Vec<%Ins>) b {
+  $ ns s64 = f.funcs.p[k].nslot
+  ? ns == 0 {
+    ^ 0
+  }
+  * i 0 L.n {
+    ? L.p[i].k == OP_RAWBYTES {
+      ^ 0
+    }
+  }
+  $ nv s64 = f.funcs.p[k].nvreg
+  $~ s %Slots = %Slots{ sl: ivec(nv, -1), of: ivec(nv, 0), out: ivec(ns, 0), acc: vnew<%Acc>(), ps: vnew<%Piece>() }
+  ~ sl_free(&s)
+  sl_find(f, k, L, &s)
+  ; giving up a slot turns its copies into loads and stores of the other side: then all is cut again
+  $~ left s64 = -1
+  * turn 0 SLOT_ROUNDS {
+    $~ on s64 = 0
+    * t 0 ns {
+      on += s64(s.out.p[t] == 0)
+    }
+    ? on == left {
+      *<
+    }
+    left = on
+    ? (on == 0) || (turn == (SLOT_ROUNDS - 1)) {
+      ^ 0
+    }
+    sl_cut(&s)
+  }
+  ; the instruction that defines each vreg defined once
+  $ cnt %Vec<s64> = opt_defcnt(f, k, L)
+  $~ def %Vec<s64> = ivec(nv, -1)
+  ~ vfree(&def)
+  $~ dv %Vec<s64> = vnew<s64>()
+  ~ vfree(&dv)
+  * i 0 L.n {
+    dv.n = 0
+    defs_of(f, L.p[i], &dv)
+    ? (dv.n == 1) && (cnt.p[dv.p[0]] == 1) {
+      def.p[dv.p[0]] = i
+    }
+  }
+  $~ w s64 = 0
+  * i 0 s.ps.n {
+    ? sl_on(&s, s.ps.p[i].slot) {
+      s.ps.p[w] = s.ps.p[i]
+      s.ps.p[w].v = ov_new(f, k, s.ps.p[i].isf)
+      w += 1
+    }
+  }
+  s.ps.n = w
+  $~ out %Vec<%Ins> = vnew<%Ins>()
+  vreserve(&out, L.n + 16)
+  $~ next s64 = 0
+  $~ changed b = 0
+  * i 0 L.n {
+    ? (next < s.acc.n) && (s.acc.p[next].at == i) {
+      $ x %Acc = s.acc.p[next]
+      next += 1
+      ? sl_on(&s, x.a) || sl_on(&s, x.b) {
+        sl_write(f, L, &s, x, L.p[i], &def, &out)
+        changed = 1
+        *>
+      }
+    }
+    vpush(&out, L.p[i])
+  }
+  opt_adopt(L, &out)
+  ^ changed
+}

@@ -2,24 +2,31 @@
 ; of vibelang/x64.py: the registers and condition codes, the memory operands, the code buffer with
 ; its labels and fixups, and every encoding. Each one emits the same bytes as its Python method,
 ; with the same choices: short or long forms, REX, the rsp and r12 base, the rbp and r13 base, imm8
-; or imm32, rip-relative and label fixups.
+; or imm32, rip-relative and label fixups. With tight set (-O) it takes shorter forms that do the
+; same: no REX.W where the 32-bit result is equal, test for a compare with 0, imm8 for imul,
+; nothing for an add or shift by 0, and no ud2 or jmp where the code cannot be reached.
 ;
 ;   a_new() %Asm                          an empty assembler
 ;   mem_base(base, disp) %Mem             [base + disp]
 ;   mem_index(base, disp, index, scale) %Mem    [base + index * scale + disp]; index -1 is none
 ;   mem_rip(label) %Mem                   [rip + label]
 ;   a_b(a, c), a_raw(a, s), a_d32(a, x), a_d64(a, x)   bytes, little endian
-;   a_pos(a), a_label(a, name), a_align(a, n, limit)
+;   a_label(a, name), a_align(a, n, limit), a_stop(a)
 ;   a_<name>(a, ...)                      one per Python method, with the same arguments
 ;   a_<name>_r(a, ...), a_<name>_m(a, ...)  where Python takes a register or a memory operand:
 ;                                         the _r form takes a register, the _m form a %Mem
 ;                                         (a_mov_rr with a memory source is a_mov_rm: the same bytes)
 ;   RAX..R15 (0..15, x86 numbering; xmm registers are the same numbers 0..15),
-;   CC_O..CC_G (x64.py's CC), cc_signed(op), cc_unsigned(op), cc_invert(cc), reg_name(r)
+;   CC_B..CC_G (x64.py's CC), cc_signed(op), cc_unsigned(op), cc_invert(cc), reg_name(r)
 ;
-; %Asm holds buf (the code bytes), labels (an %OMap<s64>, in insertion order) and fixups (a
-; %Vec<%Fix>: off, kind, target, addend). kind is "rip" (a rip-relative field) or "rel" (a jump or
+; %Asm holds buf (the code bytes), labels (an %OMap<s64>, in insertion order), fixups (a
+; %Vec<%Fix>: off, kind, target, addend), pads (where a_align was used: a %Vec<%Pad>; the code
+; must then start on a 16-byte boundary), tight, and dead (the offset after a jmp, ret or exit,
+; until a label is put there). kind is "rip" (a rip-relative field) or "rel" (a jump or
 ; call field). A fixup field is 4 bytes. Every addend is 0 here, as in x64.py.
+;
+; a_relax(a) then shortens the jumps: every jmp and jcc whose target is within a signed byte gets
+; the 2-byte form. Labels, the other fixups and the padding before loop heads move with them.
 ;
 ; Not done here: the fixups are not resolved (that is the linker's job). Arguments are not checked
 ; the way Python checks them: a bad scale, ALU op, shift, bit count, vector op or condition stops
@@ -50,8 +57,6 @@ $$ R13 s64 = 13
 $$ R14 s64 = 14
 $$ R15 s64 = 15
 
-$$ CC_O s64 = 0
-$$ CC_NO s64 = 1
 $$ CC_B s64 = 2
 $$ CC_AE s64 = 3
 $$ CC_E s64 = 4
@@ -122,7 +127,7 @@ $ x_gp [16]%Str = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8",
 
 ; the opposite of e, ne, l, ge, le, g, b, ae, be, a (x64.py's INVERT_CC; the others are an error)
 @ cc_invert (cc s64) s64 {
-  ? ((cc >= 2) && (cc <= 7)) || (cc >= 12) {
+  ? ((cc >= 2) && (cc <= 9)) || (cc >= 12) {
     ^ (cc ^ 1)
   }
   x_die("cc_invert: no such condition")
@@ -149,10 +154,15 @@ $ x_gp [16]%Str = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8",
 
 %Fix { off s64, kind %Str, target %Str, addend s64 }
 
-%Asm { buf %Buf, labels %OMap<s64>, fixups %Vec<%Fix> }
+; a use of a_align: where the padding starts, its length, and what was asked
+%Pad { off s64, len s64, n s64, limit s64 }
+
+; w is the width bit of the integer operations + - & | ^ * << and lea: 1 for 64 bits, 0 for 32, which
+; clear the upper half of the register they write
+%Asm { buf %Buf, labels %OMap<s64>, fixups %Vec<%Fix>, pads %Vec<%Pad>, tight b, dead s64, w s64 }
 
 @ a_new () %Asm {
-  ^ %Asm{ buf: bnew(), labels: omnew<s64>(), fixups: vnew<%Fix>() }
+  ^ %Asm{ buf: bnew(), labels: omnew<s64>(), fixups: vnew<%Fix>(), pads: vnew<%Pad>(), tight: 0, dead: -1, w: 1 }
 }
 
 ; one byte (the low 8 bits of c)
@@ -182,14 +192,22 @@ $ x_gp [16]%Str = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8",
   ^
 }
 
-@ a_pos (a *%Asm) s64 {
-  ^ a.buf.n
-}
-
 ; the label is the current offset; a second definition moves it and keeps its place in the order
 @ a_label (a *%Asm, name %Str) v {
   omset(&a.labels, name, a.buf.n)
+  a.dead = -1
   ^
+}
+
+; what comes next cannot be reached by running on (after a jmp, a ret or an exit)
+@ a_stop (a *%Asm) v {
+  a.dead = a.buf.n
+  ^
+}
+
+; true when nothing can reach the next byte and the dead code may be left out
+@ x_skip (a *%Asm) b {
+  ^ a.tight && (a.dead == a.buf.n)
 }
 
 ; the NOP bytes of length k start at k * (k - 1) / 2 in x_nops (x64.py's NOPS[k])
@@ -202,16 +220,32 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
   ^
 }
 
+; the padding that brings pos to an n-byte boundary, 0 when that needs more than limit bytes
+@ x_padding (pos s64, n s64, limit s64) s64 {
+  $ pad s64 = ((n - (pos % n)) % n)
+  ? pad > limit {
+    ^ 0
+  }
+  ^ pad
+}
+
+; len bytes of NOPs
+@ x_nops_fill (a *%Asm, len s64) v {
+  $~ left s64 = len
+  * left > 0 {
+    $ k s64 = min(left, 9)
+    x_nop(a, k)
+    left -= k
+  }
+  ^
+}
+
 ; pad with NOPs to an n-byte boundary, unless that needs more than limit bytes
 @ a_align (a *%Asm, n s64, limit s64) v {
-  $~ pad s64 = ((n - (a.buf.n % n)) % n)
-  ? (pad > 0) && (pad <= limit) {
-    * pad > 0 {
-      $ k s64 = min(pad, 9)
-      x_nop(a, k)
-      pad -= k
-    }
-  }
+  $ at s64 = a.buf.n
+  $ pad s64 = x_padding(at, n, limit)
+  x_nops_fill(a, pad)
+  vpush(&a.pads, %Pad{ off: at, len: pad, n: n, limit: limit })
   ^
 }
 
@@ -374,22 +408,6 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
   a_b(a, 0x38)
   a_b(a, opc)
   x_modrm_rr(a, reg, rm)
-  ^
-}
-
-@ x_sse38_m (a *%Asm, pfx s64, opc s64, reg s64, m %Mem) v {
-  ? pfx != 0 {
-    a_b(a, pfx)
-  }
-  $~ base s64 = 0
-  ? m.rip.n == 0 {
-    base = m.base
-  }
-  x_rex(a, 0, reg, base, m.index, 0)
-  a_b(a, 0x0F)
-  a_b(a, 0x38)
-  a_b(a, opc)
-  x_modrm_m(a, reg, m)
   ^
 }
 
@@ -597,10 +615,11 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
 ; a constant in the shortest form: xor, mov r32, mov r/m64 imm32, or mov r64 imm64
 @ a_mov_ri (a *%Asm, dst s64, imm s64) v {
   ? imm == 0 {
-    x_op_r(a, 0x31, 1, dst, dst, 0, 0, 0)
+    x_op_r(a, 0x31, s64(!a.tight), dst, dst, 0, 0, 0)
     ^
   }
-  ? (imm > 0) && (imm <= 0x7FFFFFFF) {
+  ; a 32-bit mov zero extends, so it also loads 0x80000000 to 0xFFFFFFFF
+  ? (imm > 0) && ((imm <= 0x7FFFFFFF) || (a.tight && (imm <= 0xFFFFFFFF))) {
     x_rex(a, 0, 0, dst, 0, 0)
     a_b(a, (0xB8 + (dst & 7)))
     a_d32(a, imm)
@@ -619,19 +638,14 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
   ^
 }
 
-; a 32-bit sign-extended immediate stored to a 64-bit location
-@ a_mov_mi32 (a *%Asm, m %Mem, imm s64) v {
-  x_op_m(a, 0xC7, 1, 0, m, 0, 0, 0)
-  a_d32(a, imm)
-  ^
-}
-
-; zero extension: size 1 and 2 use movzx, size 4 a 32-bit move
+; zero extension: size 1 and 2 use movzx, size 4 a 32-bit move. A 32-bit movzx clears the upper
+; half too; sil, dil, spl and bpl then still need a REX.
 @ a_movzx_r (a *%Asm, dst s64, src s64, size s64) v {
+  $ w s64 = s64(!a.tight)
   ? size == 1 {
-    x_op_r(a, 0xB6, 1, dst, src, 0, 1, 0)
+    x_op_r(a, 0xB6, w, dst, src, 0, 1, src >= 4)
   } : ? size == 2 {
-    x_op_r(a, 0xB7, 1, dst, src, 0, 1, 0)
+    x_op_r(a, 0xB7, w, dst, src, 0, 1, 0)
   } : ? size == 4 {
     x_op_r(a, 0x8B, 0, dst, src, 0, 0, 0)
   } : {
@@ -641,10 +655,11 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
 }
 
 @ a_movzx_m (a *%Asm, dst s64, m %Mem, size s64) v {
+  $ w s64 = s64(!a.tight)
   ? size == 1 {
-    x_op_m(a, 0xB6, 1, dst, m, 0, 1, 0)
+    x_op_m(a, 0xB6, w, dst, m, 0, 1, 0)
   } : ? size == 2 {
-    x_op_m(a, 0xB7, 1, dst, m, 0, 1, 0)
+    x_op_m(a, 0xB7, w, dst, m, 0, 1, 0)
   } : ? size == 4 {
     x_op_m(a, 0x8B, 0, dst, m, 0, 0, 0)
   } : {
@@ -695,7 +710,7 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
 }
 
 @ a_lea (a *%Asm, dst s64, m %Mem) v {
-  x_op_m(a, 0x8D, 1, dst, m, 0, 0, 0)
+  x_op_m(a, 0x8D, a.w, dst, m, 0, 0, 0)
   ^
 }
 
@@ -703,7 +718,7 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
 
 ; op is "+", "|", "&", "-", "^" or "cmp". dst is the r/m operand.
 @ a_alu_rr_r (a *%Asm, op %Str, dst s64, src s64) v {
-  x_op_r(a, x_alu_mr(op), 1, src, dst, 0, 0, 0)
+  x_op_r(a, x_alu_mr(op), a.w, src, dst, 0, 0, 0)
   ^
 }
 
@@ -713,20 +728,31 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
 }
 
 @ a_alu_rm (a *%Asm, op %Str, dst s64, m %Mem) v {
-  x_op_m(a, (x_alu_mr(op) + 2), 1, dst, m, 0, 0, 0)
+  x_op_m(a, (x_alu_mr(op) + 2), a.w, dst, m, 0, 0, 0)
   ^
 }
 
-; the imm8 form when the value fits in a signed byte, else imm32
+; the imm8 form when the value fits in a signed byte, else imm32. Callers never read the flags of
+; an add, or, sub or xor.
 @ a_alu_ri (a *%Asm, op %Str, dst s64, imm s64) v {
   $ d s64 = x_alu_digit(op)
+  $~ w s64 = a.w
+  ? a.tight {
+    ? (imm == 0) && ((op == "+") || (op == "-") || (op == "|") || (op == "^")) {
+      ^
+    }
+    ; an and with a value that is not negative clears the upper half, as a 32-bit and does
+    ? (op == "&") && (imm >= 0) {
+      w = 0
+    }
+  }
   ? (imm >= -128) && (imm <= 127) {
-    x_rex(a, 1, 0, dst, 0, 0)
+    x_rex(a, w, 0, dst, 0, 0)
     a_b(a, 0x83)
     x_modrm_rr(a, d, dst)
     a_b(a, imm)
   } : {
-    x_rex(a, 1, 0, dst, 0, 0)
+    x_rex(a, w, 0, dst, 0, 0)
     a_b(a, 0x81)
     x_modrm_rr(a, d, dst)
     a_d32(a, imm)
@@ -734,23 +760,86 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
   ^
 }
 
+; the same on the memory operand m
+@ a_alu_mi (a *%Asm, op %Str, m %Mem, imm s64) v {
+  $ d s64 = x_alu_digit(op)
+  ? (imm >= -128) && (imm <= 127) {
+    x_op_m(a, 0x83, 1, d, m, 0, 0, 0)
+    a_b(a, imm)
+  } : {
+    x_op_m(a, 0x81, 1, d, m, 0, 0, 0)
+    a_d32(a, imm)
+  }
+  ^
+}
+
+; the compare of a value of size bytes at m with an immediate, and the store of one: the low size
+; bytes of imm. For 8 bytes imm must fit 32 bits.
+@ a_cmp_mi_sized (a *%Asm, m %Mem, imm s64, size s64) v {
+  $ w s64 = s64(size == 8)
+  $ pfx s64 = 0x66 * s64(size == 2)
+  ? size == 1 {
+    x_op_m(a, 0x80, 0, 7, m, 0, 0, 0)
+    a_b(a, imm)
+  } : ? (imm >= -128) && (imm <= 127) {
+    x_op_m(a, 0x83, w, 7, m, pfx, 0, 0)
+    a_b(a, imm)
+  } : {
+    x_op_m(a, 0x81, w, 7, m, pfx, 0, 0)
+    a_b(a, imm)
+    a_b(a, imm >> 8)
+    ? size != 2 {
+      a_b(a, imm >> 16)
+      a_b(a, imm >> 24)
+    }
+  }
+  ^
+}
+
+@ a_store_mi_sized (a *%Asm, m %Mem, imm s64, size s64) v {
+  ? size == 1 {
+    x_op_m(a, 0xC6, 0, 0, m, 0, 0, 0)
+    a_b(a, imm)
+    ^
+  }
+  x_op_m(a, 0xC7, s64(size == 8), 0, m, 0x66 * s64(size == 2), 0, 0)
+  a_b(a, imm)
+  a_b(a, imm >> 8)
+  ? size != 2 {
+    a_b(a, imm >> 16)
+    a_b(a, imm >> 24)
+  }
+  ^
+}
+
+; test r, r sets every flag a condition reads as cmp r, 0 does
 @ a_cmp_ri (a *%Asm, r s64, imm s64) v {
+  ? a.tight && (imm == 0) {
+    a_test_rr_r(a, r, r)
+    ^
+  }
   a_alu_ri(a, "cmp", r, imm)
   ^
 }
 
 @ a_imul_rr_r (a *%Asm, dst s64, src s64) v {
-  x_op_r(a, 0xAF, 1, dst, src, 0, 1, 0)
+  x_op_r(a, 0xAF, a.w, dst, src, 0, 1, 0)
   ^
 }
 
 @ a_imul_rr_m (a *%Asm, dst s64, m %Mem) v {
-  x_op_m(a, 0xAF, 1, dst, m, 0, 1, 0)
+  x_op_m(a, 0xAF, a.w, dst, m, 0, 1, 0)
   ^
 }
 
 @ a_imul_ri (a *%Asm, dst s64, src s64, imm s64) v {
-  x_rex(a, 1, dst, src, 0, 0)
+  x_rex(a, a.w, dst, src, 0, 0)
+  ? a.tight && (imm >= -128) && (imm <= 127) {
+    a_b(a, 0x6B)
+    x_modrm_rr(a, dst, src)
+    a_b(a, imm)
+    ^
+  }
   a_b(a, 0x69)
   x_modrm_rr(a, dst, src)
   a_d32(a, imm)
@@ -785,6 +874,17 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
   ^
 }
 
+; rdx:rax = rax * r, unsigned and signed
+@ a_mul1 (a *%Asm, r s64) v {
+  x_grp3(a, 4, r)
+  ^
+}
+
+@ a_imul1 (a *%Asm, r s64) v {
+  x_grp3(a, 5, r)
+  ^
+}
+
 @ a_cqo (a *%Asm) v {
   a_b(a, 0x48)
   a_b(a, 0x99)
@@ -802,7 +902,10 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
 
 @ a_shift_imm (a *%Asm, kind %Str, r s64, imm s64) v {
   $ d s64 = x_shift_digit(kind)
-  x_rex(a, 1, 0, r, 0, 0)
+  ? a.tight && ((imm & 0x3F) == 0) {
+    ^
+  }
+  x_rex(a, a.w, 0, r, 0, 0)
   a_b(a, 0xC1)
   x_modrm_rr(a, d, r)
   a_b(a, (imm & 0x3F))
@@ -815,8 +918,14 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
   ^
 }
 
-@ a_test_rr_m (a *%Asm, m %Mem, y s64) v {
-  x_op_m(a, 0x85, 1, y, m, 0, 0, 0)
+; dst = src when the flags say cc
+@ a_cmov_r (a *%Asm, cc s64, dst s64, src s64) v {
+  x_op_r(a, 0x40 + cc, 1, dst, src, 0, 1, 0)
+  ^
+}
+
+@ a_cmov_m (a *%Asm, cc s64, dst s64, m %Mem) v {
+  x_op_m(a, 0x40 + cc, 1, dst, m, 0, 1, 0)
   ^
 }
 
@@ -832,8 +941,12 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
 
 ; a jump or call to a label: the 4-byte field is a fixup, "rel"
 @ a_jmp (a *%Asm, target %Str) v {
+  ? x_skip(a) {
+    ^
+  }
   a_b(a, 0xE9)
   x_fix(a, "rel", target, 0)
+  a_stop(a)
   ^
 }
 
@@ -859,6 +972,7 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
 
 @ a_ret (a *%Asm) v {
   a_b(a, 0xC3)
+  a_stop(a)
   ^
 }
 
@@ -881,8 +995,12 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
 }
 
 @ a_ud2 (a *%Asm) v {
+  ? x_skip(a) {
+    ^
+  }
   a_b(a, 0x0F)
   a_b(a, 0x0B)
+  a_stop(a)
   ^
 }
 
@@ -903,16 +1021,165 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
   ^
 }
 
+; ---- shorter jumps ------------------------------------------------------------------
+
+; a stretch of code whose length relaxation may change: a jmp or jcc, or the padding before a
+; loop head (fix -1). off and len are its place now, cur its new length; for a jump, tgt is where
+; it goes and ti the number of spans before that.
+%Span { off s64, len s64, cur s64, fix s64, tgt s64, ti s64, n s64, limit s64 }
+
+; the number of spans before the offset pos. A jump is before pos when it starts before it (a
+; label at its offset is in front of it); a padding when it ends at or before pos (so a label
+; after an empty padding stays after it).
+@ x_before (spans *%Vec<%Span>, pos s64) s64 {
+  $~ lo s64 = 0
+  $~ hi s64 = spans.n
+  * lo < hi {
+    $ mid s64 = (lo + hi) / 2
+    $ s %Span = spans.p[mid]
+    ? ((s.fix >= 0) && (s.off < pos)) || ((s.fix < 0) && ((s.off + s.len) <= pos)) {
+      lo = mid + 1
+    } : {
+      hi = mid
+    }
+  }
+  ^ lo
+}
+
+; the jumps and the paddings, in code order (fixups and pads are each in that order already)
+@ x_spans (a *%Asm) %Vec<%Span> {
+  $~ spans %Vec<%Span> = vnew<%Span>()
+  $~ pi s64 = 0
+  * k 0 a.fixups.n {
+    $ fx %Fix = a.fixups.p[k]
+    ? fx.kind != "rel" {
+      *>
+    }
+    ; the opcode byte before the field: E9 is jmp (1 byte), 8x is jcc (0F 8x), E8 a call
+    $ op s64 = s64(a.buf.p[fx.off - 1])
+    ? op == 0xE8 {
+      *>
+    }
+    $~ at s64 = fx.off - 1
+    ? op != 0xE9 {
+      at = fx.off - 2
+    }
+    * (pi < a.pads.n) && (a.pads.p[pi].off <= at) {
+      $ p %Pad = a.pads.p[pi]
+      vpush(&spans, %Span{ off: p.off, len: p.len, cur: p.len, fix: -1, tgt: 0, ti: 0, n: p.n, limit: p.limit })
+      pi += 1
+    }
+    ? !omhas(&a.labels, fx.target) {
+      x_die(\fmt("codegen: unresolved label {}\n", fx.target))
+    }
+    vpush(&spans, %Span{ off: at, len: (fx.off + 4) - at, cur: 2, fix: k, tgt: omget(&a.labels, fx.target, 0), ti: 0, n: 0, limit: 0 })
+  }
+  * pi < a.pads.n {
+    $ p %Pad = a.pads.p[pi]
+    vpush(&spans, %Span{ off: p.off, len: p.len, cur: p.len, fix: -1, tgt: 0, ti: 0, n: p.n, limit: p.limit })
+    pi += 1
+  }
+  * i 0 spans.n {
+    ? spans.p[i].fix >= 0 {
+      spans.p[i].ti = x_before(&spans, spans.p[i].tgt)
+    }
+  }
+  ^ spans
+}
+
+; choose the length of every span. All jumps start short; one that does not reach becomes long
+; and stays long, so this ends. moved gets how far the code before span i (or the end) has moved.
+@ x_fit (spans *%Vec<%Span>, moved *%Vec<s64>) v {
+  * i 0 (spans.n + 1) {
+    vpush(moved, 0)
+  }
+  $~ again b = 1
+  * again {
+    again = 0
+    $~ d s64 = 0
+    * i 0 spans.n {
+      moved.p[i] = d
+      ? spans.p[i].fix < 0 {
+        spans.p[i].cur = x_padding(spans.p[i].off + d, spans.p[i].n, spans.p[i].limit)
+      }
+      d += spans.p[i].cur - spans.p[i].len
+    }
+    moved.p[spans.n] = d
+    * i 0 spans.n {
+      $ s %Span = spans.p[i]
+      ? (s.fix >= 0) && (s.cur == 2) {
+        $ rel s64 = (s.tgt + moved.p[s.ti]) - ((s.off + moved.p[i]) + 2)
+        ? (rel < -128) || (rel > 127) {
+          spans.p[i].cur = s.len
+          again = 1
+        }
+      }
+    }
+  }
+  ^
+}
+
+; give every near jmp and jcc its 2-byte form, and move what follows
+@ a_relax (a *%Asm) v {
+  $~ spans %Vec<%Span> = x_spans(a)
+  $~ moved %Vec<s64> = vnew<s64>()
+  x_fit(&spans, &moved)
+
+  ; the new code: the old bytes between the spans, and each span at its new length
+  $~ old %Buf = a.buf
+  a.buf = bnew()
+  $~ from s64 = 0
+  * i 0 spans.n {
+    $ s %Span = spans.p[i]
+    bpb(&a.buf, old.p + from, s.off - from)
+    from = s.off + s.len
+    ? s.fix < 0 {
+      x_nops_fill(a, s.cur)
+    } : ? s.cur == 2 {
+      ? s.len == 5 {
+        a_b(a, 0xEB)
+      } : {
+        a_b(a, 0x70 + (s64(old.p[s.off + 1]) & 15))
+      }
+      a_b(a, (s.tgt + moved.p[s.ti]) - (a.buf.n + 1))
+    } : {
+      bpb(&a.buf, old.p + s.off, s.len)
+    }
+  }
+  bpb(&a.buf, old.p + from, old.n - from)
+
+  ; the fixups move too; a short jump needs none
+  $~ fixes %Vec<%Fix> = vnew<%Fix>()
+  * k 0 a.fixups.n {
+    $~ fx %Fix = a.fixups.p[k]
+    $ j s64 = x_before(&spans, fx.off)
+    ? (fx.kind == "rel") && (j > 0) && (spans.p[j - 1].fix == k) && (spans.p[j - 1].cur == 2) {
+      *>
+    }
+    fx.off += moved.p[j]
+    vpush(&fixes, fx)
+  }
+  $~ pos s64 = 0
+  $~ li s64 = onext(&a.labels, &pos)
+  * li >= 0 {
+    $ at s64 = oval(&a.labels, li)
+    omset(&a.labels, okey(&a.labels, li), at + moved.p[x_before(&spans, at)])
+    li = onext(&a.labels, &pos)
+  }
+  vfree(&a.fixups)
+  a.fixups = fixes
+  a.pads.n = 0
+  bfree(&old)
+  vfree(&spans)
+  vfree(&moved)
+  ^
+}
+
 ; ---- bit operations, misc ---------------------------------------------------------
 
 ; popcnt, clz (lzcnt, F3 0F BD) or ctz (tzcnt, F3 0F BC), 64-bit
 @ a_bitcount_r (a *%Asm, kind %Str, dst s64, src s64) v {
   x_op_r(a, x_bc(kind), 1, dst, src, 0xF3, 1, 0)
-  ^
-}
-
-@ a_bitcount_m (a *%Asm, kind %Str, dst s64, m %Mem) v {
-  x_op_m(a, x_bc(kind), 1, dst, m, 0xF3, 1, 0)
   ^
 }
 
@@ -957,11 +1224,6 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
   ^
 }
 
-@ a_movsd_store_r (a *%Asm, r s64, xmm s64, bits s64) v {
-  x_sse_r(a, x_pf_sd(bits), 0x11, xmm, r, 0)
-  ^
-}
-
 @ a_movsd_store_m (a *%Asm, m %Mem, xmm s64, bits s64) v {
   x_sse_m(a, x_pf_sd(bits), 0x11, xmm, m, 0)
   ^
@@ -969,11 +1231,6 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
 
 @ a_movaps_r (a *%Asm, dst s64, src s64) v {
   x_sse_r(a, 0, 0x28, dst, src, 0)
-  ^
-}
-
-@ a_movaps_m (a *%Asm, dst s64, m %Mem) v {
-  x_sse_m(a, 0, 0x28, dst, m, 0)
   ^
 }
 
@@ -1002,20 +1259,6 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
   ^
 }
 
-@ a_vop_m (a *%Asm, name %Str, kind %Str, dst s64, m %Mem) v {
-  ? kind == "d" {
-    $ two s64 = x_vop_two(name)
-    ? two != 0 {
-      x_sse_m(a, 0x66, two, dst, m, 0)
-    } : {
-      x_sse38_m(a, 0x66, x_vop_three(name), dst, m)
-    }
-  } : {
-    x_sse_m(a, x_vop_pfx(kind), x_vop_ps(name), dst, m, 0)
-  }
-  ^
-}
-
 @ x_vop_pfx (kind %Str) s64 {
   ? kind == "pd" {
     ^ 0x66
@@ -1035,25 +1278,8 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
   ^
 }
 
-@ a_hadd_m (a *%Asm, kind %Str, dst s64, m %Mem) v {
-  ? kind == "ps" {
-    x_sse_m(a, 0xF2, 0x7C, dst, m, 0)
-  } : ? kind == "pd" {
-    x_sse_m(a, 0x66, 0x7C, dst, m, 0)
-  } : {
-    x_sse38_m(a, 0x66, 0x02, dst, m)
-  }
-  ^
-}
-
 @ a_pshufd_r (a *%Asm, dst s64, src s64, imm s64) v {
   x_sse_r(a, 0x66, 0x70, dst, src, 0)
-  a_b(a, (imm & 0xFF))
-  ^
-}
-
-@ a_pshufd_m (a *%Asm, dst s64, m %Mem, imm s64) v {
-  x_sse_m(a, 0x66, 0x70, dst, m, 0)
   a_b(a, (imm & 0xFF))
   ^
 }
@@ -1064,29 +1290,13 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
   ^
 }
 
-@ a_shufps_m (a *%Asm, dst s64, m %Mem, imm s64) v {
-  x_sse_m(a, 0, 0xC6, dst, m, 0)
-  a_b(a, (imm & 0xFF))
-  ^
-}
-
 @ a_unpcklpd_r (a *%Asm, dst s64, src s64) v {
   x_sse_r(a, 0x66, 0x14, dst, src, 0)
   ^
 }
 
-@ a_unpcklpd_m (a *%Asm, dst s64, m %Mem) v {
-  x_sse_m(a, 0x66, 0x14, dst, m, 0)
-  ^
-}
-
 @ a_unpckhpd_r (a *%Asm, dst s64, src s64) v {
   x_sse_r(a, 0x66, 0x15, dst, src, 0)
-  ^
-}
-
-@ a_unpckhpd_m (a *%Asm, dst s64, m %Mem) v {
-  x_sse_m(a, 0x66, 0x15, dst, m, 0)
   ^
 }
 
@@ -1096,18 +1306,8 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
   ^
 }
 
-@ a_movd_xr_m (a *%Asm, xmm s64, m %Mem) v {
-  x_sse_m(a, 0x66, 0x6E, xmm, m, 0)
-  ^
-}
-
 @ a_movd_rx_r (a *%Asm, r s64, xmm s64) v {
   x_sse_r(a, 0x66, 0x7E, xmm, r, 0)
-  ^
-}
-
-@ a_movd_rx_m (a *%Asm, m %Mem, xmm s64) v {
-  x_sse_m(a, 0x66, 0x7E, xmm, m, 0)
   ^
 }
 
@@ -1117,18 +1317,8 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
   ^
 }
 
-@ a_movq_xr_m (a *%Asm, xmm s64, m %Mem) v {
-  x_sse_m(a, 0x66, 0x6E, xmm, m, 1)
-  ^
-}
-
 @ a_movq_rx_r (a *%Asm, r s64, xmm s64) v {
   x_sse_r(a, 0x66, 0x7E, xmm, r, 1)
-  ^
-}
-
-@ a_movq_rx_m (a *%Asm, m %Mem, xmm s64) v {
-  x_sse_m(a, 0x66, 0x7E, xmm, m, 1)
   ^
 }
 
@@ -1148,28 +1338,13 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
   ^
 }
 
-@ a_ucomis_m (a *%Asm, xmm s64, m %Mem, bits s64) v {
-  x_sse_m(a, x_pf_ucomis(bits), 0x2E, xmm, m, 0)
-  ^
-}
-
 @ a_sqrts_r (a *%Asm, xmm s64, r s64, bits s64) v {
   x_sse_r(a, x_pf_sd(bits), 0x51, xmm, r, 0)
   ^
 }
 
-@ a_sqrts_m (a *%Asm, xmm s64, m %Mem, bits s64) v {
-  x_sse_m(a, x_pf_sd(bits), 0x51, xmm, m, 0)
-  ^
-}
-
 @ a_xorps_r (a *%Asm, xmm s64, r s64) v {
   x_sse_r(a, 0, 0x57, xmm, r, 0)
-  ^
-}
-
-@ a_xorps_m (a *%Asm, xmm s64, m %Mem) v {
-  x_sse_m(a, 0, 0x57, xmm, m, 0)
   ^
 }
 
@@ -1179,18 +1354,8 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
   ^
 }
 
-@ a_cvtsi2sd_m (a *%Asm, xmm s64, m %Mem, bits s64) v {
-  x_sse_m(a, x_pf_sd(bits), 0x2A, xmm, m, 1)
-  ^
-}
-
 @ a_cvttsd2si_r (a *%Asm, r s64, xmm s64, bits s64) v {
   x_sse_r(a, x_pf_sd(bits), 0x2C, r, xmm, 1)
-  ^
-}
-
-@ a_cvttsd2si_m (a *%Asm, r s64, m %Mem, bits s64) v {
-  x_sse_m(a, x_pf_sd(bits), 0x2C, r, m, 1)
   ^
 }
 
@@ -1199,17 +1364,7 @@ $ x_nops [45]s64 = [144, 102, 144, 15, 31, 0, 15, 31, 64, 0, 15, 31, 68, 0, 0, 1
   ^
 }
 
-@ a_cvtsd2ss_m (a *%Asm, dst s64, m %Mem) v {
-  x_sse_m(a, 0xF2, 0x5A, dst, m, 0)
-  ^
-}
-
 @ a_cvtss2sd_r (a *%Asm, dst s64, src s64) v {
   x_sse_r(a, 0xF3, 0x5A, dst, src, 0)
-  ^
-}
-
-@ a_cvtss2sd_m (a *%Asm, dst s64, m %Mem) v {
-  x_sse_m(a, 0xF3, 0x5A, dst, m, 0)
   ^
 }

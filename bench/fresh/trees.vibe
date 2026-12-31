@@ -1,0 +1,32 @@
+<<"std.vibe"
+%Node { left *%Node, right *%Node, value s64 }
+@ build (arena *%Node, next *s64, depth s64, value s64) *%Node {
+  $ p = arena + next'
+  next' += 1
+  p.value = value
+  ? depth > 0 {
+    p.left = build(arena, next, depth - 1, (value * 2) + 1)
+    p.right = build(arena, next, depth - 1, (value * 2) + 2)
+  } : {
+    p.left = *%Node(0)
+    p.right = *%Node(0)
+  }
+  ^ p
+}
+@ walk (p *%Node) s64 {
+  ? p.left == *%Node(0) {
+    ^ p.value
+  }
+  ^ p.value + walk(p.left) + walk(p.right)
+}
+@! () s64 {
+  $ arena = *%Node(mm(24 * 131071))
+  $~ sum = 0
+  * i 0 300 {
+    $~ next = 0
+    $ root = build(arena, &next, 16, i)
+    sum += walk(root)
+  }
+  pnl(sum)
+  ^ 0
+}

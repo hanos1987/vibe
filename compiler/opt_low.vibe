@@ -1,0 +1,112 @@
+; opt_low.vibe: native only pass that leaves out widening nobody sees.
+; Included by opt.vibe; opt_all (opt_inline.vibe) calls it after
+; opt_reuse, which counts on a narrow value being extended to 64 bits.
+;
+;   opt_low(f, k, L) v   a value of 1, 2 or 4 bytes of which every use reads the low bytes only need
+;                        not be extended: an operation of 4 bytes becomes one on u32, which the
+;                        processor extends for nothing, a cast becomes a mov, and a load is one of an
+;                        unsigned value, as that is the faster load
+;
+; + - * & | ^ and << by a constant give the same low bytes whatever is above them in their inputs, and
+; a store writes only the bytes it has room for.
+
+<<"heap.vibe"
+<<"opt_util.vibe"
+<<"opt_tail.vibe"
+<<"opt_near.vibe"
+
+; is t an integer type (not a pointer or a bool) of fewer than 8 bytes
+@ lo_narrow (f *%Front, t s64) b {
+  ^ (t >= 0) && (f.tys.p[t].k == TY_INT) && (f.tys.p[t].size < 8)
+}
+
+; does the operation o of x give the same low bytes whatever is above them in its inputs
+@ lo_op (f *%Front, x %Ins) b {
+  $ o %Str = ivt(f, x.o2)
+  ^ opt_mem_op(o) || (seq(o, "<<") && (x.k == OP_BINI))
+}
+
+; how many of the low bytes of v the instruction x reads: 8 when it may read all of them; most says
+; it of the vreg that x makes
+@ lo_reads (f *%Front, x %Ins, v s64, most *%Vec<s64>) s64 {
+  ? (x.k == OP_BIN) || (x.k == OP_BINI) {
+    ? lo_op(f, x) {
+      $ t s64 = ivty(f, x.o5)
+      ? lo_narrow(f, t) {
+        ^ f.tys.p[t].size
+      } : ? opt_plain_int(f, t) {
+        ^ most.p[ivn(f, x.o1)]
+      }
+    }
+  } : ? x.k == OP_MOV {
+    ^ most.p[ivn(f, x.o1)]
+  } : ? x.k == OP_CVT {
+    $ t s64 = ivty(f, x.o4)
+    ? lo_narrow(f, t) && lo_int(f, ivty(f, x.o3)) {
+      ^ f.tys.p[t].size
+    }
+  } : ? (x.k == OP_STORE) && (ivn(f, x.o1) != v) {
+    ^ ivn(f, x.o3)
+  } : ? (x.k == OP_STORED) && (ivn(f, x.o1) != v) {
+    ^ ivn(f, ivitem(f, x.o4, 0))
+  } : ? (x.k == OP_STOREX) && (ivn(f, x.o1) != v) && (ivn(f, ivitem(f, x.o2, 0)) != v) {
+    ^ ivn(f, ivitem(f, x.o4, 0))
+  }
+  ^ 8
+}
+
+; is t an integer type
+@ lo_int (f *%Front, t s64) b {
+  ^ (t >= 0) && (f.tys.p[t].k == TY_INT)
+}
+
+@ opt_low (f *%Front, k s64, L *%Vec<%Ins>) v {
+  $ u32t s64 = smget(&f.prims, "u32", -1)
+  $~ most %Vec<s64> = ivec(f.funcs.p[k].nvreg, 0)     ; of each vreg, the bytes its uses read
+  ~ vfree(&most)
+  $~ uv %Vec<s64> = vnew<s64>()
+  ~ vfree(&uv)
+  ; a move or a wide operation reads what is read of its result: go round until nothing grows
+  $~ again b = 1
+  * again {
+    again = 0
+    * i 0 L.n {
+      uv.n = 0
+      uses_of(f, L.p[i], &uv)
+      * q 0 uv.n {
+        $ n s64 = lo_reads(f, L.p[i], uv.p[q], &most)
+        ? n > most.p[uv.p[q]] {
+          most.p[uv.p[q]] = n
+          again = 1
+        }
+      }
+    }
+  }
+  * i 0 L.n {
+    $ x %Ins = L.p[i]
+    ? (x.k == OP_BIN) || (x.k == OP_BINI) {
+      $ t s64 = ivty(f, x.o5)
+      ? lo_op(f, x) && lo_narrow(f, t) && (most.p[ivn(f, x.o1)] <= f.tys.p[t].size) {
+        L.p[i].o5 = kty(f, u32t)
+      }
+    } : ? x.k == OP_CVT {
+      $ t s64 = ivty(f, x.o4)
+      ? lo_narrow(f, t) && lo_int(f, ivty(f, x.o3)) && (most.p[ivn(f, x.o1)] <= f.tys.p[t].size) {
+        L.p[i] = ins_new("mov", x.o1, x.o2, 0, 0, 0)
+      }
+    } : ? (x.k == OP_LOAD) || (x.k == OP_LOADD) || (x.k == OP_LOADX) {
+      $ m %Known = ru_access(f, x)
+      ? m.isf || !m.sg || (m.size == 8) || (most.p[m.v] > m.size) {
+        *>
+      }
+      ? x.k == OP_LOAD {
+        L.p[i].o4 = kbool(f, 0)
+      } : {
+        $~ kind %Vec<s64> = opt_tup_with(f, x.o4, 1, kbool(f, 0))
+        L.p[i].o4 = ktup(f, kind)
+        vfree(&kind)
+      }
+    }
+  }
+  ^
+}

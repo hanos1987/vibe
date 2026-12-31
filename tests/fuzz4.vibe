@@ -53,6 +53,9 @@ $ PRELUDE %Str = \embed("fuzz4_prelude.txt")
 
 $ MAIN_TAIL %Str = "@! () s64 {\n  px(u64(f(3, 4000000000, 1.5, 200)))\n  nl()\n  px(u64(gh))\n  nl()\n  px(u64(f((0 - 77), 5, -0.125, 0)))\n  nl()\n  px(u64(gh))\n  nl()\n  ^ 0\n}\n"
 
+; what a flag of a loop is set to before the loop
+$ FLAG [3]%Str = ["1", "0 < 1", "0"]
+
 ; ---- types and helpers ------------------------------------------------------------------
 
 @ is_float (t %Str) b {
@@ -567,6 +570,8 @@ $ MAIN_TAIL %Str = "@! () s64 {\n  px(u64(f(3, 4000000000, 1.5, 200)))\n  nl()\n
   g.n += 1
   $ cname %Str = \fmt("c{}", cn)
   $~ ct %Str = "s64"
+  $~ turns s64 = 0
+  $~ flag b = 0
   ? rfloat(g.r) < 0.5 {
     $~ ci s64 = rnd(g.r, 4)
     ct = "u8"
@@ -585,7 +590,15 @@ $ MAIN_TAIL %Str = "@! () s64 {\n  px(u64(f(3, 4000000000, 1.5, 200)))\n  nl()\n
     g.depth += 1
   } : {
     emit(g, \fmt("$~ {} s64 = 0", cname))
-    emit(g, \fmt("* ({} < {}) {{", cname, rrange(g.r, 1, 6)))
+    turns = rrange(g.r, 1, 6)
+    ; half of these loops turn on a flag that is set before it and at the end of its body
+    flag = rfloat(g.r) < 0.5
+    ? flag {
+      emit(g, \fmt("$~ w{} b = {}", cname, FLAG[rnd(g.r, 3)]))
+      emit(g, \fmt("* w{} {{", cname))
+    } : {
+      emit(g, \fmt("* ({} < {}) {{", cname, turns))
+    }
     g.ind += 1
     g.depth += 1
     emit(g, \fmt("{} += 1", cname))
@@ -597,13 +610,17 @@ $ MAIN_TAIL %Str = "@! () s64 {\n  px(u64(f(3, 4000000000, 1.5, 200)))\n  nl()\n
     ? rfloat(g.r) < 0.12 {
       $ jc %Str = cond(g, 0)
       emit(g, \fmt("? {} {{", jc))
-      ? rnd(g.r, 2) == 1 {
+      ; a flag loop has to reach its end to stop
+      ? flag || (rnd(g.r, 2) == 1) {
         emit(g, "  *<")
       } : {
         emit(g, "  *>")
       }
       emit(g, "}")
     }
+  }
+  ? flag {
+    emit(g, \fmt("w{} = {} < {}", cname, cname, turns))
   }
   g.ind -= 1
   g.vars.n = saved_v

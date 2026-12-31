@@ -7,13 +7,15 @@
 ;                                 (not @!), as keys of out (an %SMap)
 ;   nm_prefix(a, nodes, ns, names) rename each name in names (a %SMap) to ns.name, at its
 ;                                 declaration and at each use in nodes
+;   nm_refs(a, nodes, ns, names)  rename the function addresses @name alone
 ;
 ; The walk goes over every field, in the order the node kinds declare them, as names.py does.
 ; A binding (let, for, match) hides a file-level name only after it, and only in its block.
 
 <<"ast.vibe"
 
-%NmCx { a *%Ast, ns %Str, names *%SMap<s64>, local %Vec<%Str> }
+; refs: only the function addresses (@name) are renamed; a local name never hides those
+%NmCx { a *%Ast, ns %Str, names *%SMap<s64>, local %Vec<%Str>, refs b }
 
 ; the names of the decls in nodes that are fn, struct, sum or global, except @!
 @ nm_declared (a *%Ast, nodes *%Vec<s64>, out *%SMap<s64>) v {
@@ -49,6 +51,12 @@
 @ nm_rename (cx *%NmCx, n s64) v {
   $ a *%Ast = cx.a
   $ k s64 = a.nodes.p[n].kind
+  ? cx.refs {
+    ? (k == K_FNREF) && smhas(cx.names, a.vals.p[nd_val(a, n, "name")].t) {
+      nd_put(a, n, "name", v_str(a, nm_q(cx, a.vals.p[nd_val(a, n, "name")].t)))
+    }
+    ^
+  }
   ? k == K_TNAMED {
     $ nm %Str = a.vals.p[nd_val(a, n, "name")].t
     ? smhas(cx.names, nm) {
@@ -204,7 +212,7 @@
 
 ; the rename of nodes (the decls of one included tree) to ns.name, for each name in names
 @ nm_prefix (a *%Ast, nodes *%Vec<s64>, ns %Str, names *%SMap<s64>) v {
-  $~ cx %NmCx = %NmCx{ a: a, ns: ns, names: names, local: vnew<%Str>() }
+  $~ cx %NmCx = %NmCx{ a: a, ns: ns, names: names, local: vnew<%Str>(), refs: 0 }
   * i 0 nodes.n {
     $ d s64 = nodes.p[i]
     nm_decl(&cx, d)
@@ -212,6 +220,15 @@
     ? smhas(names, nm) {
       nd_put(a, d, "name", v_str(a, nm_q(&cx, nm)))
     }
+  }
+  ^
+}
+
+; the rename of the function addresses @name alone, in nodes, for each name in names
+@ nm_refs (a *%Ast, nodes *%Vec<s64>, ns %Str, names *%SMap<s64>) v {
+  $~ cx %NmCx = %NmCx{ a: a, ns: ns, names: names, local: vnew<%Str>(), refs: 1 }
+  * i 0 nodes.n {
+    nm_node(&cx, nodes.p[i])
   }
   ^
 }

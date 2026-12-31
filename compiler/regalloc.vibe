@@ -282,6 +282,145 @@ $$ RA_NONE s64 = -1                                      ; nothing crosses the v
   ^
 }
 
+; is operand t one that ra_fuse put into its instruction
+@ ra_folded (fr *%Front, t s64) b {
+  ^ (t != 0) && (ivk(fr, t) == IV_LIST)
+}
+
+; can a load of size bytes (sign extended when sg) be compared with imm in memory, for the ordering
+; or equality o with signedness cs. The compare is then one of size bytes: signed for a sign
+; extended value, unsigned for a zero extended one, whose bytes and imm are both not negative.
+@ ra_cmp_fits (o %Str, size s64, sg b, cs b, imm s64) b {
+  ? size == 8 {
+    ^ opt_imm32(imm)
+  }
+  $ bits s64 = size * 8
+  $~ in b = (imm >= 0) && (imm < (1 << bits))
+  ? sg {
+    in = (imm >= -(1 << (bits - 1))) && (imm < (1 << (bits - 1)))
+  }
+  ^ in && (seq(o, "==") || seq(o, "!=") || !sg || cs)
+}
+
+; A constant that the next instruction stores, or a load that the next instruction reads, becomes
+; part of that instruction, when nothing else reads it. The operand is then a list: the constant, or
+; the memory operand (base, index or None, scale, displacement, size in bytes).
+@ ra_fuse (s *%RAS, L *%Vec<%Ins>, i s64) v {
+  $ fr *%Front = s.fr
+  $ d %Ins = L.p[i - 1]
+  $ x %Ins = L.p[i]
+  ? (d.op.n == 0) || (x.op.n == 0) || (d.o1 == 0) || !((d.k == OP_CONST) || (d.k == OP_LOAD) || (d.k == OP_LOADD) || (d.k == OP_LOADX)) {
+    ^
+  }
+  $ v s64 = ivn(fr, d.o1)
+  ? (s.st.p[v] != (i - 1)) || (s.en.p[v] != i) {
+    ^
+  }
+  $~ w %Vec<s64> = vnew<s64>()
+  ~ vfree(&w)
+  uses_of(fr, x, &w)
+  $~ reads s64 = 0
+  * q 0 w.n {
+    reads += s64(w.p[q] == v)
+  }
+  ? reads != 1 {
+    ^
+  }
+  w.n = 0
+  $ gone %Ins = ins_new("", 0, 0, 0, 0, 0)
+  ? d.k == OP_CONST {
+    $ imm s64 = ivn(fr, d.o2)
+    $~ slot s64 = 3
+    $~ size s64 = 0
+    $~ isf b = 0
+    ? x.k == OP_STORE {
+      slot = 2
+      size = ivn(fr, x.o3)
+      isf = ivnum(fr, x.o4) == 1
+    } : ? (x.k == OP_STORED) || (x.k == OP_STOREX) {
+      size = ivn(fr, ivitem(fr, x.o4, 0))
+      isf = ivnum(fr, ivitem(fr, x.o4, 1)) == 1
+    } : {
+      ^
+    }
+    ? isf || (ivn(fr, lget(L, i, slot)) != v) || ((size == 8) && !opt_imm32(imm)) {
+      ^
+    }
+    vpush(&w, d.o2)
+    lset(L, i, slot, klist(fr, w))
+    L.p[i - 1] = gone
+    ^
+  }
+  ; the parts of the load
+  $~ idx s64 = 0
+  $~ scale s64 = kint(fr, 1)
+  $~ disp s64 = kint(fr, 0)
+  $~ size s64 = 0
+  $~ sg b = 0
+  $~ isf b = 0
+  ? d.k == OP_LOAD {
+    size = ivn(fr, d.o3)
+    sg = ivnum(fr, d.o4) == 1
+    isf = ivnum(fr, d.o5) == 1
+  } : {
+    size = ivn(fr, ivitem(fr, d.o4, 0))
+    sg = ivnum(fr, ivitem(fr, d.o4, 1)) == 1
+    isf = ivnum(fr, ivitem(fr, d.o4, 2)) == 1
+    ? d.k == OP_LOADD {
+      disp = d.o3
+    } : {
+      idx = ivitem(fr, d.o3, 0)
+      scale = ivitem(fr, d.o3, 1)
+      disp = ivitem(fr, d.o3, 2)
+    }
+  }
+  $~ slot s64 = 0
+  ? x.k == OP_BIN {
+    ? !isf && opt_mem_op(ivt(fr, x.o2)) && (ivn(fr, x.o4) == v) && ((size == 8) || ((size == 4) && lo_narrow(fr, ivty(fr, x.o5)) && (fr.tys.p[ivty(fr, x.o5)].size == 4))) {
+      slot = 4
+    }
+  } : ? x.k == OP_FBIN {
+    ? isf && ((size * 8) == ivn(fr, x.o5)) && (ivn(fr, x.o4) == v) {
+      slot = 4
+    }
+  } : ? isf {
+    ^
+  } : ? (x.k == OP_BRC) && (x.o3 == 0) {
+    $ imm s64 = ivn(fr, ivitem(fr, x.o4, 1))
+    $ cs b = ivnum(fr, ivitem(fr, x.o4, 0)) == 1
+    ? ra_cmp_fits(ivt(fr, x.o1), size, sg, cs, imm) {
+      slot = 2
+      ? size < 8 {
+        $~ two %Vec<s64> = opt_pair(kbool(fr, sg), kint(fr, imm))
+        L.p[i].o4 = ktup(fr, two)
+        vfree(&two)
+      }
+    }
+  } : ? x.k == OP_CMPI {
+    ? ra_cmp_fits(ivt(fr, x.o2), size, sg, ivnum(fr, x.o5) == 1, ivn(fr, x.o4)) {
+      slot = 3
+      ? size < 8 {
+        L.p[i].o5 = kbool(fr, sg)
+      }
+    }
+  } : ? (x.k == OP_BRC) && (size == 8) {
+    slot = 2 + s64(ivn(fr, x.o3) == v)
+  } : ? (x.k == OP_CMP) && (size == 8) {
+    slot = 3 + s64(ivn(fr, x.o4) == v)
+  }
+  ? slot == 0 {
+    ^
+  }
+  vpush(&w, d.o2)
+  vpush(&w, idx)
+  vpush(&w, scale)
+  vpush(&w, disp)
+  vpush(&w, kint(fr, size))
+  lset(L, i, slot, klist(fr, w))
+  L.p[i - 1] = gone
+  ^
+}
+
 ; Follow copies backwards to the initial value of a loop counter in its preheader.
 @ ra_starts_at_zero (fr *%Front, L *%Vec<%Ins>, lo s64, hi s64, counter s64) b {
   $~ v s64 = counter
@@ -328,8 +467,60 @@ $$ RA_NONE s64 = -1                                      ; nothing crosses the v
     }
     reads.n = 0
     writes.n = 0
-    uses_of(fr, x, &reads)
+    ; an operand that ra_fuse put into x: of it only the address may be stepped
+    $~ plain %Ins = x
+    $~ m s64 = 0
+    ? ((x.k == OP_BIN) || (x.k == OP_FBIN)) && ra_folded(fr, x.o4) {
+      m = x.o4
+      plain.o4 = 0
+    } : ? (x.k == OP_STORE) && ra_folded(fr, x.o2) {
+      plain.o2 = 0
+    } : ? ((x.k == OP_STORED) || (x.k == OP_STOREX)) && ra_folded(fr, x.o3) {
+      plain.o3 = 0
+    } : ? ((x.k == OP_CMP) || (x.k == OP_CMPI)) && (ra_folded(fr, x.o3) || ra_folded(fr, x.o4)) {
+      ^ 0
+    }
+    uses_of(fr, plain, &reads)
     defs_of(fr, x, &writes)
+    ? m != 0 {
+      $~ delta s64 = ra_step_delta(fr, steps, ivn(fr, ivitem(fr, m, 0)))
+      ? ivitem(fr, m, 1) != 0 {
+        delta += ra_step_delta(fr, steps, ivn(fr, ivitem(fr, m, 1))) * ivn(fr, ivitem(fr, m, 2))
+      }
+      $ offset s64 = ivn(fr, ivitem(fr, m, 3))
+      ? !opt_imm32(offset) || !opt_imm32(offset + delta) {
+        ^ 0
+      }
+      $~ moved %Vec<s64> = opt_tup_with(fr, m, 3, kint(fr, offset + delta))
+      x.o4 = klist(fr, moved)
+      vfree(&moved)
+    }
+    ? (x.k == OP_LOADX) || (x.k == OP_STOREX) {
+      ; the base and the index may both be stepped
+      $~ how s64 = x.o3
+      $~ from s64 = x.o2
+      ? x.k == OP_STOREX {
+        how = x.o2
+        from = x.o1
+      }
+      $ delta s64 = ra_step_delta(fr, steps, ivn(fr, from)) + (ra_step_delta(fr, steps, ivn(fr, ivitem(fr, how, 0))) * ivn(fr, ivitem(fr, how, 1)))
+      $ offset s64 = ivn(fr, ivitem(fr, how, 2))
+      ? !opt_imm32(offset) || !opt_imm32(offset + delta) {
+        ^ 0
+      }
+      $~ moved %Vec<s64> = opt_tup_with(fr, how, 2, kint(fr, offset + delta))
+      how = klist(fr, moved)
+      vfree(&moved)
+      reads.n = 0
+      ? x.k == OP_LOADX {
+        x.o3 = how
+      } : {
+        x.o2 = how
+        ? !ra_folded(fr, x.o3) {
+          vpush(&reads, ivn(fr, x.o3))
+        }
+      }
+    }
     $~ base s64 = -1
     $~ disp *s64 = &x.o3
     ? x.k == OP_LOADD {
@@ -387,6 +578,9 @@ $$ RA_NONE s64 = -1                                      ; nothing crosses the v
     }
     $ cmp %Ins = L.p[c.be.p[cond]]
     ? (cmp.k != OP_BRC) || (cmp.o3 != 0) || !seq(ivt(fr, cmp.o1), "<") || (c.be.p[cond] != (hi + 1)) {
+      *>
+    }
+    ? ra_folded(fr, cmp.o2) {
       *>
     }
     $ bound s64 = ivn(fr, ivitem(fr, cmp.o4, 1))
@@ -453,6 +647,311 @@ $$ RA_NONE s64 = -1                                      ; nothing crosses the v
   }
   vfree(&steps)
   vfree(&body)
+  ^
+}
+
+; ---- the last look at the branches ----------------------------------------------------
+
+; the index of the first instruction from i on that is neither dropped nor a label
+@ ra_past_labels (L *%Vec<%Ins>, i s64) s64 {
+  $~ j s64 = i
+  * (j < L.n) && ((L.p[j].op.n == 0) || (L.p[j].k == OP_LABEL)) {
+    j += 1
+  }
+  ^ j
+}
+
+; where a jump to the label operand t ends up: through blocks that only jump on, to the first of the
+; labels that stand together there
+@ ra_goal (fr *%Front, L *%Vec<%Ins>, lat *%SMap<s64>, t s64) s64 {
+  $~ at s64 = smget(lat, ivt(fr, t), -1)
+  $~ hops s64 = 0
+  * (at != -1) && (hops < 8) {
+    $ j s64 = ra_past_labels(L, at)
+    ? (j >= L.n) || (L.p[j].k != OP_JMP) {
+      *<
+    }
+    $ to s64 = smget(lat, ivt(fr, L.p[j].o1), -1)
+    ? to == -1 {
+      *<
+    }
+    at = to
+    hops += 1
+  }
+  ? at == -1 {
+    ^ t
+  }
+  $~ first s64 = at
+  $~ j s64 = at - 1
+  * (j >= 0) && ((L.p[j].op.n == 0) || (L.p[j].k == OP_LABEL)) {
+    ? L.p[j].k == OP_LABEL {
+      first = j
+    }
+    j -= 1
+  }
+  ^ L.p[first].o1
+}
+
+; the instruction before i that gives vreg v its value there, when it is a constant and nothing jumps
+; in between: its index, else -1
+@ ra_const_before (fr *%Front, L *%Vec<%Ins>, i s64, v0 s64) s64 {
+  $~ v s64 = v0
+  $~ j s64 = i - 1
+  * j >= 0 {
+    $ x %Ins = L.p[j]
+    ? x.k == OP_LABEL {
+      ^ -1
+    }
+    ? ((OPT_DEF_O1[x.k] == 1) || seq(x.op, "imul_mem")) && (x.o1 != 0) && (ivn(fr, x.o1) == v) {
+      ? x.k == OP_CONST {
+        ^ j
+      }
+      ? x.k != OP_MOV {
+        ^ -1
+      }
+      v = ivn(fr, x.o2)
+    }
+    j -= 1
+  }
+  ^ -1
+}
+
+; does the comparison o hold between x and y
+@ ra_holds (o %Str, signed b, x s64, y s64) b {
+  ? seq(o, "==") {
+    ^ x == y
+  } : ? seq(o, "!=") {
+    ^ x != y
+  }
+  $~ lt b = u64(x) < u64(y)
+  ? signed {
+    lt = x < y
+  }
+  ? seq(o, "<") {
+    ^ lt
+  } : ? seq(o, "<=") {
+    ^ lt || (x == y)
+  } : ? seq(o, ">") {
+    ^ !lt && (x != y)
+  }
+  ^ !lt
+}
+
+$$ RA_LATCH_MAX s64 = 5           ; the longest step of a loop worth copying, without its test
+
+; does the branch x go to label operand t; with to set, it goes to label operand to from now on
+@ ra_goes_to (fr *%Front, x *%Ins, t s64, to s64) b {
+  $ name %Str = ivt(fr, t)
+  $~ hit b = 0
+  ? x.k == OP_BR {
+    ? seq(ivt(fr, x.o2), name) {
+      hit = 1
+      ? to != 0 {
+        x.o2 = to
+      }
+    }
+    ? seq(ivt(fr, x.o3), name) {
+      hit = 1
+      ? to != 0 {
+        x.o3 = to
+      }
+    }
+  } : ? (x.k == OP_BRC) || (x.k == OP_FBRC) {
+    * q 0 2 {
+      ? seq(ivt(fr, ivitem(fr, x.o5, q)), name) {
+        hit = 1
+        ? to != 0 {
+          $~ two %Vec<s64> = opt_tup_with(fr, x.o5, q, to)
+          x.o5 = ktup(fr, two)
+          vfree(&two)
+        }
+      }
+    }
+  }
+  ^ hit
+}
+
+; labels no jump uses go away
+@ ra_drop_labels (fr *%Front, L *%Vec<%Ins>) v {
+  $~ used %SMap<s64> = smnew<s64>()
+  * i 0 L.n {
+    $ x %Ins = L.p[i]
+    ? x.op.n == 0 {
+      *>
+    }
+    ? x.k == OP_JMP {
+      smset(&used, ivt(fr, x.o1), 1)
+    } : ? x.k == OP_BR {
+      smset(&used, ivt(fr, x.o2), 1)
+      smset(&used, ivt(fr, x.o3), 1)
+    } : ? (x.k == OP_BRC) || (x.k == OP_FBRC) {
+      smset(&used, ivt(fr, ivitem(fr, x.o5, 0)), 1)
+      smset(&used, ivt(fr, ivitem(fr, x.o5, 1)), 1)
+    }
+  }
+  * i 0 L.n {
+    ? (L.p[i].op.n != 0) && (L.p[i].k == OP_LABEL) && !smhas(&used, ivt(fr, L.p[i].o1)) {
+      L.p[i] = ins_new("", 0, 0, 0, 0, 0)
+    }
+  }
+  smfree(&used)
+  ^
+}
+
+; When a branch in a loop's body skips to the loop's step, the step and its test are copied to right
+; before the body, and the branch goes there: a turn that skips the rest then takes one jump in
+; place of two. The loop is entered by a jump over the copy.
+@ ra_latches (fr *%Front, L *%Vec<%Ins>) v {
+  $~ lat %SMap<s64> = smnew<s64>()
+  * i 0 L.n {
+    ? (L.p[i].op.n != 0) && (L.p[i].k == OP_LABEL) {
+      smset(&lat, ivt(fr, L.p[i].o1), i)
+    }
+  }
+  ; for the label at h: the first and last instruction of the step to copy in front of it
+  $~ from %Vec<s64> = ivec(L.n, -1)
+  $~ upto %Vec<s64> = ivec(L.n, -1)
+  $~ any b = 0
+  * t 1 L.n {
+    ? (L.p[t].op.n == 0) || ((L.p[t].k != OP_BRC) && (L.p[t].k != OP_FBRC)) {
+      *>
+    }
+    $ h s64 = smget(&lat, ivt(fr, ivitem(fr, L.p[t].o5, 0)), -1)
+    ? (h == -1) || (h >= t) || (from.p[h] != -1) {
+      *>
+    }
+    ; back to the label the step starts at
+    $~ s s64 = t - 1
+    $~ n s64 = 0
+    * (s > h) && (n <= RA_LATCH_MAX) && (L.p[s].k != OP_LABEL) {
+      ? L.p[s].op.n != 0 {
+        n += 1
+        ? opt_ends_block(L.p[s].k) || (L.p[s].k == OP_CALL) || (L.p[s].k == OP_CALLI) {
+          n = RA_LATCH_MAX + 1
+        }
+      }
+      s -= 1
+    }
+    ? (s <= h) || (L.p[s].k != OP_LABEL) || (n > RA_LATCH_MAX) {
+      *>
+    }
+    $ step s64 = s + 1
+    ; of labels that stand together, jumps use the first
+    * ((s - 1) > h) && ((L.p[s - 1].op.n == 0) || (L.p[s - 1].k == OP_LABEL)) {
+      s -= 1
+    }
+    * L.p[s].op.n == 0 {
+      s += 1
+    }
+    ; the branch right before the step runs into it and stays as it is
+    $~ last s64 = s - 1
+    * (last > h) && (L.p[last].op.n == 0) {
+      last -= 1
+    }
+    $~ skips b = 0
+    * q h last {
+      ? (L.p[q].op.n != 0) && ra_goes_to(fr, &L.p[q], L.p[s].o1, 0) {
+        skips = 1
+      }
+    }
+    ? skips {
+      from.p[h] = step
+      upto.p[h] = t
+      $ copy s64 = kstr(fr, \fmt("{}_step", ivt(fr, L.p[h].o1)))
+      * q h last {
+        ? L.p[q].op.n != 0 {
+          ra_goes_to(fr, &L.p[q], L.p[s].o1, copy)
+        }
+      }
+      any = 1
+    }
+  }
+  ? any {
+    $~ out %Vec<%Ins> = vnew<%Ins>()
+    vreserve(&out, L.n + 32)
+    * i 0 L.n {
+      ? from.p[i] != -1 {
+        vpush(&out, ins_new("jmp", L.p[i].o1, 0, 0, 0, 0))
+        ; the alignment of the loop goes to the copy: padding after it would run every turn
+        vpush(&out, ins_new("label", kstr(fr, \fmt("{}_step", ivt(fr, L.p[i].o1))), kint(fr, 1), 0, 0, 0))
+        $ b0 s64 = from.p[i]
+        $ e s64 = upto.p[i] + 1
+        * q b0 e {
+          ? L.p[q].op.n != 0 {
+            vpush(&out, L.p[q])
+          }
+        }
+        L.p[i].o2 = kint(fr, 2)
+      }
+      vpush(&out, L.p[i])
+    }
+    opt_adopt(L, &out)
+  }
+  vfree(&from)
+  vfree(&upto)
+  smfree(&lat)
+  ^
+}
+
+; Jumps go straight to where they end up. A jump over a loop's body to its test becomes the test, or
+; nothing when the test is known to hold the first time.
+@ ra_branches (fr *%Front, L *%Vec<%Ins>) v {
+  $~ lat %SMap<s64> = smnew<s64>()
+  * i 0 L.n {
+    ? (L.p[i].op.n != 0) && (L.p[i].k == OP_LABEL) {
+      smset(&lat, ivt(fr, L.p[i].o1), i)
+    }
+  }
+  * i 0 L.n {
+    $ x *%Ins = &L.p[i]
+    ? x.op.n == 0 {
+      *>
+    }
+    ? x.k == OP_JMP {
+      x.o1 = ra_goal(fr, L, &lat, x.o1)
+    } : ? x.k == OP_BR {
+      x.o2 = ra_goal(fr, L, &lat, x.o2)
+      x.o3 = ra_goal(fr, L, &lat, x.o3)
+    } : ? (x.k == OP_BRC) || (x.k == OP_FBRC) {
+      $~ two %Vec<s64> = opt_pair(ra_goal(fr, L, &lat, ivitem(fr, x.o5, 0)), ra_goal(fr, L, &lat, ivitem(fr, x.o5, 1)))
+      x.o5 = ktup(fr, two)
+      vfree(&two)
+    }
+  }
+  * i 0 (L.n - 1) {
+    ? (L.p[i].op.n == 0) || (L.p[i].k != OP_JMP) {
+      *>
+    }
+    $ h s64 = smget(&lat, ivt(fr, L.p[i].o1), -1)
+    ? h <= i {
+      *>
+    }
+    $ t s64 = ra_past_labels(L, h)
+    ? (t >= L.n) || ((L.p[t].k != OP_BRC) && (L.p[t].k != OP_FBRC)) {
+      *>
+    }
+    ; the body must come right after the jump
+    $ body s64 = smget(&lat, ivt(fr, ivitem(fr, L.p[t].o5, 0)), -1)
+    ? (body <= i) || (ra_past_labels(L, i + 1) != ra_past_labels(L, body)) {
+      *>
+    }
+    $~ known b = 0
+    ? (L.p[t].k == OP_BRC) && (L.p[t].o3 == 0) && !ra_folded(fr, L.p[t].o2) {
+      $ c s64 = ra_const_before(fr, L, i, ivn(fr, L.p[t].o2))
+      ? c != -1 {
+        known = ra_holds(ivt(fr, L.p[t].o1), ivnum(fr, ivitem(fr, L.p[t].o4, 0)) == 1, ivn(fr, L.p[c].o2), ivn(fr, ivitem(fr, L.p[t].o4, 1)))
+      }
+    }
+    ? known {
+      L.p[i] = ins_new("", 0, 0, 0, 0, 0)
+    } : {
+      L.p[i] = L.p[t]
+    }
+  }
+  smfree(&lat)
+  ra_drop_labels(fr, L)
+  ra_latches(fr, L)
+  ra_drop_labels(fr, L)
   ^
 }
 
@@ -540,7 +1039,7 @@ $$ RA_NONE s64 = -1                                      ; nothing crosses the v
 ; ---- weights, calls and hints --------------------------------------------------------
 
 ; every use or definition counts 8 times more per enclosing loop (at most 8^5), so a hot loop's
-; operands win a register over a value merely live across the loop (regalloc.py allocate)
+; operands win a register over a value merely live across the loop (regalloc.py allocate).
 @ ra_weights (s *%RAS, L *%Vec<%Ins>) v {
   $ fr *%Front = s.fr
   $~ lp %Vec<s64> = opt_loops(fr, L)
@@ -550,6 +1049,10 @@ $$ RA_NONE s64 = -1                                      ; nothing crosses the v
     $ hi s64 = lp.p[(2 * k) + 1]
     * j lo (hi + 1) {
       depth.p[j] += 1
+    }
+    ; a loop with no loop inside it: its label asks codegen.vibe for alignment
+    ? ((k + 1) == (lp.n / 2)) || (lp.p[2 * (k + 1)] > hi) {
+      L.p[lo].o2 = kint(fr, 1)
     }
   }
   $~ uv %Vec<s64> = vnew<s64>()
@@ -605,6 +1108,8 @@ $$ RA_NONE s64 = -1                                      ; nothing crosses the v
     } : ? (x.k == OP_INTR) && seq(ivt(fr, x.o2), "rdtsc") {
       m = 1 << RDX
     } : ? (x.k == OP_BIN) && (seq(ivt(fr, x.o2), "/") || seq(ivt(fr, x.o2), "%")) {
+      m = 1 << RDX
+    } : ? (x.k == OP_BINI) && seq(ivt(fr, x.o2), "/") && div_uses_rdx(fr, ivty(fr, x.o5), ivn(fr, x.o4)) {
       m = 1 << RDX
     } : ? (x.k == OP_BIN) && (seq(ivt(fr, x.o2), "<<") || seq(ivt(fr, x.o2), ">>")) {
       m = 1 << RCX
@@ -743,6 +1248,19 @@ $$ RA_NONE s64 = -1                                      ; nothing crosses the v
           kk += 1
         }
       }
+    } : ? x.k == OP_SYSCALL {
+      ; a system call's arguments ask for the registers the kernel reads them from
+      * q 0 ivlen(fr, x.o3) {
+        $ sv s64 = ivn(fr, ivitem(fr, x.o3, q))
+        ? (q < 6) && (q != 3) && (s.phys.p[sv] == -1) {
+          s.phys.p[sv] = RA_SYS_ARGS[q]
+        }
+      }
+    }
+  }
+  ? emit {
+    * i 1 L.n {
+      ra_fuse(s, L, i)
     }
   }
   ^
@@ -1028,6 +1546,7 @@ $$ RA_NONE s64 = -1                                      ; nothing crosses the v
     $~ preds %Vec<s64> = vnew<s64>()
     ra_thread_jumps(fr, &c, &L, &preds)
     ra_unroll(fr, &c, &L, &preds)
+    ra_branches(fr, &L)
     vfree(&preds)
   } : {
     vfree(&L)

@@ -163,6 +163,15 @@
       }
     }
 
+    ; none runs (none of this pass could start): there is nothing to wait for
+    $~ any b = 0
+    * i 0 width {
+      any = any || slots[i].used
+    }
+    ? !any {
+      *>
+    }
+
     ; a job past its timeout is killed; then wait for the next pipe read or exit
     $~ wt s64 = -1
     $ now s64 = now_ns()

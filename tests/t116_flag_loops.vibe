@@ -1,0 +1,127 @@
+; Loops that turn on a flag: what is worked out once before the loop must also be there when the first
+; test of the flag is known, or when two ways lead into the loop (opt_thread, opt_preheader).
+; out: 27 9 1
+; out: 0 0 0
+; out: 21 7 1
+; out: 126 4
+; out: 126 4
+; out: 0 0
+; out: 75
+; out: 5
+; out: 1.750000
+; out: 450
+<<"heap.vibe"
+
+%Run { sum s64, turns s64, ok b }
+
+$~ MARK s64 = 0
+
+@ put (o *%Run, sum s64, turns s64) %Run {
+  $~ r %Run
+  r.sum = sum
+  r.turns = turns
+  r.ok = o.ok
+  MARK += 1
+  ^ r
+}
+
+; the slot for what put gives back is found once, before the loop
+@ steps (o *%Run, left s64, by s64) %Run {
+  $~ n %Run = o[0]
+  $~ rest s64 = left
+  $~ going b = 1
+  * going {
+    $ r %Run = put(o, n.sum + ((by * 2) + 1), n.turns + 1)
+    ? !r.ok { ^ n }
+    n = r
+    rest -= 1
+    going = rest > 0
+  }
+  ^ n
+}
+
+; two ways into the loop, one of them past the place right before it
+@ ways (a s64, k s64) v {
+  $~ sum s64 = 0
+  $~ n s64 = 0
+  $~ go b = 0
+  ? a > 10 { go = 1 } : ? a > 5 { go = a != 7 }
+  * go {
+    sum += (k * 5) + (a * 0) + n
+    n += 1
+    go = n < 4
+  }
+  \print("{} {}\n", sum, n)
+  ^
+}
+
+; a flag loop in a flag loop
+@ nest (k s64) s64 {
+  $~ s s64 = 0
+  $~ i s64 = 0
+  $~ out b = 1
+  * out {
+    $~ j s64 = 0
+    $~ in b = 1
+    * in {
+      s += (k * 7) + (i ^ j)
+      j += 1
+      in = (j < 3) && (s < 1000)
+    }
+    i += 1
+    out = i < 3
+  }
+  ^ s
+}
+
+@ until (p *s64, want s64) s64 {
+  $~ i s64 = 0
+  $~ look b = 1
+  * look {
+    look = (p[i] != (want * 3)) && (i < 9)
+    i += 1
+  }
+  ^ i
+}
+
+@ halves (x f64) f64 {
+  $~ s f64 = 0.0
+  $~ t f64 = x
+  $~ on b = 1
+  * on {
+    s += t
+    t = t * 0.5
+    on = t > 0.2
+  }
+  ^ s
+}
+
+@! () s64 {
+  $~ a %Run
+  a.ok = 1
+  $~ r %Run = steps(&a, 9, 1)
+  \print("{} {} {}\n", r.sum, r.turns, r.ok)
+  a.ok = 0
+  r = steps(&a, 9, 1)
+  \print("{} {} {}\n", r.sum, r.turns, r.ok)
+  a.ok = 1
+  a = steps(&a, 7, 1)
+  \print("{} {} {}\n", a.sum, a.turns, a.ok)
+  ways(20, 6)
+  ways(6, 6)
+  ways(7, 6)
+  \print("{}\n", nest(0) + (nest(1) - nest(0)))
+  $~ xs [10]s64
+  * i 0 10 { xs[i] = i * 3 }
+  \print("{}\n", until(&xs[0], 4))
+  \print("{}\n", halves(1.0))
+  $~ t s64 = 0
+  * i 0 4 {
+    $~ b0 %Run
+    b0.ok = 1
+    b0 = steps(&b0, i + 1, i * 3)
+    t += b0.sum * b0.turns
+  }
+  \print("{}\n", t)
+  ^ 0
+}

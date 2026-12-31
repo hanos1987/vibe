@@ -295,7 +295,13 @@ $$ OPT_NOV s64 = -1
 ; rewrite every operand of L that reads a mapped vreg (opt.py replace_uses); the chain tests
 ; the op code (Ins.k), not the op text
 @ opt_replace_uses (f *%Front, L *%Vec<%Ins>, mt *%Vec<s64>) v {
-  * i 0 L.n {
+  opt_replace_range(f, L, 0, L.n, mt)
+  ^
+}
+
+; the same for the instructions from lo up to hi
+@ opt_replace_range (f *%Front, L *%Vec<%Ins>, lo s64, hi s64, mt *%Vec<s64>) v {
+  * i lo hi {
     $ kc s64 = L.p[i].k
     ? kc == OP_MOV {
       L.p[i].o2 = opt_remap(f, L.p[i].o2, mt)
@@ -405,7 +411,8 @@ $$ OPT_NOV s64 = -1
   ^ 0
 }
 
-; the pre-header of the loop whose header is at j: the jumps before it that enter the loop
+; the pre-header of the loop whose header is at j: the jumps before it that enter the loop. -1 when
+; nothing falls into that place: what is put there would never run
 @ opt_preheader (f *%Front, L *%Vec<%Ins>, j s64, i s64) s64 {
   $~ p s64 = j
   * p > 0 {
@@ -416,6 +423,12 @@ $$ OPT_NOV s64 = -1
       *<
     }
     p -= 1
+  }
+  ? p > 0 {
+    $ c s64 = L.p[p - 1].k
+    ? (c == OP_JMP) || (c == OP_RET) || (c == OP_BR) || (c == OP_BRC) || (c == OP_FBRC) || (c == OP_TRAP) {
+      ^ -1
+    }
   }
   ^ p
 }

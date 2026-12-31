@@ -1,0 +1,41 @@
+<<"std.vibe"
+@! () s64 {
+  $ n = 512
+  $~ a = mm(n * n)
+  $~ b = mm(n * n)
+  $~ state u32 = 1
+  * i 0 (n * n) {
+    state = (state * 1664525) + 1013904223
+    a[i] = u8((state >> 31) & 1)
+  }
+  * step 0 160 {
+    * y 0 n {
+      * x 0 n {
+        $~ count = 0
+        * dy -1 2 {
+          * dx -1 2 {
+            ? (dx != 0) || (dy != 0) {
+              $ yy = ((y + dy) + n) % n
+              $ xx = ((x + dx) + n) % n
+              count += s64(a[(yy * n) + xx])
+            }
+          }
+        }
+        $~ alive u8 = 0
+        ? (count == 3) || ((count == 2) && (a[(y * n) + x] != 0)) {
+          alive = 1
+        }
+        b[(y * n) + x] = alive
+      }
+    }
+    $ tmp = a
+    a = b
+    b = tmp
+  }
+  $~ sum = 0
+  * i 0 (n * n) {
+    sum += s64(a[i]) * (i + 1)
+  }
+  pnl(sum)
+  ^ 0
+}

@@ -97,6 +97,18 @@ The first run builds the compiler, which then builds itself again to check that 
 
 To use it from anywhere, run `./install.sh`. It copies VIBE into `~/.local`.
 
+If you already have VIBE, get the new version like this. The `bin` folder holds the compiler that was built the first time, so it has to go before a new one is built:
+
+```sh
+git pull
+rm -r bin
+./vibec --version
+```
+
+If you used `install.sh`, run it again afterwards.
+
+The [release notes for 0.5.0](docs/release-notes-0.5.0.md) say what is new, what can break an existing program and which faults are known.
+
 ## What else it can do
 
 VIBE can build for web browsers and write shaders (small programs that run on a graphics card). Its library covers files, networking, JSON, threads and more. The [examples](examples) folder has a word counter, a tiny web server and a snake game. [SPEC.md](SPEC.md) describes the whole language and the build options.
@@ -107,27 +119,27 @@ Here's how long four test programs take in VIBE and in C. Lower is better. Each 
 
 | Test | VIBE | VIBE `--backend=c` | C (`gcc -O2`) |
 |---|---:|---:|---:|
-| `fib(35)` | 0.031 s | 0.012 s | 0.016 s |
-| `sieve 10M` | 0.020 s | 0.016 s | 0.016 s |
-| `matmul 400` | 0.036 s | 0.037 s | 0.035 s |
-| `mandel 900²` | 0.042 s | 0.039 s | 0.040 s |
+| `fib(35)` | 0.015 s | 0.012 s | 0.017 s |
+| `sieve 10M` | 0.016 s | 0.016 s | 0.017 s |
+| `matmul 400` | 0.033 s | 0.035 s | 0.034 s |
+| `mandel 900²` | 0.038 s | 0.039 s | 0.038 s |
 
-C is faster than plain VIBE in all four. On `fib` it takes about half the time. The other three are closer.
+Plain VIBE takes about as long as C in these four, but over more programs C is ahead. On 18 small test programs (these four and the 14 in [bench/fresh](bench/fresh)), VIBE 0.5.0 takes 8% more processor time on average than the same programs in C built with `gcc` 16.2 at `-O2`, and 20% more than at `-O3`. With `gcc` 13.3 it's about 3% and 14%. The averages are geometric means, measured on one x86-64 Linux PC with default x86-64 settings. Results vary a lot: on some programs VIBE is level or ahead, and on the worst one it takes 4 times as long as C at `-O3`. Some of the compiler's optimizations came from looking at these same programs, so yours may do worse.
 
 The next table shows how big a program is when all it does is print one line. This VIBE version skips the library and asks Linux to print the text. The C version has its library packed inside, so both run on their own.
 
 | Build | Size in bytes |
 |---|---:|
-| VIBE | 912 |
-| VIBE, debugging names removed (`-s`) | 321 |
-| C (`gcc -O2 -static`) | 785,336 |
+| VIBE | 760 |
+| VIBE, debugging names removed (`-s`) | 174 |
+| C (`gcc -O2 -static`) | 785,328 |
 
 ## What doesn't work yet
 
 These are weak spots. They're being worked on and are planned to get better.
 
 - Native programs only run on Linux on x86-64. There's nothing for ARM, macOS or Windows yet.
-- Plain VIBE is slower than C in the tests above.
+- Some programs are a lot slower than in C. The two worst ones measured, both in [bench/fresh](bench/fresh), are `collatz`, which takes 2.2 times as long as C with `gcc` 16.2 at `-O2`, and `life`, which takes 1.6 times as long, or 4 times as long as C at `-O3`.
 - There's no package manager or editor plugin, and debuggers can't show you the source line.
 - Browser builds can't use threads, files, other programs or network sockets.
 - There's an older Python version of the compiler (without shaders) for Windows, but its installer hasn't been tested. You can also use a Linux virtual machine, or WSL on Windows.

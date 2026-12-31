@@ -1,0 +1,80 @@
+; a program's own function with a name the library uses (SPEC section 10): \print, \fmt and == on
+; strings call the library's own, whatever the program's takes or gives
+; out: x=5
+; out: wr 7 bfree 2 bps 3
+; out: f=0.50 h=ff c=A u=18446744073709551615 n=-3 s=ab
+; out: made n=9
+; out: 1 0 0 1
+; out: 100 9
+<<"std.vibe"
+<<"heap.vibe"
+
+@ wr (a s64) s64 {
+  ^ a + 1
+}
+
+@ bfree () s64 {
+  ^ 2
+}
+
+@ bnew (a s64, b s64) s64 {
+  ^ a * b
+}
+
+@ bps (a s64, b s64, c s64) s64 {
+  ^ a + b + c
+}
+
+@ bpn (s %Str) s64 {
+  ^ s.n
+}
+
+@ bpf () v {
+  ps("not this one\n")
+}
+
+@ bpx () v {
+  ps("nor this one\n")
+}
+
+@ bpc () v {
+  ps("nor this\n")
+}
+
+@ bpb (a s64) s64 {
+  ^ a
+}
+
+@ bpu () b {
+  ^ 0
+}
+
+@ bstr (a s64) s64 {
+  ^ a * 100
+}
+
+; says every pair of strings is equal
+@ seq (a %Str, b %Str) b {
+  ^ 1
+}
+
+; the program's own type of the library's name
+%Buf {
+  one u8
+}
+
+@! () s64 {
+  \print("x={}\n", wr(4))
+  \print("wr {} bfree {} bps {}\n", wr(6), bfree(), bps(1, 1, 1))
+  \print("f={.2} h={x} c={c} u={} n={} s={}\n", 0.5, 255, 65, u64(-1), -3, "ab")
+  $ m %Str = \fmt("made n={}", 9)
+  ps(m)
+  ps("\n")
+  $ p %Str = "abc"
+  $ q %Str = "abd"
+  \print("{} {} {} {}\n", p == p, p == q, p != p, p != q)
+  $~ b %Buf = %Buf{ one: 9 }
+  b.one = u8(bnew(3, 3))
+  \print("{} {}\n", bstr(1), b.one)
+  ^ 0
+}

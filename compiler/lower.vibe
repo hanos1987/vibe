@@ -25,7 +25,6 @@
 <<"lower_cpu.vibe"
 <<"shader_pass.vibe"
 
-$$ IR_DEFER s64 = 1
 
 ; an argument lowered already (Front.lower_call's pre): on 0 is an argument still to lower; v and t
 ; are its register and type
@@ -135,16 +134,6 @@ $$ IR_DEFER s64 = 1
     vpush(&out, a.vals.p[its.p[i]].n)
   }
   ^ out
-}
-
-; the item vals of a list val (not nodes), in order
-@ val_items (a *%Ast, v s64) %Vec<s64> {
-  ^ items_of(a, v)
-}
-
-; the text of a V_INT val, as a decimal Big
-@ int_of (a *%Ast, v s64) %Big {
-  ^ bg_dec(a.vals.p[v].t)
 }
 
 ; is the int literal node e the value text
@@ -1965,6 +1954,12 @@ $$ IR_DEFER s64 = 1
     ^ sh_un(f, e, op, v)
   }
   ? seq(op, "-") && (tk(f, v.t) == TY_VEC) {
+    ? tk(f, f.tys.p[v.t].to) == TY_FLOAT {
+      ; the sign bit of each lane flips, a zero's and a NaN's too: no subtraction does both
+      $ nv s64 = newv(f, v.t)
+      em(f, "intr", kint(f, nv), kstr(f, "vneg"), klist1(f, kint(f, v.v)), 0, kty(f, v.t))
+      ^ %RV{ v: nv, t: v.t }
+    }
     $ z2 s64 = newv(f, v.t)
     em(f, "intr", kint(f, z2), kstr(f, "vzero"), klist(f, vnew<s64>()), 0, kty(f, v.t))
     $ d2 s64 = newv(f, v.t)
@@ -2089,9 +2084,9 @@ $$ IR_DEFER s64 = 1
     ^ %RV{ v: d, t: at }
   }
   ? cmpop && (tagg(f, at) || tagg(f, bt)) {
-    ? teq(f, at, bt) && teq(f, at, f.str_t) && ((op == "==") || (op == "!=")) && omhas(&f.fns, "seq") {
+    ? teq(f, at, bt) && teq(f, at, f.str_t) && ((op == "==") || (op == "!=")) && (omhas(&f.fns, "seq") || omhas(&f.fns, "std.seq")) {
       $ d s64 = fv_new(f, 0)
-      em(f, "call", kint(f, d), kstr(f, "seq"), klist(f, items2(kint(f, av), kint(f, bv))), klist(f, items2(kbool(f, 0), kbool(f, 0))), kbool(f, 0))
+      em(f, "call", kint(f, d), kstr(f, lib_fn(f, "seq")), klist(f, items2(kint(f, av), kint(f, bv))), klist(f, items2(kbool(f, 0), kbool(f, 0))), kbool(f, 0))
       f.cur_calls = 1
       $~ res s64 = d
       ? op == "!=" {
@@ -2220,16 +2215,27 @@ $$ IR_DEFER s64 = 1
     nd_put(a, cn, "e", v_node(a, args.p[0]))
     ^ lower_cast(f, cn, want)
   }
-  ? (!haskey) && omhas(&f.tfns, name) {
+  ; a function pointer in a variable of this function hides a function of the same name. Another
+  ; kind of variable doesn't, nor does any when the call names its type arguments
+  $ near s64 = scope_get(f, f.cur_scope, name)
+  $ hides b = (!haskey) && (near >= 0) && (tk(f, f.ents.p[near].ty) == TY_FN) && (node_items(a, nd_val(a, e, "targs")).n == 0)
+  ; a global function pointer and a function of one name, both the program's own: neither is meant
+  ; more than the other (the library's functions gave way in fe_collect)
+  ? (!haskey) && (!hides) && omhas(&f.globals, name) && (omhas(&f.fns, name) || omhas(&f.tfns, name)) {
+    ? tk(f, omget(&f.globals, name, %Glob{ ty: -1, label: "", mut: 0 }).ty) == TY_FN {
+      front_at(f, e, \fmt("{} is both a function and a global function pointer; rename one of them", pyrepr(name)))
+      ^ dead_rv(f)
+    }
+  }
+  ? (!haskey) && (!hides) && omhas(&f.tfns, name) {
     ^ generic_call(f, e, want, pre)
   }
   ; CPU code may call an entry as an ordinary function, under its symbol "@name"
-  ? (!omhas(&f.fns, name)) && (!f.cur_shf) && omhas(&f.fns, \fmt("@{}", name)) {
+  ? (!hides) && (!omhas(&f.fns, name)) && (!f.cur_shf) && omhas(&f.fns, \fmt("@{}", name)) {
     name = \fmt("@{}", name)
   }
-  ? !omhas(&f.fns, name) {
-    $ ent s64 = scope_get(f, f.cur_scope, name)
-    ? (ent >= 0) || omhas(&f.globals, name) {
+  ? hides || !omhas(&f.fns, name) {
+    ? (near >= 0) || omhas(&f.globals, name) {
       $ idn s64 = nd_at(a, K_IDENT, e)
       nd_put(a, idn, "name", v_str(a, name))
       $ fr RV = rval(f, idn, -1)

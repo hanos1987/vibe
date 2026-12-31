@@ -1,0 +1,273 @@
+; codegen_early.vibe: the early return in front of a function's frame.
+; Included at the bottom of codegen.vibe; cg_gen_func calls it at the default level only.
+;
+;   cg_early(cg, code, n) v   when the function starts with a test of its parameters, and one side
+;                             of it only returns a parameter, a constant or nothing, that test and
+;                             that return come first, before any register is saved:
+;
+;                               @ f (n s64) s64 { ? n < 2 { ^ n } ... }
+;                               cmp rdi, 2; jge full; mov rax, rdi; ret; full: push ...
+;
+; The parameters are still where the caller put them, so for these few instructions the vregs that
+; hold them get those registers as their place. What stands between the start and the test and has no
+; effect but its result is left to the full path. The test in the full path becomes a jump.
+
+<<"heap.vibe"
+
+$$ EARLY_SPAN s64 = 24            ; how many instructions are looked at up to the test
+
+; the vregs whose value is in a register at the start, and the places that were changed for it
+%Early { known %Vec<s64>, vs %Vec<s64>, was %Vec<%RLoc> }
+
+; vreg v is in loc from here on
+@ er_put (cg *%CG, e *%Early, v s64, loc %RLoc) v {
+  vpush(&e.vs, v)
+  vpush(&e.was, cg.loc.p[v])
+  cg.loc.p[v] = loc
+  ? !opt_has(&e.known, v) {
+    vpush(&e.known, v)
+  }
+  ^
+}
+
+; vreg v gets a value that is not in a register here
+@ er_lose (e *%Early, v s64) v {
+  * q 0 e.known.n {
+    ? e.known.p[q] == v {
+      vdel(&e.known, q)
+      ^
+    }
+  }
+  ^
+}
+
+; may the operand x of a compare be read here: a vreg, or the load that ra_fuse folded into it
+@ er_reads (cg *%CG, e *%Early, x s64) b {
+  ? x == 0 {
+    ^ 1
+  }
+  ? ra_folded(cg.fr, x) {
+    ^ opt_has(&e.known, cg_li(cg, x, 0)) && ((ivitem(cg.fr, x, 1) == 0) || opt_has(&e.known, cg_li(cg, x, 1)))
+  }
+  ^ opt_has(&e.known, cg_int(cg, x))
+}
+
+; where the label is in code, or -1
+@ er_find (cg *%CG, code *%Ins, n s64, name %Str) s64 {
+  * k 0 n {
+    ? (code[k].op.n != 0) && (code[k].k == OP_LABEL) && seq(ivt(cg.fr, code[k].o1), name) {
+      ^ k
+    }
+  }
+  ^ -1
+}
+
+; the return that the label leads to with nothing on the way but moves and one integer constant: its
+; position, or -1. With emit the constant is made and the moved vregs get their places.
+@ er_return (cg *%CG, e *%Early, code *%Ins, n s64, name %Str, emit b) s64 {
+  $~ k s64 = er_find(cg, code, n, name)
+  ? k == -1 {
+    ^ -1
+  }
+  $~ consts s64 = 0
+  $~ jumps s64 = 0
+  $~ src %Vec<s64> = vnew<s64>()  ; without emit: the vregs that would be known
+  ~ vfree(&src)
+  * q 0 e.known.n {
+    vpush(&src, e.known.p[q])
+  }
+  * k < n {
+    $ x %Ins = code[k]
+    ? (x.op.n == 0) || (x.k == OP_LABEL) {
+      k += 1
+      *>
+    }
+    ? x.k == OP_RET {
+      ? (x.o1 != 0) && !opt_has(&src, cg_int(cg, x.o1)) {
+        ^ -1
+      }
+      ^ k
+    }
+    ? (x.k == OP_JMP) && (jumps < 2) {
+      jumps += 1
+      k = er_find(cg, code, n, ivt(cg.fr, x.o1))
+      ? k == -1 {
+        ^ -1
+      }
+      *>
+    }
+    ? (x.k == OP_CONST) && (consts == 0) {
+      consts = 1
+      ? emit {
+        er_put(cg, e, cg_int(cg, x.o1), %RLoc{ kind: RL_REG, reg: RAX })
+        cg_gen_ins(cg, x)
+      }
+    } : ? (x.k == OP_MOV) && opt_has(&src, cg_int(cg, x.o2)) {
+      ? emit {
+        er_put(cg, e, cg_int(cg, x.o1), cg.loc.p[cg_int(cg, x.o2)])
+      }
+    } : {
+      ^ -1
+    }
+    vpush(&src, cg_int(cg, x.o1))
+    k += 1
+  }
+  ^ -1
+}
+
+; how many jumps and branches go to the label
+@ er_refs (cg *%CG, code *%Ins, n s64, name %Str) s64 {
+  $~ refs s64 = 0
+  * k 0 n {
+    $ x %Ins = code[k]
+    ? x.op.n == 0 {
+      *>
+    }
+    ? x.k == OP_JMP {
+      refs += s64(seq(ivt(cg.fr, x.o1), name))
+    } : ? x.k == OP_BR {
+      refs += s64(seq(ivt(cg.fr, x.o2), name)) + s64(seq(ivt(cg.fr, x.o3), name))
+    } : ? (x.k == OP_BRC) || (x.k == OP_FBRC) {
+      refs += s64(seq(ivt(cg.fr, ivitem(cg.fr, x.o5, 0)), name)) + s64(seq(ivt(cg.fr, ivitem(cg.fr, x.o5, 1)), name))
+    }
+  }
+  ^ refs
+}
+
+; the test at code[k], whose side `early` leads to the return at code[r]: the test, the return, and
+; the label of the full path
+@ er_emit (cg *%CG, e *%Early, code *%Ins, n s64, k s64, early %Str, other %Str, first b) v {
+  $ a *%Asm = &cg.asm
+  $ quick %Str = \fmt(".quick{}", a.buf.n)
+  $ full %Str = \fmt(".full{}", a.buf.n)
+  $~ x %Ins = code[k]
+  $~ to %Vec<s64> = vnew<s64>()
+  ~ vfree(&to)
+  ? first {
+    vpush(&to, kstr(cg.fr, quick))
+    vpush(&to, kstr(cg.fr, full))
+  } : {
+    vpush(&to, kstr(cg.fr, full))
+    vpush(&to, kstr(cg.fr, quick))
+  }
+  ? x.k == OP_BR {
+    x.o2 = to.p[0]
+    x.o3 = to.p[1]
+  } : {
+    x.o5 = klist(cg.fr, to)
+  }
+  cg.next_lbl = quick
+  cg_gen_ins(cg, x)
+  a_label(a, quick)
+  $ r s64 = er_return(cg, e, code, n, early, 1)
+  cg.bare = 1
+  cg_gen_ins(cg, code[r])
+  cg.bare = 0
+  a_label(a, full)
+  ; the full path knows how the test ends; a return that nothing else leads to is not needed there
+  code[k] = ins_new("jmp", kstr(cg.fr, other), 0, 0, 0, 0)
+  ? er_refs(cg, code, n, early) == 0 {
+    $~ q s64 = k + 1
+    * (q < n) && (code[q].op.n == 0) {
+      q += 1
+    }
+    ? (q < n) && (code[q].k == OP_LABEL) && seq(ivt(cg.fr, code[q].o1), early) {
+      code[q] = ins_new("", 0, 0, 0, 0, 0)
+      q += 1
+      * (q < n) && !((code[q].op.n != 0) && (code[q].k == OP_LABEL)) {
+        code[q] = ins_new("", 0, 0, 0, 0, 0)
+        q += 1
+      }
+    }
+  }
+  ^
+}
+
+; the test that starts the function, when it can be made where the parameters came in: its position,
+; or -1. The vregs moved from parameters on the way get their places.
+@ er_test (cg *%CG, e *%Early, code *%Ins, n s64) s64 {
+  $~ dv %Vec<s64> = vnew<s64>()
+  ~ vfree(&dv)
+  * k 0 n {
+    $ x %Ins = code[k]
+    ? x.op.n == 0 {
+      *>
+    }
+    ? k > EARLY_SPAN {
+      ^ -1
+    }
+    $~ can b = 0
+    ? x.k == OP_BR {
+      can = opt_has(&e.known, cg_int(cg, x.o1))
+    } : ? x.k == OP_BRC {
+      can = er_reads(cg, e, x.o2) && er_reads(cg, e, x.o3)
+    } : ? x.k == OP_FBRC {
+      can = opt_has(&e.known, cg_int(cg, x.o2)) && opt_has(&e.known, cg_int(cg, x.o3))
+    }
+    ? can {
+      ^ k
+    }
+    ? !opt_pure(x.k) {
+      ^ -1
+    }
+    ? (x.k == OP_MOV) && opt_has(&e.known, cg_int(cg, x.o2)) {
+      er_put(cg, e, cg_int(cg, x.o1), cg.loc.p[cg_int(cg, x.o2)])
+    } : {
+      dv.n = 0
+      defs_of(cg.fr, x, &dv)
+      * q 0 dv.n {
+        er_lose(e, dv.p[q])
+      }
+    }
+  }
+  ^ -1
+}
+
+@ cg_early (cg *%CG, code *%Ins, n s64) v {
+  $~ e %Early = %Early{ known: vnew<s64>(), vs: vnew<s64>(), was: vnew<%RLoc>() }
+  $~ ints s64 = 0
+  $~ flts s64 = 0
+  * k 0 cg.cf.pars.n {
+    $ pa %Par = cg.cf.pars.p[k]
+    $ tk s64 = cg.fr.tys.p[pa.ty].k
+    ? (tk == TY_FLOAT) || (tk == TY_VEC) {
+      ? (flts < 8) && (tk == TY_FLOAT) {
+        er_put(cg, &e, cg_int(cg, pa.home), %RLoc{ kind: RL_XMM, reg: flts })
+      }
+      flts += 1
+    } : {
+      ? ints < 6 {
+        er_put(cg, &e, cg_int(cg, pa.home), %RLoc{ kind: RL_REG, reg: CG_INT_ARGS[ints] })
+      }
+      ints += 1
+    }
+  }
+  $ k s64 = er_test(cg, &e, code, n)
+  ? k != -1 {
+    $ x %Ins = code[k]
+    $~ t %Str = ""
+    $~ f %Str = ""
+    ? x.k == OP_BR {
+      t = ivt(cg.fr, x.o2)
+      f = ivt(cg.fr, x.o3)
+    } : {
+      t = ivt(cg.fr, ivitem(cg.fr, x.o5, 0))
+      f = ivt(cg.fr, ivitem(cg.fr, x.o5, 1))
+    }
+    ? er_return(cg, &e, code, n, t, 0) != -1 {
+      er_emit(cg, &e, code, n, k, t, f, 1)
+    } : ? er_return(cg, &e, code, n, f, 0) != -1 {
+      er_emit(cg, &e, code, n, k, f, t, 0)
+    }
+  }
+  ; the places the allocator gave, the oldest last
+  $~ q s64 = e.vs.n - 1
+  * q >= 0 {
+    cg.loc.p[e.vs.p[q]] = e.was.p[q]
+    q -= 1
+  }
+  vfree(&e.known)
+  vfree(&e.vs)
+  vfree(&e.was)
+  ^
+}

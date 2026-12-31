@@ -1,0 +1,211 @@
+; opt_join.vibe: native only passes that save register copies.
+; Included by opt.vibe; opt_all (opt_inline.vibe) calls them, opt_join as the last pass that reads
+; how often a vreg is defined: after it a vreg can have a second definition.
+;
+;   opt_twice(f, k, L) v   2.0 * x becomes x + x: the same bits for every x, and no constant
+;   opt_join(f, k, L) v    a value made only to go into variable v is made in v from the start:
+;                          t = v * b; v = t + c becomes v = v * b; v = v + c. And a value made from v
+;                          when v is not read again before it is set anew stays in v.
+
+<<"heap.vibe"
+<<"opt_util.vibe"
+<<"opt_tail.vibe"
+
+$$ OPT_JOIN_SPAN s64 = 64         ; how far back the value may be made
+
+@ opt_twice (f *%Front, k s64, L *%Vec<%Ins>) v {
+  $ cnt %Vec<s64> = opt_defcnt(f, k, L)
+  $~ two %Vec<s64> = ivec(f.funcs.p[k].nvreg, 0)
+  * i 0 L.n {
+    ? (L.p[i].k == OP_FCONST) && (cnt.p[ivn(f, L.p[i].o1)] == 1) && (ivfv(f, L.p[i].o2) == 2.0) {
+      two.p[ivn(f, L.p[i].o1)] = 1
+    }
+  }
+  * i 0 L.n {
+    $ x %Ins = L.p[i]
+    ? (x.k == OP_FBIN) && seq(ivt(f, x.o2), "*") {
+      ? two.p[ivn(f, x.o3)] == 1 {
+        L.p[i].o2 = kstr(f, "+")
+        L.p[i].o3 = x.o4
+      } : ? two.p[ivn(f, x.o4)] == 1 {
+        L.p[i].o2 = kstr(f, "+")
+        L.p[i].o4 = x.o3
+      }
+    }
+  }
+  vfree(&two)
+  ^
+}
+
+; the operand of x that its machine code reads into the result's register: 3 or 2, or 0 for none
+@ opt_first_in (k s64) s64 {
+  ? (k == OP_BIN) || (k == OP_BINI) || (k == OP_FBIN) || (k == OP_UN) {
+    ^ 3
+  }
+  ? (k == OP_MOV) || (k == OP_CVT) {
+    ^ 2
+  }
+  ^ 0
+}
+
+; do t and v have the same kind of register
+@ opt_same_class (f *%Front, k s64, t s64, v s64) b {
+  $ b0 s64 = f.funcs.p[k].vbase
+  ^ (f.vfl.p[b0 + t] == f.vfl.p[b0 + v]) && (f.vvt.p[b0 + t] == f.vvt.p[b0 + v])
+}
+
+; Can t, made at j and read uses times in all, be v from j to i, where v is set from it: every read
+; of t lies there, v is not touched in between, and i does not read v itself. No jump lies between.
+@ opt_can_join (f *%Front, L *%Vec<%Ins>, j s64, i s64, t s64, v s64, uses s64) b {
+  $~ w %Vec<s64> = vnew<s64>()
+  $~ reads s64 = 0
+  $~ good b = 1
+  $~ q s64 = j + 1
+  * good && (q <= i) {
+    good = (L.p[q].k != OP_LABEL) && !opt_ends_block(L.p[q].k)
+    w.n = 0
+    uses_of(f, L.p[q], &w)
+    * r 0 w.n {
+      good = good && (w.p[r] != v)
+      reads += s64(w.p[r] == t)
+    }
+    ? q < i {
+      w.n = 0
+      defs_of(f, L.p[q], &w)
+      good = good && !opt_has(&w, v)
+    }
+    q += 1
+  }
+  vfree(&w)
+  ^ good && (reads == uses)
+}
+
+; the index where v is set anew after j, when v is not read on the way and t is read uses times on it,
+; the end included; -1 when there is no such place before the block ends
+@ opt_next_set (f *%Front, L *%Vec<%Ins>, j s64, t s64, v s64, uses s64) s64 {
+  $~ w %Vec<s64> = vnew<s64>()
+  $~ reads s64 = 0
+  $~ at s64 = -1
+  $~ q s64 = j + 1
+  * (q < L.n) && ((q - j) <= OPT_JOIN_SPAN) {
+    ? (L.p[q].k == OP_LABEL) || opt_ends_block(L.p[q].k) {
+      *<
+    }
+    w.n = 0
+    uses_of(f, L.p[q], &w)
+    ? opt_has(&w, v) {
+      *<
+    }
+    * r 0 w.n {
+      reads += s64(w.p[r] == t)
+    }
+    w.n = 0
+    defs_of(f, L.p[q], &w)
+    ? opt_has(&w, v) {
+      ? reads == uses {
+        at = q
+      }
+      *<
+    }
+    q += 1
+  }
+  vfree(&w)
+  ^ at
+}
+
+; The other way round: t is made from a variable v that is not read again before it is set anew, so
+; t can be v until then. (A value with one definition ends at its last read by itself.)
+@ opt_join_down (f *%Front, k s64, L *%Vec<%Ins>, cnt *%Vec<s64>, uses *%Vec<s64>, mt *%Vec<s64>) v {
+  * j 0 L.n {
+    $ x %Ins = L.p[j]
+    $ first s64 = opt_first_in(x.k)
+    ? (first == 0) || (x.o1 == 0) {
+      *>
+    }
+    $ t s64 = ivn(f, x.o1)
+    $ v s64 = ivn(f, lget(L, j, first))
+    ? (t == v) || (cnt.p[t] != 1) || (cnt.p[v] < 2) || !opt_same_class(f, k, t, v) {
+      *>
+    }
+    $ e s64 = opt_next_set(f, L, j, t, v, uses.p[t])
+    ? e == -1 {
+      *>
+    }
+    mt.p[t] = v
+    L.p[j].o1 = lget(L, j, first)
+    opt_replace_range(f, L, j + 1, e + 1, mt)
+    mt.p[t] = OPT_NOV
+    cnt.p[v] += 1
+    uses.p[v] += uses.p[t]
+  }
+  ^
+}
+
+@ opt_join (f *%Front, k s64, L *%Vec<%Ins>) v {
+  $ nv s64 = f.funcs.p[k].nvreg
+  $ cnt %Vec<s64> = opt_defcnt(f, k, L)
+  $ uses %Vec<s64> = opt_usecnt(f, L, nv)
+  $~ at %Vec<s64> = ivec(nv, -1)
+  $~ mt %Vec<s64> = ivec(nv, OPT_NOV)
+  $~ dv %Vec<s64> = vnew<s64>()
+  * i 0 L.n {
+    dv.n = 0
+    defs_of(f, L.p[i], &dv)
+    ? dv.n > 0 {
+      at.p[dv.p[0]] = i
+    }
+  }
+  $~ i s64 = L.n - 1
+  * i > 0 {
+    $ x %Ins = L.p[i]
+    $ first s64 = opt_first_in(x.k)
+    ? (first != 0) && (x.o1 != 0) {
+      $ v s64 = ivn(f, x.o1)
+      $~ t s64 = ivn(f, lget(L, i, first))
+      $~ done b = 0
+      * side 0 2 {
+        ? side == 1 {
+          ; + and * on floats can start from either input; a load there is better read in place
+          ? done || (x.k != OP_FBIN) || !(seq(ivt(f, x.o2), "+") || seq(ivt(f, x.o2), "*")) {
+            *<
+          }
+          t = ivn(f, x.o4)
+          $ q s64 = at.p[t]
+          ? (q == -1) || (L.p[q].k == OP_LOAD) || (L.p[q].k == OP_LOADD) || (L.p[q].k == OP_LOADX) {
+            *<
+          }
+        }
+        $ j s64 = at.p[t]
+        ? (t == v) || (cnt.p[t] != 1) || (j == -1) || (j >= i) || ((i - j) > OPT_JOIN_SPAN) || !opt_same_class(f, k, t, v) {
+          *>
+        }
+        ? !opt_can_join(f, L, j, i, t, v, uses.p[t]) {
+          *>
+        }
+        mt.p[t] = v
+        L.p[j].o1 = x.o1
+        opt_replace_range(f, L, j + 1, i + 1, &mt)
+        mt.p[t] = OPT_NOV
+        cnt.p[v] += 1
+        uses.p[v] += uses.p[t]
+        done = 1
+      }
+    }
+    i -= 1
+  }
+  opt_join_down(f, k, L, &cnt, &uses, &mt)
+  ; the copies that became v = v
+  $~ w s64 = 0
+  * q 0 L.n {
+    ? (L.p[q].k == OP_MOV) && (ivn(f, L.p[q].o1) == ivn(f, L.p[q].o2)) {
+      *>
+    }
+    L.p[w] = L.p[q]
+    w += 1
+  }
+  L.n = w
+  vfree(&at)
+  vfree(&mt)
+  vfree(&dv)
+  ^
+}

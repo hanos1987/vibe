@@ -1,0 +1,18 @@
+<<"std.vibe"
+@ solve (mask u64, cols u64, left u64, right u64) s64 {
+  ? cols == mask {
+    ^ 1
+  }
+  $~ available u64 = mask & ~(cols | left | right)
+  $~ total = 0
+  * available != 0 {
+    $ bit u64 = available & (0 - available)
+    available -= bit
+    total += solve(mask, cols | bit, (left | bit) << 1, (right | bit) >> 1)
+  }
+  ^ total
+}
+@! () s64 {
+  pnl(solve(16383, 0, 0, 0))
+  ^ 0
+}

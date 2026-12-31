@@ -833,6 +833,23 @@
   ^
 }
 
+; drop the groups whose index is the counter alone: the processor adds a scaled counter to a base for
+; nothing, and one step a turn then serves every access
+@ opt_keep_index (gs *%Vec<%RG>) v {
+  $~ w s64 = 0
+  * g 0 gs.n {
+    ? gs.p[g].a != -1 {
+      gs.p[w] = gs.p[g]
+      w += 1
+    } : {
+      vfree(&gs.p[g].ks)
+      vfree(&gs.p[g].des)
+    }
+  }
+  gs.n = w
+  ^
+}
+
 ; add the instruction q to the strength group of (v, K or w), or start one
 @ opt_rg_strength (gs *%Vec<%RG>, v s64, isk b, K %Big, w s64, q s64, de s64) v {
   * g 0 gs.n {
@@ -875,6 +892,9 @@
     * li 0 nl {
       $ j s64 = lp.p[(2 * li)]
       $ i s64 = lp.p[(2 * li) + 1]
+      ? opt_preheader(f, L, j, i) == -1 {
+        *>
+      }
       $ e1 s64 = i + 1
       lsc_grow(f, k, &lsc)
       lsc_reset(&lsc)
@@ -894,7 +914,8 @@
         ? !opt_hoistable(x.k) {
           *>
         }
-        ? ((x.k == OP_BIN) || (x.k == OP_BINI)) && (seq(ivt(f, x.o2), "/") || seq(ivt(f, x.o2), "%")) {
+        ; a bini never divides by 0
+        ? (x.k == OP_BIN) && (seq(ivt(f, x.o2), "/") || seq(ivt(f, x.o2), "%")) {
           *>
         }
         dv.n = 0
@@ -975,6 +996,9 @@
     * li 0 nl {
       $ j s64 = lp.p[(2 * li)]
       $ i s64 = lp.p[(2 * li) + 1]
+      ? opt_preheader(f, L, j, i) == -1 {
+        *>
+      }
       $ e1 s64 = i + 1
       lsc_grow(f, k, &lsc)
       lsc_reset(&lsc)
@@ -1083,8 +1107,9 @@
 
 ; reduce_addresses: an indexed access in a loop, a[x] with x = A + v (or v) and v a counter, becomes
 ; an access at a running pointer p; p starts before the loop and steps by s * K after the counter's
-; step. The access keeps its displacement.
-@ opt_reduce (f *%Front, k s64, L *%Vec<%Ins>) b {
+; step. The access keeps its displacement. Native code leaves a[v] alone when v is needed for more
+; than addresses and the loop's test: the address is then free, and a pointer would be one more step.
+@ opt_reduce (f *%Front, k s64, L *%Vec<%Ins>, native b) b {
   $~ changed b = 0
   $~ lsc %LScr = lsc_new(f, k)
   * rep 0 8 {
@@ -1100,6 +1125,9 @@
     * li 0 nl {
       $ j s64 = lp.p[(2 * li)]
       $ i s64 = lp.p[(2 * li) + 1]
+      ? opt_preheader(f, L, j, i) == -1 {
+        *>
+      }
       $ e1 s64 = i + 1
       lsc_grow(f, k, &lsc)
       lsc_reset(&lsc)
@@ -1196,6 +1224,9 @@
         }
       }
       vfree(&dv)
+      ? native && (gs.n > 0) {
+        opt_keep_index(&gs)
+      }
       ? gs.n == 0 {
         vfree(&gs)
         *>

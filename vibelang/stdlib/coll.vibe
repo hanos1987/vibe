@@ -19,7 +19,7 @@
 
 ; a copy of s in new memory; free it with del(r.p)
 @ scopy (s %Str) %Str {
-  $ p *u8 = new(s.n + 1)
+  $ p *u8 = heap_need(s.n + 1, 1)
   cp(p, s.p, s.n)
   p[s.n] = 0
   ^ %Str{ p: p, n: s.n }
@@ -86,7 +86,7 @@
     c = 16
   }
   del(*u8(it.ix))
-  it.ix = *s64(new(c * 8))
+  it.ix = *s64(heap_need(c, 8))
   set(*u8(it.ix), 255, (c * 8))
   it.icap = c
   * id 0 it.names.n {
@@ -104,7 +104,7 @@
     intgrow(it)
   }
   $ id = it.names.n
-  it.names.vpush(scopy(s))
+  vpush(&it.names, scopy(s))
   iput(it, id)
   ^ id
 }
@@ -188,17 +188,18 @@
   $ odead *u8 = m.dead
   $ oix *s64 = m.ix
   $ oe = m.ne
-  $~ c = (m.n * 2)
-  ? c < 16 {
-    c = 16
+  ; a power of two, as the index is searched with a mask
+  $~ c = 16
+  * c < (m.n * 2) {
+    c *= 2
   }
-  m.ks = *%Str(new(c * #%Str))
-  m.vs = *V(new(c * #V))
-  m.dead = new(c)
+  m.ks = *%Str(heap_need(c, #%Str))
+  m.vs = *V(heap_need(c, #V))
+  m.dead = heap_need(c, 1)
   set(m.dead, 0, c)
   m.ecap = c
   m.icap = (c * 2)
-  m.ix = *s64(new(m.icap * 8))
+  m.ix = *s64(heap_need(m.icap, 8))
   set(*u8(m.ix), 255, (m.icap * 8))
   m.ne = 0
   * e 0 oe {
@@ -345,7 +346,7 @@
   ? n < 2 {
     ^
   }
-  $ tmp *T = *T(new(n * #T))
+  $ tmp *T = *T(heap_need(n, #T))
   $~ src *T = v.p
   $~ dst *T = tmp
   $~ w = 1

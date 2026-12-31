@@ -1,0 +1,1065 @@
+; casts of constants to every integer type and to floats, and constants in the first place of an
+; operation or compare. The expected values were computed outside Vibe.
+; out: 8120155735432160490
+; out: 4079617129921874281
+; out: 1743792929712389570
+; out: 3179289255124071699
+; out: 5246980258278299270
+; out: 7747601853123563117
+; out: -6019902857839966666
+; out: 7772646939771704631
+; out: 3973289332132201242
+; out: 980345964172831361
+; out: 5133103785385907282
+; out: 2221923208234458861
+; out: -5998580817742674204
+; out: -750462899011085083
+; out: -8378944903559123138
+; out: -7868860121081180569
+; out: 2820315611755108768
+; out: -3702247882843610855
+; out: -4904263503640836930
+; out: 1679913704003165707
+; out: 7181220813708233198
+; out: -1386708666174957371
+; out: 2642518272531272734
+; out: 6083510171364709023
+; out: 2824942183135502550
+; out: 3667324569266898475
+; out: -2896546683175212066
+; out: 2235412696668383489
+; out: -7868282179151147818
+; out: -1903674281657053593
+; out: -7878558305955306972
+; out: 5597606687663527661
+; out: 1086218927735838502
+; out: 3960435867007277249
+; out: -310744181538162812
+; out: 2307717420324059945
+; out: -6108350660520396730
+; out: 4755474055669961119
+; out: -6327723871465937028
+; out: 4207939746076086513
+; out: -1178343916761253662
+; out: -3254853952618439225
+; out: 8861283048165449696
+; out: 2972737078087028057
+; out: -6206784599546466218
+; out: 9176268590304427839
+; out: -4361343808194798532
+; out: 7028924544228451279
+; out: 930494564591468912
+; out: -3190473943644160037
+; out: 4013228238894109752
+; out: -8640781662469124039
+; out: -4744550342572705248
+; out: -2921087207646457995
+; out: 5584485086241418998
+; out: 3232462268071344503
+; out: 1976369365216070904
+; out: -6715897039926727622
+; out: -5867149756391457554
+; out: -12558512805526789
+; out: -3598826049835905028
+; out: -8913052518664066947
+; out: -3839546751892695427
+; out: 1390800995685263327
+; out: -7405268077464944608
+; out: -1384494376566220703
+; out: -385234260185599838
+<<"std.vibe"
+
+$ VAL [16]s64 = [0, 1, -1, 5, -7, 100, 127, -128, 255, 300, -32768, 65536, 2147483647, -2147483648, 1099511627776, -35184372088829]
+
+@ mix (h s64, x s64) s64 {
+  ^ ((h ^ x) * 1099511628211) + 7
+}
+
+@ go0 (p *s64, n s64) s64 {
+  $~ h s64 = 0
+  $ k s64 = 65536
+  $ c s16 = s16(s64(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s16 = s16(x)
+    h = mix(h, s64(c * y))
+    h = mix(h, s64(s64(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go1 (p *s64, n s64) s64 {
+  $~ h s64 = 1
+  $ k s64 = 65535
+  $ c u8 = u8(s64(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u8 = u8(x)
+    h = mix(h, s64(c * y))
+    h = mix(h, s64(s64(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go2 (p *s64, n s64) s64 {
+  $~ h s64 = 2
+  $ k s64 = 127
+  $ c u16 = u16(s64(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u16 = u16(x)
+    h = mix(h, s64(c - y))
+    h = mix(h, s64(s64(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go3 (p *s64, n s64) s64 {
+  $~ h s64 = 3
+  $ k s64 = 2147483647
+  $ c s8 = s8(u64(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s8 = s8(x)
+    h = mix(h, s64(c + y))
+    h = mix(h, s64(u64(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go4 (p *s64, n s64) s64 {
+  $~ h s64 = 4
+  $ k s64 = 32768
+  $ c u32 = u32(u64(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u32 = u32(x)
+    h = mix(h, s64(c * y))
+    h = mix(h, s64(u64(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go5 (p *s64, n s64) s64 {
+  $~ h s64 = 5
+  $ k s64 = 65535
+  $ c s8 = s8(u64(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s8 = s8(x)
+    h = mix(h, s64(c & y))
+    h = mix(h, s64(u64(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go6 (p *s64, n s64) s64 {
+  $~ h s64 = 6
+  $ k s64 = 32767
+  $ c u32 = u32(s32(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u32 = u32(x)
+    h = mix(h, s64(c - y))
+    h = mix(h, s64(s32(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go7 (p *s64, n s64) s64 {
+  $~ h s64 = 7
+  $ k s64 = -4611686018427388903
+  $ c s32 = s32(s32(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s32 = s32(x)
+    h = mix(h, s64(c * y))
+    h = mix(h, s64(s32(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go8 (p *s64, n s64) s64 {
+  $~ h s64 = 8
+  $ k s64 = 65535
+  $ c u16 = u16(s32(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u16 = u16(x)
+    h = mix(h, s64(c | y))
+    h = mix(h, s64(s32(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go9 (p *s64, n s64) s64 {
+  $~ h s64 = 9
+  $ k s64 = 4294967295
+  $ c u8 = u8(u32(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u8 = u8(x)
+    h = mix(h, s64(c & y))
+    h = mix(h, s64(u32(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go10 (p *s64, n s64) s64 {
+  $~ h s64 = 10
+  $ k s64 = 0
+  $ c u64 = u64(u32(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u64 = u64(x)
+    h = mix(h, s64(c + y))
+    h = mix(h, s64(u32(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go11 (p *s64, n s64) s64 {
+  $~ h s64 = 11
+  $ k s64 = 9007199254740993
+  $ c u32 = u32(u32(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u32 = u32(x)
+    h = mix(h, s64(c & y))
+    h = mix(h, s64(u32(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go12 (p *s64, n s64) s64 {
+  $~ h s64 = 12
+  $ k s64 = 32768
+  $ c u64 = u64(s16(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u64 = u64(x)
+    h = mix(h, s64(c ^ y))
+    h = mix(h, s64(s16(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go13 (p *s64, n s64) s64 {
+  $~ h s64 = 13
+  $ k s64 = 0
+  $ c u64 = u64(s16(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u64 = u64(x)
+    h = mix(h, s64(c - y))
+    h = mix(h, s64(s16(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go14 (p *s64, n s64) s64 {
+  $~ h s64 = 14
+  $ k s64 = 255
+  $ c s8 = s8(s16(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s8 = s8(x)
+    h = mix(h, s64(c + y))
+    h = mix(h, s64(s16(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go15 (p *s64, n s64) s64 {
+  $~ h s64 = 15
+  $ k s64 = 255
+  $ c u8 = u8(u16(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u8 = u8(x)
+    h = mix(h, s64(c ^ y))
+    h = mix(h, s64(u16(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go16 (p *s64, n s64) s64 {
+  $~ h s64 = 16
+  $ k s64 = 127
+  $ c s16 = s16(u16(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s16 = s16(x)
+    h = mix(h, s64(c ^ y))
+    h = mix(h, s64(u16(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go17 (p *s64, n s64) s64 {
+  $~ h s64 = 17
+  $ k s64 = -32769
+  $ c s32 = s32(u16(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s32 = s32(x)
+    h = mix(h, s64(c ^ y))
+    h = mix(h, s64(u16(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go18 (p *s64, n s64) s64 {
+  $~ h s64 = 18
+  $ k s64 = 9007199254740993
+  $ c u64 = u64(u8(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u64 = u64(x)
+    h = mix(h, s64(c - y))
+    h = mix(h, s64(u8(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go19 (p *s64, n s64) s64 {
+  $~ h s64 = 19
+  $ k s64 = 4294967295
+  $ c s16 = s16(u8(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s16 = s16(x)
+    h = mix(h, s64(c - y))
+    h = mix(h, s64(u8(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go20 (p *s64, n s64) s64 {
+  $~ h s64 = 20
+  $ k s64 = -2147483649
+  $ c s32 = s32(u8(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s32 = s32(x)
+    h = mix(h, s64(c | y))
+    h = mix(h, s64(u8(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go21 (p *s64, n s64) s64 {
+  $~ h s64 = 21
+  $ k s64 = 32768
+  $ c u32 = u32(s8(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u32 = u32(x)
+    h = mix(h, s64(c ^ y))
+    h = mix(h, s64(s8(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go22 (p *s64, n s64) s64 {
+  $~ h s64 = 22
+  $ k s64 = 4611686018427400249
+  $ c s32 = s32(s8(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s32 = s32(x)
+    h = mix(h, s64(c * y))
+    h = mix(h, s64(s8(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go23 (p *s64, n s64) s64 {
+  $~ h s64 = 23
+  $ k s64 = -1
+  $ c u16 = u16(s8(k))
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u16 = u16(x)
+    h = mix(h, s64(c * y))
+    h = mix(h, s64(s8(x)))
+    h = mix(h, s64(c))
+  }
+  ^ h
+}
+
+@ go24 (p *s64, n s64) s64 {
+  $~ h s64 = 24
+  $ k s64 = 129
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s64 = s64(x)
+    h = mix(h, s64(k + y))
+  }
+  ^ h
+}
+
+@ go25 (p *s64, n s64) s64 {
+  $~ h s64 = 25
+  $ k s64 = 256
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s64 = s64(x)
+    h = mix(h, s64(k - y))
+  }
+  ^ h
+}
+
+@ go26 (p *s64, n s64) s64 {
+  $~ h s64 = 26
+  $ k s64 = 1
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s64 = s64(x)
+    h = mix(h, s64(k & y))
+  }
+  ^ h
+}
+
+@ go27 (p *s64, n s64) s64 {
+  $~ h s64 = 27
+  $ k s64 = 256
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s64 = s64(x)
+    h = mix(h, s64(k | y))
+  }
+  ^ h
+}
+
+@ go28 (p *s64, n s64) s64 {
+  $~ h s64 = 28
+  $ k s64 = 1
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s64 = s64(x)
+    h = mix(h, s64(k ^ y))
+  }
+  ^ h
+}
+
+@ go29 (p *s64, n s64) s64 {
+  $~ h s64 = 29
+  $ k s64 = 255
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s64 = s64(x)
+    h = mix(h, s64(k * y))
+  }
+  ^ h
+}
+
+@ go30 (p *s64, n s64) s64 {
+  $~ h s64 = 30
+  $ k s64 = 5
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s64 = s64(x)
+    $ y0 s64 = s64(y)
+    h = mix(h, s64(k < y))
+    ? k < y {
+      h = mix(h, y0)
+    }
+    h = mix(h, s64(k <= y))
+    ? k <= y {
+      h = mix(h, y0)
+    }
+    h = mix(h, s64(k > y))
+    ? k > y {
+      h = mix(h, y0)
+    }
+    h = mix(h, s64(k >= y))
+    ? k >= y {
+      h = mix(h, y0)
+    }
+    h = mix(h, s64(k == y))
+    ? k == y {
+      h = mix(h, y0)
+    }
+    h = mix(h, s64(k != y))
+    ? k != y {
+      h = mix(h, y0)
+    }
+  }
+  ^ h
+}
+
+@ go31 (p *s64, n s64) s64 {
+  $~ h s64 = 31
+  $ k u64 = 127
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u64 = u64(x)
+    h = mix(h, s64(k + y))
+  }
+  ^ h
+}
+
+@ go32 (p *s64, n s64) s64 {
+  $~ h s64 = 32
+  $ k u64 = 1
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u64 = u64(x)
+    h = mix(h, s64(k - y))
+  }
+  ^ h
+}
+
+@ go33 (p *s64, n s64) s64 {
+  $~ h s64 = 33
+  $ k u64 = 18446744073709551488
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u64 = u64(x)
+    h = mix(h, s64(k & y))
+  }
+  ^ h
+}
+
+@ go34 (p *s64, n s64) s64 {
+  $~ h s64 = 34
+  $ k u64 = 1
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u64 = u64(x)
+    h = mix(h, s64(k | y))
+  }
+  ^ h
+}
+
+@ go35 (p *s64, n s64) s64 {
+  $~ h s64 = 35
+  $ k u64 = 18446744073709551488
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u64 = u64(x)
+    h = mix(h, s64(k ^ y))
+  }
+  ^ h
+}
+
+@ go36 (p *s64, n s64) s64 {
+  $~ h s64 = 36
+  $ k u64 = 255
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u64 = u64(x)
+    h = mix(h, s64(k * y))
+  }
+  ^ h
+}
+
+@ go37 (p *s64, n s64) s64 {
+  $~ h s64 = 37
+  $ k u64 = 5
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u64 = u64(x)
+    $ y0 s64 = s64(y)
+    h = mix(h, s64(k < y))
+    ? k < y {
+      h = mix(h, y0)
+    }
+    h = mix(h, s64(k <= y))
+    ? k <= y {
+      h = mix(h, y0)
+    }
+    h = mix(h, s64(k > y))
+    ? k > y {
+      h = mix(h, y0)
+    }
+    h = mix(h, s64(k >= y))
+    ? k >= y {
+      h = mix(h, y0)
+    }
+    h = mix(h, s64(k == y))
+    ? k == y {
+      h = mix(h, y0)
+    }
+    h = mix(h, s64(k != y))
+    ? k != y {
+      h = mix(h, y0)
+    }
+  }
+  ^ h
+}
+
+@ go38 (p *s64, n s64) s64 {
+  $~ h s64 = 38
+  $ k s32 = 255
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s32 = s32(x)
+    h = mix(h, s64(k + y))
+  }
+  ^ h
+}
+
+@ go39 (p *s64, n s64) s64 {
+  $~ h s64 = 39
+  $ k s32 = 1
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s32 = s32(x)
+    h = mix(h, s64(k - y))
+  }
+  ^ h
+}
+
+@ go40 (p *s64, n s64) s64 {
+  $~ h s64 = 40
+  $ k s32 = 7
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s32 = s32(x)
+    h = mix(h, s64(k & y))
+  }
+  ^ h
+}
+
+@ go41 (p *s64, n s64) s64 {
+  $~ h s64 = 41
+  $ k s32 = 1
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s32 = s32(x)
+    h = mix(h, s64(k | y))
+  }
+  ^ h
+}
+
+@ go42 (p *s64, n s64) s64 {
+  $~ h s64 = 42
+  $ k s32 = 0
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s32 = s32(x)
+    h = mix(h, s64(k ^ y))
+  }
+  ^ h
+}
+
+@ go43 (p *s64, n s64) s64 {
+  $~ h s64 = 43
+  $ k s32 = 255
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s32 = s32(x)
+    h = mix(h, s64(k * y))
+  }
+  ^ h
+}
+
+@ go44 (p *s64, n s64) s64 {
+  $~ h s64 = 44
+  $ k s32 = 5
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y s32 = s32(x)
+    $ y0 s64 = s64(y)
+    h = mix(h, s64(k < y))
+    ? k < y {
+      h = mix(h, y0)
+    }
+    h = mix(h, s64(k <= y))
+    ? k <= y {
+      h = mix(h, y0)
+    }
+    h = mix(h, s64(k > y))
+    ? k > y {
+      h = mix(h, y0)
+    }
+    h = mix(h, s64(k >= y))
+    ? k >= y {
+      h = mix(h, y0)
+    }
+    h = mix(h, s64(k == y))
+    ? k == y {
+      h = mix(h, y0)
+    }
+    h = mix(h, s64(k != y))
+    ? k != y {
+      h = mix(h, y0)
+    }
+  }
+  ^ h
+}
+
+@ go45 (p *s64, n s64) s64 {
+  $~ h s64 = 45
+  $ k u8 = 255
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u8 = u8(x)
+    h = mix(h, s64(k + y))
+  }
+  ^ h
+}
+
+@ go46 (p *s64, n s64) s64 {
+  $~ h s64 = 46
+  $ k u8 = 255
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u8 = u8(x)
+    h = mix(h, s64(k - y))
+  }
+  ^ h
+}
+
+@ go47 (p *s64, n s64) s64 {
+  $~ h s64 = 47
+  $ k u8 = 0
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u8 = u8(x)
+    h = mix(h, s64(k & y))
+  }
+  ^ h
+}
+
+@ go48 (p *s64, n s64) s64 {
+  $~ h s64 = 48
+  $ k u8 = 127
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u8 = u8(x)
+    h = mix(h, s64(k | y))
+  }
+  ^ h
+}
+
+@ go49 (p *s64, n s64) s64 {
+  $~ h s64 = 49
+  $ k u8 = 127
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u8 = u8(x)
+    h = mix(h, s64(k ^ y))
+  }
+  ^ h
+}
+
+@ go50 (p *s64, n s64) s64 {
+  $~ h s64 = 50
+  $ k u8 = 127
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u8 = u8(x)
+    h = mix(h, s64(k * y))
+  }
+  ^ h
+}
+
+@ go51 (p *s64, n s64) s64 {
+  $~ h s64 = 51
+  $ k u8 = 200
+  * i 0 n {
+    $ x s64 = p[i]
+    $ y u8 = u8(x)
+    $ y0 s64 = s64(y)
+    h = mix(h, s64(k < y))
+    ? k < y {
+      h = mix(h, y0)
+    }
+    h = mix(h, s64(k <= y))
+    ? k <= y {
+      h = mix(h, y0)
+    }
+    h = mix(h, s64(k > y))
+    ? k > y {
+      h = mix(h, y0)
+    }
+    h = mix(h, s64(k >= y))
+    ? k >= y {
+      h = mix(h, y0)
+    }
+    h = mix(h, s64(k == y))
+    ? k == y {
+      h = mix(h, y0)
+    }
+    h = mix(h, s64(k != y))
+    ? k != y {
+      h = mix(h, y0)
+    }
+  }
+  ^ h
+}
+
+@ go52 (p *s64, n s64) s64 {
+  $~ h s64 = 52
+  $ k s64 = 1000003
+  * i 0 n {
+    $ x s64 = p[i]
+    $ s s64 = x & 31
+    h = mix(h, k << s)
+    h = mix(h, k >> s)
+    h = mix(h, k / (s + 1))
+    h = mix(h, k % (s + 1))
+  }
+  ^ h
+}
+
+@ go53 (p *s64, n s64) s64 {
+  $~ h s64 = 53
+  $ k s64 = 0
+  $ d f64 = f64(k)
+  * i 0 n {
+    $ x s64 = p[i]
+    h = mix(h, s64(\bits(d + f64(x))))
+    h = mix(h, s64(\bits(d)))
+  }
+  ^ h
+}
+
+@ go54 (p *s64, n s64) s64 {
+  $~ h s64 = 54
+  $ k s64 = 1
+  $ d f64 = f64(k)
+  * i 0 n {
+    $ x s64 = p[i]
+    h = mix(h, s64(\bits(d + f64(x))))
+    h = mix(h, s64(\bits(d)))
+  }
+  ^ h
+}
+
+@ go55 (p *s64, n s64) s64 {
+  $~ h s64 = 55
+  $ k s64 = 3
+  $ d f64 = f64(k)
+  * i 0 n {
+    $ x s64 = p[i]
+    h = mix(h, s64(\bits(d + f64(x))))
+    h = mix(h, s64(\bits(d)))
+  }
+  ^ h
+}
+
+@ go56 (p *s64, n s64) s64 {
+  $~ h s64 = 56
+  $ k s64 = 10
+  $ d f64 = f64(k)
+  * i 0 n {
+    $ x s64 = p[i]
+    h = mix(h, s64(\bits(d + f64(x))))
+    h = mix(h, s64(\bits(d)))
+  }
+  ^ h
+}
+
+@ go57 (p *s64, n s64) s64 {
+  $~ h s64 = 57
+  $ k s64 = 9007199254740993
+  $ d f64 = f64(k)
+  * i 0 n {
+    $ x s64 = p[i]
+    h = mix(h, s64(\bits(d + f64(x))))
+    h = mix(h, s64(\bits(d)))
+  }
+  ^ h
+}
+
+@ go58 (p *s64, n s64) s64 {
+  $~ h s64 = 58
+  $ k s64 = 4611686018427400249
+  $ d f64 = f64(k)
+  * i 0 n {
+    $ x s64 = p[i]
+    h = mix(h, s64(\bits(d + f64(x))))
+    h = mix(h, s64(\bits(d)))
+  }
+  ^ h
+}
+
+@ go59 (p *s64, n s64) s64 {
+  $~ h s64 = 59
+  $ k s64 = 9223372036854775807
+  $ d f64 = f64(k)
+  * i 0 n {
+    $ x s64 = p[i]
+    h = mix(h, s64(\bits(d + f64(x))))
+    h = mix(h, s64(\bits(d)))
+  }
+  ^ h
+}
+
+@ go60 (p *s64, n s64) s64 {
+  $~ h s64 = 60
+  $ k s64 = -1
+  $ d f64 = f64(k)
+  * i 0 n {
+    $ x s64 = p[i]
+    h = mix(h, s64(\bits(d + f64(x))))
+    h = mix(h, s64(\bits(d)))
+  }
+  ^ h
+}
+
+@ go61 (p *s64, n s64) s64 {
+  $~ h s64 = 61
+  $ k s64 = -7
+  $ d f64 = f64(k)
+  * i 0 n {
+    $ x s64 = p[i]
+    h = mix(h, s64(\bits(d + f64(x))))
+    h = mix(h, s64(\bits(d)))
+  }
+  ^ h
+}
+
+@ go62 (p *s64, n s64) s64 {
+  $~ h s64 = 62
+  $ k s64 = -4611686018427388903
+  $ d f64 = f64(k)
+  * i 0 n {
+    $ x s64 = p[i]
+    h = mix(h, s64(\bits(d + f64(x))))
+    h = mix(h, s64(\bits(d)))
+  }
+  ^ h
+}
+
+@ go63 (p *s64, n s64) s64 {
+  $~ h s64 = 63
+  $ k s64 = 1
+  $ d f32 = f32(k)
+  * i 0 n {
+    $ x s64 = p[i]
+    h = mix(h, s64(\bits(f64(d))))
+  }
+  ^ h
+}
+
+@ go64 (p *s64, n s64) s64 {
+  $~ h s64 = 64
+  $ k s64 = 3
+  $ d f32 = f32(k)
+  * i 0 n {
+    $ x s64 = p[i]
+    h = mix(h, s64(\bits(f64(d))))
+  }
+  ^ h
+}
+
+@ go65 (p *s64, n s64) s64 {
+  $~ h s64 = 65
+  $ k s64 = 16777217
+  $ d f32 = f32(k)
+  * i 0 n {
+    $ x s64 = p[i]
+    h = mix(h, s64(\bits(f64(d))))
+  }
+  ^ h
+}
+
+@ go66 (p *s64, n s64) s64 {
+  $~ h s64 = 66
+  $ k s64 = -5
+  $ d f32 = f32(k)
+  * i 0 n {
+    $ x s64 = p[i]
+    h = mix(h, s64(\bits(f64(d))))
+  }
+  ^ h
+}
+
+@! () s64 {
+  pnl(go0(&VAL[0], 16))
+  pnl(go1(&VAL[0], 16))
+  pnl(go2(&VAL[0], 16))
+  pnl(go3(&VAL[0], 16))
+  pnl(go4(&VAL[0], 16))
+  pnl(go5(&VAL[0], 16))
+  pnl(go6(&VAL[0], 16))
+  pnl(go7(&VAL[0], 16))
+  pnl(go8(&VAL[0], 16))
+  pnl(go9(&VAL[0], 16))
+  pnl(go10(&VAL[0], 16))
+  pnl(go11(&VAL[0], 16))
+  pnl(go12(&VAL[0], 16))
+  pnl(go13(&VAL[0], 16))
+  pnl(go14(&VAL[0], 16))
+  pnl(go15(&VAL[0], 16))
+  pnl(go16(&VAL[0], 16))
+  pnl(go17(&VAL[0], 16))
+  pnl(go18(&VAL[0], 16))
+  pnl(go19(&VAL[0], 16))
+  pnl(go20(&VAL[0], 16))
+  pnl(go21(&VAL[0], 16))
+  pnl(go22(&VAL[0], 16))
+  pnl(go23(&VAL[0], 16))
+  pnl(go24(&VAL[0], 16))
+  pnl(go25(&VAL[0], 16))
+  pnl(go26(&VAL[0], 16))
+  pnl(go27(&VAL[0], 16))
+  pnl(go28(&VAL[0], 16))
+  pnl(go29(&VAL[0], 16))
+  pnl(go30(&VAL[0], 16))
+  pnl(go31(&VAL[0], 16))
+  pnl(go32(&VAL[0], 16))
+  pnl(go33(&VAL[0], 16))
+  pnl(go34(&VAL[0], 16))
+  pnl(go35(&VAL[0], 16))
+  pnl(go36(&VAL[0], 16))
+  pnl(go37(&VAL[0], 16))
+  pnl(go38(&VAL[0], 16))
+  pnl(go39(&VAL[0], 16))
+  pnl(go40(&VAL[0], 16))
+  pnl(go41(&VAL[0], 16))
+  pnl(go42(&VAL[0], 16))
+  pnl(go43(&VAL[0], 16))
+  pnl(go44(&VAL[0], 16))
+  pnl(go45(&VAL[0], 16))
+  pnl(go46(&VAL[0], 16))
+  pnl(go47(&VAL[0], 16))
+  pnl(go48(&VAL[0], 16))
+  pnl(go49(&VAL[0], 16))
+  pnl(go50(&VAL[0], 16))
+  pnl(go51(&VAL[0], 16))
+  pnl(go52(&VAL[0], 16))
+  pnl(go53(&VAL[0], 16))
+  pnl(go54(&VAL[0], 16))
+  pnl(go55(&VAL[0], 16))
+  pnl(go56(&VAL[0], 16))
+  pnl(go57(&VAL[0], 16))
+  pnl(go58(&VAL[0], 16))
+  pnl(go59(&VAL[0], 16))
+  pnl(go60(&VAL[0], 16))
+  pnl(go61(&VAL[0], 16))
+  pnl(go62(&VAL[0], 16))
+  pnl(go63(&VAL[0], 16))
+  pnl(go64(&VAL[0], 16))
+  pnl(go65(&VAL[0], 16))
+  pnl(go66(&VAL[0], 16))
+  ^ 0
+}

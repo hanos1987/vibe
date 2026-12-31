@@ -229,6 +229,8 @@ CASES = [
     case("source_not_utf8_dump", ["bad8.vibe", "--dump=tokens"], [("bytes", "bad8.vibe", b'\xc3\x28\n')]),
     case("run_signal_status", ["sigabrt.vibe", "--run"], BASIC),
     case("vibe_lib_not_a_folder", ["hello.vibe", "--run"], BASIC, {"VIBE_LIB": "hello.vibe"}),
+    case("vibe_lib_missing", ["hello.vibe", "-o", "vl3"], BASIC, {"VIBE_LIB": "no-such-folder"}),
+    case("vibe_lib_empty", ["hello.vibe", "-o", "vl4"], BASIC, {"VIBE_LIB": ""}),
     case("vibe_lib_folder_without_std", ["hello.vibe", "-o", "vl2"], BASIC + [("dir", "emptylib")], {"VIBE_LIB": "emptylib"}),
     case("c_compiler_fails", ["hello.vibe", "--backend=c", "-o", "ccf"], BASIC, {"VIBE_CC": "/bin/false"}),
     case("c_compiler_fails_run", ["hello.vibe", "--run", "--backend=c"], BASIC, {"VIBE_CC": "/bin/false"}),

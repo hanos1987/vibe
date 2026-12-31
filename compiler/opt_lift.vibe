@@ -1,0 +1,255 @@
+; opt_lift.vibe: native only pass that takes the fixed part of an index out of a loop.
+; Included by opt.vibe; opt_fn (opt_inline.vibe) calls it.
+;
+;   opt_lift(f, k, L) b   in a loop without loops inside, a load or store at base + (row + x) * scale
+;                         where base and row stay the same is one at (base + row * scale) + x * scale,
+;                         and the new base is made once, in front of the loop
+;
+; Additions wrap at 64 bits, so the address is the same whichever part is added first. An access
+; reads its index at the place of the access: a part that changes counts only when nothing between
+; the addition and the access changes it.
+
+<<"heap.vibe"
+<<"opt_util.vibe"
+<<"opt_tail.vibe"
+
+$$ LIFT_BASES s64 = 5             ; new bases a loop may get: each one holds a register
+$$ LIFT_CALL_BASES s64 = 2        ; the same for a loop with a call, where fewer registers last
+$$ LIFT_SPAN s64 = 240            ; the longest loop looked at
+
+; the new base v = base + row * by, made in front of the loop
+%LBase { base s64, row s64, by s64, v s64 }
+
+; an access to change: its position, its new base, index and displacement
+%LAcc { at s64, base s64, idx s64, disp s64 }
+
+; does nothing between positions a and b (neither included) define v
+@ li_still (f *%Front, L *%Vec<%Ins>, a s64, b s64, v s64) b {
+  $~ dv %Vec<s64> = vnew<s64>()
+  ~ vfree(&dv)
+  $ from s64 = a + 1
+  * q from b {
+    dv.n = 0
+    defs_of(f, L.p[q], &dv)
+    ? opt_has(&dv, v) {
+      ^ 0
+    }
+  }
+  ^ 1
+}
+
+; the vreg of base + row * by in the list B, added to it when it is new
+@ li_base (f *%Front, k s64, B *%Vec<%LBase>, base s64, row s64, by s64) s64 {
+  * i 0 B.n {
+    ? (B.p[i].base == base) && (B.p[i].row == row) && (B.p[i].by == by) {
+      ^ B.p[i].v
+    }
+  }
+  $ v s64 = ov_new(f, k, 0)
+  vpush(B, %LBase{ base: base, row: row, by: by, v: v })
+  ^ v
+}
+
+; the loop from j to e: its accesses go to acc and its new bases to B
+@ li_loop (f *%Front, k s64, L *%Vec<%Ins>, whole *%Vec<s64>, j s64, e s64, B *%Vec<%LBase>, acc *%Vec<%LAcc>) v {
+  $~ dcnt %Vec<s64> = ivec(whole.n, 0)
+  ~ vfree(&dcnt)
+  $~ dpos %Vec<s64> = ivec(whole.n, -1)
+  ~ vfree(&dpos)
+  $~ dv %Vec<s64> = vnew<s64>()
+  ~ vfree(&dv)
+  $ end s64 = e + 1
+  * q j end {
+    dv.n = 0
+    defs_of(f, L.p[q], &dv)
+    * t 0 dv.n {
+      dcnt.p[dv.p[t]] += 1
+      dpos.p[dv.p[t]] = q
+    }
+  }
+  * q j end {
+    $ x %Ins = L.p[q]
+    ? (x.k != OP_LOADX) && (x.k != OP_STOREX) {
+      *>
+    }
+    $~ base s64 = ivn(f, x.o2)
+    $~ how s64 = x.o3
+    ? x.k == OP_STOREX {
+      base = ivn(f, x.o1)
+      how = x.o2
+    }
+    ? dcnt.p[base] != 0 {
+      *>
+    }
+    $~ idx s64 = ivn(f, ivitem(f, how, 0))
+    $ scale s64 = ivn(f, ivitem(f, how, 1))
+    $~ disp s64 = ivn(f, ivitem(f, how, 2))
+    $~ lifted b = 0
+    $~ at s64 = q                 ; where idx is read
+    * (dcnt.p[idx] == 1) && (whole.p[idx] == 1) && (dpos.p[idx] < at) {
+      $ d s64 = dpos.p[idx]
+      $ y %Ins = L.p[d]
+      $~ next s64 = -1
+      ? y.k == OP_MOV {
+        next = ivn(f, y.o2)
+      } : ? (y.k == OP_BINI) && opt_plain_int(f, ivty(f, y.o5)) && (seq(ivt(f, y.o2), "+") || seq(ivt(f, y.o2), "-")) {
+        $~ add s64 = ivn(f, y.o4)
+        ? seq(ivt(f, y.o2), "-") {
+          add = -add
+        }
+        ? opt_imm32(add) && opt_imm32((add * scale) + disp) {
+          next = ivn(f, y.o3)
+          ? li_still(f, L, d, q, next) {
+            disp += add * scale
+          }
+        }
+      } : ? (y.k == OP_BIN) && opt_plain_int(f, ivty(f, y.o5)) && (seq(ivt(f, y.o2), "+") || seq(ivt(f, y.o2), "-")) {
+        $ a s64 = ivn(f, y.o3)
+        $ b2 s64 = ivn(f, y.o4)
+        ? (dcnt.p[b2] == 0) && (dcnt.p[a] != 0) {
+          next = a
+          ? li_still(f, L, d, q, next) {
+            $~ by s64 = scale
+            ? seq(ivt(f, y.o2), "-") {
+              by = -scale
+            }
+            base = li_base(f, k, B, base, b2, by)
+            lifted = 1
+          }
+        } : ? (dcnt.p[a] == 0) && (dcnt.p[b2] != 0) && seq(ivt(f, y.o2), "+") {
+          next = b2
+          ? li_still(f, L, d, q, next) {
+            base = li_base(f, k, B, base, a, scale)
+            lifted = 1
+          }
+        }
+      }
+      ? (next == -1) || !li_still(f, L, d, q, next) {
+        *<
+      }
+      idx = next
+      at = d
+    }
+    ? lifted {
+      vpush(acc, %LAcc{ at: q, base: base, idx: idx, disp: disp })
+    }
+  }
+  ^
+}
+
+@ opt_lift (f *%Front, k s64, L *%Vec<%Ins>) b {
+  $~ lp %Vec<s64> = opt_loops(f, L)
+  ~ vfree(&lp)
+  ? lp.n == 0 {
+    ^ 0
+  }
+  $ whole %Vec<s64> = opt_defcnt(f, k, L)
+  $~ B %Vec<%LBase> = vnew<%LBase>()
+  ~ vfree(&B)
+  $~ acc %Vec<%LAcc> = vnew<%LAcc>()
+  ~ vfree(&acc)
+  $~ pre %Vec<%Ins> = vnew<%Ins>()
+  ~ vfree(&pre)
+  $~ at %Vec<s64> = vnew<s64>()   ; where each instruction of pre goes, in rising order
+  ~ vfree(&at)
+  $~ seen %Vec<s64> = vnew<s64>()
+  ~ vfree(&seen)
+  $ nl s64 = lp.n / 2
+  * n 0 nl {
+    $ j s64 = lp.p[2 * n]
+    $ e s64 = lp.p[(2 * n) + 1]
+    ? opt_preheader(f, L, j, e) == -1 {
+      *>
+    }
+    ? (e - j) > LIFT_SPAN {
+      *>
+    }
+    ; the loops come by rising start: one that overlaps this one starts inside it or before it
+    $~ alone b = 1
+    * m 0 nl {
+      ? (m != n) && (lp.p[2 * m] <= e) && (lp.p[2 * m] >= j) {
+        alone = 0
+      }
+      ? (m != n) && (lp.p[2 * m] < j) && (lp.p[(2 * m) + 1] >= j) && (lp.p[(2 * m) + 1] < e) {
+        alone = 0
+      }
+    }
+    ? !alone {
+      *>
+    }
+    $~ most s64 = LIFT_BASES
+    $ end s64 = e + 1
+    * q j end {
+      ? (L.p[q].k == OP_CALL) || (L.p[q].k == OP_CALLI) {
+        most = LIFT_CALL_BASES
+      }
+    }
+    B.n = 0
+    acc.n = 0
+    li_loop(f, k, L, &whole, j, e, &B, &acc)
+    ; the bases in use: one made on the way to another holds no register in the loop
+    seen.n = 0
+    * i 0 acc.n {
+      ? !opt_has(&seen, acc.p[i].base) {
+        vpush(&seen, acc.p[i].base)
+      }
+    }
+    ? (acc.n == 0) || (seen.n > most) {
+      *>
+    }
+    $ pz s64 = opt_preheader(f, L, j, e)
+    * i 0 B.n {
+      ; base + row * by
+      $ b0 %LBase = B.p[i]
+      $~ by s64 = b0.by
+      $~ op %Str = "+"
+      ? by < 0 {
+        by = -by
+        op = "-"
+      }
+      $~ t s64 = b0.row
+      ? by != 1 {
+        t = ov_new(f, k, 0)
+        vpush(&pre, ins_new("bini", kint(f, t), kstr(f, "*"), kint(f, b0.row), kint(f, by), 0))
+        vpush(&at, pz)
+      }
+      vpush(&pre, ins_new("bin", kint(f, b0.v), kstr(f, op), kint(f, b0.base), kint(f, t), 0))
+      vpush(&at, pz)
+    }
+    * i 0 acc.n {
+      $ y %LAcc = acc.p[i]
+      $~ how s64 = L.p[y.at].o3
+      ? L.p[y.at].k == OP_STOREX {
+        how = L.p[y.at].o2
+      }
+      $~ tu %Vec<s64> = vnew<s64>()
+      vpush(&tu, kint(f, y.idx))
+      vpush(&tu, ivitem(f, how, 1))
+      vpush(&tu, kint(f, y.disp))
+      how = ktup(f, tu)
+      vfree(&tu)
+      ? L.p[y.at].k == OP_STOREX {
+        L.p[y.at].o1 = kint(f, y.base)
+        L.p[y.at].o2 = how
+      } : {
+        L.p[y.at].o2 = kint(f, y.base)
+        L.p[y.at].o3 = how
+      }
+    }
+  }
+  ? pre.n == 0 {
+    ^ 0
+  }
+  $~ out %Vec<%Ins> = vnew<%Ins>()
+  vreserve(&out, L.n + pre.n)
+  $~ w s64 = 0
+  * q 0 L.n {
+    * (w < pre.n) && (at.p[w] == q) {
+      vpush(&out, pre.p[w])
+      w += 1
+    }
+    vpush(&out, L.p[q])
+  }
+  opt_adopt(L, &out)
+  ^ 1
+}

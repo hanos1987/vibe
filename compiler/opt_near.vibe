@@ -1,0 +1,291 @@
+; opt_near.vibe: native only passes that let an instruction hold its constant or its memory operand
+; itself. Included by opt.vibe; opt_fn and opt_all (opt_inline.vibe)
+; call them.
+;
+;   opt_tidy(f, k, L) b        a cast of a constant is a constant, a cast between 64-bit integers and
+;                              pointers a mov, a constant comes second in an operation or compare, and
+;                              a branch on a constant is a jump
+;   opt_fold_bini(f, k, L) b   an operation on two constants, the second one inside it, is a constant,
+;                              and a branch on a compare with a constant holds the constant
+;   opt_near(f, k, L) v        a constant that is only stored, and a load that only one operation
+;                              reads, go right in front of that instruction: ra_fuse (regalloc.vibe)
+;                              then makes one instruction of the two
+
+<<"heap.vibe"
+<<"opt_util.vibe"
+<<"opt_tail.vibe"
+
+$$ OPT_NEAR_SPAN s64 = 24         ; how far back to look for the definition
+
+; is type t an integer or a pointer
+@ td_word (f *%Front, t s64) b {
+  ^ (t >= 0) && ((f.tys.p[t].k == TY_INT) || (f.tys.p[t].k == TY_PTR))
+}
+
+; the compare that says of b, a what o says of a, b
+@ td_turned (o %Str) %Str {
+  ? seq(o, "<") {
+    ^ ">"
+  } : ? seq(o, "<=") {
+    ^ ">="
+  } : ? seq(o, ">") {
+    ^ "<"
+  } : ? seq(o, ">=") {
+    ^ "<="
+  }
+  ^ o
+}
+
+@ opt_tidy (f *%Front, k s64, L *%Vec<%Ins>) b {
+  $ cnt %Vec<s64> = opt_defcnt(f, k, L)
+  $ cv %Vec<s64> = opt_consts(f, L, &cnt)
+  $~ changed b = 0
+  * i 0 L.n {
+    $ x %Ins = L.p[i]
+    ? x.k == OP_CVT {
+      $ to s64 = ivty(f, x.o4)
+      ? !td_word(f, ivty(f, x.o3)) || (to < 0) {
+        *>
+      }
+      $ c s64 = cv.p[ivn(f, x.o2)]
+      ? td_word(f, to) {
+        $ wide b = opt_plain_int(f, to)
+        ? c != OPT_NOV {
+          $~ v s64 = ivn(f, c)
+          ? !wide {
+            $ up s64 = 64 - (f.tys.p[to].size * 8)
+            ? f.tys.p[to].signed {
+              v = (v << up) >> up
+            } : {
+              v = s64((u64(v) << u64(up)) >> u64(up))
+            }
+          }
+          L.p[i] = ins_new("const", x.o1, kint(f, v), 0, 0, 0)
+          changed = 1
+        } : ? wide {
+          L.p[i] = ins_new("mov", x.o1, x.o2, 0, 0, 0)
+          changed = 1
+        }
+      } : ? (c != OPT_NOV) && (f.tys.p[to].k == TY_FLOAT) && (f.tys.p[to].bits == 64) && (ivn(f, c) >= 0) {
+        L.p[i] = ins_new("fconst", x.o1, kflt(f, f64(ivn(f, c))), kint(f, 64), 0, 0)
+        changed = 1
+      }
+      *>
+    }
+    ? x.k == OP_BR {
+      ; a branch on a constant is a jump: opt_thread leaves one where a function put into its caller
+      ; returned a constant
+      $ bc s64 = cv.p[ivn(f, x.o1)]
+      ? (bc != OPT_NOV) && (ivk(f, bc) == IV_INT) {
+        ? ivn(f, bc) != 0 {
+          L.p[i] = ins_new("jmp", x.o2, 0, 0, 0, 0)
+        } : {
+          L.p[i] = ins_new("jmp", x.o3, 0, 0, 0, 0)
+        }
+        changed = 1
+      }
+      *>
+    }
+    ? (x.k != OP_BIN) && (x.k != OP_CMP) {
+      *>
+    }
+    ? (cv.p[ivn(f, x.o3)] == OPT_NOV) || (cv.p[ivn(f, x.o4)] != OPT_NOV) {
+      *>
+    }
+    $ o %Str = ivt(f, x.o2)
+    ? x.k == OP_CMP {
+      L.p[i].o2 = kstr(f, td_turned(o))
+    } : ? !opt_mem_op(o) || seq(o, "-") {
+      *>
+    }
+    L.p[i].o3 = x.o4
+    L.p[i].o4 = x.o3
+    changed = 1
+  }
+  ^ changed
+}
+
+@ opt_fold_bini (f *%Front, k s64, L *%Vec<%Ins>) b {
+  $ cnt %Vec<s64> = opt_defcnt(f, k, L)
+  $ cv %Vec<s64> = opt_consts(f, L, &cnt)
+  $~ changed b = 0
+  * i 0 L.n {
+    $ x %Ins = L.p[i]
+    ? (x.k == OP_BRC) && (x.o3 != 0) && (cv.p[ivn(f, x.o3)] != OPT_NOV) && opt_imm32(ivn(f, cv.p[ivn(f, x.o3)])) {
+      ; the constant bound of a fused compare goes inside it
+      $~ two %Vec<s64> = opt_pair(ivitem(f, x.o4, 0), cv.p[ivn(f, x.o3)])
+      L.p[i].o4 = ktup(f, two)
+      L.p[i].o3 = 0
+      vfree(&two)
+      changed = 1
+      *>
+    }
+    ? (x.k != OP_BINI) || (cnt.p[ivn(f, x.o1)] != 1) || (cv.p[ivn(f, x.o3)] == OPT_NOV) {
+      *>
+    }
+    $ ty s64 = ivty(f, x.o5)
+    $ a s64 = ivn(f, cv.p[ivn(f, x.o3)])
+    $ b2 s64 = ivn(f, x.o4)
+    $ o %Str = ivt(f, x.o2)
+    ; 64 bits, or a result that is in the range of the narrow type
+    $~ r s64 = 0
+    ? seq(o, "+") {
+      r = a + b2
+    } : ? seq(o, "-") {
+      r = a - b2
+    } : ? seq(o, "*") {
+      r = a * b2
+    } : ? seq(o, "&") {
+      r = a & b2
+    } : ? seq(o, "|") {
+      r = a | b2
+    } : ? seq(o, "^") {
+      r = a ^ b2
+    } : ? seq(o, "<<") {
+      r = a << b2
+    } : {
+      *>
+    }
+    ? (ty >= 0) && !opt_plain_int(f, ty) {
+      ? f.tys.p[ty].k != TY_INT {
+        *>
+      }
+      $ bits s64 = f.tys.p[ty].size * 8
+      $~ lo s64 = 0
+      $~ hi s64 = (1 << bits) - 1
+      ? f.tys.p[ty].signed {
+        lo = -(1 << (bits - 1))
+        hi = -lo - 1
+      }
+      ? (r < lo) || (r > hi) {
+        *>
+      }
+    }
+    L.p[i] = ins_new("const", x.o1, kint(f, r), 0, 0, 0)
+    cv.p[ivn(f, x.o1)] = L.p[i].o2
+    changed = 1
+  }
+  ^ changed
+}
+
+; the integer operations that can read their second input from memory
+@ opt_mem_op (o %Str) b {
+  ^ seq(o, "+") || seq(o, "-") || seq(o, "*") || seq(o, "&") || seq(o, "|") || seq(o, "^")
+}
+
+; the operand of x that may be a constant or a load, as lget numbers it; 0 for none. want is set to
+; OP_CONST or OP_LOAD.
+@ near_slot (f *%Front, x %Ins, side s64, want *s64) s64 {
+  want[0] = OP_LOAD
+  ? x.k == OP_STORE {
+    want[0] = OP_CONST
+    ^ 2 * s64(side == 0)
+  }
+  ? (x.k == OP_STORED) || (x.k == OP_STOREX) {
+    want[0] = OP_CONST
+    ^ 3 * s64(side == 0)
+  }
+  ? (x.k == OP_BRC) || (x.k == OP_CMP) || (x.k == OP_CMPI) {
+    ; brc has its inputs in o2 and o3 (0 for a constant), cmp in o3 and o4, cmpi in o3
+    $ a s64 = 2 + s64(x.k != OP_BRC)
+    ? side == 0 {
+      ^ a
+    }
+    ? (x.k == OP_CMPI) || ((x.k == OP_BRC) && (x.o3 == 0)) {
+      ^ 0
+    }
+    ^ a + 1
+  }
+  ? x.k == OP_FBIN {
+    ^ 4 * s64(side == 0)
+  }
+  ? (x.k == OP_BIN) && opt_mem_op(ivt(f, x.o2)) {
+    ? side == 0 {
+      ^ 4
+    }
+    $ o %Str = ivt(f, x.o2)
+    ; an integer operation that may take its inputs the other way round
+    ? !seq(o, "-") {
+      ^ 3
+    }
+  }
+  ^ 0
+}
+
+; the definition of t before i in the same block, when it is of the kind want and can move down to i:
+; its index, else -1
+@ near_def (f *%Front, L *%Vec<%Ins>, i s64, t s64, want s64) s64 {
+  $~ w %Vec<s64> = vnew<s64>()
+  $~ set %Vec<s64> = vnew<s64>()
+  $~ pure b = 1
+  $~ at s64 = -1
+  $~ j s64 = i - 1
+  * (j >= 0) && ((i - j) <= OPT_NEAR_SPAN) {
+    $ x %Ins = L.p[j]
+    ? (x.k == OP_LABEL) || opt_ends_block(x.k) || (x.k == OP_RAWBYTES) {
+      *<
+    }
+    w.n = 0
+    defs_of(f, x, &w)
+    ? opt_has(&w, t) {
+      ? want == OP_CONST {
+        ? x.k == OP_CONST {
+          at = j
+        }
+      } : ? pure && ((x.k == OP_LOAD) || (x.k == OP_LOADD) || (x.k == OP_LOADX)) {
+        w.n = 0
+        uses_of(f, x, &w)
+        at = j
+        * q 0 w.n {
+          ? opt_has(&set, w.p[q]) {
+            at = -1
+          }
+        }
+      }
+      *<
+    }
+    * q 0 w.n {
+      vpush(&set, w.p[q])
+    }
+    pure = pure && (opt_pure(x.k) || (x.k == OP_SEL))
+    j -= 1
+  }
+  vfree(&w)
+  vfree(&set)
+  ^ at
+}
+
+@ opt_near (f *%Front, k s64, L *%Vec<%Ins>) v {
+  $ cnt %Vec<s64> = opt_defcnt(f, k, L)
+  $ uses %Vec<s64> = opt_usecnt(f, L, f.funcs.p[k].nvreg)
+  * i 1 L.n {
+    $ x %Ins = L.p[i]
+    * side 0 2 {
+      $~ want s64 = 0
+      $ slot s64 = near_slot(f, x, side, &want)
+      ? slot == 0 {
+        *>
+      }
+      $ t s64 = ivn(f, lget(L, i, slot))
+      ? (cnt.p[t] != 1) || (uses.p[t] != 1) {
+        *>
+      }
+      $ j s64 = near_def(f, L, i, t, want)
+      ? j == -1 {
+        *>
+      }
+      $ d %Ins = L.p[j]
+      $ last s64 = i - 1
+      * q j last {
+        L.p[q] = L.p[q + 1]
+      }
+      L.p[last] = d
+      ? (x.k == OP_BIN) && (slot == 3) {
+        L.p[i].o3 = x.o4
+        L.p[i].o4 = x.o3
+      }
+      *<
+    }
+  }
+  ^
+}

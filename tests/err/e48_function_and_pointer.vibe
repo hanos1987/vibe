@@ -1,0 +1,9 @@
+; err: is both a function and a global function pointer
+<<"heap.vibe"
+@ work (x s64) s64 { ^ x + 1 }
+@ other (x s64) s64 { ^ x + 100 }
+$~ work @(s64) s64 = @other
+@! () s64 {
+  \print("{}\n", work(1))
+  ^ 0
+}

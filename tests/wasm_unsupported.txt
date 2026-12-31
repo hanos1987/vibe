@@ -9,4 +9,8 @@ t51_spawn  uses process syscalls (fork, execve, pipe2, poll, wait4); no browser 
 t70_net  uses Linux socket syscalls (socket, connect, poll); no browser equivalent
 t71_http  serves and fetches over Linux sockets in a forked child; no browser equivalent
 t73_jobs  uses process syscalls (fork, execve, pidfd, wait4); no browser equivalent
+t125_jobs_none_start  uses process syscalls (fork, execve, pidfd, wait4); no browser equivalent
 t95_parallel_workers  exercises a Linux kernel thread exit
+t119_syscall_args  uses memfd_create, pread64, pwrite64, lseek and dup2 system calls; no browser equivalent
+t204_alloc_threads  uses threads; the wasm target has none yet
+t187_no_memory  uses fork and an address space limit; no browser equivalent

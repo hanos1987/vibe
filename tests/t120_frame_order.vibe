@@ -1,0 +1,345 @@
+; homes and small slots are placed by how often they are named: many values that stay in memory, used
+; from once to dozens of times, vectors among them, stack arrays of many sizes, and recursion so
+; that every one of them crosses a call
+; out: 6742
+; out: 360134
+; out: 781145
+; out: 1253525
+<<"std.vibe"
+<<"heap.vibe"
+
+; recursive, so that nothing that lives across the call can stay in a register
+@ deep (n s64) s64 {
+  ? n <= 0 {
+    ^ 1
+  }
+  ^ deep(n - 1) + n
+}
+
+@ many (seed s64) s64 {
+  $~ v0 s64 = seed * 3
+  $~ v1 s64 = seed * 5
+  $~ v2 s64 = seed * 7
+  $~ v3 s64 = seed * 9
+  $~ v4 s64 = seed * 11
+  $~ v5 s64 = seed * 13
+  $~ v6 s64 = seed * 15
+  $~ v7 s64 = seed * 17
+  $~ v8 s64 = seed * 19
+  $~ v9 s64 = seed * 21
+  $~ v10 s64 = seed * 23
+  $~ v11 s64 = seed * 25
+  $~ v12 s64 = seed * 27
+  $~ v13 s64 = seed * 29
+  $~ v14 s64 = seed * 31
+  $~ v15 s64 = seed * 33
+  $~ v16 s64 = seed * 35
+  $~ v17 s64 = seed * 37
+  $~ v18 s64 = seed * 39
+  $~ v19 s64 = seed * 41
+  $~ v20 s64 = seed * 43
+  $~ v21 s64 = seed * 45
+  $~ v22 s64 = seed * 47
+  $~ v23 s64 = seed * 49
+  $~ v24 s64 = seed * 51
+  $~ v25 s64 = seed * 53
+  $~ v26 s64 = seed * 55
+  $~ v27 s64 = seed * 57
+  $~ v28 s64 = seed * 59
+  $~ v29 s64 = seed * 61
+  $~ x f64 = f64(seed) * 0.25
+  $~ y f32 = f32(seed) * 0.5
+  $~ va f32x4 = f32x4(f32(seed))
+  $~ vb s32x4 = s32x4(s32(seed))
+  $~ small [2]s64
+  $~ mid [12]s64
+  $~ big [600]s64
+  $~ bytes [3]u8
+  $~ quad [4]f32x4
+  $~ t s64 = 0
+  * r 0 3 {
+    small[r & 1] += r + seed
+    mid[r * 3] += seed * r
+    big[(r * 251) % 600] += seed + r
+    bytes[r] = u8(seed + r)
+    quad[r] = va * f32x4(f32(r + 1))
+    t += deep(r + 2)
+    t += v0
+    v0 += r
+    t += v1
+    t ^= v1 + 1
+    v1 += r
+    t += v2
+    t ^= v2 + 1
+    t += v2
+    v2 += r
+    t += v3
+    t ^= v3 + 1
+    t += v3
+    t ^= v3 + 3
+    v3 += r
+    t += v4
+    t ^= v4 + 1
+    t += v4
+    t ^= v4 + 3
+    t += v4
+    t ^= v4 + 5
+    t += v4
+    v4 += r
+    t += v5
+    t ^= v5 + 1
+    t += v5
+    t ^= v5 + 3
+    t += v5
+    t ^= v5 + 5
+    t += v5
+    t ^= v5 + 7
+    v5 += r
+    t += v6
+    t ^= v6 + 1
+    t += v6
+    t ^= v6 + 3
+    t += v6
+    t ^= v6 + 5
+    t += v6
+    t ^= v6 + 7
+    t += v6
+    v6 += r
+    t += v7
+    t ^= v7 + 1
+    t += v7
+    t ^= v7 + 3
+    t += v7
+    t ^= v7 + 5
+    t += v7
+    t ^= v7 + 7
+    t += v7
+    t ^= v7 + 9
+    t += v7
+    t ^= v7 + 11
+    t += v7
+    t ^= v7 + 13
+    t += v7
+    v7 += r
+    t += v8
+    t ^= v8 + 1
+    t += v8
+    t ^= v8 + 3
+    t += v8
+    t ^= v8 + 5
+    t += v8
+    t ^= v8 + 7
+    t += v8
+    t ^= v8 + 9
+    t += v8
+    t ^= v8 + 11
+    t += v8
+    t ^= v8 + 13
+    t += v8
+    t ^= v8 + 15
+    v8 += r
+    t += v9
+    t ^= v9 + 1
+    t += v9
+    t ^= v9 + 3
+    t += v9
+    t ^= v9 + 5
+    t += v9
+    t ^= v9 + 7
+    t += v9
+    t ^= v9 + 9
+    t += v9
+    t ^= v9 + 11
+    t += v9
+    t ^= v9 + 13
+    t += v9
+    t ^= v9 + 15
+    t += v9
+    v9 += r
+    t += v10
+    t ^= v10 + 1
+    t += v10
+    t ^= v10 + 3
+    t += v10
+    t ^= v10 + 5
+    t += v10
+    t ^= v10 + 7
+    t += v10
+    t ^= v10 + 9
+    t += v10
+    t ^= v10 + 11
+    t += v10
+    t ^= v10 + 13
+    t += v10
+    t ^= v10 + 15
+    t += v10
+    t ^= v10 + 17
+    t += v10
+    t ^= v10 + 19
+    t += v10
+    t ^= v10 + 21
+    t += v10
+    t ^= v10 + 23
+    t += v10
+    t ^= v10 + 25
+    t += v10
+    t ^= v10 + 27
+    t += v10
+    t ^= v10 + 29
+    t += v10
+    t ^= v10 + 31
+    t += v10
+    t ^= v10 + 33
+    t += v10
+    t ^= v10 + 35
+    t += v10
+    t ^= v10 + 37
+    t += v10
+    t ^= v10 + 39
+    v10 += r
+    t += v11
+    v11 += r
+    t += v12
+    t ^= v12 + 1
+    v12 += r
+    t += v13
+    t ^= v13 + 1
+    t += v13
+    t ^= v13 + 3
+    v13 += r
+    t += v14
+    t ^= v14 + 1
+    t += v14
+    t ^= v14 + 3
+    t += v14
+    t ^= v14 + 5
+    t += v14
+    t ^= v14 + 7
+    v14 += r
+    t += v15
+    t ^= v15 + 1
+    t += v15
+    t ^= v15 + 3
+    t += v15
+    t ^= v15 + 5
+    t += v15
+    t ^= v15 + 7
+    t += v15
+    t ^= v15 + 9
+    t += v15
+    t ^= v15 + 11
+    t += v15
+    t ^= v15 + 13
+    t += v15
+    t ^= v15 + 15
+    v15 += r
+    t += v16
+    v16 += r
+    t += v17
+    t ^= v17 + 1
+    t += v17
+    v17 += r
+    t += v18
+    t ^= v18 + 1
+    t += v18
+    t ^= v18 + 3
+    t += v18
+    v18 += r
+    t += v19
+    t ^= v19 + 1
+    t += v19
+    t ^= v19 + 3
+    t += v19
+    t ^= v19 + 5
+    t += v19
+    t ^= v19 + 7
+    t += v19
+    v19 += r
+    t += v20
+    v20 += r
+    t += v21
+    t ^= v21 + 1
+    v21 += r
+    t += v22
+    t ^= v22 + 1
+    t += v22
+    v22 += r
+    t += v23
+    t ^= v23 + 1
+    t += v23
+    t ^= v23 + 3
+    v23 += r
+    t += v24
+    t ^= v24 + 1
+    t += v24
+    t ^= v24 + 3
+    t += v24
+    v24 += r
+    t += v25
+    t ^= v25 + 1
+    t += v25
+    t ^= v25 + 3
+    t += v25
+    t ^= v25 + 5
+    v25 += r
+    t += v26
+    t ^= v26 + 1
+    t += v26
+    t ^= v26 + 3
+    t += v26
+    t ^= v26 + 5
+    t += v26
+    v26 += r
+    t += v27
+    t ^= v27 + 1
+    t += v27
+    t ^= v27 + 3
+    t += v27
+    t ^= v27 + 5
+    t += v27
+    t ^= v27 + 7
+    v27 += r
+    t += v28
+    t ^= v28 + 1
+    t += v28
+    t ^= v28 + 3
+    t += v28
+    t ^= v28 + 5
+    t += v28
+    t ^= v28 + 7
+    t += v28
+    t ^= v28 + 9
+    t += v28
+    t ^= v28 + 11
+    t += v28
+    t ^= v28 + 13
+    t += v28
+    t ^= v28 + 15
+    t += v28
+    t ^= v28 + 17
+    t += v28
+    t ^= v28 + 19
+    v28 += r
+    t += v29
+    v29 += r
+    x = (x * 1.5) + f64(t & 255)
+    y = y + f32(t & 15)
+    va += f32x4(1.0)
+    vb = vb + s32x4(3)
+    t += deep(3)
+  }
+  t += small[0] + small[1] + mid[0] + mid[3] + mid[6] + big[0] + big[251] + big[502]
+  t += s64(bytes[0]) + s64(bytes[1]) + s64(bytes[2])
+  t += s64(x * 8.0) + s64(y * 8.0)
+  t += s64(\vsum(va)) + s64(\vsum(vb))
+  t += s64(\vsum(quad[0] + quad[1] + quad[2]))
+  ^ t
+}
+
+@! () s64 {
+  * s 0 4 {
+    $ got s64 = many((s * 37) - 5)
+    \print("{}\n", got)
+  }
+  ^ 0
+}

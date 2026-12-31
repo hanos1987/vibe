@@ -50,8 +50,10 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
 ; the code generator's state (CodeGen's fields). cf is the function being made, a copy of its
 ; %IFn record; loc and callee come from the allocation (all_memory at -O0); save_off is parallel
 ; to callee; home is each memory vreg's frame offset, 0 for a vreg with none (a real offset is
-; never 0). next_lbl is the label that comes next in the function, "" for none.
-%CG { fr *%Front, asm %Asm, ro %Buf, ro_syms %SMap<s64>, data %Buf, data_syms %SMap<s64>, bss s64, cf %IFn, loc %Vec<%RLoc>, callee %Vec<s64>, save_off %Vec<s64>, home %Vec<s64>, frame s64, frameless b, pad s64, next_lbl %Str, strip b, opt b }
+; never 0). next_lbl is the label that comes next in the function, "" for none. direct: the entry
+; function is the process start (at -O, when nothing calls it), and start: it is the one being made.
+; keep_sp: the kernel's stack pointer is stored in $g___sp.
+%CG { fr *%Front, asm %Asm, ro %Buf, ro_syms %SMap<s64>, data %Buf, data_syms %SMap<s64>, bss s64, cf %IFn, loc %Vec<%RLoc>, callee %Vec<s64>, save_off %Vec<s64>, home %Vec<s64>, frame s64, frameless b, pad s64, next_lbl %Str, strip b, opt b, al %ElfAlign, ro_align %SMap<s64>, direct b, keep_sp b, start b, fl_reg s64, fl_at s64, fl_half b, bare b }
 
 ; one parallel move: the physical register d gets the value v of kind k ("r" a register, "m" a
 ; vreg in memory, "i" an immediate)
@@ -60,7 +62,7 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
 ; where a value is read from: its kind ("r" or "m") and the register or the vreg
 %PVal { k %Str, v s64 }
 
-; a parameter passed on the stack: its vreg, whether it is a float, and where it is read
+; a parameter or argument passed on the stack: its vreg, whether it is a float or a vector, and where
 %PLate { pv s64, isf b, m %Mem }
 
 ; ---- operands ----------------------------------------------------------------------
@@ -322,6 +324,31 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
   ^ (ni > 6) || ((cg.cf.pars.n - ni) > 8)
 }
 
+; the class of a value named n times, 0 for the most: the order of the homes. Without the optimiser
+; all are of one class, so the homes are in vreg order.
+@ cg_rank (cg *%CG, n s64) s64 {
+  ? !cg.opt {
+    ^ 0
+  }
+  ? n >= 16 {
+    ^ 0
+  } : ? n >= 8 {
+    ^ 1
+  } : ? n >= 4 {
+    ^ 2
+  } : ? n >= 2 {
+    ^ 3
+  }
+  ^ 4
+}
+
+@ cg_home_size (cg *%CG, v s64) s64 {
+  ? cg_is_vec(cg, v) {
+    ^ 16
+  }
+  ^ 8
+}
+
 ; the frame: a home for each memory vreg, the saved registers, then the slots. A frame is not
 ; needed when nothing lives on the stack; saved registers then go on the machine stack. Returns the
 ; frame size. Only values the allocator left in memory get a home.
@@ -329,31 +356,51 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
   $~ nv s64 = cg.cf.nvreg
   $~ live %Vec<s64> = ivec(nv, 0)
   $~ tmp %Vec<s64> = vnew<s64>()
+  ; the slots something still points into; without the optimiser all of them count
+  $~ used %Vec<s64> = ivec(cg.cf.nslot, s64(!cg.opt))
+  $~ any b = !cg.opt && (cg.cf.nslot > 0)
   $ i0 s64 = cg.cf.i0
   $ i1 s64 = cg.cf.i1
   * k i0 i1 {
     $ ins %Ins = cg.fr.ins.p[k]
+    ? ins.k == OP_LEA {
+      used.p[ivnum(cg.fr, ins.o2)] = 1
+      any = 1
+    }
     tmp.n = 0
     defs_of(cg.fr, ins, &tmp)
     uses_of(cg.fr, ins, &tmp)
     * j 0 tmp.n {
-      live.p[tmp.p[j]] = 1
+      live.p[tmp.p[j]] += 1
     }
   }
   * j 0 cg.cf.pars.n {
-    live.p[cg_int(cg, cg.cf.pars.p[j].home)] = 1
+    $ ph s64 = cg_int(cg, cg.cf.pars.p[j].home)
+    live.p[ph] += 1
+  }
+  ; with the optimiser the values named most often get the homes nearest the frame pointer, where a
+  ; 1-byte displacement reaches. at holds, per class of cg_rank, the bytes its homes take, then
+  ; where the class has got to.
+  $~ at [5]s64
+  * v 0 nv {
+    ? (live.p[v] != 0) && (cg.loc.p[v].kind == RL_MEM) {
+      $ q s64 = cg_rank(cg, live.p[v])
+      at[q] += cg_home_size(cg, v)
+    }
+  }
+  $~ cur s64 = 0
+  * q 0 5 {
+    $ n s64 = at[q]
+    at[q] = cur
+    cur += n
   }
   cg.home = vnew<s64>()
-  $~ cur s64 = 0
   * v 0 nv {
     vpush(&cg.home, 0)
     ? (live.p[v] != 0) && (cg.loc.p[v].kind == RL_MEM) {
-      ? cg_is_vec(cg, v) {
-        cur += 16
-      } : {
-        cur += 8
-      }
-      cg.home.p[v] = -cur
+      $ q s64 = cg_rank(cg, live.p[v])
+      at[q] += cg_home_size(cg, v)
+      cg.home.p[v] = -at[q]
     }
   }
   $ stack_needed b = cur > 0
@@ -362,17 +409,36 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
     cur += 8
     vpush(&cg.save_off, -cur)
   }
-  * si 0 cg.cf.nslot {
-    $~ sa s64 = cg.fr.slots.p[cg.cf.sbase + si].align
-    ? sa < 1 {
-      sa = 1
+  ; with the optimiser the small slots come first, so a large buffer does not push them out of reach
+  $~ ns s64 = 1
+  ? cg.opt {
+    ns = 3
+  }
+  * spass 0 ns {
+    * si 0 cg.cf.nslot {
+      ? used.p[si] == 0 {
+        *>
+      }
+      $~ sk s64 = 2
+      ? cg.fr.slots.p[cg.cf.sbase + si].size <= 16 {
+        sk = 0
+      } : ? cg.fr.slots.p[cg.cf.sbase + si].size <= 128 {
+        sk = 1
+      }
+      ? cg.opt && (sk != spass) {
+        *>
+      }
+      $~ sa s64 = cg.fr.slots.p[cg.cf.sbase + si].align
+      ? sa < 1 {
+        sa = 1
+      }
+      cur = ((cur + sa) - 1) & ~(sa - 1)
+      cur += cg.fr.slots.p[cg.cf.sbase + si].size
+      cg.fr.slots.p[cg.cf.sbase + si].off = -cur
     }
-    cur = ((cur + sa) - 1) & ~(sa - 1)
-    cur += cg.fr.slots.p[cg.cf.sbase + si].size
-    cg.fr.slots.p[cg.cf.sbase + si].off = -cur
   }
   cg.frame = (cur + 15) & ~15
-  cg.frameless = !stack_needed && (cg.cf.nslot == 0) && !cg_stack_params(cg)
+  cg.frameless = !stack_needed && !any && !cg_stack_params(cg)
   ? cg.frameless {
     cg.frame = 0
   }
@@ -381,13 +447,18 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
 
 ; ---- branches and the epilogue ------------------------------------------------------
 
-; a two-way branch, falling through to the label that comes next when it can
+; a two-way branch, falling through to the label that comes next when it can. When neither side comes
+; next, a side above (a loop's next turn, its label already placed) takes the first jump, the nearer
+; one of two.
 @ cg_emit_branch (cg *%CG, cc s64, lt %Str, lf %Str) v {
   $ a *%Asm = &cg.asm
   ? seq(cg.next_lbl, lf) {
     a_jcc(a, cc, lt)
   } : ? seq(cg.next_lbl, lt) {
     a_jcc(a, cc_invert(cc), lf)
+  } : ? cg.opt && (omget(&a.labels, lf, -1) > omget(&a.labels, lt, -1)) {
+    a_jcc(a, cc_invert(cc), lf)
+    a_jmp(a, lt)
   } : {
     a_jcc(a, cc, lt)
     a_jmp(a, lf)
@@ -395,9 +466,21 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
   ^
 }
 
-; the return: undo the saves and the frame, then ret
+; the return: undo the saves and the frame, then ret. The start function has nowhere to return to:
+; its value (already in rdi) ends every thread with exit_group.
 @ cg_epilogue (cg *%CG) v {
   $ a *%Asm = &cg.asm
+  ? cg.bare {
+    ; the early return: there is no frame yet
+    a_ret(a)
+    ^
+  }
+  ? cg.start {
+    a_mov_ri(a, RAX, 231)
+    a_syscall(a)
+    a_stop(a)
+    ^
+  }
   ? cg.frameless {
     ? cg.pad != 0 {
       a_alu_ri(a, "+", RSP, cg.pad)
@@ -421,6 +504,43 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
 
 ; ---- one function ------------------------------------------------------------------
 
+; a jump to label (a pool index of its name): a label in lands was passed already, so it goes back
+@ cg_back (cg *%CG, lands *%SMap<s64>, label s64) v {
+  ? smhas(lands, ivt(cg.fr, label)) {
+    smset(lands, ivt(cg.fr, label), 1)
+  }
+  ^
+}
+
+; lands gets every label of code that follows a jump elsewhere or a return, with 1 when an
+; instruction further down jumps back to it: a loop head, or the copy of a loop's end
+@ cg_lands (cg *%CG, code *%Ins, n s64, lands *%SMap<s64>) v {
+  $~ pk s64 = -1
+  $~ pt %Str = ""
+  * k 0 n {
+    $ x %Ins = code[k]
+    ? x.op.n == 0 {
+      *>
+    }
+    ? x.k == OP_LABEL {
+      ? (pk == OP_RET) || ((pk == OP_JMP) && !seq(pt, ivt(cg.fr, x.o1))) {
+        smset(lands, ivt(cg.fr, x.o1), 0)
+      }
+    } : ? x.k == OP_JMP {
+      pt = ivt(cg.fr, x.o1)
+      cg_back(cg, lands, x.o1)
+    } : ? x.k == OP_BR {
+      cg_back(cg, lands, x.o2)
+      cg_back(cg, lands, x.o3)
+    } : ? (x.k == OP_BRC) || (x.k == OP_FBRC) {
+      cg_back(cg, lands, ivitem(cg.fr, x.o5, 0))
+      cg_back(cg, lands, ivitem(cg.fr, x.o5, 1))
+    }
+    pk = x.k
+  }
+  ^
+}
+
 ; the function fi of the program: its frame, its label, its arguments, then its instructions
 @ cg_gen_func (cg *%CG, fi s64) v {
   $ a *%Asm = &cg.asm
@@ -433,16 +553,30 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
   }
   cg.loc = ra.loc
   cg.callee = ra.callee
+  cg.start = cg.direct && seq(cg.cf.name, "@!")
+  ; nothing returns from the start function, so it saves no registers for a caller
+  ? cg.start {
+    cg.callee.n = 0
+  }
   $ frame s64 = cg_layout_frame(cg)
 
   a_label(a, cg.cf.name)
+  ? cg.start && cg.keep_sp {
+    ; argc is at the kernel's rsp: store it before anything moves it
+    a_mov_mr(a, mem_rip("$g___sp"), RSP, 1)
+  }
+  ; a frame, saved registers or a moved stack pointer are worth a look at how the function starts
+  ? cg.opt && !cg.start && (!cg.frameless || (cg.callee.n > 0) || cg.cf.calls) {
+    cg_early(cg, ra.code.p, ra.code.n)
+  }
   ? cg.frameless {
     * k 0 cg.callee.n {
       a_push(a, cg.callee.p[k])
     }
     ; keep rsp 16-byte aligned at any call we make
     cg.pad = 0
-    ? (cg.callee.n % 2) == 0 {
+    ; a called function starts 8 off a 16-byte boundary, the start function on one
+    ? ((cg.callee.n % 2) == 0) && !cg.start {
       cg.pad = 8
     }
     ? (cg.pad != 0) && cg.cf.calls {
@@ -452,7 +586,9 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
     }
   } : {
     cg.pad = 0
-    a_push(a, RBP)
+    ? !cg.start {
+      a_push(a, RBP)
+    }
     a_mov_rr(a, RBP, RSP, 1)
     ? frame != 0 {
       a_alu_ri(a, "-", RSP, frame)
@@ -477,8 +613,8 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
     $ isf b = (tk == TY_FLOAT) || (tk == TY_VEC)
     ? (isf && (flts >= 8)) || (!isf && (ints >= 6)) {
       ; passed on the stack: above the return address and the saved rbp
-      vpush(&late, %PLate{ pv: pv, isf: isf, m: mem_base(RBP, 16 + (8 * nstack)) })
-      nstack += 1
+      vpush(&late, %PLate{ pv: pv, isf: isf, m: mem_base(RBP, 16 + nstack) })
+      nstack += cg_home_size(cg, pv)
     } : ? isf {
       $ src s64 = flts
       flts += 1
@@ -508,7 +644,11 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
   * k 0 late.n {
     $ lt %PLate = late.p[k]
     ? lt.isf {
-      a_movsd_load_m(a, CG_XT0, lt.m, 64)
+      ? cg_is_vec(cg, lt.pv) {
+        a_movups_load(a, CG_XT0, lt.m)
+      } : {
+        a_movsd_load_m(a, CG_XT0, lt.m, 64)
+      }
       cg_donef(cg, lt.pv, CG_XT0)
     } : {
       a_mov_rm(a, RAX, lt.m, 1)
@@ -522,10 +662,19 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
     code = &cg.fr.ins.p[cg.cf.i0]
     n = cg.cf.i1 - cg.cf.i0
   }
+  $~ lands %SMap<s64> = smnew<s64>()
+  ? cg.opt {
+    cg_lands(cg, code, n, &lands)
+  }
   * k 0 n {
     $ ins %Ins = code[k]
     ? ins.op.n == 0 {
       *>
+    }
+    ; a loop's entry right after a jump that always goes elsewhere: padding there never runs, so the
+    ; entry can start on a 16-byte boundary for nothing
+    ? (ins.k == OP_LABEL) && (smget(&lands, ivt(cg.fr, ins.o1), 0) == 1) {
+      a_align(a, 16, 15)
     }
     ? (ins.k == OP_JMP) || (ins.k == OP_BR) || (ins.k == OP_BRC) || (ins.k == OP_FBRC) {
       $~ next s64 = k + 1
@@ -539,6 +688,7 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
     }
     cg_gen_ins(cg, ins)
   }
+  smfree(&lands)
   a_ud2(a)
   ; the location and callee-saved lists are for this function only
   vfree(&cg.loc)
@@ -575,8 +725,13 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
   ^
 }
 
-@ cg_emit_store_mem (cg *%CG, m %Mem, val s64, size s64, isf b) v {
+@ cg_emit_store_mem (cg *%CG, m %Mem, vo s64, size s64, isf b) v {
   $ a *%Asm = &cg.asm
+  ? ra_folded(cg.fr, vo) {
+    a_store_mi_sized(a, m, cg_li(cg, vo, 0), size)
+    ^
+  }
+  $ val s64 = cg_int(cg, vo)
   ? isf {
     $ x s64 = cg_rdf(cg, val, CG_XT0)
     a_movsd_store_m(a, m, x, size * 8)
@@ -587,9 +742,104 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
   ^
 }
 
-@ cg_emit_store (cg *%CG, base s64, disp s64, val s64, size s64, isf b) v {
+@ cg_emit_store (cg *%CG, base s64, disp s64, vo s64, size s64, isf b) v {
   $ p s64 = cg_rd(cg, base, R10)
-  cg_emit_store_mem(cg, mem_base(p, disp), val, size, isf)
+  cg_emit_store_mem(cg, mem_base(p, disp), vo, size, isf)
+  ^
+}
+
+; the memory operand of the list t that ra_fuse made. It may use r10 and r11.
+@ cg_folded_mem (cg *%CG, t s64) %Mem {
+  $ p s64 = cg_rd(cg, cg_li(cg, t, 0), R10)
+  ? ivitem(cg.fr, t, 1) == 0 {
+    ^ mem_base(p, cg_li(cg, t, 3))
+  }
+  $ q s64 = cg_rd(cg, cg_li(cg, t, 1), R11)
+  ^ mem_index(p, cg_li(cg, t, 3), q, cg_li(cg, t, 2))
+}
+
+; the integer operation just emitted left its result in register r: the zero and sign flags tell of
+; it until the next instruction or label; after one of 32 bits only the zero flag does
+@ cg_flags (cg *%CG, r s64) v {
+  cg.fl_reg = r
+  cg.fl_at = cg.asm.buf.n
+  cg.fl_half = cg.asm.w == 0
+  ^
+}
+
+; the condition for x o 0 when the flags tell of x already, or -1
+@ cg_cc_zero (o %Str, signed b) s64 {
+  ? seq(o, "==") || (!signed && seq(o, "<=")) {
+    ^ CC_E
+  } : ? seq(o, "!=") || (!signed && seq(o, ">")) {
+    ^ CC_NE
+  } : ? signed && seq(o, "<") {
+    ^ CC_S
+  } : ? signed && seq(o, ">=") {
+    ^ CC_NS
+  }
+  ^ -1
+}
+
+; the compare o of a brc, sel, cmp or cmpi: the operands xo and yo are vregs or what ra_fuse made; yo
+; is 0 for the integer k. The result is the condition that holds when the compare does.
+@ cg_compare (cg *%CG, o %Str, signed b, xo s64, yo s64, k s64) s64 {
+  $ a *%Asm = &cg.asm
+  $~ cc s64 = 0
+  ? signed {
+    cc = cc_signed(o)
+  } : {
+    cc = cc_unsigned(o)
+  }
+  ? ra_folded(cg.fr, xo) {
+    $ m %Mem = cg_folded_mem(cg, xo)
+    ? yo == 0 {
+      a_cmp_mi_sized(a, m, k, cg_li(cg, xo, 4))
+    } : {
+      a_alu_rr_m(a, "cmp", m, cg_rd(cg, cg_int(cg, yo), RAX))
+    }
+  } : ? ra_folded(cg.fr, yo) {
+    $ m %Mem = cg_folded_mem(cg, yo)
+    a_alu_rm(a, "cmp", cg_rd(cg, cg_int(cg, xo), RAX), m)
+  } : ? yo == 0 {
+    $ x s64 = cg_int(cg, xo)
+    $~ zero s64 = cg_cc_zero(o, signed)
+    ? cg.fl_half && (zero != CC_E) && (zero != CC_NE) {
+      zero = -1
+    }
+    ? cg.opt && (k == 0) && (zero != -1) && (cg.fl_at == a.buf.n) && !cg_inmem(cg, x) {
+      ? cg_rd(cg, x, R10) == cg.fl_reg {
+        ^ zero
+      }
+    }
+    cg_cmp_imm(cg, x, k)
+  } : {
+    cg_cmp(cg, cg_int(cg, xo), cg_int(cg, yo))
+  }
+  ^ cc
+}
+
+; compare vreg xv with an integer, or with vreg yv: at -O a value in memory is read where it is
+@ cg_cmp_imm (cg *%CG, xv s64, k s64) v {
+  ? cg_inmem(cg, xv) {
+    a_alu_mi(&cg.asm, "cmp", cg_va(cg, xv), k)
+    ^
+  }
+  a_cmp_ri(&cg.asm, cg_rd(cg, xv, R10), k)
+  ^
+}
+
+@ cg_cmp (cg *%CG, xv s64, yv s64) v {
+  ? cg_inmem(cg, xv) && !cg_inmem(cg, yv) {
+    a_alu_rr_m(&cg.asm, "cmp", cg_va(cg, xv), cg_rd(cg, yv, R11))
+    ^
+  }
+  $ x s64 = cg_rd(cg, xv, R10)
+  ? cg_inmem(cg, yv) {
+    a_alu_rm(&cg.asm, "cmp", x, cg_va(cg, yv))
+    ^
+  }
+  a_alu_rr_r(&cg.asm, "cmp", x, cg_rd(cg, yv, R11))
   ^
 }
 
@@ -601,8 +851,10 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
   $ op %Str = ins.op
 
   ? seq(op, "label") {
-    ; a loop head is aligned at -O: the jump target stays on a 16-byte boundary
-    ? cg.opt && sstarts(cg_str(cg, ins.o1), ".body") {
+    cg.fl_at = -1
+    ; a loop head is aligned at -O: the jump target stays on a 16-byte boundary. This filler may run, so it is kept
+    ; to 11 bytes; where it never runs cg_gen_func has aligned the label already (cg_lands)
+    ? cg.opt && ((ins.o2 != 0) || sstarts(cg_str(cg, ins.o1), ".body")) && !((ins.o2 != 0) && (cg_int(cg, ins.o2) == 2)) {
       a_align(a, 16, 11)
     }
     a_label(a, cg_str(cg, ins.o1))
@@ -621,12 +873,20 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
     $ bits s64 = cg_int(cg, ins.o3)
     $~ blob %Str = ""
     $~ v f64 = ivfv(cg.fr, ins.o2)
+    ? cg.opt && (f64bits(v) == 0) {
+      ; +0.0 needs no constant in memory (-0.0 does)
+      $ z s64 = cg_wregf(cg, d, CG_XT0)
+      a_xorps_r(a, z, z)
+      cg_donef(cg, d, z)
+      ^
+    }
     ? bits == 64 {
       blob = le_bytes(f64bits(v), 8)
     } : {
       blob = le_bytes(u64(f32_bits(f32_round(v))), 8)
     }
     $ lbl %Str = add_ro(cg.fr, blob)
+    smset(&cg.ro_align, lbl, 8)
     $~ x s64 = cg_wregf(cg, d, CG_XT0)
     a_movsd_load_m(a, x, mem_rip(lbl), 64)
     cg_donef(cg, d, x)
@@ -709,18 +969,11 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
     $ d s64 = cg_int(cg, ins.o1)
     $ o %Str = cg_str(cg, ins.o2)
     $ signed b = cg_bool(cg, ins.o5)
-    $ x s64 = cg_rd(cg, cg_int(cg, ins.o3), R10)
-    ? seq(op, "cmpi") {
-      a_cmp_ri(a, x, cg_int(cg, ins.o4))
-    } : {
-      $ y s64 = cg_rd(cg, cg_int(cg, ins.o4), R11)
-      a_alu_rr_r(a, "cmp", x, y)
-    }
     $~ cc s64 = 0
-    ? signed {
-      cc = cc_signed(o)
+    ? seq(op, "cmpi") {
+      cc = cg_compare(cg, o, signed, ins.o3, 0, cg_int(cg, ins.o4))
     } : {
-      cc = cc_unsigned(o)
+      cc = cg_compare(cg, o, signed, ins.o3, ins.o4, 0)
     }
     a_setcc(a, cc, RAX)
     a_movzx_r(a, RAX, RAX, 1)
@@ -772,6 +1025,21 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
     $ o %Str = cg_str(cg, ins.o2)
     $ bits s64 = cg_int(cg, ins.o5)
     $ left s64 = cg_int(cg, ins.o3)
+    ? ra_folded(cg.fr, ins.o4) || (cg_inmem(cg, cg_int(cg, ins.o4)) && (left != cg_int(cg, ins.o4))) {
+      ; the second input is read where it is
+      $ x0 s64 = cg_rdf(cg, left, CG_XT0)
+      $ t0 s64 = cg_wregf(cg, d, CG_XT0)
+      ? t0 != x0 {
+        a_movaps_r(a, t0, x0)
+      }
+      ? ra_folded(cg.fr, ins.o4) {
+        a_fbin_m(a, o, t0, cg_folded_mem(cg, ins.o4), bits)
+      } : {
+        a_fbin_m(a, o, t0, cg_va(cg, cg_int(cg, ins.o4)), bits)
+      }
+      cg_donef(cg, d, t0)
+      ^
+    }
     $ right s64 = cg_int(cg, ins.o4)
     $~ x s64 = cg_rdf(cg, left, CG_XT0)
     $~ y s64 = x
@@ -842,17 +1110,17 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
     $ ip s64 = cg_rd(cg, cg_li(cg, ins.o2, 0), R11)
     $ scale s64 = cg_li(cg, ins.o2, 1)
     $ disp s64 = cg_li(cg, ins.o2, 2)
-    cg_emit_store_mem(cg, mem_index(bp, disp, ip, scale), cg_int(cg, ins.o3), cg_li(cg, ins.o4, 0), cg_lb(cg, ins.o4, 1))
+    cg_emit_store_mem(cg, mem_index(bp, disp, ip, scale), ins.o3, cg_li(cg, ins.o4, 0), cg_lb(cg, ins.o4, 1))
     ^
   }
 
   ? seq(op, "store") {
-    cg_emit_store(cg, cg_int(cg, ins.o1), 0, cg_int(cg, ins.o2), cg_int(cg, ins.o3), cg_bool(cg, ins.o4))
+    cg_emit_store(cg, cg_int(cg, ins.o1), 0, ins.o2, cg_int(cg, ins.o3), cg_bool(cg, ins.o4))
     ^
   }
 
   ? seq(op, "stored") {
-    cg_emit_store(cg, cg_int(cg, ins.o1), cg_int(cg, ins.o2), cg_int(cg, ins.o3), cg_li(cg, ins.o4, 0), cg_lb(cg, ins.o4, 1))
+    cg_emit_store(cg, cg_int(cg, ins.o1), cg_int(cg, ins.o2), ins.o3, cg_li(cg, ins.o4, 0), cg_lb(cg, ins.o4, 1))
     ^
   }
 
@@ -976,24 +1244,37 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
     ^
   }
 
+  ? seq(op, "sel") {
+    ; o1 becomes o5 when the compare holds
+    $ o %Str = cg_ls(cg, ins.o4, 2)
+    $~ k s64 = 0
+    ? ins.o3 == 0 {
+      k = cg_li(cg, ins.o4, 1)
+    }
+    $ cc s64 = cg_compare(cg, o, cg_lb(cg, ins.o4, 0), ins.o2, ins.o3, k)
+    ; what follows leaves the flags alone
+    $ d s64 = cg_int(cg, ins.o1)
+    $ x s64 = cg_int(cg, ins.o5)
+    $ r s64 = cg_rd(cg, d, RAX)
+    ? cg_inmem(cg, x) {
+      a_cmov_m(a, cc, r, cg_va(cg, x))
+    } : {
+      a_cmov_r(a, cc, r, cg_rd(cg, x, R10))
+    }
+    cg_done(cg, d, r)
+    ^
+  }
+
   ? seq(op, "brc") {
     $ o %Str = cg_str(cg, ins.o1)
-    $ x s64 = cg_rd(cg, cg_int(cg, ins.o2), R10)
     $ signed b = cg_lb(cg, ins.o4, 0)
     $ lt %Str = cg_ls(cg, ins.o5, 0)
     $ lf %Str = cg_ls(cg, ins.o5, 1)
+    $~ k s64 = 0
     ? ins.o3 == 0 {
-      a_cmp_ri(a, x, cg_li(cg, ins.o4, 1))
-    } : {
-      $ y s64 = cg_rd(cg, cg_int(cg, ins.o3), R11)
-      a_alu_rr_r(a, "cmp", x, y)
+      k = cg_li(cg, ins.o4, 1)
     }
-    $~ cc s64 = 0
-    ? signed {
-      cc = cc_signed(o)
-    } : {
-      cc = cc_unsigned(o)
-    }
+    $ cc s64 = cg_compare(cg, o, signed, ins.o2, ins.o3, k)
     cg_emit_branch(cg, cc, lt, lf)
     ^
   }
@@ -1004,6 +1285,12 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
         $ x s64 = cg_rdf(cg, cg_int(cg, ins.o1), CG_XT0)
         ? x != 0 {
           a_movaps_r(a, 0, x)
+        }
+      } : ? cg.start {
+        ; the exit status, a 32-bit int, straight into its argument register
+        $ s s64 = cg_rd(cg, cg_int(cg, ins.o1), RDI)
+        ? s != RDI {
+          a_mov_rr(a, RDI, s, 0)
         }
       } : {
         $ r s64 = cg_rd(cg, cg_int(cg, ins.o1), RAX)
@@ -1062,18 +1349,71 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
 ; ---- the program --------------------------------------------------------------------
 
 @ cg_new (fr *%Front, strip b, opt b) %CG {
-  ^ %CG{ fr: fr, asm: a_new(), ro: bnew(), ro_syms: smnew<s64>(), data: bnew(), data_syms: smnew<s64>(), bss: 0, cf: %IFn{ name: "", pars: vnew<%Par>(), ret: -1, sret: 0, vbase: 0, nvreg: 0, sbase: 0, nslot: 0, i0: 0, i1: 0, calls: 0 }, loc: vnew<%RLoc>(), callee: vnew<s64>(), save_off: vnew<s64>(), home: vnew<s64>(), frame: 0, frameless: 0, pad: 0, next_lbl: "", strip: strip, opt: opt }
+  ^ %CG{ fr: fr, asm: a_new(), ro: bnew(), ro_syms: smnew<s64>(), data: bnew(), data_syms: smnew<s64>(), bss: 0, cf: %IFn{ name: "", pars: vnew<%Par>(), ret: -1, sret: 0, vbase: 0, nvreg: 0, sbase: 0, nslot: 0, i0: 0, i1: 0, calls: 0 }, loc: vnew<%RLoc>(), callee: vnew<s64>(), save_off: vnew<s64>(), home: vnew<s64>(), frame: 0, frameless: 0, pad: 0, next_lbl: "", strip: strip, opt: opt, al: %ElfAlign{ code: 16, rodata: 16, data: 1, note: 8 }, ro_align: smnew<s64>(), direct: 0, keep_sp: 0, start: 0, fl_reg: -1, fl_at: -1, fl_half: 0, bare: 0 }
+}
+
+; whether a kept function has an instruction op that names name
+@ cg_names (fr *%Front, op %Str, name %Str) b {
+  * k 0 fr.funcs.n {
+    $ fn %IFn = fr.funcs.p[k]
+    $ i0 s64 = fn.i0
+    $ i1 s64 = fn.i1
+    * i i0 i1 {
+      $ ins %Ins = fr.ins.p[i]
+      ? seq(ins.op, op) && seq(ivt(fr, ins.o2), name) {
+        ^ 1
+      }
+    }
+  }
+  ^ 0
+}
+
+; the labels the code refers to: every rip fixup's target
+@ cg_refs (cg *%CG) %SMap<s64> {
+  $~ used %SMap<s64> = smnew<s64>()
+  * k 0 cg.asm.fixups.n {
+    ? cg.asm.fixups.p[k].kind == "rip" {
+      smset(&used, cg.asm.fixups.p[k].target, 1)
+    }
+  }
+  ^ used
+}
+
+; the alignment of a rodata blob: 8 for all at -O0; at -O a string needs none, only the constants
+; the code loads (recorded in ro_align) do
+@ cg_ro_align (cg *%CG, label %Str) s64 {
+  ? !cg.opt {
+    ^ 8
+  }
+  ^ smget(&cg.ro_align, label, 1)
 }
 
 ; the rodata blobs, then the globals: those with an initial value first, in order, then the zeroed
-; ones (Python's stable sort by init-is-None); the trailing zero bytes of the data become bss
+; ones (Python's stable sort by init-is-None); the trailing zero bytes of the data become bss. At
+; -O a blob or a global that no code refers to is left out (a pointer in a global's initial value
+; is stored by the startup code, so it counts as a reference).
 @ cg_build_data (cg *%CG) v {
-  * k 0 cg.fr.rodata.n {
-    * (cg.ro.n % 8) != 0 {
-      bpc(&cg.ro, 0)
+  $~ used %SMap<s64> = cg_refs(cg)
+  ? cg.opt {
+    cg.al.rodata = 1
+    cg.al.data = 1
+    cg.al.note = 0
+  }
+  ; the most aligned blobs first, so that no padding is needed between them
+  $~ ra s64 = 16
+  * ra >= 1 {
+    * k 0 cg.fr.rodata.n {
+      $ bl %Blob = cg.fr.rodata.p[k]
+      ? (cg_ro_align(cg, bl.label) == ra) && (!cg.opt || smhas(&used, bl.label)) {
+        * (cg.ro.n % ra) != 0 {
+          bpc(&cg.ro, 0)
+        }
+        smset(&cg.ro_syms, bl.label, cg.ro.n)
+        bps(&cg.ro, bl.data)
+        cg.al.rodata = max(cg.al.rodata, ra)
+      }
     }
-    smset(&cg.ro_syms, cg.fr.rodata.p[k].label, cg.ro.n)
-    bps(&cg.ro, cg.fr.rodata.p[k].data)
+    ra = (ra >> 1)
   }
   $~ want s64 = 1
   * want >= 0 {
@@ -1081,7 +1421,8 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
     $~ gi s64 = onext(&cg.fr.pglobals, &pos)
     * gi >= 0 {
       $ pg %PGlob = oval(&cg.fr.pglobals, gi)
-      ? (pg.has && (want == 1)) || (!pg.has && (want == 0)) {
+      $ keep b = !cg.opt || smhas(&used, okey(&cg.fr.pglobals, gi))
+      ? keep && ((pg.has && (want == 1)) || (!pg.has && (want == 0))) {
         $~ al s64 = pg.align
         ? al < 1 {
           al = 1
@@ -1089,6 +1430,8 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
         * (cg.data.n % al) != 0 {
           bpc(&cg.data, 0)
         }
+        ; the section starts on the largest of them, or none of them would lie on its own
+        cg.al.data = max(cg.al.data, al)
         smset(&cg.data_syms, okey(&cg.fr.pglobals, gi), cg.data.n)
         ? pg.has {
           bps(&cg.data, pg.init)
@@ -1112,6 +1455,7 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
   }
   cg.bss = cg.data.n - n
   cg.data.n = n
+  smfree(&used)
   ^
 }
 
@@ -1121,12 +1465,19 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
   ^ a.off < b.off
 }
 
-; the link: the code with its fixups resolved, the function symbols (the labels that do not start
-; with a dot, by offset, then _start), and the ELF file
+; the link: the code with its jumps shortened (-O) and its fixups resolved, the function symbols
+; (the labels that do not start with a dot, by offset, then _start), and the ELF file
 @ cg_link (cg *%CG) %Buf {
+  ; at -O the code needs 16 only when a loop head was aligned to it
+  ? cg.opt {
+    ? cg.asm.pads.n == 0 {
+      cg.al.code = 1
+    }
+    a_relax(&cg.asm)
+  }
   $~ code %Buf = bnew()
   bpb(&code, cg.asm.buf.p, cg.asm.buf.n)
-  $ lay %ElfLayout = plan_layout(code.n, cg.ro.n)
+  $ lay %ElfLayout = plan_layout(code.n, cg.ro.n, elf_phnum(cg.data.n, cg.bss), cg.al)
   * k 0 cg.asm.fixups.n {
     $ fx %Fix = cg.asm.fixups.p[k]
     $~ val s64 = 0
@@ -1178,33 +1529,50 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
       nm = "vibe_entry"
     }
     vpush(&syms, %ElfSym{ name: nm, off: fn.p[k].off, size: end - fn.p[k].off })
+    ; the start function goes by both names
+    ? cg.direct && seq(fn.p[k].name, "@!") {
+      vpush(&syms, %ElfSym{ name: "_start", off: fn.p[k].off, size: end - fn.p[k].off })
+    }
   }
-  $~ first s64 = 0
-  ? nf > 0 {
-    first = fn.p[0].off
+  $~ entry s64 = 0
+  ? cg.direct {
+    entry = omget(&cg.asm.labels, "@!", 0)
+  } : {
+    $~ first s64 = 0
+    ? nf > 0 {
+      first = fn.p[0].off
+    }
+    vpush(&syms, %ElfSym{ name: "_start", off: 0, size: first })
   }
-  vpush(&syms, %ElfSym{ name: "_start", off: 0, size: first })
   $~ symv %Vec<%ElfSym> = vnew<%ElfSym>()
   ? !cg.strip {
     symv = syms
   }
-  ^ build_elf(bstr(&code), bstr(&cg.ro), bstr(&cg.data), 0, symv, cg.bss)
+  ^ build_elf(bstr(&code), bstr(&cg.ro), bstr(&cg.data), entry, symv, cg.bss, cg.al)
 }
 
-; the whole program: the entry stub, every function, the data, then the link
+; the whole program: the entry stub if one is needed, every function, the data, then the link
 @ cg_run (cg *%CG) %Buf {
   prune_all(cg.fr)
   ? cg.opt {
     opt_all(cg.fr, 1)
   }
   $ a *%Asm = &cg.asm
-  ; the kernel enters here with rsp pointing at argc; record it before anything touches the stack
-  a_mov_mr(a, mem_rip("$g___sp"), RSP, 1)
-  a_call(a, "@!")
-  a_mov_rr(a, RDI, RAX, 1)
-  a_mov_ri(a, RAX, 231)      ; exit_group: end every thread
-  a_syscall(a)
-  a_ud2(a)
+  ; at -O the entry function is the process start itself, unless something calls it
+  cg.direct = cg.opt && !cg_names(cg.fr, "call", "@!") && !cg_names(cg.fr, "leaf", "@!")
+  cg.keep_sp = !cg.opt || cg_names(cg.fr, "leag", "$g___sp")
+  ? !cg.direct {
+    ; the kernel enters here with rsp pointing at argc; record it before anything touches the stack
+    ? cg.keep_sp {
+      a_mov_mr(a, mem_rip("$g___sp"), RSP, 1)
+    }
+    a_call(a, "@!")
+    a_mov_rr(a, RDI, RAX, 1)
+    a_mov_ri(a, RAX, 231)      ; exit_group: end every thread
+    a_syscall(a)
+    a_stop(a)
+    a_ud2(a)
+  }
   * k 0 cg.fr.funcs.n {
     cg_gen_func(cg, k)
   }
@@ -1216,7 +1584,9 @@ $ CG_COPY_SIZES [4]s64 = [8, 4, 2, 1]
 ; opt is set (-O), every value in memory otherwise (-O0)
 @ cg_compile (fr *%Front, strip b, opt b) %Buf {
   $~ cg %CG = cg_new(fr, strip, opt)
+  cg.asm.tight = opt
   ^ cg_run(&cg)
 }
 
 <<"codegen_ops.vibe"
+<<"codegen_early.vibe"

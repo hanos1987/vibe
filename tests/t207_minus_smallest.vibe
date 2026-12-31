@@ -1,0 +1,56 @@
+; x - C with C = -2147483648, the smallest 32-bit number, is x + 2147483648, and no instruction holds that constant. When the
+; difference was part of a sum, the upper half of the result was wrong at the default level
+; out: sum 2147483648 2147483656 -2147483656
+; out: turned 2147483688
+; out: folded 2147483653
+; out: loop 10737418255
+; out: other side -2147483648 -2147483640
+; out: near 2147483647 -2147483647
+<<"std.vibe"
+<<"heap.vibe"
+
+@ sum (p s64) s64 {
+  ^ (p * 7) + (p - s64(s32(-2147483648)))
+}
+
+@ turned (p s64, q s64) s64 {
+  ^ (p - s64(s32(-2147483648))) + (q * p)
+}
+
+; the constant shows only when the 32-bit product is worked out
+@ folded (p s64, q s64) s64 {
+  ^ q + (p - s64(s32(2) * (s32(1) << (s32(2147483646) & 31))))
+}
+
+@ loop (n s64) s64 {
+  $~ t s64 = 0
+  * i 0 n {
+    t = t + (i - s64(s32(-2147483648)))
+    t += 1
+  }
+  ^ t
+}
+
+@ other (p s64) s64 {
+  ^ (p * 7) + (p + s64(s32(-2147483648)))
+}
+
+@ near (p s64, c b) s64 {
+  ? c {
+    ^ (p * 7) + (p - s64(s32(-2147483647)))
+  }
+  ^ (p * 7) + (p - 2147483647)
+}
+
+; the inputs come from memory, so nothing is worked out beforehand
+$~ in [8]s64 = [0, 1, -536870913, 5, 7, 2, 3, 1]
+
+@! () s64 {
+  \print("sum {} {} {}\n", sum(in[0]), sum(in[1]), sum(in[2]))
+  \print("turned {}\n", turned(in[3], in[4]))
+  \print("folded {}\n", folded(in[5], in[6]))
+  \print("loop {}\n", loop(in[3]))
+  \print("other side {} {}\n", other(in[0]), other(in[1]))
+  \print("near {} {}\n", near(in[0], in[7] == 1), near(in[0], in[7] == 0))
+  ^ 0
+}

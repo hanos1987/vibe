@@ -8,11 +8,21 @@
 <<"heap.vibe"
 <<"front.vibe"
 
-; a call node at the place of e, to function fn, with its values already lowered (pre)
+; what the compiler's own calls mean by a library function's name: when the program declares a
+; function of that name itself, the library's is std.name (fe_collect)
+@ lib_fn (f *%Front, name %Str) %Str {
+  $ own %Str = \fmt("std.{}", name)
+  ? omhas(&f.fns, own) {
+    ^ own
+  }
+  ^ name
+}
+
+; a call node at the place of e, to the library's fn, with its values already lowered (pre)
 @ fmt_call (f *%Front, e s64, fn %Str, vals %Vec<%Pre>) %RV {
   $ a *%Ast = f.ast
   $ node s64 = nd_at(a, K_CALL, e)
-  nd_put(a, node, "name", v_str(a, fn))
+  nd_put(a, node, "name", v_str(a, lib_fn(f, fn)))
   $ lst s64 = v_seq(a, 0)
   * k 0 vals.n {
     $ dummy s64 = nd_at(a, K_INTLIT, e)
@@ -45,7 +55,7 @@
   vpush(&nms, "bpu")
   vpush(&nms, "bpcs")
   * k 0 nms.n {
-    ? !omhas(&f.fns, nms.p[k]) {
+    ? !omhas(&f.fns, nms.p[k]) && !omhas(&f.fns, lib_fn(f, nms.p[k])) {
       front_at(f, e, \fmt("\\{} needs <<\"heap.vibe\"", fname))
       ^ 0
     }
@@ -94,7 +104,7 @@
   ? !fmt_needs_ok(f, e, fname) {
     ^ dead_rv(f)
   }
-  $ buf_t s64 = omget(&f.types, "Buf", -1)
+  $ buf_t s64 = omget(&f.types, "std.Buf", omget(&f.types, "Buf", -1))
   ? buf_t < 0 {
     front_at(f, e, \fmt("\\{} needs <<\"heap.vibe\"", fname))
     ^ dead_rv(f)
@@ -254,14 +264,14 @@
   vpush(&wf, kbool(f, 0))
   vpush(&wf, kbool(f, 0))
   vpush(&wf, kbool(f, 0))
-  em(f, "call", kint(f, r), kstr(f, "wr"), klist(f, wa), klist(f, wf), kbool(f, 0))
+  em(f, "call", kint(f, r), kstr(f, lib_fn(f, "wr")), klist(f, wa), klist(f, wf), kbool(f, 0))
   vfree(&wa)
   vfree(&wf)
   $ fa %Vec<s64> = vnew<s64>()
   vpush(&fa, kint(f, b))
   $ ff %Vec<s64> = vnew<s64>()
   vpush(&ff, kbool(f, 0))
-  em(f, "call", 0, kstr(f, "bfree"), klist(f, fa), klist(f, ff), kbool(f, 0))
+  em(f, "call", 0, kstr(f, lib_fn(f, "bfree")), klist(f, fa), klist(f, ff), kbool(f, 0))
   vfree(&fa)
   vfree(&ff)
   f.cur_calls = 1

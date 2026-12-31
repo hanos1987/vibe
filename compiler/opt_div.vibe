@@ -1,0 +1,168 @@
+; opt_div.vibe: divide and remainder by a constant without a divide, native only.
+; Included by opt.vibe; opt_fn (opt_inline.vibe) calls opt_divmod.
+;
+;   opt_divmod(f, k, L) b      x / K becomes a bini, which gen_divi (codegen_ops.vibe) writes as a
+;                              multiply and a shift, and x % K becomes x - (x / K) * K, or a mask
+;   div_magic(k, bits, signed) %Magic   the multiplier and the shift for 32 or 64-bit dividends
+;   div_uses_rdx(f, ty, k) b   does the division of type ty by k need rdx
+;
+; The multiplier is M = floor(2^p / k) + 1, for the smallest p that is exact. With e = k * M - 2^p
+; (from 1 to k), n * M / 2^p is n / k + n * e / (k * 2^p). Its floor is that of n / k as long as
+; |n| * e is at most 2^p (less than 2^p for n = 2^N - 1 follows). For a negative n the floor is one
+; below the truncated quotient, so the sign bit is added.
+
+<<"heap.vibe"
+<<"opt_util.vibe"
+
+; the multiplier m (its low 64 bits), the shift p, and big: m has a 65th bit
+%Magic { m u64, p s64, big b }
+
+; the magic number of the divisor k (at least 3, no power of two) for dividends below 2^nbits in
+; magnitude: signed 32 or 64-bit ones have nbits 31 or 63, unsigned ones 32 or 64 (less what was
+; shifted out). p starts at lowp.
+@ div_magic (k s64, nbits s64, lowp s64) %Magic {
+  $ kk u64 = u64(k)
+  $~ q u64 = 0
+  $~ r u64 = 1
+  $~ over b = 0
+  $~ p s64 = 0
+  * 1 {
+    ; here 2^p = q * k + r
+    ? p >= lowp {
+      $ e u64 = kk - r
+      $ room s64 = p - nbits
+      ? (room >= 63) || ((room >= 0) && (e <= (u64(1) << u64(room)))) {
+        *<
+      }
+    }
+    over = (q >> 63) == 1
+    q = q + q
+    r = r + r
+    ? r >= kk {
+      r = r - kk
+      q = q + 1
+    }
+    p += 1
+  }
+  ^ %Magic{ m: q + 1, p: p, big: over }
+}
+
+@ div_pow2 (k s64) b {
+  ^ (k & (k - 1)) == 0
+}
+
+; signed 32-bit and narrower dividends, and unsigned ones of 16 bits at most, fit a 64-bit product
+@ div_uses_rdx (f *%Front, ty s64, k s64) b {
+  ? div_pow2(k) {
+    ^ 0
+  }
+  $ z s64 = f.tys.p[ty].size
+  ? f.tys.p[ty].signed {
+    ^ z == 8
+  }
+  ^ z >= 4
+}
+
+; is every read of vreg v a test for equality with 0
+@ div_zero_tests (f *%Front, L *%Vec<%Ins>, v s64, cv *%Vec<s64>) b {
+  $~ uv %Vec<s64> = vnew<s64>()
+  $~ good b = 1
+  * i 0 L.n {
+    uv.n = 0
+    uses_of(f, L.p[i], &uv)
+    $~ hit b = 0
+    * j 0 uv.n {
+      hit = hit || (uv.p[j] == v)
+    }
+    ? !hit {
+      *>
+    }
+    $ x %Ins = L.p[i]
+    $~ zero b = 0
+    ? x.k == OP_CMPI {
+      zero = ivn(f, x.o4) == 0
+    } : ? x.k == OP_CMP {
+      $ c s64 = cv.p[ivn(f, x.o4)]
+      zero = (c != OPT_NOV) && (ivn(f, c) == 0)
+    }
+    good = good && zero && (seq(ivt(f, x.o2), "==") || seq(ivt(f, x.o2), "!="))
+  }
+  vfree(&uv)
+  ^ good
+}
+
+@ opt_divmod (f *%Front, k s64, L *%Vec<%Ins>) b {
+  $ cnt %Vec<s64> = opt_defcnt(f, k, L)
+  $~ cv %Vec<s64> = opt_consts(f, L, &cnt)
+  $~ out %Vec<%Ins> = vnew<%Ins>()
+  $~ changed b = 0
+  * i 0 L.n {
+    $ x %Ins = L.p[i]
+    ? x.k != OP_BIN {
+      ? changed {
+        vpush(&out, x)
+      }
+      *>
+    }
+    $ o %Str = ivt(f, x.o2)
+    $ rem b = seq(o, "%")
+    $ ty s64 = ivty(f, x.o5)
+    $~ go b = (rem || seq(o, "/")) && (ty >= 0) && (cv.p[ivn(f, x.o4)] != OPT_NOV)
+    $~ kk s64 = 0
+    ? go {
+      kk = ivn(f, cv.p[ivn(f, x.o4)])
+      go = (f.tys.p[ty].k == TY_INT) && opt_imm32(kk) && (kk != 0) && (kk != -1)
+      ; an unsigned divisor is never negative
+      go = go && ((kk > 0) || f.tys.p[ty].signed)
+    }
+    ? !go {
+      ? changed {
+        vpush(&out, x)
+      }
+      *>
+    }
+    ? !changed {
+      changed = 1
+      vreserve(&out, L.n + 16)
+      * j 0 i {
+        vpush(&out, L.p[j])
+      }
+    }
+    $~ ab s64 = kk
+    ? kk < 0 {
+      ab = -kk
+    }
+    ? ab == 1 {
+      ? rem {
+        vpush(&out, ins_new("const", x.o1, kint(f, 0), 0, 0, 0))
+      } : {
+        vpush(&out, ins_new("mov", x.o1, x.o3, 0, 0, 0))
+      }
+      *>
+    }
+    ? rem && div_pow2(ab) && (!f.tys.p[ty].signed || ((cnt.p[ivn(f, x.o1)] == 1) && div_zero_tests(f, L, ivn(f, x.o1), &cv))) {
+      vpush(&out, ins_new("bini", x.o1, kstr(f, "&"), x.o3, kint(f, ab - 1), 0))
+      *>
+    }
+    ? !rem && (kk > 0) {
+      vpush(&out, ins_new("bini", x.o1, x.o2, x.o3, kint(f, kk), x.o5))
+      *>
+    }
+    ; no step below leaves the range of the type, so none is narrowed
+    $ q s64 = kint(f, ov_new(f, k, 0))
+    vpush(&out, ins_new("bini", q, kstr(f, "/"), x.o3, kint(f, ab), x.o5))
+    ? !rem {
+      vpush(&out, ins_new("un", x.o1, kstr(f, "-"), q, x.o5, 0))
+      *>
+    }
+    $ m s64 = kint(f, ov_new(f, k, 0))
+    vpush(&out, ins_new("bini", m, kstr(f, "*"), q, kint(f, ab), 0))
+    vpush(&out, ins_new("bin", x.o1, kstr(f, "-"), x.o3, m, 0))
+  }
+  ? changed {
+    opt_adopt(L, &out)
+  } : {
+    vfree(&out)
+  }
+  ^ changed
+}

@@ -1,0 +1,40 @@
+<<"std.vibe"
+@! () s64 {
+  $ n = 12000
+  $ a = mm(n)
+  $ b = mm(n)
+  $~ prev = *s64(mm((n + 1) * 8))
+  $~ curr = *s64(mm((n + 1) * 8))
+  $~ state u32 = 1
+  * i 0 n {
+    state = (state * 1664525) + 1013904223
+    a[i] = u8((state >> 24) % 26)
+    state = (state * 1664525) + 1013904223
+    b[i] = u8((state >> 24) % 26)
+  }
+  * j 0 (n + 1) {
+    prev[j] = j
+  }
+  * i 1 (n + 1) {
+    curr[0] = i
+    * j 1 (n + 1) {
+      $~ cost = 0
+      ? a[i - 1] != b[j - 1] {
+        cost = 1
+      }
+      $~ v = prev[j] + 1
+      ? (curr[j - 1] + 1) < v {
+        v = curr[j - 1] + 1
+      }
+      ? (prev[j - 1] + cost) < v {
+        v = prev[j - 1] + cost
+      }
+      curr[j] = v
+    }
+    $ tmp = prev
+    prev = curr
+    curr = tmp
+  }
+  pnl(prev[n])
+  ^ 0
+}

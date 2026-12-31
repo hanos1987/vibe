@@ -1,0 +1,80 @@
+; math.vibe: numbers too large for s64, infinities and NaN. floor and ceil gave -9.2e18 for them, fmod nonsense, lg of an
+; infinity never ended and pow with a negative base took one multiplication for each step of the exponent.
+; Then floor and ceil on 200,000 everyday numbers, each checked by what a floor is
+; out: floor 1 1 1 1 1 1
+; out: ceil 1 1 1 1 1 1
+; out: fmod 1 1 1 1 1 1 1
+; out: lg 1 1 1
+; out: pow 1 1 1 1
+; out: whole 0
+<<"math.vibe"
+
+$~ rng u64 = 88172645463325252
+
+@ rnd () u64 {
+  rng ^= rng << 13
+  rng ^= rng >> 7
+  rng ^= rng << 17
+  ^ rng
+}
+
+; a number of everyday size: 12 bits of exponent range around 1, either sign
+@ any () f64 {
+  $ r u64 = rnd()
+  ^ \fbits((r & 0x800fffffffffffff) | ((1003 + ((r >> 52) & 63)) << 52))
+}
+
+@ say (x b) v {
+  ps(" ")
+  pn(s64(x))
+}
+
+@! () s64 {
+  $ inf f64 = \fbits(0x7ff0000000000000)
+  $ nan f64 = \fbits(0x7ff8000000000000)
+  $ two63 f64 = 9223372036854775808.0
+  ps("floor")
+  say(floor(1.0e100) == 1.0e100)
+  say(floor(two63) == two63)
+  say(floor(-1.0e300) == -1.0e300)
+  say(floor(inf) == inf)
+  say(floor(nan) != floor(nan))
+  say((floor(4503599627370495.5) == 4503599627370495.0) && (floor(-4503599627370495.5) == -4503599627370496.0))
+  ps("\nceil")
+  say(ceil(1.0e100) == 1.0e100)
+  say(ceil(two63) == two63)
+  say(ceil(-1.0e300) == -1.0e300)
+  say(ceil(-inf) == -inf)
+  say(ceil(nan) != ceil(nan))
+  say((ceil(4503599627370495.5) == 4503599627370496.0) && (ceil(-4503599627370495.5) == -4503599627370495.0))
+  ps("\nfmod")
+  ; worked out with whole numbers: 2^70 mod 7 = 2, 10^22 mod 7 = 4
+  say(fmod(1180591620717411303424.0, 7.0) == 2.0)
+  say(fmod(-1180591620717411303424.0, 7.0) == -2.0)
+  say(fmod(1.0e22, 7.0) == 4.0)
+  say(fmod(5.5, inf) == 5.5)
+  say(fmod(inf, 2.0) != fmod(inf, 2.0))
+  say(fmod(1.0e300, nan) != fmod(1.0e300, nan))
+  say(fmod(1.0e300, \fbits(1)) == 0.0)
+  ps("\nlg")
+  say(lg(inf) == inf)
+  say(lg(nan) != lg(nan))
+  say(fabs(lg(1.7976931348623157e308) - 709.782712893384) < 0.0000001)
+  ps("\npow")
+  say(pow(-1.0, 1.0e18) == 1.0)
+  say(pow(-1.0, 9007199254740991.0) == -1.0)
+  say(pow(-0.5, 1.0e15) == 0.0)
+  say(pow(-2.0, 5.0) == -32.0)
+  ps("\nwhole")
+  ; floor against the number of which it is the floor
+  $~ bad s64 = 0
+  * i 0 200000 {
+    $ x f64 = any()
+    $ f f64 = floor(x)
+    $ c f64 = ceil(x)
+    bad += s64((f > x) || ((x - f) >= 1.0) || (f64(s64(f)) != f) || (c < x) || ((c - x) >= 1.0) || (f64(s64(c)) != c))
+  }
+  say(bad != 0)
+  ps("\n")
+  ^ 0
+}

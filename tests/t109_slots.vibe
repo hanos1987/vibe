@@ -1,0 +1,2075 @@
+; structs and small arrays by value: made, copied, changed in part, given to and returned by
+; functions, moved through memory, read with another sign or size, and with their address taken. The
+; expected values were computed outside Vibe, on the bytes.
+; out: -1145903641163621831
+; out: 1118355601487262557
+; out: -6013954200093392095
+; out: 1834616135054369188
+; out: -6190217706956167942
+; out: -3526752058532657649
+; out: 6135179310626908345
+; out: -7532974516122554547
+; out: 4871369644052662960
+; out: 1051869139923546143
+; out: -4761857047969093372
+; out: -5614686711287347424
+; out: 3183757474668092830
+; out: 4327609105539266045
+; out: 9141426081913597954
+; out: 8322248166571164073
+; out: 5758538904102328306
+; out: -2606522970832522663
+; out: 6087013569871323731
+; out: -8270219847065631737
+; out: 734917469350295450
+; out: -6844900010072600983
+; out: 4130919449438025022
+; out: 813324499921977051
+; out: 2610209030247590298
+; out: 6433153832899325713
+; out: -8332487535337177087
+; out: 8157185024051428187
+; out: 2573099605658472497
+; out: 138420771970043265
+; out: -454577802953739728
+; out: -7358041531163912633
+; out: -4765372545465297472
+; out: -4234774466340973708
+; out: 3803453885419865228
+; out: -3786253184895606835
+; out: 4194795252290783587
+; out: 3783445401689934438
+; out: -6725256241976064680
+; out: 263017403715114367
+; out: 6968535998276542168
+; out: 9131378079833629661
+; out: -7690784478841969775
+; out: -5793738095750462176
+; out: -6516976882291990608
+; out: -799720202119138832
+; out: -3734571444599594328
+; out: 3651735702074563603
+; out: 8129392116343444347
+; out: 668465785484182650
+; out: -2996256531398886364
+; out: 67053769909721375
+; out: -5507346836017511440
+; out: 5413583973298343962
+; out: -7692879501492626044
+; out: 4952487486889898092
+; out: 2652466433544792045
+; out: 412181092104781244
+; out: 4065547840986452629
+; out: 9037445585887449187
+; out: -5083102818542288896
+; out: 5790676356463340506
+<<"std.vibe"
+
+@ mix (h s64, x s64) s64 {
+  ^ ((h ^ x) * 1099511628211) + 7
+}
+
+%S0 { m0 s32, m1 u16 }
+%S1 { m0 u64, m1 u64, m2 f32 }
+%S2 { m0 s8, m1 u8, m2 u16, m3 f32 }
+%S3 { m0 u64, m1 s32, m2 f64, m3 f32, m4 u8, m5 u16 }
+%S4 { m0 u64, m1 f32, m2 s32, m3 s64, m4 s16, m5 s32, m6 f32, m7 f32 }
+%S5 { m0 u32, m1 u8, m2 f32 }
+%S6 { m0 s16, m1 s8, m2 u32, m3 f64, m4 u16, m5 s16, m6 f64, m7 s16, m8 s64, m9 u64, m10 s16, m11 s64, m12 u32, m13 s16, m14 s16, m15 s8 }
+
+$~ seen s64 = 0
+
+@ keep (p *u8, n s64) v {
+  * i 0 n {
+    seen = mix(seen, s64(p[i]))
+  }
+  ? n > 1000000 {
+    keep(p, n - 1)
+    seen = 0
+  }
+}
+
+@ same_S0 (x %S0) %S0 {
+  $~ y %S0 = x
+  y.m0 = y.m0 ^ s32(5)
+  ^ y
+}
+
+@ same_S1 (x %S1) %S1 {
+  $~ y %S1 = x
+  y.m1 = y.m1 ^ u64(5)
+  ^ y
+}
+
+@ same_S2 (x %S2) %S2 {
+  $~ y %S2 = x
+  y.m1 = y.m1 ^ u8(5)
+  ^ y
+}
+
+@ same_S3 (x %S3) %S3 {
+  $~ y %S3 = x
+  y.m5 = y.m5 ^ u16(5)
+  ^ y
+}
+
+@ same_S4 (x %S4) %S4 {
+  $~ y %S4 = x
+  y.m0 = y.m0 ^ u64(5)
+  ^ y
+}
+
+@ same_S5 (x %S5) %S5 {
+  $~ y %S5 = x
+  y.m1 = y.m1 ^ u8(5)
+  ^ y
+}
+
+@ same_S6 (x %S6) %S6 {
+  $~ y %S6 = x
+  y.m13 = y.m13 ^ s16(5)
+  ^ y
+}
+
+@ go0 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 0
+  $~ a0 %S1 = %S1{ m0: u64(x + -250), m1: u64(x + -27), m2: f32(y) }
+  $~ a1 %S1
+  $~ arr [4]S1
+  h = h + 1
+  a0 = a1
+  arr[3] = a1
+  h = mix(h, s64(a0.m1))
+  a0.m1 = a0.m1 + u64(x * 37777)
+  a1.m1 = a0.m1 + u64(x * 10062)
+  h = mix(h, s64(\bits(f64(a1.m2))))
+  a0 = a1
+  ? (h & 1) == 0 {
+    a0.m0 = u64(x)
+  }
+  a0.m1 = a1.m1 + u64(x * 6665)
+  a0.m2 = a0.m2 + f32(y)
+  a0.m0 = a0.m0 + u64(x * 10267)
+  a1.m1 = a0.m1 + u64(x * 16558)
+  a0.m1 = a0.m1 + u64(x * 3765)
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(\bits(f64(a0.m2))))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(\bits(f64(a1.m2))))
+  ^ mix(h, s64(\bits(f64(arr[2].m2))))
+}
+
+@ go1 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 1
+  $~ a0 %S1 = %S1{ m0: u64(x + -277), m1: u64(x + -65), m2: f32(y) }
+  $~ a1 %S1
+  $~ arr [4]S1
+  h = mix(h, s64(\bits(f64(a0.m2))))
+  a1.m2 = a0.m2 + f32(y)
+  a1.m1 = a0.m1 + u64(x * 7895)
+  a0.m2 = a1.m2 + f32(y)
+  arr[3] = a0
+  a0.m2 = a1.m2 + f32(y)
+  h = h ^ 3
+  a1 = a0
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(\bits(f64(a0.m2))))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(\bits(f64(a1.m2))))
+  ^ mix(h, s64(\bits(f64(arr[2].m2))))
+}
+
+@ go2 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 2
+  $~ a0 %S0
+  $~ a1 %S0
+  $~ a2 %S0 = %S0{ m0: s32(x + 228), m1: u16(x + 55) }
+  $~ arr [4]S0
+  a2 = arr[0]
+  a0 = a2
+  a2.m0 = a1.m0 + s32(x * 22567)
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(a2.m0))
+  h = mix(h, s64(a2.m1))
+  ^ mix(h, s64(arr[2].m1))
+}
+
+@ go3 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 3
+  $~ a0 %S1
+  $~ a1 %S1 = %S1{ m0: u64(x + 268), m1: u64(x + 257), m2: f32(y) }
+  $~ a2 %S1
+  $~ arr [4]S1
+  * turn 0 turns {
+    h = mix(h, s64(\bits(f64(a2.m2))))
+    h = h + 1
+    a2 = same_S1(a2)
+    arr[3] = a2
+    a1 = same_S1(a0)
+    a0.m2 = a0.m2 + f32(y)
+    h = mix(h, s64(\bits(f64(a2.m2))))
+    h = h + 1
+    a1 = a0
+    h = mix(h, s64(a1.m1))
+    ? (h & 3) == 1 {
+      keep(*u8(&a2), 0)
+    }
+    h = mix(h, s64(a2.m1))
+    h = mix(h, s64(*s64(&a0.m0)[0]))
+    ? (h & 3) == 1 {
+      keep(*u8(&a1), 0)
+    }
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(\bits(f64(a0.m2))))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(\bits(f64(a1.m2))))
+  h = mix(h, s64(a2.m0))
+  h = mix(h, s64(a2.m1))
+  h = mix(h, s64(\bits(f64(a2.m2))))
+  ^ mix(h, s64(\bits(f64(arr[2].m2))))
+}
+
+@ go4 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 4
+  $~ a0 %S6 = %S6{ m0: s16(x + 246), m1: s8(x + -73), m2: u32(x + 33), m3: f64(y), m4: u16(x + 113), m5: s16(x + -96), m6: f64(y), m7: s16(x + 165), m8: s64(x + 268), m9: u64(x + 274), m10: s16(x + -211), m11: s64(x + -187), m12: u32(x + 108), m13: s16(x + 153), m14: s16(x + -94), m15: s8(x + 178) }
+  $~ arr [4]S6
+  * turn 0 turns {
+    a0 = same_S6(a0)
+    arr[2] = a0
+    a0.m6 = a0.m6 + f64(y)
+    a0.m13 = a0.m13 + s16(x * 28650)
+    h = mix(h, s64(*u16(&a0.m5)[0]))
+    arr[1] = a0
+    ? (h & 3) == 1 {
+      keep(*u8(&a0), 0)
+    }
+    h = h + 1
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(\bits(a0.m3)))
+  h = mix(h, s64(a0.m4))
+  h = mix(h, s64(a0.m5))
+  h = mix(h, s64(\bits(a0.m6)))
+  h = mix(h, s64(a0.m7))
+  h = mix(h, s64(a0.m8))
+  h = mix(h, s64(a0.m9))
+  h = mix(h, s64(a0.m10))
+  h = mix(h, s64(a0.m11))
+  h = mix(h, s64(a0.m12))
+  h = mix(h, s64(a0.m13))
+  h = mix(h, s64(a0.m14))
+  h = mix(h, s64(a0.m15))
+  ^ mix(h, s64(arr[2].m15))
+}
+
+@ go5 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 5
+  $~ a0 %S2
+  $~ a1 %S2
+  $~ arr [4]S2
+  * turn 0 turns {
+    a1 = a0
+    a1.m1 = a1.m1 + u8(x * 25850)
+    h = mix(h, s64(a1.m1))
+    ? (h & 1) == 0 {
+      a0.m1 = u8(x)
+    }
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(\bits(f64(a0.m3))))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(a1.m2))
+  h = mix(h, s64(\bits(f64(a1.m3))))
+  ^ mix(h, s64(\bits(f64(arr[2].m3))))
+}
+
+@ go6 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 6
+  $~ a0 %S2 = %S2{ m0: s8(x + -251), m1: u8(x + 146), m2: u16(x + -153), m3: f32(y) }
+  $~ a1 %S2 = %S2{ m0: s8(x + 92), m1: u8(x + -258), m2: u16(x + 266), m3: f32(y) }
+  $~ arr [4]S2
+  * turn 0 turns {
+    arr[2] = a1
+    a1.m2 = a0.m2 + u16(x * 6665)
+    h = mix(h, s64(a0.m2))
+    h = h ^ 3
+    a0 = arr[1]
+    a1 = same_S2(a1)
+    h = h + 1
+    a1.m1 = a0.m1 + u8(x * 9592)
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(\bits(f64(a0.m3))))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(a1.m2))
+  h = mix(h, s64(\bits(f64(a1.m3))))
+  ^ mix(h, s64(\bits(f64(arr[2].m3))))
+}
+
+@ go7 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 7
+  $~ a0 %S0 = %S0{ m0: s32(x + 53), m1: u16(x + 282) }
+  $~ a1 %S0
+  $~ a2 %S0
+  $~ arr [4]S0
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(*u32(&a0.m0)[0]))
+  h = mix(h, s64(*u32(&a2.m0)[0]))
+  a2 = arr[2]
+  a2.m0 = a2.m0 + s32(x * 30410)
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m0))
+  a0.m0 = a2.m0 + s32(x * 23239)
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(a2.m0))
+  h = mix(h, s64(a2.m1))
+  ^ mix(h, s64(arr[2].m1))
+}
+
+@ go8 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 8
+  $~ a0 %S6
+  $~ arr [4]S6
+  * turn 0 turns {
+    a0 = same_S6(a0)
+    a0 = same_S6(a0)
+    ? (h & 3) == 1 {
+      keep(*u8(&a0), 0)
+    }
+    a0 = same_S6(a0)
+    ? (h & 3) == 1 {
+      keep(*u8(&a0), 0)
+    }
+    ? (h & 3) == 1 {
+      keep(*u8(&a0), 0)
+    }
+    a0.m4 = a0.m4 + u16(x * 19332)
+    arr[2] = a0
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(\bits(a0.m3)))
+  h = mix(h, s64(a0.m4))
+  h = mix(h, s64(a0.m5))
+  h = mix(h, s64(\bits(a0.m6)))
+  h = mix(h, s64(a0.m7))
+  h = mix(h, s64(a0.m8))
+  h = mix(h, s64(a0.m9))
+  h = mix(h, s64(a0.m10))
+  h = mix(h, s64(a0.m11))
+  h = mix(h, s64(a0.m12))
+  h = mix(h, s64(a0.m13))
+  h = mix(h, s64(a0.m14))
+  h = mix(h, s64(a0.m15))
+  ^ mix(h, s64(arr[2].m15))
+}
+
+@ go9 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 9
+  $~ a0 %S5 = %S5{ m0: u32(x + 291), m1: u8(x + -39), m2: f32(y) }
+  $~ a1 %S5
+  $~ arr [4]S5
+  * turn 0 turns {
+    h = mix(h, s64(a0.m0))
+    a1 = arr[3]
+    arr[2] = a1
+    h = mix(h, s64(*s8(&a0.m1)[0]))
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(\bits(f64(a0.m2))))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(\bits(f64(a1.m2))))
+  ^ mix(h, s64(\bits(f64(arr[2].m2))))
+}
+
+@ go10 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 10
+  $~ a0 %S1 = %S1{ m0: u64(x + 86), m1: u64(x + -159), m2: f32(y) }
+  $~ arr [4]S1
+  * turn 0 turns {
+    h = h + 1
+    h = h + 1
+    h = mix(h, s64(*s64(&a0.m0)[0]))
+    h = mix(h, s64(a0.m0))
+    arr[1] = a0
+    a0 = arr[1]
+    h = mix(h, s64(a0.m1))
+    a0.m1 = a0.m1 + u64(x * 13963)
+    h = mix(h, s64(a0.m1))
+    a0.m1 = a0.m1 + u64(x * 1732)
+    h = mix(h, s64(\bits(f64(a0.m2))))
+    h = mix(h, s64(a0.m1))
+    a0 = arr[2]
+    arr[0] = a0
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(\bits(f64(a0.m2))))
+  ^ mix(h, s64(\bits(f64(arr[2].m2))))
+}
+
+@ go11 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 11
+  $~ a0 %S1
+  $~ arr [4]S1
+  * turn 0 turns {
+    h = h + 1
+    a0 = same_S1(a0)
+    h = h + 1
+    h = h ^ 3
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(\bits(f64(a0.m2))))
+  ^ mix(h, s64(\bits(f64(arr[2].m2))))
+}
+
+@ go12 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 12
+  $~ a0 %S2
+  $~ a1 %S2
+  $~ arr [4]S2
+  * turn 0 turns {
+    h = mix(h, s64(*s16(&a0.m2)[0]))
+    h = mix(h, s64(a0.m1))
+    ? (h & 3) == 1 {
+      keep(*u8(&a0), 0)
+    }
+    a0.m2 = a1.m2 + u16(x * 39498)
+    h = mix(h, s64(*s16(&a1.m2)[0]))
+    a0 = same_S2(a0)
+    ? (h & 3) == 1 {
+      keep(*u8(&a1), 0)
+    }
+    ? (h & 3) == 1 {
+      keep(*u8(&a0), 0)
+    }
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(\bits(f64(a0.m3))))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(a1.m2))
+  h = mix(h, s64(\bits(f64(a1.m3))))
+  ^ mix(h, s64(\bits(f64(arr[2].m3))))
+}
+
+@ go13 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 13
+  $~ a0 %S6 = %S6{ m0: s16(x + -176), m1: s8(x + -160), m2: u32(x + 115), m3: f64(y), m4: u16(x + 181), m5: s16(x + -56), m6: f64(y), m7: s16(x + -158), m8: s64(x + 134), m9: u64(x + -78), m10: s16(x + 104), m11: s64(x + 286), m12: u32(x + 217), m13: s16(x + -288), m14: s16(x + -103), m15: s8(x + -99) }
+  $~ a1 %S6 = %S6{ m0: s16(x + -15), m1: s8(x + 277), m2: u32(x + -211), m3: f64(y), m4: u16(x + 278), m5: s16(x + 153), m6: f64(y), m7: s16(x + 104), m8: s64(x + -4), m9: u64(x + -168), m10: s16(x + -175), m11: s64(x + 294), m12: u32(x + 247), m13: s16(x + -280), m14: s16(x + -188), m15: s8(x + -114) }
+  $~ arr [4]S6
+  * turn 0 turns {
+    arr[1] = a0
+    a1.m8 = a0.m8 + s64(x * 1896)
+    a1 = a0
+    a1 = a0
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(\bits(a0.m3)))
+  h = mix(h, s64(a0.m4))
+  h = mix(h, s64(a0.m5))
+  h = mix(h, s64(\bits(a0.m6)))
+  h = mix(h, s64(a0.m7))
+  h = mix(h, s64(a0.m8))
+  h = mix(h, s64(a0.m9))
+  h = mix(h, s64(a0.m10))
+  h = mix(h, s64(a0.m11))
+  h = mix(h, s64(a0.m12))
+  h = mix(h, s64(a0.m13))
+  h = mix(h, s64(a0.m14))
+  h = mix(h, s64(a0.m15))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(a1.m2))
+  h = mix(h, s64(\bits(a1.m3)))
+  h = mix(h, s64(a1.m4))
+  h = mix(h, s64(a1.m5))
+  h = mix(h, s64(\bits(a1.m6)))
+  h = mix(h, s64(a1.m7))
+  h = mix(h, s64(a1.m8))
+  h = mix(h, s64(a1.m9))
+  h = mix(h, s64(a1.m10))
+  h = mix(h, s64(a1.m11))
+  h = mix(h, s64(a1.m12))
+  h = mix(h, s64(a1.m13))
+  h = mix(h, s64(a1.m14))
+  h = mix(h, s64(a1.m15))
+  ^ mix(h, s64(arr[2].m15))
+}
+
+@ go14 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 14
+  $~ a0 %S4 = %S4{ m0: u64(x + -10), m1: f32(y), m2: s32(x + 172), m3: s64(x + 139), m4: s16(x + 16), m5: s32(x + 81), m6: f32(y), m7: f32(y) }
+  $~ a1 %S4 = %S4{ m0: u64(x + 22), m1: f32(y), m2: s32(x + -255), m3: s64(x + -60), m4: s16(x + 288), m5: s32(x + 282), m6: f32(y), m7: f32(y) }
+  $~ a2 %S4
+  $~ arr [4]S4
+  * turn 0 turns {
+    a1 = arr[1]
+    h = h + 1
+    h = mix(h, s64(a2.m2))
+    h = h ^ 3
+    a0 = a1
+    a0.m4 = a2.m4 + s16(x * 28602)
+    a2 = a1
+    a0 = a1
+    ? (h & 3) == 1 {
+      keep(*u8(&a0), 0)
+    }
+    a2 = a1
+    arr[0] = a2
+    h = mix(h, s64(*u32(&a0.m5)[0]))
+    a2 = arr[0]
+    h = h + 1
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(\bits(f64(a0.m1))))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(a0.m3))
+  h = mix(h, s64(a0.m4))
+  h = mix(h, s64(a0.m5))
+  h = mix(h, s64(\bits(f64(a0.m6))))
+  h = mix(h, s64(\bits(f64(a0.m7))))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(\bits(f64(a1.m1))))
+  h = mix(h, s64(a1.m2))
+  h = mix(h, s64(a1.m3))
+  h = mix(h, s64(a1.m4))
+  h = mix(h, s64(a1.m5))
+  h = mix(h, s64(\bits(f64(a1.m6))))
+  h = mix(h, s64(\bits(f64(a1.m7))))
+  h = mix(h, s64(a2.m0))
+  h = mix(h, s64(\bits(f64(a2.m1))))
+  h = mix(h, s64(a2.m2))
+  h = mix(h, s64(a2.m3))
+  h = mix(h, s64(a2.m4))
+  h = mix(h, s64(a2.m5))
+  h = mix(h, s64(\bits(f64(a2.m6))))
+  h = mix(h, s64(\bits(f64(a2.m7))))
+  ^ mix(h, s64(\bits(f64(arr[2].m7))))
+}
+
+@ go15 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 15
+  $~ a0 %S0
+  $~ a1 %S0 = %S0{ m0: s32(x + -58), m1: u16(x + -100) }
+  $~ a2 %S0 = %S0{ m0: s32(x + 285), m1: u16(x + 57) }
+  $~ arr [4]S0
+  * turn 0 turns {
+    a2 = same_S0(a2)
+    h = h + 1
+    a1.m1 = a1.m1 + u16(x * 25629)
+    h = mix(h, s64(*s16(&a0.m1)[0]))
+    a2.m1 = a0.m1 + u16(x * 16224)
+    a1.m1 = a0.m1 + u16(x * 4650)
+    a0 = arr[2]
+    a0.m1 = a1.m1 + u16(x * 11803)
+    a1.m1 = a2.m1 + u16(x * 15084)
+    h = mix(h, s64(a2.m1))
+    a1.m0 = a2.m0 + s32(x * 19208)
+    a0 = same_S0(a0)
+    a2 = same_S0(a0)
+    a2 = arr[3]
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(a2.m0))
+  h = mix(h, s64(a2.m1))
+  ^ mix(h, s64(arr[2].m1))
+}
+
+@ go16 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 16
+  $~ a0 %S1
+  $~ arr [4]S1
+  * turn 0 turns {
+    a0.m0 = a0.m0 + u64(x * 15197)
+    a0 = same_S1(a0)
+    h = h + 1
+    a0 = same_S1(a0)
+    a0 = arr[2]
+    a0.m2 = a0.m2 + f32(y)
+    a0.m1 = a0.m1 + u64(x * 28667)
+    arr[3] = a0
+    a0.m0 = a0.m0 + u64(x * 20685)
+    a0 = arr[2]
+    h = mix(h, s64(*s64(&a0.m1)[0]))
+    h = mix(h, s64(a0.m1))
+    a0 = same_S1(a0)
+    h = mix(h, s64(\bits(f64(a0.m2))))
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(\bits(f64(a0.m2))))
+  ^ mix(h, s64(\bits(f64(arr[2].m2))))
+}
+
+@ go17 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 17
+  $~ a0 %S6 = %S6{ m0: s16(x + 97), m1: s8(x + -125), m2: u32(x + 284), m3: f64(y), m4: u16(x + -270), m5: s16(x + -150), m6: f64(y), m7: s16(x + -124), m8: s64(x + 95), m9: u64(x + 241), m10: s16(x + 49), m11: s64(x + -157), m12: u32(x + -47), m13: s16(x + -8), m14: s16(x + -46), m15: s8(x + -42) }
+  $~ arr [4]S6
+  * turn 0 turns {
+    arr[2] = a0
+    a0 = arr[0]
+    h = mix(h, s64(\bits(a0.m6)))
+    a0 = arr[1]
+    arr[2] = a0
+    a0.m3 = a0.m3 + f64(y)
+    arr[3] = a0
+    h = h + 1
+    arr[3] = a0
+    a0.m0 = a0.m0 + s16(x * 28377)
+    h = h + 1
+    h = mix(h, s64(a0.m2))
+    a0.m15 = a0.m15 + s8(x * 5119)
+    a0.m1 = a0.m1 + s8(x * 5892)
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(\bits(a0.m3)))
+  h = mix(h, s64(a0.m4))
+  h = mix(h, s64(a0.m5))
+  h = mix(h, s64(\bits(a0.m6)))
+  h = mix(h, s64(a0.m7))
+  h = mix(h, s64(a0.m8))
+  h = mix(h, s64(a0.m9))
+  h = mix(h, s64(a0.m10))
+  h = mix(h, s64(a0.m11))
+  h = mix(h, s64(a0.m12))
+  h = mix(h, s64(a0.m13))
+  h = mix(h, s64(a0.m14))
+  h = mix(h, s64(a0.m15))
+  ^ mix(h, s64(arr[2].m15))
+}
+
+@ go18 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 18
+  $~ a0 %S6
+  $~ a1 %S6
+  $~ a2 %S6 = %S6{ m0: s16(x + 5), m1: s8(x + -116), m2: u32(x + -197), m3: f64(y), m4: u16(x + 260), m5: s16(x + -153), m6: f64(y), m7: s16(x + 5), m8: s64(x + -234), m9: u64(x + 33), m10: s16(x + 120), m11: s64(x + 297), m12: u32(x + 199), m13: s16(x + -209), m14: s16(x + 164), m15: s8(x + -252) }
+  $~ arr [4]S6
+  * turn 0 turns {
+    h = mix(h, s64(a2.m9))
+    a2 = a1
+    a0.m11 = a2.m11 + s64(x * 21301)
+    h = mix(h, s64(a0.m1))
+    h = h ^ 3
+    arr[3] = a1
+    a0 = a2
+    a2.m2 = a1.m2 + u32(x * 11866)
+    h = mix(h, s64(a1.m8))
+    a2 = same_S6(a1)
+    a1 = same_S6(a0)
+    a0 = same_S6(a0)
+    a1 = same_S6(a2)
+    h = mix(h, s64(a2.m7))
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(\bits(a0.m3)))
+  h = mix(h, s64(a0.m4))
+  h = mix(h, s64(a0.m5))
+  h = mix(h, s64(\bits(a0.m6)))
+  h = mix(h, s64(a0.m7))
+  h = mix(h, s64(a0.m8))
+  h = mix(h, s64(a0.m9))
+  h = mix(h, s64(a0.m10))
+  h = mix(h, s64(a0.m11))
+  h = mix(h, s64(a0.m12))
+  h = mix(h, s64(a0.m13))
+  h = mix(h, s64(a0.m14))
+  h = mix(h, s64(a0.m15))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(a1.m2))
+  h = mix(h, s64(\bits(a1.m3)))
+  h = mix(h, s64(a1.m4))
+  h = mix(h, s64(a1.m5))
+  h = mix(h, s64(\bits(a1.m6)))
+  h = mix(h, s64(a1.m7))
+  h = mix(h, s64(a1.m8))
+  h = mix(h, s64(a1.m9))
+  h = mix(h, s64(a1.m10))
+  h = mix(h, s64(a1.m11))
+  h = mix(h, s64(a1.m12))
+  h = mix(h, s64(a1.m13))
+  h = mix(h, s64(a1.m14))
+  h = mix(h, s64(a1.m15))
+  h = mix(h, s64(a2.m0))
+  h = mix(h, s64(a2.m1))
+  h = mix(h, s64(a2.m2))
+  h = mix(h, s64(\bits(a2.m3)))
+  h = mix(h, s64(a2.m4))
+  h = mix(h, s64(a2.m5))
+  h = mix(h, s64(\bits(a2.m6)))
+  h = mix(h, s64(a2.m7))
+  h = mix(h, s64(a2.m8))
+  h = mix(h, s64(a2.m9))
+  h = mix(h, s64(a2.m10))
+  h = mix(h, s64(a2.m11))
+  h = mix(h, s64(a2.m12))
+  h = mix(h, s64(a2.m13))
+  h = mix(h, s64(a2.m14))
+  h = mix(h, s64(a2.m15))
+  ^ mix(h, s64(arr[2].m15))
+}
+
+@ go19 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 19
+  $~ a0 %S4 = %S4{ m0: u64(x + -202), m1: f32(y), m2: s32(x + -12), m3: s64(x + 218), m4: s16(x + 97), m5: s32(x + -220), m6: f32(y), m7: f32(y) }
+  $~ a1 %S4 = %S4{ m0: u64(x + 80), m1: f32(y), m2: s32(x + 132), m3: s64(x + -36), m4: s16(x + 71), m5: s32(x + 258), m6: f32(y), m7: f32(y) }
+  $~ a2 %S4 = %S4{ m0: u64(x + -300), m1: f32(y), m2: s32(x + -158), m3: s64(x + -130), m4: s16(x + -45), m5: s32(x + 253), m6: f32(y), m7: f32(y) }
+  $~ arr [4]S4
+  h = mix(h, s64(a0.m5))
+  ? (h & 3) == 1 {
+    keep(*u8(&a2), 0)
+  }
+  a2 = same_S4(a2)
+  a0 = a2
+  h = mix(h, s64(\bits(f64(a1.m1))))
+  a0 = a1
+  a1 = same_S4(a2)
+  h = mix(h, s64(a1.m2))
+  a1.m5 = a2.m5 + s32(x * 30524)
+  h = mix(h, s64(a0.m2))
+  a1 = arr[2]
+  h = h ^ 3
+  h = mix(h, s64(\bits(f64(a2.m6))))
+  arr[3] = a2
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(\bits(f64(a0.m1))))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(a0.m3))
+  h = mix(h, s64(a0.m4))
+  h = mix(h, s64(a0.m5))
+  h = mix(h, s64(\bits(f64(a0.m6))))
+  h = mix(h, s64(\bits(f64(a0.m7))))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(\bits(f64(a1.m1))))
+  h = mix(h, s64(a1.m2))
+  h = mix(h, s64(a1.m3))
+  h = mix(h, s64(a1.m4))
+  h = mix(h, s64(a1.m5))
+  h = mix(h, s64(\bits(f64(a1.m6))))
+  h = mix(h, s64(\bits(f64(a1.m7))))
+  h = mix(h, s64(a2.m0))
+  h = mix(h, s64(\bits(f64(a2.m1))))
+  h = mix(h, s64(a2.m2))
+  h = mix(h, s64(a2.m3))
+  h = mix(h, s64(a2.m4))
+  h = mix(h, s64(a2.m5))
+  h = mix(h, s64(\bits(f64(a2.m6))))
+  h = mix(h, s64(\bits(f64(a2.m7))))
+  ^ mix(h, s64(\bits(f64(arr[2].m7))))
+}
+
+@ go20 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 20
+  $~ a0 %S1 = %S1{ m0: u64(x + -167), m1: u64(x + -95), m2: f32(y) }
+  $~ a1 %S1 = %S1{ m0: u64(x + 168), m1: u64(x + -231), m2: f32(y) }
+  $~ a2 %S1
+  $~ arr [4]S1
+  a1.m2 = a0.m2 + f32(y)
+  h = h ^ 3
+  ? (h & 1) == 0 {
+    a2.m1 = u64(x)
+  }
+  h = h + 1
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(\bits(f64(a0.m2))))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(\bits(f64(a1.m2))))
+  h = mix(h, s64(a2.m0))
+  h = mix(h, s64(a2.m1))
+  h = mix(h, s64(\bits(f64(a2.m2))))
+  ^ mix(h, s64(\bits(f64(arr[2].m2))))
+}
+
+@ go21 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 21
+  $~ a0 %S0 = %S0{ m0: s32(x + 190), m1: u16(x + -117) }
+  $~ arr [4]S0
+  a0 = arr[1]
+  a0 = same_S0(a0)
+  ? (h & 1) == 0 {
+    a0.m0 = s32(x)
+  }
+  a0 = same_S0(a0)
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  ^ mix(h, s64(arr[2].m1))
+}
+
+@ go22 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 22
+  $~ a0 %S0
+  $~ a1 %S0 = %S0{ m0: s32(x + 216), m1: u16(x + -239) }
+  $~ arr [4]S0
+  a0 = same_S0(a0)
+  h = mix(h, s64(a0.m1))
+  a0 = same_S0(a0)
+  h = mix(h, s64(a1.m1))
+  a1 = a0
+  ? (h & 3) == 1 {
+    keep(*u8(&a0), 0)
+  }
+  h = h + 1
+  h = h + 1
+  a0 = arr[3]
+  a0 = arr[3]
+  arr[0] = a1
+  a0.m0 = a0.m0 + s32(x * 20465)
+  h = h + 1
+  a1.m0 = a1.m0 + s32(x * 9075)
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  ^ mix(h, s64(arr[2].m1))
+}
+
+@ go23 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 23
+  $~ a0 %S0 = %S0{ m0: s32(x + 260), m1: u16(x + -300) }
+  $~ arr [4]S0
+  a0.m0 = a0.m0 + s32(x * 22572)
+  a0.m0 = a0.m0 + s32(x * 31761)
+  a0.m1 = a0.m1 + u16(x * 26700)
+  ? (h & 1) == 0 {
+    a0.m1 = u16(x)
+  }
+  h = mix(h, s64(*s16(&a0.m1)[0]))
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  ^ mix(h, s64(arr[2].m1))
+}
+
+@ go24 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 24
+  $~ a0 %S2 = %S2{ m0: s8(x + 84), m1: u8(x + 83), m2: u16(x + 219), m3: f32(y) }
+  $~ a1 %S2 = %S2{ m0: s8(x + 295), m1: u8(x + 258), m2: u16(x + 245), m3: f32(y) }
+  $~ arr [4]S2
+  h = mix(h, s64(\bits(f64(a1.m3))))
+  a0 = arr[0]
+  ? (h & 1) == 0 {
+    a1.m0 = s8(x)
+  }
+  a1.m3 = a0.m3 + f32(y)
+  h = mix(h, s64(a1.m1))
+  a0.m3 = a0.m3 + f32(y)
+  ? (h & 1) == 0 {
+    a1.m2 = u16(x)
+  }
+  a1 = arr[1]
+  a0.m0 = a0.m0 + s8(x * 10019)
+  a1.m2 = a0.m2 + u16(x * 10544)
+  a0 = same_S2(a1)
+  a1 = same_S2(a1)
+  ? (h & 1) == 0 {
+    a0.m0 = s8(x)
+  }
+  arr[2] = a0
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(\bits(f64(a0.m3))))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(a1.m2))
+  h = mix(h, s64(\bits(f64(a1.m3))))
+  ^ mix(h, s64(\bits(f64(arr[2].m3))))
+}
+
+@ go25 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 25
+  $~ a0 %S0 = %S0{ m0: s32(x + -282), m1: u16(x + 55) }
+  $~ arr [4]S0
+  * turn 0 turns {
+    a0.m0 = a0.m0 + s32(x * 11255)
+    h = mix(h, s64(a0.m0))
+    ? (h & 3) == 1 {
+      keep(*u8(&a0), 0)
+    }
+    h = mix(h, s64(a0.m0))
+    h = h + 1
+    a0.m0 = a0.m0 + s32(x * 10098)
+    h = h + 1
+    a0 = arr[3]
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  ^ mix(h, s64(arr[2].m1))
+}
+
+@ go26 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 26
+  $~ a0 %S5 = %S5{ m0: u32(x + 4), m1: u8(x + 16), m2: f32(y) }
+  $~ arr [4]S5
+  a0.m1 = a0.m1 + u8(x * 17108)
+  arr[3] = a0
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(\bits(f64(a0.m2))))
+  ^ mix(h, s64(\bits(f64(arr[2].m2))))
+}
+
+@ go27 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 27
+  $~ a0 %S3 = %S3{ m0: u64(x + -20), m1: s32(x + -179), m2: f64(y), m3: f32(y), m4: u8(x + 13), m5: u16(x + -31) }
+  $~ a1 %S3
+  $~ arr [4]S3
+  a0 = a1
+  a1.m3 = a0.m3 + f32(y)
+  ? (h & 1) == 0 {
+    a1.m3 = f32(y)
+  }
+  a1 = a0
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(\bits(a0.m2)))
+  h = mix(h, s64(\bits(f64(a0.m3))))
+  h = mix(h, s64(a0.m4))
+  h = mix(h, s64(a0.m5))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(\bits(a1.m2)))
+  h = mix(h, s64(\bits(f64(a1.m3))))
+  h = mix(h, s64(a1.m4))
+  h = mix(h, s64(a1.m5))
+  ^ mix(h, s64(arr[2].m5))
+}
+
+@ go28 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 28
+  $~ a0 %S5 = %S5{ m0: u32(x + 48), m1: u8(x + -1), m2: f32(y) }
+  $~ a1 %S5 = %S5{ m0: u32(x + 4), m1: u8(x + -90), m2: f32(y) }
+  $~ arr [4]S5
+  a0.m1 = a1.m1 + u8(x * 6780)
+  a1 = arr[1]
+  h = mix(h, s64(a1.m0))
+  ? (h & 1) == 0 {
+    a0.m2 = f32(y)
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(\bits(f64(a0.m2))))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(\bits(f64(a1.m2))))
+  ^ mix(h, s64(\bits(f64(arr[2].m2))))
+}
+
+@ go29 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 29
+  $~ a0 %S5
+  $~ arr [4]S5
+  * turn 0 turns {
+    h = h + 1
+    a0.m1 = a0.m1 + u8(x * 8461)
+    a0 = same_S5(a0)
+    a0 = same_S5(a0)
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(\bits(f64(a0.m2))))
+  ^ mix(h, s64(\bits(f64(arr[2].m2))))
+}
+
+@ go30 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 30
+  $~ a0 %S0
+  $~ a1 %S0 = %S0{ m0: s32(x + -288), m1: u16(x + 6) }
+  $~ a2 %S0
+  $~ arr [4]S0
+  * turn 0 turns {
+    a1.m0 = a1.m0 + s32(x * 7504)
+    ? (h & 3) == 1 {
+      keep(*u8(&a2), 0)
+    }
+    h = mix(h, s64(a2.m0))
+    a0.m0 = a1.m0 + s32(x * 1587)
+    arr[2] = a0
+    a2 = same_S0(a2)
+    arr[1] = a2
+    h = mix(h, s64(*s16(&a2.m1)[0]))
+    a2.m0 = a1.m0 + s32(x * 19393)
+    a0 = a1
+    a2 = same_S0(a0)
+    ? (h & 3) == 1 {
+      keep(*u8(&a2), 0)
+    }
+    a1 = same_S0(a0)
+    arr[1] = a0
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(a2.m0))
+  h = mix(h, s64(a2.m1))
+  ^ mix(h, s64(arr[2].m1))
+}
+
+@ go31 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 31
+  $~ a0 %S2
+  $~ arr [4]S2
+  * turn 0 turns {
+    ? (h & 1) == 0 {
+      a0.m2 = u16(x)
+    }
+    h = mix(h, s64(*s16(&a0.m2)[0]))
+    a0 = same_S2(a0)
+    arr[2] = a0
+    a0.m0 = a0.m0 + s8(x * 16396)
+    arr[0] = a0
+    h = h + 1
+    h = mix(h, s64(*u8(&a0.m0)[0]))
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(\bits(f64(a0.m3))))
+  ^ mix(h, s64(\bits(f64(arr[2].m3))))
+}
+
+@ go32 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 32
+  $~ a0 %S2
+  $~ a1 %S2 = %S2{ m0: s8(x + 138), m1: u8(x + 24), m2: u16(x + 86), m3: f32(y) }
+  $~ arr [4]S2
+  a1.m3 = a1.m3 + f32(y)
+  arr[0] = a1
+  a1 = a0
+  a0 = a1
+  a0.m0 = a1.m0 + s8(x * 38210)
+  a0 = same_S2(a0)
+  arr[2] = a1
+  h = mix(h, s64(*u8(&a0.m0)[0]))
+  a0.m0 = a1.m0 + s8(x * 17822)
+  h = mix(h, s64(*s16(&a0.m2)[0]))
+  a0.m0 = a1.m0 + s8(x * 34471)
+  a1.m0 = a1.m0 + s8(x * 8716)
+  a0.m0 = a0.m0 + s8(x * 26688)
+  a1.m1 = a0.m1 + u8(x * 33118)
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(\bits(f64(a0.m3))))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(a1.m2))
+  h = mix(h, s64(\bits(f64(a1.m3))))
+  ^ mix(h, s64(\bits(f64(arr[2].m3))))
+}
+
+@ go33 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 33
+  $~ a0 %S4
+  $~ a1 %S4 = %S4{ m0: u64(x + -19), m1: f32(y), m2: s32(x + -240), m3: s64(x + 174), m4: s16(x + 231), m5: s32(x + 209), m6: f32(y), m7: f32(y) }
+  $~ a2 %S4
+  $~ arr [4]S4
+  * turn 0 turns {
+    h = mix(h, s64(*u32(&a1.m2)[0]))
+    ? (h & 3) == 1 {
+      keep(*u8(&a0), 0)
+    }
+    h = h + 1
+    a2.m5 = a1.m5 + s32(x * 367)
+    a1.m6 = a1.m6 + f32(y)
+    a2.m4 = a0.m4 + s16(x * 37385)
+    h = mix(h, s64(\bits(f64(a1.m6))))
+    arr[3] = a2
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(\bits(f64(a0.m1))))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(a0.m3))
+  h = mix(h, s64(a0.m4))
+  h = mix(h, s64(a0.m5))
+  h = mix(h, s64(\bits(f64(a0.m6))))
+  h = mix(h, s64(\bits(f64(a0.m7))))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(\bits(f64(a1.m1))))
+  h = mix(h, s64(a1.m2))
+  h = mix(h, s64(a1.m3))
+  h = mix(h, s64(a1.m4))
+  h = mix(h, s64(a1.m5))
+  h = mix(h, s64(\bits(f64(a1.m6))))
+  h = mix(h, s64(\bits(f64(a1.m7))))
+  h = mix(h, s64(a2.m0))
+  h = mix(h, s64(\bits(f64(a2.m1))))
+  h = mix(h, s64(a2.m2))
+  h = mix(h, s64(a2.m3))
+  h = mix(h, s64(a2.m4))
+  h = mix(h, s64(a2.m5))
+  h = mix(h, s64(\bits(f64(a2.m6))))
+  h = mix(h, s64(\bits(f64(a2.m7))))
+  ^ mix(h, s64(\bits(f64(arr[2].m7))))
+}
+
+@ go34 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 34
+  $~ a0 %S0
+  $~ arr [4]S0
+  h = h + 1
+  a0 = arr[0]
+  h = h + 1
+  a0.m1 = a0.m1 + u16(x * 15875)
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  ^ mix(h, s64(arr[2].m1))
+}
+
+@ go35 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 35
+  $~ a0 %S4
+  $~ a1 %S4
+  $~ arr [4]S4
+  * turn 0 turns {
+    ? (h & 1) == 0 {
+      a0.m4 = s16(x)
+    }
+    h = mix(h, s64(*u32(&a1.m2)[0]))
+    a1 = same_S4(a1)
+    a1.m2 = a0.m2 + s32(x * 35726)
+    ? (h & 1) == 0 {
+      a0.m1 = f32(y)
+    }
+    a1.m2 = a1.m2 + s32(x * 37106)
+    h = h + 1
+    ? (h & 1) == 0 {
+      a1.m2 = s32(x)
+    }
+    a0 = a1
+    a0 = a1
+    a1.m6 = a0.m6 + f32(y)
+    a0.m4 = a1.m4 + s16(x * 3873)
+    h = h + 1
+    a0.m2 = a0.m2 + s32(x * 15017)
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(\bits(f64(a0.m1))))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(a0.m3))
+  h = mix(h, s64(a0.m4))
+  h = mix(h, s64(a0.m5))
+  h = mix(h, s64(\bits(f64(a0.m6))))
+  h = mix(h, s64(\bits(f64(a0.m7))))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(\bits(f64(a1.m1))))
+  h = mix(h, s64(a1.m2))
+  h = mix(h, s64(a1.m3))
+  h = mix(h, s64(a1.m4))
+  h = mix(h, s64(a1.m5))
+  h = mix(h, s64(\bits(f64(a1.m6))))
+  h = mix(h, s64(\bits(f64(a1.m7))))
+  ^ mix(h, s64(\bits(f64(arr[2].m7))))
+}
+
+@ go36 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 36
+  $~ a0 %S3 = %S3{ m0: u64(x + -170), m1: s32(x + 133), m2: f64(y), m3: f32(y), m4: u8(x + -31), m5: u16(x + 276) }
+  $~ a1 %S3
+  $~ arr [4]S3
+  h = mix(h, s64(a1.m1))
+  a1.m4 = a1.m4 + u8(x * 11688)
+  a0 = a1
+  a1 = same_S3(a1)
+  arr[2] = a0
+  a0 = arr[0]
+  a1 = a0
+  a0.m5 = a1.m5 + u16(x * 33586)
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(\bits(a0.m2)))
+  h = mix(h, s64(\bits(f64(a0.m3))))
+  h = mix(h, s64(a0.m4))
+  h = mix(h, s64(a0.m5))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(\bits(a1.m2)))
+  h = mix(h, s64(\bits(f64(a1.m3))))
+  h = mix(h, s64(a1.m4))
+  h = mix(h, s64(a1.m5))
+  ^ mix(h, s64(arr[2].m5))
+}
+
+@ go37 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 37
+  $~ a0 %S6 = %S6{ m0: s16(x + -159), m1: s8(x + 62), m2: u32(x + -99), m3: f64(y), m4: u16(x + -284), m5: s16(x + -76), m6: f64(y), m7: s16(x + -130), m8: s64(x + 98), m9: u64(x + -104), m10: s16(x + -68), m11: s64(x + -277), m12: u32(x + 144), m13: s16(x + -191), m14: s16(x + -80), m15: s8(x + -214) }
+  $~ arr [4]S6
+  * turn 0 turns {
+    a0.m5 = a0.m5 + s16(x * 13357)
+    a0 = same_S6(a0)
+    ? (h & 3) == 1 {
+      keep(*u8(&a0), 0)
+    }
+    h = h + 1
+    a0.m0 = a0.m0 + s16(x * 34088)
+    a0.m15 = a0.m15 + s8(x * 38902)
+    a0.m4 = a0.m4 + u16(x * 7099)
+    a0.m5 = a0.m5 + s16(x * 10013)
+    h = mix(h, s64(a0.m11))
+    ? (h & 3) == 1 {
+      keep(*u8(&a0), 0)
+    }
+    arr[0] = a0
+    a0 = arr[0]
+    a0.m0 = a0.m0 + s16(x * 14870)
+    h = mix(h, s64(*u64(&a0.m11)[0]))
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(\bits(a0.m3)))
+  h = mix(h, s64(a0.m4))
+  h = mix(h, s64(a0.m5))
+  h = mix(h, s64(\bits(a0.m6)))
+  h = mix(h, s64(a0.m7))
+  h = mix(h, s64(a0.m8))
+  h = mix(h, s64(a0.m9))
+  h = mix(h, s64(a0.m10))
+  h = mix(h, s64(a0.m11))
+  h = mix(h, s64(a0.m12))
+  h = mix(h, s64(a0.m13))
+  h = mix(h, s64(a0.m14))
+  h = mix(h, s64(a0.m15))
+  ^ mix(h, s64(arr[2].m15))
+}
+
+@ go38 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 38
+  $~ a0 %S0
+  $~ arr [4]S0
+  a0.m0 = a0.m0 + s32(x * 31584)
+  arr[0] = a0
+  h = mix(h, s64(a0.m1))
+  arr[3] = a0
+  ? (h & 3) == 1 {
+    keep(*u8(&a0), 0)
+  }
+  a0 = same_S0(a0)
+  h = mix(h, s64(*u32(&a0.m0)[0]))
+  a0.m0 = a0.m0 + s32(x * 6857)
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m0))
+  a0 = same_S0(a0)
+  a0 = arr[3]
+  h = mix(h, s64(*u32(&a0.m0)[0]))
+  a0 = arr[1]
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  ^ mix(h, s64(arr[2].m1))
+}
+
+@ go39 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 39
+  $~ a0 %S0 = %S0{ m0: s32(x + 38), m1: u16(x + -121) }
+  $~ a1 %S0
+  $~ arr [4]S0
+  arr[0] = a0
+  a0.m1 = a0.m1 + u16(x * 14741)
+  a0.m0 = a0.m0 + s32(x * 8384)
+  a1 = a0
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  ^ mix(h, s64(arr[2].m1))
+}
+
+@ go40 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 40
+  $~ a0 %S0 = %S0{ m0: s32(x + -139), m1: u16(x + 264) }
+  $~ arr [4]S0
+  * turn 0 turns {
+    ? (h & 3) == 1 {
+      keep(*u8(&a0), 0)
+    }
+    a0.m0 = a0.m0 + s32(x * 18696)
+    ? (h & 3) == 1 {
+      keep(*u8(&a0), 0)
+    }
+    h = mix(h, s64(*u32(&a0.m0)[0]))
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  ^ mix(h, s64(arr[2].m1))
+}
+
+@ go41 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 41
+  $~ a0 %S2
+  $~ a1 %S2 = %S2{ m0: s8(x + 158), m1: u8(x + 118), m2: u16(x + 82), m3: f32(y) }
+  $~ arr [4]S2
+  a0 = arr[1]
+  a1.m0 = a0.m0 + s8(x * 38828)
+  h = mix(h, s64(a1.m2))
+  a1.m0 = a1.m0 + s8(x * 29856)
+  a1 = arr[3]
+  a0 = same_S2(a1)
+  a0 = same_S2(a0)
+  a1 = arr[0]
+  a0 = arr[3]
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(\bits(f64(a1.m3))))
+  a0.m0 = a1.m0 + s8(x * 23012)
+  h = h + 1
+  a0 = a1
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(\bits(f64(a0.m3))))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(a1.m2))
+  h = mix(h, s64(\bits(f64(a1.m3))))
+  ^ mix(h, s64(\bits(f64(arr[2].m3))))
+}
+
+@ go42 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 42
+  $~ a0 %S0
+  $~ a1 %S0 = %S0{ m0: s32(x + -244), m1: u16(x + 189) }
+  $~ a2 %S0
+  $~ arr [4]S0
+  a2 = same_S0(a1)
+  a0 = same_S0(a1)
+  a2 = arr[2]
+  h = h + 1
+  ? (h & 1) == 0 {
+    a1.m1 = u16(x)
+  }
+  h = mix(h, s64(*s16(&a2.m1)[0]))
+  ? (h & 1) == 0 {
+    a0.m0 = s32(x)
+  }
+  a2 = arr[0]
+  ? (h & 1) == 0 {
+    a2.m1 = u16(x)
+  }
+  a0.m0 = a1.m0 + s32(x * 23654)
+  a0 = arr[2]
+  a1 = same_S0(a2)
+  a0 = arr[0]
+  a1.m0 = a1.m0 + s32(x * 2085)
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(a2.m0))
+  h = mix(h, s64(a2.m1))
+  ^ mix(h, s64(arr[2].m1))
+}
+
+@ go43 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 43
+  $~ a0 %S6 = %S6{ m0: s16(x + -271), m1: s8(x + 42), m2: u32(x + 185), m3: f64(y), m4: u16(x + -219), m5: s16(x + 231), m6: f64(y), m7: s16(x + 247), m8: s64(x + 204), m9: u64(x + -128), m10: s16(x + 144), m11: s64(x + 28), m12: u32(x + -198), m13: s16(x + 289), m14: s16(x + -161), m15: s8(x + 14) }
+  $~ a1 %S6 = %S6{ m0: s16(x + 147), m1: s8(x + 163), m2: u32(x + -104), m3: f64(y), m4: u16(x + 255), m5: s16(x + 160), m6: f64(y), m7: s16(x + -252), m8: s64(x + -81), m9: u64(x + 13), m10: s16(x + -208), m11: s64(x + 63), m12: u32(x + -14), m13: s16(x + -274), m14: s16(x + 205), m15: s8(x + 269) }
+  $~ arr [4]S6
+  * turn 0 turns {
+    h = mix(h, s64(*s16(&a0.m4)[0]))
+    a0 = same_S6(a1)
+    ? (h & 3) == 1 {
+      keep(*u8(&a1), 0)
+    }
+    a1.m12 = a1.m12 + u32(x * 25595)
+    h = mix(h, s64(a0.m4))
+    h = mix(h, s64(a1.m2))
+    h = mix(h, s64(a1.m1))
+    arr[3] = a0
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(\bits(a0.m3)))
+  h = mix(h, s64(a0.m4))
+  h = mix(h, s64(a0.m5))
+  h = mix(h, s64(\bits(a0.m6)))
+  h = mix(h, s64(a0.m7))
+  h = mix(h, s64(a0.m8))
+  h = mix(h, s64(a0.m9))
+  h = mix(h, s64(a0.m10))
+  h = mix(h, s64(a0.m11))
+  h = mix(h, s64(a0.m12))
+  h = mix(h, s64(a0.m13))
+  h = mix(h, s64(a0.m14))
+  h = mix(h, s64(a0.m15))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(a1.m2))
+  h = mix(h, s64(\bits(a1.m3)))
+  h = mix(h, s64(a1.m4))
+  h = mix(h, s64(a1.m5))
+  h = mix(h, s64(\bits(a1.m6)))
+  h = mix(h, s64(a1.m7))
+  h = mix(h, s64(a1.m8))
+  h = mix(h, s64(a1.m9))
+  h = mix(h, s64(a1.m10))
+  h = mix(h, s64(a1.m11))
+  h = mix(h, s64(a1.m12))
+  h = mix(h, s64(a1.m13))
+  h = mix(h, s64(a1.m14))
+  h = mix(h, s64(a1.m15))
+  ^ mix(h, s64(arr[2].m15))
+}
+
+@ go44 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 44
+  $~ a0 %S2
+  $~ a1 %S2 = %S2{ m0: s8(x + 7), m1: u8(x + 113), m2: u16(x + 26), m3: f32(y) }
+  $~ a2 %S2 = %S2{ m0: s8(x + -185), m1: u8(x + -46), m2: u16(x + 247), m3: f32(y) }
+  $~ arr [4]S2
+  a2 = a1
+  a0 = same_S2(a0)
+  a0 = arr[1]
+  a0 = a1
+  a2 = a0
+  h = h + 1
+  a0 = arr[1]
+  a0 = same_S2(a2)
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(\bits(f64(a0.m3))))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(a1.m2))
+  h = mix(h, s64(\bits(f64(a1.m3))))
+  h = mix(h, s64(a2.m0))
+  h = mix(h, s64(a2.m1))
+  h = mix(h, s64(a2.m2))
+  h = mix(h, s64(\bits(f64(a2.m3))))
+  ^ mix(h, s64(\bits(f64(arr[2].m3))))
+}
+
+@ go45 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 45
+  $~ a0 %S1 = %S1{ m0: u64(x + 256), m1: u64(x + -208), m2: f32(y) }
+  $~ a1 %S1 = %S1{ m0: u64(x + -262), m1: u64(x + -266), m2: f32(y) }
+  $~ a2 %S1
+  $~ arr [4]S1
+  * turn 0 turns {
+    a1.m0 = a2.m0 + u64(x * 30362)
+    arr[3] = a0
+    a1.m1 = a2.m1 + u64(x * 1757)
+    arr[3] = a0
+    h = mix(h, s64(a0.m0))
+    arr[1] = a2
+    a1 = same_S1(a2)
+    a2.m1 = a2.m1 + u64(x * 16142)
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(\bits(f64(a0.m2))))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(\bits(f64(a1.m2))))
+  h = mix(h, s64(a2.m0))
+  h = mix(h, s64(a2.m1))
+  h = mix(h, s64(\bits(f64(a2.m2))))
+  ^ mix(h, s64(\bits(f64(arr[2].m2))))
+}
+
+@ go46 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 46
+  $~ a0 %S0 = %S0{ m0: s32(x + -46), m1: u16(x + 47) }
+  $~ a1 %S0
+  $~ a2 %S0
+  $~ arr [4]S0
+  * turn 0 turns {
+    a1 = arr[3]
+    h = mix(h, s64(*s16(&a1.m1)[0]))
+    arr[0] = a2
+    a2.m1 = a1.m1 + u16(x * 18482)
+    a0.m1 = a2.m1 + u16(x * 19672)
+    h = mix(h, s64(*s16(&a1.m1)[0]))
+    ? (h & 1) == 0 {
+      a2.m1 = u16(x)
+    }
+    arr[2] = a1
+    a1 = arr[1]
+    ? (h & 1) == 0 {
+      a1.m0 = s32(x)
+    }
+    a2 = same_S0(a2)
+    arr[0] = a1
+    h = mix(h, s64(*s16(&a0.m1)[0]))
+    a1 = same_S0(a0)
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(a2.m0))
+  h = mix(h, s64(a2.m1))
+  ^ mix(h, s64(arr[2].m1))
+}
+
+@ go47 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 47
+  $~ a0 %S4
+  $~ a1 %S4 = %S4{ m0: u64(x + -194), m1: f32(y), m2: s32(x + -249), m3: s64(x + 292), m4: s16(x + -46), m5: s32(x + 275), m6: f32(y), m7: f32(y) }
+  $~ a2 %S4
+  $~ arr [4]S4
+  * turn 0 turns {
+    a1 = same_S4(a1)
+    a1 = arr[0]
+    a1.m2 = a1.m2 + s32(x * 8589)
+    h = mix(h, s64(\bits(f64(a1.m6))))
+    h = h + 1
+    a0 = a2
+    arr[2] = a1
+    a1.m5 = a1.m5 + s32(x * 8691)
+    h = h + 1
+    a2.m3 = a2.m3 + s64(x * 28169)
+    a0 = a2
+    a2.m4 = a2.m4 + s16(x * 28318)
+    h = mix(h, s64(\bits(f64(a1.m7))))
+    h = mix(h, s64(a1.m3))
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(\bits(f64(a0.m1))))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(a0.m3))
+  h = mix(h, s64(a0.m4))
+  h = mix(h, s64(a0.m5))
+  h = mix(h, s64(\bits(f64(a0.m6))))
+  h = mix(h, s64(\bits(f64(a0.m7))))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(\bits(f64(a1.m1))))
+  h = mix(h, s64(a1.m2))
+  h = mix(h, s64(a1.m3))
+  h = mix(h, s64(a1.m4))
+  h = mix(h, s64(a1.m5))
+  h = mix(h, s64(\bits(f64(a1.m6))))
+  h = mix(h, s64(\bits(f64(a1.m7))))
+  h = mix(h, s64(a2.m0))
+  h = mix(h, s64(\bits(f64(a2.m1))))
+  h = mix(h, s64(a2.m2))
+  h = mix(h, s64(a2.m3))
+  h = mix(h, s64(a2.m4))
+  h = mix(h, s64(a2.m5))
+  h = mix(h, s64(\bits(f64(a2.m6))))
+  h = mix(h, s64(\bits(f64(a2.m7))))
+  ^ mix(h, s64(\bits(f64(arr[2].m7))))
+}
+
+@ go48 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 48
+  $~ a0 %S0
+  $~ arr [4]S0
+  * turn 0 turns {
+    a0.m1 = a0.m1 + u16(x * 13276)
+    a0.m1 = a0.m1 + u16(x * 23406)
+    a0 = same_S0(a0)
+    arr[1] = a0
+    a0.m1 = a0.m1 + u16(x * 28409)
+    a0.m0 = a0.m0 + s32(x * 22706)
+    a0 = same_S0(a0)
+    a0.m1 = a0.m1 + u16(x * 31124)
+    arr[2] = a0
+    h = mix(h, s64(a0.m1))
+    h = mix(h, s64(a0.m0))
+    a0 = same_S0(a0)
+    ? (h & 1) == 0 {
+      a0.m1 = u16(x)
+    }
+    ? (h & 1) == 0 {
+      a0.m0 = s32(x)
+    }
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  ^ mix(h, s64(arr[2].m1))
+}
+
+@ go49 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 49
+  $~ a0 %S3 = %S3{ m0: u64(x + 241), m1: s32(x + 13), m2: f64(y), m3: f32(y), m4: u8(x + -287), m5: u16(x + 96) }
+  $~ arr [4]S3
+  * turn 0 turns {
+    a0.m1 = a0.m1 + s32(x * 26848)
+    h = h + 1
+    h = mix(h, s64(a0.m5))
+    h = mix(h, s64(\bits(a0.m2)))
+    h = mix(h, s64(\bits(f64(a0.m3))))
+    a0.m4 = a0.m4 + u8(x * 24078)
+    arr[2] = a0
+    h = mix(h, s64(\bits(a0.m2)))
+    arr[2] = a0
+    a0.m5 = a0.m5 + u16(x * 19953)
+    h = mix(h, s64(a0.m1))
+    a0 = same_S3(a0)
+    h = mix(h, s64(a0.m1))
+    h = h + 1
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(\bits(a0.m2)))
+  h = mix(h, s64(\bits(f64(a0.m3))))
+  h = mix(h, s64(a0.m4))
+  h = mix(h, s64(a0.m5))
+  ^ mix(h, s64(arr[2].m5))
+}
+
+@ go50 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 50
+  $~ a0 %S2 = %S2{ m0: s8(x + -33), m1: u8(x + -144), m2: u16(x + -118), m3: f32(y) }
+  $~ arr [4]S2
+  * turn 0 turns {
+    h = h + 1
+    ? (h & 3) == 1 {
+      keep(*u8(&a0), 0)
+    }
+    a0 = same_S2(a0)
+    a0.m0 = a0.m0 + s8(x * 36046)
+    arr[3] = a0
+    h = mix(h, s64(a0.m0))
+    a0.m2 = a0.m2 + u16(x * 10044)
+    h = h + 1
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(\bits(f64(a0.m3))))
+  ^ mix(h, s64(\bits(f64(arr[2].m3))))
+}
+
+@ go51 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 51
+  $~ a0 %S0 = %S0{ m0: s32(x + -169), m1: u16(x + -83) }
+  $~ a1 %S0
+  $~ arr [4]S0
+  * turn 0 turns {
+    ? (h & 1) == 0 {
+      a1.m0 = s32(x)
+    }
+    a0 = arr[1]
+    a1 = arr[2]
+    h = h + 1
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  ^ mix(h, s64(arr[2].m1))
+}
+
+@ go52 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 52
+  $~ a0 %S6
+  $~ a1 %S6 = %S6{ m0: s16(x + 274), m1: s8(x + 10), m2: u32(x + 233), m3: f64(y), m4: u16(x + 248), m5: s16(x + 292), m6: f64(y), m7: s16(x + -95), m8: s64(x + -34), m9: u64(x + -67), m10: s16(x + -138), m11: s64(x + 64), m12: u32(x + 156), m13: s16(x + -8), m14: s16(x + -95), m15: s8(x + 49) }
+  $~ a2 %S6 = %S6{ m0: s16(x + -93), m1: s8(x + -279), m2: u32(x + 299), m3: f64(y), m4: u16(x + -229), m5: s16(x + -250), m6: f64(y), m7: s16(x + -79), m8: s64(x + 3), m9: u64(x + 33), m10: s16(x + 50), m11: s64(x + -216), m12: u32(x + -52), m13: s16(x + 269), m14: s16(x + 297), m15: s8(x + -109) }
+  $~ arr [4]S6
+  ? (h & 1) == 0 {
+    a1.m8 = s64(x)
+  }
+  arr[0] = a0
+  a1 = a0
+  h = mix(h, s64(a2.m0))
+  a0.m1 = a1.m1 + s8(x * 21805)
+  arr[0] = a1
+  a1 = arr[3]
+  h = mix(h, s64(a2.m9))
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(\bits(a0.m3)))
+  h = mix(h, s64(a0.m4))
+  h = mix(h, s64(a0.m5))
+  h = mix(h, s64(\bits(a0.m6)))
+  h = mix(h, s64(a0.m7))
+  h = mix(h, s64(a0.m8))
+  h = mix(h, s64(a0.m9))
+  h = mix(h, s64(a0.m10))
+  h = mix(h, s64(a0.m11))
+  h = mix(h, s64(a0.m12))
+  h = mix(h, s64(a0.m13))
+  h = mix(h, s64(a0.m14))
+  h = mix(h, s64(a0.m15))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(a1.m2))
+  h = mix(h, s64(\bits(a1.m3)))
+  h = mix(h, s64(a1.m4))
+  h = mix(h, s64(a1.m5))
+  h = mix(h, s64(\bits(a1.m6)))
+  h = mix(h, s64(a1.m7))
+  h = mix(h, s64(a1.m8))
+  h = mix(h, s64(a1.m9))
+  h = mix(h, s64(a1.m10))
+  h = mix(h, s64(a1.m11))
+  h = mix(h, s64(a1.m12))
+  h = mix(h, s64(a1.m13))
+  h = mix(h, s64(a1.m14))
+  h = mix(h, s64(a1.m15))
+  h = mix(h, s64(a2.m0))
+  h = mix(h, s64(a2.m1))
+  h = mix(h, s64(a2.m2))
+  h = mix(h, s64(\bits(a2.m3)))
+  h = mix(h, s64(a2.m4))
+  h = mix(h, s64(a2.m5))
+  h = mix(h, s64(\bits(a2.m6)))
+  h = mix(h, s64(a2.m7))
+  h = mix(h, s64(a2.m8))
+  h = mix(h, s64(a2.m9))
+  h = mix(h, s64(a2.m10))
+  h = mix(h, s64(a2.m11))
+  h = mix(h, s64(a2.m12))
+  h = mix(h, s64(a2.m13))
+  h = mix(h, s64(a2.m14))
+  h = mix(h, s64(a2.m15))
+  ^ mix(h, s64(arr[2].m15))
+}
+
+@ go53 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 53
+  $~ a0 %S3 = %S3{ m0: u64(x + 141), m1: s32(x + -247), m2: f64(y), m3: f32(y), m4: u8(x + -39), m5: u16(x + 255) }
+  $~ arr [4]S3
+  h = h + 1
+  arr[2] = a0
+  a0.m2 = a0.m2 + f64(y)
+  ? (h & 1) == 0 {
+    a0.m4 = u8(x)
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(\bits(a0.m2)))
+  h = mix(h, s64(\bits(f64(a0.m3))))
+  h = mix(h, s64(a0.m4))
+  h = mix(h, s64(a0.m5))
+  ^ mix(h, s64(arr[2].m5))
+}
+
+@ go54 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 54
+  $~ a0 %S3 = %S3{ m0: u64(x + 112), m1: s32(x + -205), m2: f64(y), m3: f32(y), m4: u8(x + 153), m5: u16(x + 207) }
+  $~ arr [4]S3
+  arr[0] = a0
+  a0.m4 = a0.m4 + u8(x * 32128)
+  h = h + 1
+  h = mix(h, s64(\bits(a0.m2)))
+  h = h + 1
+  a0.m4 = a0.m4 + u8(x * 23355)
+  a0 = same_S3(a0)
+  a0.m2 = a0.m2 + f64(y)
+  arr[3] = a0
+  h = h + 1
+  a0 = arr[0]
+  a0.m2 = a0.m2 + f64(y)
+  h = mix(h, s64(a0.m0))
+  a0.m3 = a0.m3 + f32(y)
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(\bits(a0.m2)))
+  h = mix(h, s64(\bits(f64(a0.m3))))
+  h = mix(h, s64(a0.m4))
+  h = mix(h, s64(a0.m5))
+  ^ mix(h, s64(arr[2].m5))
+}
+
+@ go55 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 55
+  $~ a0 %S4
+  $~ a1 %S4 = %S4{ m0: u64(x + -146), m1: f32(y), m2: s32(x + 229), m3: s64(x + -168), m4: s16(x + 140), m5: s32(x + 46), m6: f32(y), m7: f32(y) }
+  $~ arr [4]S4
+  h = mix(h, s64(a0.m4))
+  arr[2] = a0
+  a0 = same_S4(a0)
+  arr[1] = a0
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(\bits(f64(a0.m1))))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(a0.m3))
+  h = mix(h, s64(a0.m4))
+  h = mix(h, s64(a0.m5))
+  h = mix(h, s64(\bits(f64(a0.m6))))
+  h = mix(h, s64(\bits(f64(a0.m7))))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(\bits(f64(a1.m1))))
+  h = mix(h, s64(a1.m2))
+  h = mix(h, s64(a1.m3))
+  h = mix(h, s64(a1.m4))
+  h = mix(h, s64(a1.m5))
+  h = mix(h, s64(\bits(f64(a1.m6))))
+  h = mix(h, s64(\bits(f64(a1.m7))))
+  ^ mix(h, s64(\bits(f64(arr[2].m7))))
+}
+
+@ go56 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 56
+  $~ a0 %S6 = %S6{ m0: s16(x + -13), m1: s8(x + 257), m2: u32(x + 290), m3: f64(y), m4: u16(x + -225), m5: s16(x + 295), m6: f64(y), m7: s16(x + 220), m8: s64(x + 271), m9: u64(x + -186), m10: s16(x + 242), m11: s64(x + 110), m12: u32(x + 199), m13: s16(x + -188), m14: s16(x + -168), m15: s8(x + -60) }
+  $~ a1 %S6 = %S6{ m0: s16(x + 212), m1: s8(x + -126), m2: u32(x + -157), m3: f64(y), m4: u16(x + -127), m5: s16(x + -24), m6: f64(y), m7: s16(x + 37), m8: s64(x + -111), m9: u64(x + -265), m10: s16(x + 248), m11: s64(x + 123), m12: u32(x + -87), m13: s16(x + 171), m14: s16(x + 250), m15: s8(x + -233) }
+  $~ arr [4]S6
+  arr[3] = a1
+  a0.m11 = a1.m11 + s64(x * 29871)
+  arr[2] = a0
+  h = h + 1
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(\bits(a0.m3)))
+  h = mix(h, s64(a0.m4))
+  h = mix(h, s64(a0.m5))
+  h = mix(h, s64(\bits(a0.m6)))
+  h = mix(h, s64(a0.m7))
+  h = mix(h, s64(a0.m8))
+  h = mix(h, s64(a0.m9))
+  h = mix(h, s64(a0.m10))
+  h = mix(h, s64(a0.m11))
+  h = mix(h, s64(a0.m12))
+  h = mix(h, s64(a0.m13))
+  h = mix(h, s64(a0.m14))
+  h = mix(h, s64(a0.m15))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(a1.m2))
+  h = mix(h, s64(\bits(a1.m3)))
+  h = mix(h, s64(a1.m4))
+  h = mix(h, s64(a1.m5))
+  h = mix(h, s64(\bits(a1.m6)))
+  h = mix(h, s64(a1.m7))
+  h = mix(h, s64(a1.m8))
+  h = mix(h, s64(a1.m9))
+  h = mix(h, s64(a1.m10))
+  h = mix(h, s64(a1.m11))
+  h = mix(h, s64(a1.m12))
+  h = mix(h, s64(a1.m13))
+  h = mix(h, s64(a1.m14))
+  h = mix(h, s64(a1.m15))
+  ^ mix(h, s64(arr[2].m15))
+}
+
+@ go57 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 57
+  $~ a0 %S0 = %S0{ m0: s32(x + -70), m1: u16(x + 179) }
+  $~ a1 %S0 = %S0{ m0: s32(x + 168), m1: u16(x + -46) }
+  $~ a2 %S0
+  $~ arr [4]S0
+  * turn 0 turns {
+    a1 = same_S0(a1)
+    h = mix(h, s64(*s16(&a2.m1)[0]))
+    h = mix(h, s64(*s16(&a1.m1)[0]))
+    a0 = a2
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(a2.m0))
+  h = mix(h, s64(a2.m1))
+  ^ mix(h, s64(arr[2].m1))
+}
+
+@ go58 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 58
+  $~ a0 %S4 = %S4{ m0: u64(x + 81), m1: f32(y), m2: s32(x + -42), m3: s64(x + -252), m4: s16(x + -290), m5: s32(x + 61), m6: f32(y), m7: f32(y) }
+  $~ arr [4]S4
+  * turn 0 turns {
+    arr[1] = a0
+    ? (h & 1) == 0 {
+      a0.m5 = s32(x)
+    }
+    a0.m4 = a0.m4 + s16(x * 34986)
+    arr[3] = a0
+    a0.m0 = a0.m0 + u64(x * 33008)
+    a0.m7 = a0.m7 + f32(y)
+    ? (h & 1) == 0 {
+      a0.m1 = f32(y)
+    }
+    h = h + 1
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(\bits(f64(a0.m1))))
+  h = mix(h, s64(a0.m2))
+  h = mix(h, s64(a0.m3))
+  h = mix(h, s64(a0.m4))
+  h = mix(h, s64(a0.m5))
+  h = mix(h, s64(\bits(f64(a0.m6))))
+  h = mix(h, s64(\bits(f64(a0.m7))))
+  ^ mix(h, s64(\bits(f64(arr[2].m7))))
+}
+
+@ go59 (x s64, y f64, turns s64) s64 {
+  $~ h s64 = 59
+  $~ a0 %S3
+  $~ a1 %S3
+  $~ a2 %S3 = %S3{ m0: u64(x + 61), m1: s32(x + -260), m2: f64(y), m3: f32(y), m4: u8(x + -106), m5: u16(x + 201) }
+  $~ arr [4]S3
+  * turn 0 turns {
+    a2 = a0
+    h = mix(h, s64(a0.m1))
+    a0 = same_S3(a2)
+    a2 = same_S3(a2)
+    a0 = a2
+    ? (h & 3) == 1 {
+      keep(*u8(&a0), 0)
+    }
+    a1.m3 = a1.m3 + f32(y)
+    h = mix(h, s64(a0.m0))
+    a1 = arr[1]
+    a0.m4 = a0.m4 + u8(x * 21746)
+    a1 = arr[1]
+    ? (h & 3) == 1 {
+      keep(*u8(&a2), 0)
+    }
+    a1.m2 = a0.m2 + f64(y)
+    a1.m1 = a0.m1 + s32(x * 20989)
+  }
+  h = mix(h, s64(a0.m0))
+  h = mix(h, s64(a0.m1))
+  h = mix(h, s64(\bits(a0.m2)))
+  h = mix(h, s64(\bits(f64(a0.m3))))
+  h = mix(h, s64(a0.m4))
+  h = mix(h, s64(a0.m5))
+  h = mix(h, s64(a1.m0))
+  h = mix(h, s64(a1.m1))
+  h = mix(h, s64(\bits(a1.m2)))
+  h = mix(h, s64(\bits(f64(a1.m3))))
+  h = mix(h, s64(a1.m4))
+  h = mix(h, s64(a1.m5))
+  h = mix(h, s64(a2.m0))
+  h = mix(h, s64(a2.m1))
+  h = mix(h, s64(\bits(a2.m2)))
+  h = mix(h, s64(\bits(f64(a2.m3))))
+  h = mix(h, s64(a2.m4))
+  h = mix(h, s64(a2.m5))
+  ^ mix(h, s64(arr[2].m5))
+}
+
+%Pair { a u32, b s32 }
+%Box { p %Pair, q %Pair, z f64 }
+
+@ swap (v *%Box, i s64, j s64) v {
+  $ t %Box = v[i]
+  v[i] = v[j]
+  v[j] = t
+}
+
+@ whole (x s64) u64 {
+  $~ p %Pair = %Pair{ a: u32(x), b: s32(x >> 3) }
+  $ all u64 = *u64(&p)[0]
+  p.b = -7
+  ^ all ^ *u64(&p)[0]
+}
+
+@! () s64 {
+  pnl(mix(mix(mix(0, go0(3, 0.5, 1)), go0(-70001, -2.75, 4)), go0(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go1(3, 0.5, 1)), go1(-70001, -2.75, 4)), go1(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go2(3, 0.5, 1)), go2(-70001, -2.75, 4)), go2(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go3(3, 0.5, 1)), go3(-70001, -2.75, 4)), go3(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go4(3, 0.5, 1)), go4(-70001, -2.75, 4)), go4(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go5(3, 0.5, 1)), go5(-70001, -2.75, 4)), go5(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go6(3, 0.5, 1)), go6(-70001, -2.75, 4)), go6(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go7(3, 0.5, 1)), go7(-70001, -2.75, 4)), go7(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go8(3, 0.5, 1)), go8(-70001, -2.75, 4)), go8(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go9(3, 0.5, 1)), go9(-70001, -2.75, 4)), go9(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go10(3, 0.5, 1)), go10(-70001, -2.75, 4)), go10(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go11(3, 0.5, 1)), go11(-70001, -2.75, 4)), go11(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go12(3, 0.5, 1)), go12(-70001, -2.75, 4)), go12(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go13(3, 0.5, 1)), go13(-70001, -2.75, 4)), go13(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go14(3, 0.5, 1)), go14(-70001, -2.75, 4)), go14(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go15(3, 0.5, 1)), go15(-70001, -2.75, 4)), go15(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go16(3, 0.5, 1)), go16(-70001, -2.75, 4)), go16(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go17(3, 0.5, 1)), go17(-70001, -2.75, 4)), go17(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go18(3, 0.5, 1)), go18(-70001, -2.75, 4)), go18(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go19(3, 0.5, 1)), go19(-70001, -2.75, 4)), go19(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go20(3, 0.5, 1)), go20(-70001, -2.75, 4)), go20(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go21(3, 0.5, 1)), go21(-70001, -2.75, 4)), go21(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go22(3, 0.5, 1)), go22(-70001, -2.75, 4)), go22(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go23(3, 0.5, 1)), go23(-70001, -2.75, 4)), go23(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go24(3, 0.5, 1)), go24(-70001, -2.75, 4)), go24(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go25(3, 0.5, 1)), go25(-70001, -2.75, 4)), go25(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go26(3, 0.5, 1)), go26(-70001, -2.75, 4)), go26(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go27(3, 0.5, 1)), go27(-70001, -2.75, 4)), go27(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go28(3, 0.5, 1)), go28(-70001, -2.75, 4)), go28(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go29(3, 0.5, 1)), go29(-70001, -2.75, 4)), go29(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go30(3, 0.5, 1)), go30(-70001, -2.75, 4)), go30(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go31(3, 0.5, 1)), go31(-70001, -2.75, 4)), go31(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go32(3, 0.5, 1)), go32(-70001, -2.75, 4)), go32(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go33(3, 0.5, 1)), go33(-70001, -2.75, 4)), go33(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go34(3, 0.5, 1)), go34(-70001, -2.75, 4)), go34(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go35(3, 0.5, 1)), go35(-70001, -2.75, 4)), go35(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go36(3, 0.5, 1)), go36(-70001, -2.75, 4)), go36(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go37(3, 0.5, 1)), go37(-70001, -2.75, 4)), go37(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go38(3, 0.5, 1)), go38(-70001, -2.75, 4)), go38(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go39(3, 0.5, 1)), go39(-70001, -2.75, 4)), go39(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go40(3, 0.5, 1)), go40(-70001, -2.75, 4)), go40(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go41(3, 0.5, 1)), go41(-70001, -2.75, 4)), go41(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go42(3, 0.5, 1)), go42(-70001, -2.75, 4)), go42(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go43(3, 0.5, 1)), go43(-70001, -2.75, 4)), go43(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go44(3, 0.5, 1)), go44(-70001, -2.75, 4)), go44(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go45(3, 0.5, 1)), go45(-70001, -2.75, 4)), go45(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go46(3, 0.5, 1)), go46(-70001, -2.75, 4)), go46(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go47(3, 0.5, 1)), go47(-70001, -2.75, 4)), go47(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go48(3, 0.5, 1)), go48(-70001, -2.75, 4)), go48(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go49(3, 0.5, 1)), go49(-70001, -2.75, 4)), go49(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go50(3, 0.5, 1)), go50(-70001, -2.75, 4)), go50(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go51(3, 0.5, 1)), go51(-70001, -2.75, 4)), go51(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go52(3, 0.5, 1)), go52(-70001, -2.75, 4)), go52(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go53(3, 0.5, 1)), go53(-70001, -2.75, 4)), go53(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go54(3, 0.5, 1)), go54(-70001, -2.75, 4)), go54(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go55(3, 0.5, 1)), go55(-70001, -2.75, 4)), go55(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go56(3, 0.5, 1)), go56(-70001, -2.75, 4)), go56(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go57(3, 0.5, 1)), go57(-70001, -2.75, 4)), go57(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go58(3, 0.5, 1)), go58(-70001, -2.75, 4)), go58(1099511627776, 1000.0, 9)))
+  pnl(mix(mix(mix(0, go59(3, 0.5, 1)), go59(-70001, -2.75, 4)), go59(1099511627776, 1000.0, 9)))
+  pnl(s64(whole(0x1234567890)))
+  $~ bx [5]%Box
+  * i 0 5 {
+    bx[i] = %Box{ p: %Pair{ a: u32(i), b: s32(-i) }, q: %Pair{ a: u32(i * 9), b: s32(i - 3) }, z: f64(i) * 0.5 }
+  }
+  swap(&bx[0], 0, 4)
+  swap(&bx[0], 1, 3)
+  swap(&bx[0], 2, 2)
+  $~ h s64 = 0
+  * i 0 5 {
+    $ one %Box = bx[i]
+    $ q %Pair = one.q
+    h = mix(mix(mix(mix(mix(h, s64(one.p.a)), s64(one.p.b)), s64(q.a)), s64(q.b)), s64(\bits(one.z)))
+  }
+  pnl(h)
+  ^ 0
+}

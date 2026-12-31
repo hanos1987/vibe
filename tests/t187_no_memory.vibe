@@ -1,0 +1,144 @@
+; heap.vibe and coll.vibe: when there is no memory left, a container ends the program with a line on stderr and exit code 1.
+; It used to go on with address 0, wrote over the program's own data and ended with 0. Each case runs in a child of its own
+; with little address space. new(2^62) used to look for a size class for ever; now it is 0, like any block that can't be had
+; out: new 1 1
+; out: vec 1 out of memory
+; out: vec of large items 1 out of memory
+; out: vreserve 1 out of memory
+; out: buf 1 out of memory
+; out: map 1 out of memory
+; out: imap 1 out of memory
+; out: omap 1 out of memory
+; out: intern 1 out of memory
+<<"coll.vibe"
+
+%Large { a [1000]s64 }
+
+; the program's own data, which starts right where a write through address 0 and a large index lands
+$~ own [4000000]s64
+
+$~ key [8]u8
+
+@ name (i s64) %Str {
+  *s64(&key[0])' = i
+  ^ %Str{ p: &key[0], n: 8 }
+}
+
+@ vec () v {
+  $~ x %Vec<s64> = vnew<s64>()
+  * 1 {
+    x.vpush(-1)
+  }
+}
+
+@ large () v {
+  $~ x %Vec<%Large> = vnew<%Large>()
+  $~ one %Large
+  * 1 {
+    x.vpush(one)
+  }
+}
+
+@ reserve () v {
+  $~ x %Vec<s64> = vnew<s64>()
+  vreserve(&x, 1 << 61)
+}
+
+@ buf () v {
+  $~ x %Buf = bnew()
+  * 1 {
+    bpc(&x, `a)
+  }
+}
+
+@ map () v {
+  $~ x %Map<s64> = mnew<s64>()
+  $~ i s64 = 0
+  * 1 {
+    $ k *s64 = *s64(new(8))
+    ? k == *s64(0) {
+      ex(3)
+    }
+    k' = i
+    mset(&x, %Str{ p: *u8(k), n: 8 }, i)
+    i += 1
+  }
+}
+
+@ imap () v {
+  $~ x %IMap<s64> = inew<s64>()
+  $~ i s64 = 0
+  * 1 {
+    iset(&x, i, i)
+    i += 1
+  }
+}
+
+@ omap () v {
+  $~ x %OMap<s64> = omnew<s64>()
+  $~ i s64 = 0
+  * 1 {
+    omset(&x, name(i), i)
+    i += 1
+  }
+}
+
+@ names () v {
+  $~ x %Intern = intern_new()
+  $~ i s64 = 0
+  * 1 {
+    intern(&x, name(i))
+    i += 1
+  }
+}
+
+; run f in a child with 48 MB of address space; print its exit code and what it wrote on stderr
+@ try (what %Str, f @() v) v {
+  $~ two [2]s32
+  \22(&two[0])
+  $ pid s64 = \57()
+  ? pid == 0 {
+    \33(s64(two[1]), 2)
+    $~ lim [2]s64
+    lim[0] = 50331648
+    lim[1] = 50331648
+    \160(9, &lim[0])
+    f()
+    * i 0 4000000 {
+      ? own[i] != 0 {
+        ex(9)
+      }
+    }
+    ex(0)
+  }
+  \3(s64(two[1]))
+  $~ text [100]u8
+  $ n s64 = \0(s64(two[0]), &text[0], 100)
+  $~ st s32 = 0
+  \61(pid, &st, 0, 0)
+  \3(s64(two[0]))
+  ps(what)
+  ps(" ")
+  pn(s64(st) >> 8)
+  ps(" ")
+  \1(1, &text[0], n)
+  ? n <= 0 {
+    ps("\n")
+  }
+}
+
+@! () s64 {
+  ps("new ")
+  pn(s64(new(1 << 62) == *u8(0)))
+  ps(" ")
+  pnl(s64(new(9223372036854775807) == *u8(0)))
+  try("vec", @vec)
+  try("vec of large items", @large)
+  try("vreserve", @reserve)
+  try("buf", @buf)
+  try("map", @map)
+  try("imap", @imap)
+  try("omap", @omap)
+  try("intern", @names)
+  ^ 0
+}

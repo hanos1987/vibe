@@ -1,0 +1,133 @@
+; system call arguments, which ask for the kernel's registers: arguments that arrive in each
+; other's registers, one value in two places, four and six of them, values that live across the
+; calls, and more values than registers in a loop of calls
+; out: hello
+; out: 5 11 world
+; out: 11 11 hello world
+; out: 3 7 7 3 -1000
+; out: 4096 77 -9 -22
+; out: 1203 4560 288
+<<"std.vibe"
+<<"heap.vibe"
+
+; recursive so that it stays a function: its parameters arrive in the order n, p, fd
+@ sys_put (n s64, p *u8, fd s64, again s64) s64 {
+  ? again > 0 {
+    ^ sys_put(n, p, fd, again - 1)
+  }
+  ^ \1(fd, p, n)
+}
+
+; pwrite and pread take the offset fourth
+@ sys_pw (off s64, n s64, p *u8, fd s64, again s64) s64 {
+  ? again > 0 {
+    ^ sys_pw(off, n, p, fd, again - 1)
+  }
+  ^ \18(fd, p, n, off)
+}
+
+@ sys_pr (off s64, n s64, p *u8, fd s64, again s64) s64 {
+  ? again > 0 {
+    ^ sys_pr(off, n, p, fd, again - 1)
+  }
+  ^ \17(fd, p, n, off)
+}
+
+; the same value as two arguments: lseek(fd, v, v) with v = 0 and dup2(v, v)
+@ sys_two (v s64, fd s64, again s64) s64 {
+  ? again > 0 {
+    ^ sys_two(v, fd, again - 1)
+  }
+  $ a s64 = \8(fd, v, v)
+  $ b2 s64 = \33(fd, fd)
+  ? b2 != fd {
+    ^ -1000
+  }
+  ^ a + v
+}
+
+; six arguments, in the order opposite to the kernel's
+@ sys_map (off s64, fd s64, flags s64, prot s64, len s64, hint s64, again s64) s64 {
+  ? again > 0 {
+    ^ sys_map(off, fd, flags, prot, len, hint, again - 1)
+  }
+  ^ \9(hint, len, prot, flags, fd, off)
+}
+
+@ sys_loop (fd s64, p *u8, rounds s64) v {
+  $~ a s64 = 1
+  $~ b2 s64 = 2
+  $~ c s64 = 3
+  $~ d s64 = 4
+  $~ e s64 = 5
+  $~ f1 s64 = 6
+  $~ g s64 = 7
+  $~ h s64 = 8
+  $~ j s64 = 9
+  $~ k s64 = 10
+  $~ l s64 = 11
+  $~ m s64 = 12
+  $~ sum s64 = 0
+  * i 0 rounds {
+    $ w s64 = \18(fd, p, 3, i)
+    $ r s64 = \17(fd, p, w, i)
+    $ z s64 = \8(fd, i, 0)
+    a += b2 & 1
+    b2 += c & 1
+    c += d & 1
+    d += e & 1
+    e += f1 & 1
+    f1 += g & 1
+    g += h & 1
+    h += j & 1
+    j += k & 1
+    k += l & 1
+    l += m & 1
+    m += a & 1
+    sum += w + r + (z - i)
+  }
+  \print("{} {} {}\n", a + b2 + c + d + e + f1 + g + h + j + k + l + m + sum, (rounds * (rounds - 1)) / 2, sum / 2)
+  ^
+}
+
+@! () s64 {
+  $ nl *u8 = "hello\n".p
+  $ n0 s64 = sys_put(6, nl, 1, 2)
+  ? n0 != 6 {
+    ^ 1
+  }
+  $ fd s64 = \319("t119".p, 0)
+  ? fd < 0 {
+    ^ 2
+  }
+  $~ buf [64]u8
+  $ w1 s64 = sys_pw(0, 5, "hello".p, fd, 2)
+  $ w2 s64 = sys_pw(6, 5, "world".p, fd, 1)
+  $ sp s64 = sys_pw(5, 1, " ".p, fd, 1)
+  $ r1 s64 = sys_pr(6, 5, &buf[0], fd, 2)
+  $ w %Str = %Str{ p: &buf[0], n: r1 }
+  \print("{} {} {}\n", w1, w2 + r1 + sp, w)
+  $ r2 s64 = sys_pr(0, 64, &buf[0], fd, 1)
+  $ all %Str = %Str{ p: &buf[0], n: r2 }
+  \print("{} {} {}\n", r2, r2, all)
+  $ s0 s64 = sys_two(0, fd, 2)
+  $ s3 s64 = sys_two(3, -1, 1)
+  $ u s64 = \8(fd, 3, 0)
+  $ v s64 = \8(fd, 4, 1)
+  \print("{} {} {} {} {}\n", u + s0, v, v + s0, u, s3)
+  $ p s64 = sys_map(0, -1, 34, 3, 4096, 0, 2)
+  ? (p < 0) && (p > -4096) {
+    ^ 3
+  }
+  $ q *u8 = *u8(p)
+  q[0] = 77
+  $ bad s64 = sys_map(1, -1, 34, 3, 4096, 0, 1)
+  $ bad2 s64 = \3(-1)
+  \print("{} {} {} {}\n", 4096, q[0], bad2, bad)
+  $ um s64 = \11(p, 4096)
+  ? um != 0 {
+    ^ 4
+  }
+  sys_loop(fd, &buf[0], 96)
+  ^ 0
+}

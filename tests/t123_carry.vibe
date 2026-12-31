@@ -1,0 +1,433 @@
+; a value stored in one turn of a loop and read in the next stays in a register (opt_carry.vibe);
+; and the loops that look alike where it must be read from memory again
+; out: chain 3838264673651744612
+; out: from -1 -1 56
+; out: 0 -634108175553347248
+; out: 1 -6119196839653228788
+; out: 2 4496838790988742591
+; out: 3 -5325452214996809791
+; out: alias -5449719831296267733 -386926571184073262 226270385624660912
+; out: alias2 2400651058913 70607384108 70607384108
+; out: before -8168181418794605357 -5440358885098979315
+; out: guarded 2047 27160785647880885
+; out: bytes 86 196 38
+; out: sbytes 96 -92
+; out: words 6329009046 -166598263
+; out: uwords 53573649302 4128369033
+; out: floats 2.425000000000 2.498828125000
+; out: floats4 0.170370370150 0.150003105402
+; out: mixed 4581352965692771532 665.051346016
+; out: half 1261568 5418393305464832
+; out: down -380813151756665540
+; out: threes -8286739375776863056
+; out: early 1864131 88116
+; out: moves 5772284660099568393
+; out: bases 6211693282696810092 -6131356008659476420
+; out: calls -8874107340493303827
+; out: after 7 -2167265385390690685
+; out: edit 8
+<<"std.vibe"
+<<"heap.vibe"
+
+$ zero s64 = 0
+
+; the pattern: p[i] = f(p[i - 1])
+@ chain (p *s64, n s64) v {
+  * i 1 n {
+    p[i] = (p[i - 1] * 3) + i
+  }
+}
+
+; from 0 up to n turns: with none, nothing in front of the loop may be read
+@ from (p *s64, i0 s64, n s64) s64 {
+  $~ last = -1
+  * i i0 n {
+    last = p[i - 1] + 7
+    p[i] = last
+  }
+  ^ last
+}
+
+; two behind: not the value of the last turn
+@ two (p *s64, n s64) v {
+  * i 2 n {
+    p[i] = p[i - 2] + p[i - 1]
+  }
+}
+
+; a second store that may hit what the next turn reads
+@ alias (p *s64, q *s64, n s64) v {
+  * i 1 n {
+    p[i] = p[i - 1] + 1
+    q[i] = 100
+  }
+}
+
+; the same, and what is read counts
+@ alias2 (p *s64, q *s64, n s64) s64 {
+  $~ s = 0
+  * i 1 n {
+    $ v = p[i - 1] + 1
+    s = (s * 3) + v
+    p[i] = v
+    q[i] = i * 100
+  }
+  ^ s
+}
+
+; a store in front of the read
+@ before (p *s64, q *s64, n s64) v {
+  * i 1 n {
+    q[i - 1] = i
+    p[i] = p[i - 1] + 1
+  }
+}
+
+; the store is not made in every turn
+@ some (p *s64, n s64) v {
+  * i 1 n {
+    $ v = p[i - 1] + 1
+    ? (i & 3) != 0 {
+      p[i] = v
+    }
+  }
+}
+
+; the turn may end before the store
+@ skips (p *s64, n s64) v {
+  * i 1 n {
+    ? (p[i - 1] & 1) == 1 {
+      *>
+    }
+    p[i] = p[i - 1] + i
+  }
+}
+
+; the read is not made in every turn: p[-1] is never read
+@ guarded (p *s64, n s64) s64 {
+  $~ s = 0
+  * i 0 n {
+    ? i > 0 {
+      s += p[i - 1]
+    }
+    p[i] = s + 1
+  }
+  ^ s
+}
+
+; narrow elements: the next turn reads what fits, extended by the type of the element
+@ bytes (p *u8, n s64) v {
+  * i 1 n {
+    p[i] = u8(s64(p[i - 1]) + 77)
+  }
+}
+
+@ sbytes (p *s8, n s64) s64 {
+  $~ sum = 0
+  * i 1 n {
+    sum += s64(p[i - 1])
+    p[i] = s8(s64(p[i - 1]) + 50)
+  }
+  ^ sum
+}
+
+@ words (p *s32, n s64) s64 {
+  $~ sum = 0
+  * i 1 n {
+    $ x = s64(p[i - 1])
+    sum += x
+    p[i] = s32((x * 65539) + 1)
+  }
+  ^ sum
+}
+
+@ uwords (p *u32, n s64) s64 {
+  $~ sum = 0
+  * i 1 n {
+    $ x = s64(p[i - 1])
+    sum += x
+    p[i] = u32((x * 65539) + 1)
+  }
+  ^ sum
+}
+
+@ floats (p *f64, n s64) v {
+  * i 1 n {
+    p[i] = (p[i - 1] * 0.5) + 1.25
+  }
+}
+
+; what is stored is rounded to 32 bits, and the next turn goes on from that
+@ floats4 (p *f32, n s64) v {
+  * i 1 n {
+    p[i] = f32((f64(p[i - 1]) / 3.0) + 0.1)
+  }
+}
+
+; the same bytes read as another type
+@ mixed (p *f64, n s64) s64 {
+  $ q = *s64(p)
+  $~ s = 0
+  * i 1 n {
+    s = s ^ q[i - 1]
+    p[i] = p[i - 1] * 1.5
+  }
+  ^ s
+}
+
+; half of what the last turn stored
+@ half (p *u64, n s64) s64 {
+  $ q = *u32(p)
+  $~ s = 0
+  * i 1 n {
+    s += s64(q[(i - 1) * 2])
+    p[i] = u64(s) * 4294967299
+  }
+  ^ s
+}
+
+; downwards, and in steps of three
+@ down (p *s64, n s64) v {
+  $~ i = n - 2
+  * i >= 0 {
+    p[i] = p[i + 1] + i
+    i -= 1
+  }
+}
+
+@ threes (p *s64, n s64) v {
+  $~ i = 3
+  * i < n {
+    p[i] = p[i - 3] + i
+    i += 3
+  }
+}
+
+; a step that is not always the same
+@ steps (p *s64, n s64) v {
+  $~ i = 1
+  * i < n {
+    p[i] = p[i - 1] + i
+    ? (i % 3) == 0 {
+      i += 1
+    }
+    i += 1
+  }
+}
+
+; the counter moves first in the turn: one behind, and two behind
+@ early (p *s64, n s64) s64 {
+  $~ i = 0
+  $~ s = 0
+  * i < n {
+    i += 1
+    s = (s * 3) + p[i - 1]
+    p[i] = s + i
+  }
+  ^ s
+}
+
+@ early2 (p *s64, n s64) s64 {
+  $~ i = 1
+  $~ s = 0
+  * i < n {
+    i += 1
+    s = (s * 3) + p[i - 2]
+    p[i] = s + i
+  }
+  ^ s
+}
+
+; the counter moves between the store and the read
+@ moves (p *s64, n s64) v {
+  $~ i = 0
+  * i < (n - 1) {
+    p[i] = p[i] + 1
+    i += 1
+    p[i] = p[i] + p[i - 1]
+  }
+}
+
+; the base changes in the loop
+@ bases (p0 *s64, q *s64, n s64) v {
+  $~ p = p0
+  $~ o = q
+  * i 1 n {
+    p[i] = p[i - 1] + 1
+    $ t = p
+    p = o
+    o = t
+  }
+}
+
+; a call may write anything
+@ poke (p *s64, i s64) v {
+  ? (i & 1) == 1 {
+    p[i] = 1000 * i
+  }
+  ? i < 0 {
+    poke(p, i + 1)
+    poke(p, i + 2)
+  }
+}
+
+@ calls (p *s64, n s64) v {
+  * i 1 n {
+    p[i] = p[i - 1] + 1
+    poke(p, i)
+  }
+}
+
+; the value stored is used and changed after the store
+@ after (p *s64, n s64) s64 {
+  $~ x = 1
+  $~ s = 0
+  * i 1 n {
+    x = p[i - 1] + x
+    p[i] = x
+    x = x & 7
+    s += x
+  }
+  ^ s
+}
+
+; two loops, one in the other: the first turn of each run reads memory
+@ edit (a *u8, b *u8, n s64, prev0 *s64, curr0 *s64) s64 {
+  $~ prev = prev0
+  $~ curr = curr0
+  * j 0 (n + 1) {
+    prev[j] = j
+  }
+  * i 1 (n + 1) {
+    curr[0] = i
+    * j 1 (n + 1) {
+      $~ cost = 0
+      ? a[i - 1] != b[j - 1] {
+        cost = 1
+      }
+      $~ v = prev[j] + 1
+      ? (curr[j - 1] + 1) < v {
+        v = curr[j - 1] + 1
+      }
+      ? (prev[j - 1] + cost) < v {
+        v = prev[j - 1] + cost
+      }
+      curr[j] = v
+    }
+    $ t = prev
+    prev = curr
+    curr = t
+  }
+  ^ prev[n]
+}
+
+@ fill (p *s64, n s64) v {
+  * i 0 n {
+    p[i] = (i * 7) % 11
+  }
+}
+
+@ sum (p *s64, n s64) s64 {
+  $~ s = 0
+  * i 0 n {
+    s = (s * 31) + p[i]
+  }
+  ^ s
+}
+
+@! () s64 {
+  $ n = 24 + zero
+  $ p = *s64(mm(4096))
+  $ q = *s64(mm(4096))
+  fill(p, n)
+  chain(p, n)
+  \print("chain {}\n", sum(p, n))
+  ; nothing is at address 0: a loop without turns must not read it
+  $ m = *s64(mm(4096))
+  \print("from {} {} {}\n", from(*s64(0), 0, zero), from(m, 1, 1 + zero), from(m, 1, 9 + zero))
+  $~ k = 0
+  * k < 4 {
+    fill(p, n)
+    fill(q, n)
+    ? k == 0 {
+      two(p, n)
+    } : ? k == 1 {
+      some(p, n)
+    } : ? k == 2 {
+      skips(p, n)
+    } : {
+      steps(p, n)
+    }
+    \print("{} {}\n", k, sum(p, n))
+    k += 1
+  }
+  fill(p, 2 * n)
+  alias(p, p, n)
+  \print("alias {}", sum(p, 2 * n))
+  fill(p, 2 * n)
+  alias(p, &p[1], n)
+  \print(" {}", sum(p, 2 * n))
+  fill(p, 2 * n)
+  alias(&p[1], p, n)
+  \print(" {}\n", sum(p, 2 * n))
+  fill(p, 2 * n)
+  \print("alias2 {} {} {}\n", alias2(p, p, n), alias2(p, q, n), alias2(p, &p[1], n))
+  fill(p, 2 * n)
+  before(p, p, n)
+  \print("before {}", sum(p, 2 * n))
+  fill(p, 2 * n)
+  before(&p[2], p, n)
+  \print(" {}\n", sum(p, 2 * n))
+  $ g = guarded(m, 12 + zero)
+  \print("guarded {} {}\n", g, sum(m, 12))
+  $ b = *u8(q)
+  b[0] = 9
+  bytes(b, 40)
+  \print("bytes {} {} {}\n", b[1], b[39], b[17])
+  $ sb = *s8(q)
+  sb[0] = 100
+  \print("sbytes {} {}\n", sbytes(sb, 33), sb[32])
+  $ w = *s32(q)
+  w[0] = 123456
+  \print("words {} {}\n", words(w, 30), w[29])
+  $ u = *u32(q)
+  u[0] = 123456
+  \print("uwords {} {}\n", uwords(u, 30), u[29])
+  $ d = *f64(q)
+  d[0] = 0.1
+  floats(d, 12)
+  \print("floats {.12} {.12}\n", d[5], d[11])
+  $ f = *f32(q)
+  f[0] = 0.7
+  floats4(f, 12)
+  \print("floats4 {.12} {.12}\n", f64(f[3]), f64(f[11]))
+  d[0] = 0.3
+  \print("mixed {} {.9}\n", mixed(d, 20), d[19])
+  $ h = *u64(q)
+  h[0] = 77
+  \print("half {} {}\n", half(h, 9), h[8])
+  fill(p, n)
+  down(p, n)
+  \print("down {}\n", sum(p, n))
+  fill(p, n)
+  threes(p, n)
+  \print("threes {}\n", sum(p, n))
+  fill(p, n)
+  \print("early {} {}\n", early(p, 12 + zero), early2(p, 12 + zero))
+  fill(p, n)
+  moves(p, n)
+  \print("moves {}\n", sum(p, n))
+  fill(p, n)
+  fill(q, n)
+  bases(p, q, n)
+  \print("bases {} {}\n", sum(p, n), sum(q, n))
+  fill(p, n)
+  calls(p, n)
+  \print("calls {}\n", sum(p, n))
+  fill(p, n)
+  \print("after {} {}\n", after(p, n), sum(p, n))
+  $ s1 = "kitten sitting on the mat"
+  $ s2 = "sitting kitten at the mat"
+  \print("edit {}\n", edit(s1.p, s2.p, s1.n, p, q))
+  ^ 0
+}

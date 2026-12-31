@@ -1,0 +1,121 @@
+; the first test of a loop: known to hold, known to fail, not known, unsigned, on floats, with a
+; counter copied from a constant, reached from two places, and loops whose bodies are only jumps
+; out: 10
+; out: 0
+; out: 0
+; out: 15
+; out: 5
+; out: 3
+; out: 0
+; out: 9
+; out: 1
+; out: 39
+; out: 6
+; out: 20
+<<"std.vibe"
+
+@ upto (n s64) s64 {
+  $~ t s64 = 0
+  * i 0 n {
+    t += 1
+  }
+  ^ t
+}
+
+@ never () s64 {
+  $~ t s64 = 0
+  $~ i s64 = 5
+  * i < 5 {
+    t += 1
+    i += 1
+  }
+  ^ t
+}
+
+; as an unsigned number the start is far above the bound
+@ uns () s64 {
+  $~ t s64 = 0
+  $~ i u64 = 18446744073709551615
+  * i < 10 {
+    t += 1
+    i += 1
+  }
+  ^ t
+}
+
+@ sig () s64 {
+  $~ t s64 = 0
+  $~ i s64 = -5
+  * i < 10 {
+    t += 1
+    i += 1
+  }
+  ^ t
+}
+
+@ flt (x0 f64, lim f64) s64 {
+  $~ t s64 = 0
+  $~ x f64 = x0
+  * x < lim {
+    t += 1
+    x = x * 2.0
+  }
+  ^ t
+}
+
+; the loop is entered with i = 0 or i = 4, so its first test is not known
+@ two_ways (c s64) s64 {
+  $~ i s64 = 0
+  ? c > 2 {
+    i = 4
+  }
+  $~ t s64 = 0
+  * i < 3 {
+    t += 1
+    i += 1
+  }
+  ^ t
+}
+
+@ nested (a s64, b2 s64) s64 {
+  $~ t s64 = 0
+  * i 0 a {
+    * j 0 3 {
+      ? j == b2 {
+        *>
+      }
+      ? i == 9 {
+        *<
+      }
+      t += 1
+    }
+  }
+  ^ t
+}
+
+@ spin (n s64) s64 {
+  $~ i s64 = n
+  * i > 0 {
+    i -= 1
+    ? i == 1 {
+      *<
+    }
+  }
+  ^ i
+}
+
+@! () s64 {
+  pnl(upto(10))
+  pnl(upto(0))
+  pnl(never() + uns())
+  pnl(sig())
+  pnl(flt(1.0, 32.0))
+  pnl(two_ways(1))
+  pnl(two_ways(3))
+  pnl(nested(3, 7))
+  pnl(spin(7))
+  pnl(nested(12, 5) + upto(-3) + flt(5.0, 5.0) + upto(6))
+  pnl(flt(0.5, 32.0))
+  pnl(nested(10, 1) + spin(0) + upto(2))
+  ^ 0
+}

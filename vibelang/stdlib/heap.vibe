@@ -49,7 +49,13 @@ $~ hlock = 0
   ^
 }
 
+; no block is larger than the address space (2^46)
+$$ HMOST s64 = 70368744177664
+
 @ new (n s64) *u8 {
+  ? n > HMOST {
+    ^ *u8(0)
+  }
   $ need s64 = (n + 16)
   $~ k = 0
   $~ sz = 32
@@ -138,6 +144,30 @@ $~ hlock = 0
   ^ q
 }
 
+; the memory of a container that has to hold n items of size bytes: p with room for twice the old cap', n or least of them,
+; whichever is most, and cap' set to that. When there is no memory the program ends here, with a line on stderr
+; and exit code 1: a container that went on without it would write over the program's own data. All
+; containers share this one function, so that a program holds it once and not once per type
+@ heap_grow (p *u8, cap *s64, n s64, least s64, size s64) *u8 {
+  $~ c s64 = max(max(cap' * 2, n), least)
+  $~ q *u8 = *u8(0)
+  ? c <= (HMOST / max(size, 1)) {
+    q = renew(p, c * size)
+  }
+  ? q == *u8(0) {
+    pe("out of memory\n")
+    ex(1)
+  }
+  cap' = c
+  ^ q
+}
+
+; a new block for count items of size bytes, or the end of the program
+@ heap_need (count s64, size s64) *u8 {
+  $~ cap s64 = 0
+  ^ heap_grow(*u8(0), &cap, count, 1, size)
+}
+
 ; ---- byte buffer / string builder ------------------------------------------
 
 %Buf { p *u8, n s64, cap s64 }
@@ -158,15 +188,7 @@ $~ hlock = 0
   ? want <= b.cap {
     ^
   }
-  $~ c s64 = (b.cap * 2)
-  ? c < want {
-    c = want
-  }
-  ? c < 64 {
-    c = 64
-  }
-  b.p = renew(b.p, c)
-  b.cap = c
+  b.p = heap_grow(b.p, &b.cap, want, 64, 1)
 }
 
 @ bpc (b *%Buf, c u8) v {
@@ -348,15 +370,7 @@ $~ hlock = 0
   ? n <= w.cap {
     ^
   }
-  $~ c = w.cap * 2
-  ? c < n {
-    c = n
-  }
-  ? c < 8 {
-    c = 8
-  }
-  w.p = *T(renew(*u8(w.p), c * #T))
-  w.cap = c
+  w.p = *T(heap_grow(*u8(w.p), &w.cap, n, 8, #T))
 }
 
 @ vpush<T> (w *%Vec<T>, x T) v {
@@ -439,9 +453,9 @@ $~ hlock = 0
   ? c < 16 {
     c = 16
   }
-  m.keys = *%Str(new(c * #%Str))
-  m.vals = *V(new(c * #V))
-  m.st = new(c)
+  m.keys = *%Str(heap_need(c, #%Str))
+  m.vals = *V(heap_need(c, #V))
+  m.st = heap_need(c, 1)
   set(m.st, 0, c)
   m.cap = c
   m.n = 0
@@ -555,9 +569,9 @@ $~ hlock = 0
   ? c < 16 {
     c = 16
   }
-  m.keys = *s64(new(c * 8))
-  m.vals = *V(new(c * #V))
-  m.st = new(c)
+  m.keys = *s64(heap_need(c, 8))
+  m.vals = *V(heap_need(c, #V))
+  m.st = heap_need(c, 1)
   set(m.st, 0, c)
   m.cap = c
   m.n = 0

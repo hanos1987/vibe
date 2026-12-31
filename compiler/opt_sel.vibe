@@ -1,0 +1,164 @@
+; opt_sel.vibe: native only pass that turns a small choice into a conditional move.
+; Included by opt.vibe; opt_all (opt_inline.vibe) calls it.
+;
+;   opt_select(f, k, L) v   `? a < b { v = x }` and `? a < b { v = x } : { v = y }` without a branch
+;
+; It makes sel v a b (signed, K, op) x: v becomes x when a op b holds and stays what it was otherwise
+; (b is None for a compare with K). Only for integers, and only when each side is one cheap operation
+; that cannot fail: a branch that is hard to foresee costs far more than doing that operation for
+; nothing. sel is the only operation that reads the vreg it defines.
+
+<<"heap.vibe"
+<<"opt_util.vibe"
+<<"opt_tail.vibe"
+<<"opt_reuse.vibe"
+
+; does the instruction x only make an integer, cheaply and safely
+@ se_cheap (f *%Front, k s64, x %Ins) b {
+  ? (x.k != OP_MOV) && (x.k != OP_CONST) && (x.k != OP_BIN) && (x.k != OP_BINI) {
+    ^ 0
+  }
+  ? f.vfl.p[f.funcs.p[k].vbase + ivn(f, x.o1)] != 0 {
+    ^ 0
+  }
+  ? (x.k == OP_MOV) || (x.k == OP_CONST) {
+    ^ 1
+  }
+  $ o %Str = ivt(f, x.o2)
+  ^ seq(o, "+") || seq(o, "-") || seq(o, "&") || seq(o, "|") || seq(o, "^")
+}
+
+; the compare that holds when o does not
+@ se_not (o %Str) %Str {
+  ? seq(o, "<") {
+    ^ ">="
+  } : ? seq(o, "<=") {
+    ^ ">"
+  } : ? seq(o, ">") {
+    ^ "<="
+  } : ? seq(o, ">=") {
+    ^ "<"
+  } : ? seq(o, "==") {
+    ^ "!="
+  }
+  ^ "=="
+}
+
+; is instruction i a label with the text name
+@ se_label (f *%Front, L *%Vec<%Ins>, i s64, name %Str) b {
+  ^ (i < L.n) && (L.p[i].k == OP_LABEL) && seq(ivt(f, L.p[i].o1), name)
+}
+
+; the end of the one-instruction side whose label is at i, when it goes on to a label: that label, or
+; "" when the side is anything else
+@ se_side (f *%Front, k s64, L *%Vec<%Ins>, i s64) %Str {
+  ? ((i + 2) >= L.n) || !se_cheap(f, k, L.p[i + 1]) {
+    ^ ""
+  }
+  ? (L.p[i + 2].k == OP_JMP) || (L.p[i + 2].k == OP_LABEL) {
+    ^ ivt(f, L.p[i + 2].o1)
+  }
+  ^ ""
+}
+
+; the choice whose branch is at i: its instructions go to out, and the index after it is returned; i
+; when there is none
+@ se_choice (f *%Front, k s64, L *%Vec<%Ins>, i s64, refs *%SMap<s64>, out *%Vec<%Ins>) s64 {
+  $ x %Ins = L.p[i]
+  ? ((i + 3) >= L.n) || (L.p[i + 1].k != OP_LABEL) {
+    ^ i
+  }
+  $ first %Str = ivt(f, L.p[i + 1].o1)
+  $ yes b = seq(ivt(f, ivitem(f, x.o5, 0)), first)
+  $ other %Str = ivt(f, ivitem(f, x.o5, s64(yes)))
+  ? seq(first, other) || (!yes && !seq(ivt(f, ivitem(f, x.o5, 1)), first)) || (smget(refs, first, 0) != 1) {
+    ^ i
+  }
+  $ to %Str = se_side(f, k, L, i + 1)
+  ? to.n == 0 {
+    ^ i
+  }
+  $~ x1 %Ins = L.p[i + 2]
+  $ v s64 = ivn(f, x1.o1)
+  ; where the code goes on: a jump to the common end stays, for when its label is not next
+  $~ next s64 = i + 3
+  $~ x2 %Ins = ins_new("", 0, 0, 0, 0, 0)
+  ? !seq(to, other) {
+    ; two sides: the other one comes next, sets the same variable and ends at the same label
+    $ e s64 = i + 4
+    ? (L.p[i + 3].k != OP_JMP) || !se_label(f, L, e, other) || (smget(refs, other, 0) != 1) || !seq(se_side(f, k, L, e), to) {
+      ^ i
+    }
+    x2 = L.p[e + 1]
+    ? (ivn(f, x2.o1) != v) || (ivn(f, x.o2) == v) || ((x.o3 != 0) && (ivn(f, x.o3) == v)) {
+      ^ i
+    }
+    next = e + 2
+  }
+  ; the value of the first side, in a vreg of its own unless it is one already
+  $~ from s64 = 0
+  ? (x1.k == OP_MOV) && ((x2.op.n == 0) || (ivn(f, x1.o2) != v)) {
+    from = x1.o2
+  } : {
+    from = kint(f, ov_new(f, k, 0))
+    x1.o1 = from
+    vpush(out, x1)
+    ? (x1.k == OP_CONST) && (out.n > 1) {
+      ; a constant goes in front of the operation whose result is compared: its flags then serve
+      $ c %Ins = out.p[out.n - 2]
+      ? ((c.k == OP_BIN) || (c.k == OP_BINI)) && (ivn(f, c.o1) == ivn(f, x.o2)) {
+        out.p[out.n - 2] = x1
+        out.p[out.n - 1] = c
+      }
+    }
+  }
+  ? x2.op.n != 0 {
+    vpush(out, x2)
+  }
+  $~ o %Str = ivt(f, x.o1)
+  ? !yes {
+    o = se_not(o)
+  }
+  $~ how %Vec<s64> = vnew<s64>()
+  vpush(&how, ivitem(f, x.o4, 0))
+  ? x.o3 == 0 {
+    vpush(&how, ivitem(f, x.o4, 1))
+  } : {
+    vpush(&how, kint(f, 0))
+  }
+  vpush(&how, kstr(f, o))
+  vpush(out, ins_new("sel", kint(f, v), x.o2, x.o3, ktup(f, how), from))
+  vfree(&how)
+  ? L.p[next].k == OP_LABEL {
+    ; the next block began here without a jump: it still needs one
+    vpush(out, ins_new("jmp", kstr(f, to), 0, 0, 0, 0))
+  }
+  ^ next
+}
+
+@ opt_select (f *%Front, k s64, L *%Vec<%Ins>) v {
+  $~ again b = 1
+  * again {
+    again = 0
+    $~ refs %SMap<s64> = smnew<s64>()
+    ru_refs(f, L, &refs)
+    $~ out %Vec<%Ins> = vnew<%Ins>()
+    vreserve(&out, L.n + 8)
+    $~ i s64 = 0
+    * i < L.n {
+      ? L.p[i].k == OP_BRC {
+        $ next s64 = se_choice(f, k, L, i, &refs, &out)
+        ? next != i {
+          again = 1
+          i = next
+          *>
+        }
+      }
+      vpush(&out, L.p[i])
+      i += 1
+    }
+    smfree(&refs)
+    opt_adopt(L, &out)
+  }
+  ^
+}

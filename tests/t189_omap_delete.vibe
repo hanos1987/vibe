@@ -1,0 +1,45 @@
+; coll.vibe: keys are deleted from an ordered map or set before it grows. The index was then twice the number of keys
+; that were left, and with a size that is not a power of two a search could go round a few slots for ever
+; out: wrong=0
+; out: keys=23658
+<<"coll.vibe"
+
+@ key (buf *u8, j s64) %Str {
+  buf[0] = `k
+  buf[1] = u8(48 + (j / 100))
+  buf[2] = u8(48 + ((j / 10) % 10))
+  buf[3] = u8(48 + (j % 10))
+  ^ %Str{ p: buf, n: 4 }
+}
+
+@! () s64 {
+  $~ buf [4]u8
+  $~ wrong s64 = 0
+  $~ keys s64 = 0
+  * n 1 61 {
+    $~ m %OMap<s64> = omnew<s64>()
+    * j 0 n {
+      omset(&m, key(&buf[0], j), j)
+    }
+    * j 0 (n / 5) {
+      omdel(&m, key(&buf[0], j * 5))
+    }
+    * j n 400 {
+      omset(&m, key(&buf[0], j), j)
+    }
+    * j 0 400 {
+      $ gone b = (j < ((n / 5) * 5)) && ((j % 5) == 0)
+      ? omhas(&m, key(&buf[0], j)) == gone {
+        wrong += 1
+      }
+      ? !gone && (omget(&m, key(&buf[0], j), -1) != j) {
+        wrong += 1
+      }
+    }
+    keys += omlen(&m)
+    omfree(&m)
+  }
+  \print("wrong={}\n", wrong)
+  \print("keys={}\n", keys)
+  ^ 0
+}

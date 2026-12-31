@@ -49,7 +49,6 @@ $$ W_I64_CONST s64 = 0x42
 $$ W_F32_CONST s64 = 0x43
 $$ W_F64_CONST s64 = 0x44
 
-$$ W_I32_EQ s64 = 0x46
 $$ W_I32_NE s64 = 0x47
 $$ W_I32_LT_U s64 = 0x49
 $$ W_I32_ADD s64 = 0x6A

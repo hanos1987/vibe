@@ -1,0 +1,25 @@
+<<"std.vibe"
+@! () s64 {
+  $ n = 1000000
+  $ x = *f32(mm(n * 4))
+  $ y = *f32(mm(n * 4))
+  * i 0 n {
+    x[i] = f32(i % 100) / 100.0
+    y[i] = f32(i % 73) / 100.0
+  }
+  $~ total f32 = 0.0
+  * r 0 150 {
+    $~ dot f32 = 0.0
+    * i 0 n {
+      dot += x[i] * y[i]
+      y[i] += 0.001 * x[i]
+    }
+    total += dot
+  }
+  $~ ysum f32 = 0.0
+  * i 0 n {
+    ysum += y[i]
+  }
+  pnl(s64(total + ysum))
+  ^ 0
+}

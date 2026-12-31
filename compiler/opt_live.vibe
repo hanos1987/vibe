@@ -1,0 +1,223 @@
+; opt_live.vibe: native only passes that find what is needed and drop the rest.
+; Included by opt.vibe; opt_all (opt_inline.vibe) calls them.
+;
+;   opt_dead_pars(f) v    a parameter that nothing needs goes away, with its argument in every call
+;   opt_sweep(f, k, L) v  drop the pure instructions whose results are not needed
+;
+; opt_dce drops a result nothing reads. A counter that only steps itself, or a parameter that is
+; only handed on to the next call of the same function, is read, so it stays there. Here a value is
+; needed only when a store, a branch, a call, a ret or another needed value reads it.
+
+<<"heap.vibe"
+<<"coll.vibe"
+<<"opt_util.vibe"
+<<"opt_tail.vibe"
+
+; the vregs a run needs so far (live), those whose definitions are still to be looked at (work), and
+; the instructions that define each vreg (first per vreg, next per instruction; -1 ends a chain)
+%Need { live %Vec<s64>, work %Vec<s64>, first %Vec<s64>, next %Vec<s64> }
+
+@ nd_free (d *%Need) v {
+  vfree(&d.live)
+  vfree(&d.work)
+  vfree(&d.first)
+  vfree(&d.next)
+  ^
+}
+
+@ nd_want (d *%Need, v s64) v {
+  ? d.live.p[v] == 0 {
+    d.live.p[v] = 1
+    vpush(&d.work, v)
+  }
+  ^
+}
+
+; the vregs that the run L of function k needs. With own set, an argument of a call to k itself is
+; needed only when its parameter is.
+@ opt_needs (f *%Front, k s64, L *%Vec<%Ins>, own b) %Need {
+  $ nv s64 = f.funcs.p[k].nvreg
+  $~ d %Need = %Need{ live: ivec(nv, 0), work: vnew<s64>(), first: ivec(nv, -1), next: ivec(L.n, -1) }
+  $~ uv %Vec<s64> = vnew<s64>()
+  $~ selfs %Vec<s64> = vnew<s64>()
+  * i 0 L.n {
+    uv.n = 0
+    defs_of(f, L.p[i], &uv)
+    ? uv.n > 0 {
+      d.next.p[i] = d.first.p[uv.p[0]]
+      d.first.p[uv.p[0]] = i
+    }
+    ? opt_pure(L.p[i].k) {
+      *>
+    }
+    ? own && opt_self_call(f, k, L.p[i]) {
+      vpush(&selfs, i)
+      *>
+    }
+    uv.n = 0
+    uses_of(f, L.p[i], &uv)
+    * j 0 uv.n {
+      nd_want(&d, uv.p[j])
+    }
+  }
+  * d.work.n > 0 {
+    $ v s64 = vpop(&d.work)
+    $~ i s64 = d.first.p[v]
+    * i != -1 {
+      ? opt_pure(L.p[i].k) {
+        uv.n = 0
+        uses_of(f, L.p[i], &uv)
+        * j 0 uv.n {
+          nd_want(&d, uv.p[j])
+        }
+      }
+      i = d.next.p[i]
+    }
+    ? selfs.n > 0 {
+      * q 0 f.funcs.p[k].pars.n {
+        ? ivn(f, f.funcs.p[k].pars.p[q].home) == v {
+          * j 0 selfs.n {
+            nd_want(&d, ivn(f, ivitem(f, L.p[selfs.p[j]].o3, q)))
+          }
+        }
+      }
+    }
+  }
+  vfree(&uv)
+  vfree(&selfs)
+  ^ d
+}
+
+@ opt_sweep (f *%Front, k s64, L *%Vec<%Ins>) v {
+  $~ d %Need = opt_needs(f, k, L, 0)
+  $~ dv %Vec<s64> = vnew<s64>()
+  $~ w s64 = 0
+  * i 0 L.n {
+    $~ keep b = 1
+    ? opt_pure(L.p[i].k) {
+      dv.n = 0
+      defs_of(f, L.p[i], &dv)
+      keep = (dv.n == 0) || (d.live.p[dv.p[0]] == 1)
+    }
+    ? keep {
+      L.p[w] = L.p[i]
+      w += 1
+    }
+  }
+  L.n = w
+  vfree(&dv)
+  nd_free(&d)
+  ^
+}
+
+; can function k lose a parameter: every parameter has a vreg, and no raw machine code reads one
+@ opt_pars_plain (f *%Front, k s64) b {
+  * q 0 f.funcs.p[k].pars.n {
+    ? ivk(f, f.funcs.p[k].pars.p[q].home) != IV_INT {
+      ^ 0
+    }
+  }
+  $ i0 s64 = f.funcs.p[k].i0
+  $ i1 s64 = f.funcs.p[k].i1
+  * i i0 i1 {
+    ? (f.ins.p[i].k == OP_RAWBYTES) || ((f.ins.p[i].k == OP_INTR) && seq(ivt(f, f.ins.p[i].o2), "clone")) {
+      ^ 0
+    }
+  }
+  ^ k != f.entry
+}
+
+; the list at pool index t without the items whose flag, from gone.p[at] on, is set
+@ opt_without (f *%Front, t s64, gone *%Vec<s64>, at s64) s64 {
+  $~ items %Vec<s64> = vnew<s64>()
+  * q 0 ivlen(f, t) {
+    ? gone.p[at + q] == 0 {
+      vpush(&items, ivitem(f, t, q))
+    }
+  }
+  $ r s64 = klist(f, items)
+  vfree(&items)
+  ^ r
+}
+
+; Every call of a function must be in sight for its parameters to change: a function whose address is
+; taken, or that some call gives another number of arguments, keeps them all.
+@ opt_dead_pars (f *%Front) v {
+  $~ byname %SMap<s64> = smnew<s64>()
+  $~ fixed %Vec<s64> = ivec(f.funcs.n, 0)
+  * k 0 f.funcs.n {
+    $ o s64 = smget(&byname, f.funcs.p[k].name, -1)
+    ? o != -1 {
+      fixed.p[o] = 1
+      fixed.p[k] = 1
+    }
+    smset(&byname, f.funcs.p[k].name, k)
+  }
+  * i 0 f.ins.n {
+    $ x %Ins = f.ins.p[i]
+    ? (x.k == OP_CALL) || (x.k == OP_LEAF) {
+      $ t s64 = smget(&byname, ivt(f, x.o2), -1)
+      ? (t != -1) && ((x.k == OP_LEAF) || (ivlen(f, x.o3) != f.funcs.p[t].pars.n)) {
+        fixed.p[t] = 1
+      }
+    }
+  }
+  ; gone has the dead parameters of all functions as flags, from gat.p[k] for function k
+  $~ gone %Vec<s64> = vnew<s64>()
+  $~ gat %Vec<s64> = ivec(f.funcs.n, -1)
+  $~ L %Vec<%Ins> = vnew<%Ins>()
+  * k 0 f.funcs.n {
+    ? (fixed.p[k] == 1) || (f.funcs.p[k].pars.n == 0) || !opt_pars_plain(f, k) {
+      *>
+    }
+    L.n = 0
+    $ i0 s64 = f.funcs.p[k].i0
+    $ i1 s64 = f.funcs.p[k].i1
+    * i i0 i1 {
+      vpush(&L, f.ins.p[i])
+    }
+    $~ d %Need = opt_needs(f, k, &L, 1)
+    $ at s64 = gone.n
+    $~ any b = 0
+    * q 0 f.funcs.p[k].pars.n {
+      $ dead b = d.live.p[ivn(f, f.funcs.p[k].pars.p[q].home)] == 0
+      vpush(&gone, s64(dead))
+      any = any || dead
+    }
+    ? any {
+      gat.p[k] = at
+    } : {
+      gone.n = at
+    }
+    nd_free(&d)
+  }
+  ? gone.n > 0 {
+    * i 0 f.ins.n {
+      ? f.ins.p[i].k == OP_CALL {
+        $ t s64 = smget(&byname, ivt(f, f.ins.p[i].o2), -1)
+        ? (t != -1) && (gat.p[t] != -1) {
+          ; o3 has the arguments and o4 their float flags
+          f.ins.p[i].o3 = opt_without(f, f.ins.p[i].o3, &gone, gat.p[t])
+          f.ins.p[i].o4 = opt_without(f, f.ins.p[i].o4, &gone, gat.p[t])
+        }
+      }
+    }
+    * k 0 f.funcs.n {
+      ? gat.p[k] != -1 {
+        $~ keep %Vec<%Par> = vnew<%Par>()
+        * q 0 f.funcs.p[k].pars.n {
+          ? gone.p[gat.p[k] + q] == 0 {
+            vpush(&keep, f.funcs.p[k].pars.p[q])
+          }
+        }
+        f.funcs.p[k].pars = keep
+      }
+    }
+  }
+  smfree(&byname)
+  vfree(&fixed)
+  vfree(&gone)
+  vfree(&gat)
+  vfree(&L)
+  ^
+}

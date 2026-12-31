@@ -36,7 +36,7 @@ from .parser import ParseError
 from .lexer import LexError
 from .codegen import compile_program
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 USAGE = __doc__
 
@@ -180,7 +180,10 @@ def stdlib_dir():
     work without configuration.
     """
     env = os.environ.get("VIBE_LIB")
-    if env and os.path.isdir(env):
+    if env:
+        if not os.path.isdir(env):
+            sys.stderr.write("vibec: VIBE_LIB is not a folder: %s\n" % env)
+            sys.exit(2)
         return env
     here = os.path.dirname(os.path.abspath(__file__))
     for cand in (os.path.join(here, "stdlib"),

@@ -1,0 +1,40 @@
+; jobs.vibe: jobs_run comes back when no job of a pass can start: one job alone, more jobs than
+; slots, and the last of several (it once waited for ever, with nothing left to wait for)
+; out: one -2
+; out: five -2 -2 -2 -2 -2
+; out: last 0 -2
+; exit: 0
+<<"heap.vibe"
+<<"jobs.vibe"
+
+@ job (a *%Str, n s64) %Cmd {
+  ^ %Cmd{ argv: a, nargv: n, envs: *%Str(0), nenvs: 0, cwd: "", timeout_ms: 0 }
+}
+
+@! () s64 {
+  ; if it hangs, the alarm ends the test at once
+  \37(20)
+  $~ no [1]%Str
+  no[0] = "vibe-no-such-program"
+  $~ yes [1]%Str
+  yes[0] = "true"
+  $~ c [5]%Cmd
+  * i 0 5 {
+    c[i] = job(&no[0], 1)
+  }
+  $~ r [5]%JobRes
+  ?? jobs_run(&c[0], 1, 4, &r[0]) {
+    |Ok(z) { \print("one {}\n", r[0].spawn_err) }
+    |Err(e) { \print("error {}\n", e) }
+  }
+  ?? jobs_run(&c[0], 5, 2, &r[0]) {
+    |Ok(z) { \print("five {} {} {} {} {}\n", r[0].spawn_err, r[1].spawn_err, r[2].spawn_err, r[3].spawn_err, r[4].spawn_err) }
+    |Err(e) { \print("error {}\n", e) }
+  }
+  c[0] = job(&yes[0], 1)
+  ?? jobs_run(&c[0], 2, 1, &r[0]) {
+    |Ok(z) { \print("last {} {}\n", r[0].spawn_err, r[1].spawn_err) }
+    |Err(e) { \print("error {}\n", e) }
+  }
+  ^ 0
+}

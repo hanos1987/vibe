@@ -1,0 +1,116 @@
+; values nothing needs: parameters only handed on, counters only stepped, dead arguments with side
+; effects, a function whose address is taken, and two functions that hand a parameter to each other
+; out: 1023
+; out: 15
+; out: 63
+; out: 42
+; out: 107
+; out: 25
+; out: 5050
+; out: 12
+; out: 27
+; out: 91
+<<"std.vibe"
+
+$~ hits s64 = 0
+
+@ hit (x s64) s64 {
+  hits += 1
+  ^ x
+}
+
+; from, to and via are only ever passed on
+@ hanoi (n s64, from s64, to s64, via s64) s64 {
+  ? n == 0 {
+    ^ 0
+  }
+  ^ hanoi(n - 1, from, via, to) + 1 + hanoi(n - 1, via, to, from)
+}
+
+; tag is only passed on, but making it has an effect
+@ walk (n s64, tag s64) s64 {
+  ? n == 0 {
+    ^ 0
+  }
+  ^ n + walk(n - 1, hit(tag + 1))
+}
+
+; b2 looks passed on, but it reaches the result through a
+@ swap (n s64, a s64, b2 s64) s64 {
+  ? n == 0 {
+    ^ a
+  }
+  $ r s64 = swap(n - 1, b2, a)
+  ^ r
+}
+
+; the address is taken: the unused parameter stays
+@ pick (x s64, unused s64, y s64) s64 {
+  ^ x + y
+}
+
+@ even (n s64, junk s64) s64 {
+  ? n == 0 {
+    ^ 1
+  }
+  ^ odd(n - 1, junk + 1)
+}
+
+@ odd (n s64, junk s64) s64 {
+  ? n == 0 {
+    ^ 0
+  }
+  ^ even(n - 1, junk * 3)
+}
+
+; more arguments than registers, two of them dead
+@ many (a s64, b2 s64, c s64, d s64, e s64, g s64, h s64, i2 s64) s64 {
+  ? a == 0 {
+    ^ g + i2
+  }
+  ^ many(a - 1, c, b2, d, e, g + 1, h, i2 + d)
+}
+
+; dead and live parameters of both kinds, in both orders
+@ mixed (n s64, dead1 f64, x f64, dead2 s64, y s64, z f64) s64 {
+  ? n == 0 {
+    ^ s64(x * 2.0) + y + s64(z)
+  }
+  ^ mixed(n - 1, dead1 * 2.0, x + 1.5, dead2 + 7, y + 2, z)
+}
+
+@ mixed2 (dead1 s64, x f64, n s64, dead2 f64, z f64) f64 {
+  ? n == 0 {
+    ^ x - z
+  }
+  $ r f64 = mixed2(dead1 + 1, x * 2.0, n - 1, dead2 + 1.0, z + 1.0)
+  ^ r + 1.0
+}
+
+; turns is stepped and never read; the division result is not used
+@ sum (n s64) s64 {
+  $~ s s64 = 0
+  $~ turns s64 = 0
+  $~ i s64 = 1
+  * i <= n {
+    turns = turns + i
+    s += i
+    i += 1
+  }
+  ^ s
+}
+
+@! () s64 {
+  pnl(hanoi(10, 1, 3, 2))
+  pnl(walk(5, 9))
+  pnl(((hits + 1) * 10) + swap(3, 9, 3))
+  $ fp @(s64, s64, s64) s64 = @pick
+  pnl(fp(40, 7, 2))
+  pnl(fp(100, 1, 3) + pick(1, 2, 3))
+  pnl(many(3, 1, 2, 4, 5, 6, 7, 4))
+  pnl(sum(100))
+  pnl((even(10, 0) * 12) + even(7, 0))
+  pnl(mixed(3, 9.0, 1.0, 5, 3, 7.0))
+  pnl(s64(mixed2(1, 12.0, 3, 0.5, 5.0)))
+  ^ 0
+}

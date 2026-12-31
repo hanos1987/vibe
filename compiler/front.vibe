@@ -775,12 +775,6 @@
 
 ; ---- helpers the passes share --------------------------------------------------
 
-; does a value of this type travel in an xmm register (isfp)
-@ isfp (f *%Front, t s64) b {
-  $ k s64 = f.tys.p[t].k
-  ^ (k == TY_FLOAT) || (k == TY_VEC)
-}
-
 ; does evaluating expression e have an effect: a call, a syscall, an intrinsic or a try, at
 ; any depth through a node or a list of nodes (has_side_effects; tuples are not looked into)
 @ has_side_effects (a *%Ast, n s64) b {
@@ -1246,34 +1240,62 @@
   ^ 0
 }
 
+; is d a global that holds a function pointer
+@ fe_ptr_global (a *%Ast, d s64) b {
+  ? a.nodes.p[d].kind != K_GLOBAL {
+    ^ 0
+  }
+  $ ty s64 = nd_val(a, d, "ty")
+  ^ (a.vals.p[ty].k == V_NODE) && (a.nodes.p[a.vals.p[ty].n].kind == K_TFN)
+}
+
 ; the declarations, with their checks: names, types, $$ constants, globals and signatures
 ; (Front.collect)
 @ fe_collect (f *%Front) v {
   $ a *%Ast = f.ast
   f.shader = shader_used(a)
   ; a program's own declaration replaces a library one of the same name: the library's is
-  ; renamed to std.name, so nothing in the library can be in a program's way
+  ; renamed to std.name, so nothing in the library can be in a program's way. A global function
+  ; pointer is called like a function, so it replaces a library function too; @name in the program
+  ; then still means the library's, for only functions have addresses
   $~ mine %SMap<s64> = smnew<s64>()
+  $~ ptrs %SMap<s64> = smnew<s64>()
   * i 0 f.decls.n {
     $ d s64 = f.decls.p[i].node
     ? !a.nodes.p[d].std {
       smset(&mine, \fmt("{}:{}", a.nodes.p[d].kind, dn(a, d)), 1)
+      ? fe_ptr_global(a, d) {
+        smset(&ptrs, dn(a, d), 1)
+      }
     }
   }
   ? smlen(&mine) > 0 {
     $~ libn %Vec<s64> = vnew<s64>()
     $~ clash %SMap<s64> = smnew<s64>()
+    $~ refs %SMap<s64> = smnew<s64>()
     * i 0 f.decls.n {
       $ d s64 = f.decls.p[i].node
       ? a.nodes.p[d].std {
         vpush(&libn, d)
         ? smhas(&mine, \fmt("{}:{}", a.nodes.p[d].kind, dn(a, d))) {
           smset(&clash, dn(a, d), 1)
+        } : ? (a.nodes.p[d].kind == K_FN) && smhas(&ptrs, dn(a, d)) {
+          smset(&clash, dn(a, d), 1)
+          smset(&refs, dn(a, d), 1)
         }
       }
     }
     ? smlen(&clash) > 0 {
       nm_prefix(a, &libn, "std", &clash)
+    }
+    ? smlen(&refs) > 0 {
+      $~ own %Vec<s64> = vnew<s64>()
+      * i 0 f.decls.n {
+        ? !a.nodes.p[f.decls.p[i].node].std {
+          vpush(&own, f.decls.p[i].node)
+        }
+      }
+      nm_refs(a, &own, "std", &refs)
     }
   }
   ; the generic templates leave the list; they are used by name

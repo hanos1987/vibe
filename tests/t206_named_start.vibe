@@ -1,0 +1,56 @@
+; a function called start had the same labels in the machine code as the main program, so the jumps of one went into the
+; other and the program crashed. The loops and conditions here give both the same label numbers
+; out: start 236
+; out: again 66
+; out: value 7
+<<"std.vibe"
+<<"heap.vibe"
+
+; calls itself, so it stays a function of its own
+@ start (n s64) s64 {
+  $~ t = 0
+  * i 0 n {
+    ? (i & 1) == 1 {
+      t += start(i)
+    } : {
+      t += i
+    }
+  }
+  ^ t
+}
+
+; the names next to it
+@ start_ (n s64) s64 {
+  ? n < 1 {
+    ^ 0
+  }
+  ^ n + start_(n - 1)
+}
+
+@ _start (n s64) s64 {
+  ? n > 6 {
+    ^ n
+  }
+  ^ _start(n + 1)
+}
+
+@! () s64 {
+  $~ all = 0
+  * k 0 12 {
+    ? (k % 3) != 1 {
+      all += start(k)
+    }
+  }
+  \print("start {}\n", all)
+  $~ more = 0
+  * k 0 4 {
+    ? (k & 1) == 1 {
+      more += start_(k * 3)
+    } : {
+      more += start_(k)
+    }
+  }
+  \print("again {}\n", more + (start(4) * 3))
+  \print("value {}\n", _start(1))
+  ^ 0
+}

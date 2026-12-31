@@ -1,0 +1,547 @@
+; opt_tail.vibe: native only passes for recursion and branch layout.
+; Included by opt.vibe; opt_all (opt_inline.vibe) calls them when it makes native code.
+;
+;   opt_tailrec(f) v        a function whose last act is to call itself becomes a loop. The call may
+;                           feed one last + * | or ^ on integers: an accumulator then carries it.
+;   opt_selfinline(f) v     a function that still calls itself is inlined into itself, level by
+;                           level, up to a size limit
+;   opt_layout(f, L) v      a jump back to a loop's test becomes a copy of the test, code that cannot
+;                           be reached goes away, and a block that only leaves moves next to where it goes
+;
+; Both recursion passes leave a function with stack slots alone: a slot's address could be held by
+; the outer call while the inner one runs.
+
+<<"heap.vibe"
+<<"coll.vibe"
+<<"opt_util.vibe"
+
+$$ OPT_REC_LEVELS s64 = 8         ; how many times a body goes into itself at most
+$$ OPT_REC_ONE s64 = 400          ; the size limit with one self call: growth is linear
+$$ OPT_REC_MANY s64 = 120         ; with more, every level multiplies the calls
+$$ OPT_ROT_MAX s64 = 6            ; the longest loop test worth copying
+
+; a self call in tail position: the call at call, the last operation at op (-1 for none) with its
+; other operand oth, and the end of the run it replaces (a ret, or a jump to one)
+%TailSite { call s64, op s64, oth s64, end s64 }
+
+@ opt_has (w *%Vec<s64>, x s64) b {
+  * k 0 w.n {
+    ? w.p[k] == x {
+      ^ 1
+    }
+  }
+  ^ 0
+}
+
+; ---- tail calls ----------------------------------------------------------------------
+
+@ opt_self_call (f *%Front, k s64, x %Ins) b {
+  ^ (x.k == OP_CALL) && seq(ivt(f, x.o2), f.funcs.p[k].name)
+}
+
+; may the operation be regrouped: (a op b) op c is a op (b op c) for wrapping integers
+@ opt_regroups (f *%Front, x %Ins) b {
+  $ ty s64 = ivty(f, x.o5)
+  ? (x.k != OP_BIN) || (ty < 0) || (f.tys.p[ty].k != TY_INT) {
+    ^ 0
+  }
+  $ o %Str = ivt(f, x.o2)
+  ^ seq(o, "+") || seq(o, "*") || seq(o, "|") || seq(o, "^")
+}
+
+; an operation that may run after the next turn's call in place of before it: no memory, no trap
+@ opt_moves_free (f *%Front, x %Ins) b {
+  ? (x.k == OP_LOAD) || (x.k == OP_LOADD) || (x.k == OP_LOADX) || !opt_pure(x.k) {
+    ^ 0
+  }
+  ^ (x.k != OP_BIN) || !(seq(ivt(f, x.o2), "/") || seq(ivt(f, x.o2), "%"))
+}
+
+; the pool index a ret at i gives back, or a jump at i to a block that is only a ret; -1 if i is
+; neither. The lat map holds each label's place.
+@ opt_ret_at (f *%Front, L *%Vec<%Ins>, lat *%SMap<s64>, i s64) s64 {
+  ? L.p[i].k == OP_RET {
+    ^ L.p[i].o1
+  }
+  ? L.p[i].k != OP_JMP {
+    ^ -1
+  }
+  $~ j s64 = smget(lat, ivt(f, L.p[i].o1), L.n)
+  * (j < L.n) && (L.p[j].k == OP_LABEL) {
+    j += 1
+  }
+  ? (j < L.n) && (L.p[j].k == OP_RET) {
+    ^ L.p[j].o1
+  }
+  ^ -1
+}
+
+; Does the run after the self call at c, up to the return of rv at e, do nothing but pass the result
+; on, through at most one regroupable operation? The result's copies are followed forwards.
+@ opt_tail_site (f *%Front, L *%Vec<%Ins>, c s64, e s64, rv s64) %TailSite {
+  $ no %TailSite = %TailSite{ call: -1, op: -1, oth: 0, end: e }
+  ? L.p[c].o1 == 0 {
+    ? (rv == 0) && (e == (c + 1)) {
+      ^ %TailSite{ call: c, op: -1, oth: 0, end: e }
+    }
+    ^ no
+  }
+  ? rv == 0 {
+    ^ no
+  }
+  $~ cur s64 = ivn(f, L.p[c].o1)
+  $~ op s64 = -1
+  $~ oth s64 = 0
+  $~ uv %Vec<s64> = vnew<s64>()
+  $~ dv %Vec<s64> = vnew<s64>()
+  ~ vfree(&uv)
+  ~ vfree(&dv)
+  $ first s64 = c + 1
+  * i first e {
+    $ x %Ins = L.p[i]
+    uv.n = 0
+    dv.n = 0
+    uses_of(f, x, &uv)
+    defs_of(f, x, &dv)
+    $~ reads s64 = 0
+    * q 0 uv.n {
+      ? uv.p[q] == cur {
+        reads += 1
+      }
+    }
+    ? reads == 0 {
+      ; the operand that waits for the result must not change, nor the result itself
+      ? !opt_moves_free(f, x) || (dv.n != 1) || (dv.p[0] == cur) || ((op != -1) && (dv.p[0] == ivn(f, oth))) {
+        ^ no
+      }
+    } : ? (x.k == OP_MOV) {
+      cur = dv.p[0]
+    } : ? (op == -1) && (reads == 1) && opt_regroups(f, x) {
+      op = i
+      oth = x.o3
+      ? ivn(f, x.o3) == cur {
+        oth = x.o4
+      }
+      cur = dv.p[0]
+    } : {
+      ^ no
+    }
+  }
+  ? cur != ivn(f, rv) {
+    ^ no
+  }
+  ^ %TailSite{ call: c, op: op, oth: oth, end: e }
+}
+
+; every self call of L in tail position, in order
+@ opt_tail_sites (f *%Front, k s64, L *%Vec<%Ins>, out *%Vec<%TailSite>) v {
+  $~ lat %SMap<s64> = smnew<s64>()
+  * i 0 L.n {
+    ? L.p[i].k == OP_LABEL {
+      smset(&lat, ivt(f, L.p[i].o1), i)
+    }
+  }
+  $~ c s64 = -1
+  * i 0 L.n {
+    ? opt_self_call(f, k, L.p[i]) {
+      c = i
+    } : ? (L.p[i].k == OP_LABEL) || (L.p[i].k == OP_CALL) || (L.p[i].k == OP_CALLI) {
+      c = -1
+    } : ? c != -1 {
+      $ rv s64 = opt_ret_at(f, L, &lat, i)
+      ? rv != -1 {
+        $ t %TailSite = opt_tail_site(f, L, c, i, rv)
+        ? t.call != -1 {
+          vpush(out, t)
+        }
+        c = -1
+      }
+    }
+  }
+  smfree(&lat)
+  ^
+}
+
+; can function k be looped: no stack slot, no raw machine code, and every parameter in a vreg
+@ opt_tail_able (f *%Front, k s64) b {
+  ? f.funcs.p[k].nslot != 0 {
+    ^ 0
+  }
+  * q 0 f.funcs.p[k].pars.n {
+    ? ivk(f, f.funcs.p[k].pars.p[q].home) != IV_INT {
+      ^ 0
+    }
+  }
+  $~ self b = 0
+  $ i0 s64 = f.funcs.p[k].i0
+  $ i1 s64 = f.funcs.p[k].i1
+  * i i0 i1 {
+    $ x %Ins = f.ins.p[i]
+    ? (x.k == OP_RAWBYTES) || ((x.k == OP_INTR) && seq(ivt(f, x.o2), "clone")) {
+      ^ 0
+    }
+    self = self || (opt_self_call(f, k, x) && (ivlen(f, x.o3) == f.funcs.p[k].pars.n))
+  }
+  ^ self
+}
+
+; the parameters take the values of a call's arguments. They are written after every argument is
+; read: an argument that is itself a parameter, or can change before then, goes through a copy.
+@ opt_tail_args (f *%Front, k s64, call %Ins, cnt *%Vec<s64>, out *%Vec<%Ins>, sets *%Vec<%Ins>) v {
+  sets.n = 0
+  * q 0 ivlen(f, call.o3) {
+    $ home s64 = f.funcs.p[k].pars.p[q].home
+    $ a s64 = ivitem(f, call.o3, q)
+    $ av s64 = ivn(f, a)
+    ? av == ivn(f, home) {
+      *>
+    }
+    $~ isp b = 0
+    * r 0 f.funcs.p[k].pars.n {
+      isp = isp || (ivn(f, f.funcs.p[k].pars.p[r].home) == av)
+    }
+    ? isp || (cnt.p[av] != 1) {
+      $ t s64 = ov_new(f, k, f.vfl.p[f.funcs.p[k].vbase + av] == 1)
+      f.vvt.p[f.funcs.p[k].vbase + t] = f.vvt.p[f.funcs.p[k].vbase + av]
+      vpush(out, ins_new("mov", kint(f, t), a, 0, 0, 0))
+      vpush(sets, ins_new("mov", home, kint(f, t), 0, 0, 0))
+    } : {
+      vpush(sets, ins_new("mov", home, a, 0, 0, 0))
+    }
+  }
+  ^
+}
+
+; rewrite the sites of function k as jumps to its start. acc is the accumulator (-1 when no site has
+; a last operation), kind the operation it uses; every value given back is then combined with it.
+@ opt_tail_loop (f *%Front, k s64, L *%Vec<%Ins>, sites *%Vec<%TailSite>, out *%Vec<%Ins>) v {
+  $~ cnt %Vec<s64> = ivec(0, 0)
+  $ counts %Vec<s64> = opt_defcnt(f, k, L)
+  * v 0 counts.n {
+    vpush(&cnt, counts.p[v])
+  }
+  $~ sets %Vec<%Ins> = vnew<%Ins>()
+  $~ acc s64 = -1
+  $~ kind %Ins = ins_new("", 0, 0, 0, 0, 0)
+  * s 0 sites.n {
+    ? (acc == -1) && (sites.p[s].op != -1) {
+      kind = L.p[sites.p[s].op]
+      acc = ov_new(f, k, 0)
+      vpush(out, ins_new("const", kint(f, acc), kint(f, s64(seq(ivt(f, kind.o2), "*"))), 0, 0, 0))
+    }
+  }
+  $ head s64 = kstr(f, \fmt(".tail_{}", f.funcs.p[k].name))
+  vpush(out, ins_new("label", head, 0, 0, 0, 0))
+  $~ s s64 = 0
+  $~ i s64 = 0
+  * i < L.n {
+    $ x %Ins = L.p[i]
+    ? (s < sites.n) && (sites.p[s].call == i) {
+      $ t %TailSite = sites.p[s]
+      s += 1
+      $~ same b = 1
+      ? t.op != -1 {
+        same = seq(ivt(f, L.p[t.op].o2), ivt(f, kind.o2)) && (ivty(f, L.p[t.op].o5) == ivty(f, kind.o5))
+      }
+      ? same {
+        opt_tail_args(f, k, x, &cnt, out, &sets)
+        ; the parameters go first when the last operation reads none: a step then writes its own vreg
+        $ early b = (t.op == -1) || !opt_reads_par(f, k, L, i + 1, t.op)
+        ? early {
+          * j 0 sets.n {
+            vpush(out, sets.p[j])
+          }
+          sets.n = 0
+        }
+        ? t.op != -1 {
+          ; what else ran between the call and the operation makes the other operand
+          $ first s64 = i + 1
+          * j first t.op {
+            ? L.p[j].k != OP_MOV {
+              vpush(out, L.p[j])
+            } : ? !opt_from_call(f, L, i, j) {
+              vpush(out, L.p[j])
+            }
+          }
+          vpush(out, ins_new("bin", kint(f, acc), kind.o2, kint(f, acc), t.oth, kind.o5))
+        }
+        * j 0 sets.n {
+          vpush(out, sets.p[j])
+        }
+        vpush(out, ins_new("jmp", head, 0, 0, 0, 0))
+        i = t.end + 1
+        *>
+      }
+    }
+    ? (x.k == OP_RET) && (acc != -1) && (x.o1 != 0) {
+      $ r s64 = kint(f, ov_new(f, k, 0))
+      vpush(out, ins_new("bin", r, kind.o2, kint(f, acc), x.o1, kind.o5))
+      vpush(out, ins_new("ret", r, x.o2, x.o3, x.o4, x.o5))
+    } : {
+      vpush(out, x)
+    }
+    i += 1
+  }
+  vfree(&cnt)
+  vfree(&sets)
+  ^
+}
+
+; does an instruction from lo to hi of L read a parameter of function k
+@ opt_reads_par (f *%Front, k s64, L *%Vec<%Ins>, lo s64, hi s64) b {
+  $~ uv %Vec<s64> = vnew<s64>()
+  $~ hit b = 0
+  * i lo (hi + 1) {
+    uses_of(f, L.p[i], &uv)
+  }
+  * q 0 f.funcs.p[k].pars.n {
+    hit = hit || opt_has(&uv, ivn(f, f.funcs.p[k].pars.p[q].home))
+  }
+  vfree(&uv)
+  ^ hit
+}
+
+; is the copy at j a copy of the result of the call at c (through other copies)
+@ opt_from_call (f *%Front, L *%Vec<%Ins>, c s64, j s64) b {
+  $~ v s64 = ivn(f, L.p[j].o2)
+  $~ i s64 = j - 1
+  * i > c {
+    ? (L.p[i].k == OP_MOV) && (ivn(f, L.p[i].o1) == v) {
+      v = ivn(f, L.p[i].o2)
+    }
+    i -= 1
+  }
+  ^ v == ivn(f, L.p[c].o1)
+}
+
+@ opt_tailrec (f *%Front) v {
+  $~ L %Vec<%Ins> = vnew<%Ins>()
+  $~ out %Vec<%Ins> = vnew<%Ins>()
+  $~ sites %Vec<%TailSite> = vnew<%TailSite>()
+  * k 0 f.funcs.n {
+    ? !opt_tail_able(f, k) {
+      *>
+    }
+    L.n = 0
+    $ i0 s64 = f.funcs.p[k].i0
+    $ i1 s64 = f.funcs.p[k].i1
+    * i i0 i1 {
+      vpush(&L, f.ins.p[i])
+    }
+    sites.n = 0
+    opt_tail_sites(f, k, &L, &sites)
+    ? sites.n == 0 {
+      *>
+    }
+    reloc_fn(f, k)
+    out.n = 0
+    opt_tail_loop(f, k, &L, &sites, &out)
+    opt_put_run(f, k, &out)
+  }
+  vfree(&L)
+  vfree(&out)
+  vfree(&sites)
+  ^
+}
+
+; the instructions of out become function k's run, at the end of the pool
+@ opt_put_run (f *%Front, k s64, out *%Vec<%Ins>) v {
+  f.funcs.p[k].i0 = f.ins.n
+  * q 0 out.n {
+    vpush(&f.ins, out.p[q])
+  }
+  f.funcs.p[k].i1 = f.ins.n
+  ^
+}
+
+; ---- a function inside itself ----------------------------------------------------------
+
+@ opt_selfinline (f *%Front) v {
+  $~ body %Vec<%Ins> = vnew<%Ins>()
+  $~ L %Vec<%Ins> = vnew<%Ins>()
+  $~ out %Vec<%Ins> = vnew<%Ins>()
+  $~ kc %Vec<s64> = vnew<s64>()
+  $~ serial s64 = 0
+  * k 0 f.funcs.n {
+    ? (f.funcs.p[k].nslot != 0) || !f.funcs.p[k].calls {
+      *>
+    }
+    body.n = 0
+    $~ ncall s64 = 0
+    $~ known b = 1
+    $ i0 s64 = f.funcs.p[k].i0
+    $ i1 s64 = f.funcs.p[k].i1
+    * i i0 i1 {
+      vpush(&body, f.ins.p[i])
+      known = known && opt_known_op(f.ins.p[i].k)
+      ? opt_self_call(f, k, f.ins.p[i]) {
+        ncall += 1
+      }
+    }
+    ? (ncall == 0) || !known {
+      *>
+    }
+    $~ limit s64 = OPT_REC_MANY
+    ? ncall == 1 {
+      limit = OPT_REC_ONE
+    }
+    reloc_fn(f, k)
+    $ fr %IFn = f.funcs.p[k]
+    $ sp %Snap = %Snap{ kf: k, i0: 0, i1: body.n, calls: fr.calls, vbase: fr.vbase, nvreg: fr.nvreg, sbase: fr.sbase, nslot: 0, name: fr.name }
+    L.n = 0
+    * i 0 body.n {
+      vpush(&L, body.p[i])
+    }
+    kc.n = 0
+    $~ open s64 = ncall
+    $~ level s64 = 0
+    * (level < OPT_REC_LEVELS) && ((L.n + (open * body.n)) <= limit) {
+      out.n = 0
+      * i 0 L.n {
+        ? opt_self_call(f, k, L.p[i]) {
+          serial += 1
+          opt_splice(f, k, L.p[i], &body, sp, OPT_REC_SERIAL + serial, &out, &kc)
+        } : {
+          vpush(&out, L.p[i])
+        }
+      }
+      L.n = 0
+      * i 0 out.n {
+        vpush(&L, out.p[i])
+      }
+      open = open * ncall
+      level += 1
+    }
+    ? level > 0 {
+      opt_put_run(f, k, &L)
+    }
+  }
+  vfree(&body)
+  vfree(&L)
+  vfree(&out)
+  vfree(&kc)
+  ^
+}
+
+; the splice numbers of opt_selfinline start here, clear of opt_inline's, so labels stay unique
+$$ OPT_REC_SERIAL s64 = 1000000000
+
+; ---- branch layout ---------------------------------------------------------------------
+
+@ opt_ends_block (k s64) b {
+  ^ (k == OP_JMP) || (k == OP_RET) || (k == OP_BR) || (k == OP_BRC) || (k == OP_FBRC) || (k == OP_TRAP)
+}
+
+; the end of a loop test that starts at the label at h: the index of its two-way branch, when at
+; most OPT_ROT_MAX pure operations come before it; -1 otherwise
+@ opt_test_end (f *%Front, L *%Vec<%Ins>, h s64) s64 {
+  $~ n s64 = 0
+  $ lo s64 = h + 1
+  * i lo L.n {
+    $ c s64 = L.p[i].k
+    ? (c == OP_BR) || (c == OP_BRC) || (c == OP_FBRC) {
+      ^ i
+    }
+    ? c != OP_LABEL {
+      n += 1
+      ? !opt_pure(c) || (n > OPT_ROT_MAX) {
+        ^ -1
+      }
+    }
+  }
+  ^ -1
+}
+
+; A jump up to a loop's test becomes a copy of the test, so a turn takes one jump in place of two.
+; What follows a jump, a branch, a ret or a trap up to the next label is dropped, then opt_sink runs.
+@ opt_layout (f *%Front, L *%Vec<%Ins>) v {
+  $~ lat %SMap<s64> = smnew<s64>()
+  * i 0 L.n {
+    ? L.p[i].k == OP_LABEL {
+      smset(&lat, ivt(f, L.p[i].o1), i)
+    }
+  }
+  $~ out %Vec<%Ins> = vnew<%Ins>()
+  vreserve(&out, L.n + 16)
+  $~ dead b = 0
+  * i 0 L.n {
+    $ x %Ins = L.p[i]
+    dead = dead && (x.k != OP_LABEL)
+    ? dead {
+      *>
+    }
+    $~ last s64 = -1
+    $~ h s64 = i
+    ? x.k == OP_JMP {
+      h = smget(&lat, ivt(f, x.o1), i)
+      ? h < i {
+        last = opt_test_end(f, L, h)
+      }
+    }
+    ? last == -1 {
+      vpush(&out, x)
+    } : {
+      * j h (last + 1) {
+        ? L.p[j].k != OP_LABEL {
+          vpush(&out, L.p[j])
+        }
+      }
+    }
+    dead = opt_ends_block(x.k)
+  }
+  smfree(&lat)
+  opt_adopt(L, &out)
+  opt_sink(f, L)
+  ^
+}
+
+; block b of c, after the blocks that move in front of it (their jump to b is then not needed)
+@ opt_put_block (c *%Cfg, L *%Vec<%Ins>, sink *%Vec<s64>, b s64, out *%Vec<%Ins>) v {
+  $ e s64 = c.be.p[b]
+  $~ from s64 = sink.p[b]
+  ? from != -1 {
+    opt_put_block(c, L, sink, from, out)
+    out.n -= 1
+  }
+  $ lo s64 = c.bs.p[b]
+  * i lo (e + 1) {
+    vpush(out, L.p[i])
+  }
+  ^
+}
+
+; A block that ends in a jump down to a block nothing falls into moves right in front of it. The way
+; out of a loop then lies after the loop: one jump less, and a value it makes is not live across the
+; loop's body in the order the registers are given out.
+@ opt_sink (f *%Front, L *%Vec<%Ins>) v {
+  $~ c %Cfg = cfg_build(f, L)
+  $~ sink %Vec<s64> = ivec(c.nb, -1)
+  $~ moved %Vec<s64> = ivec(c.nb, 0)
+  $~ any b = 0
+  * b 1 c.nb {
+    $ e s64 = c.be.p[b]
+    $ t s64 = c.sc.p[2 * b]
+    ? (L.p[e].k != OP_JMP) || (t <= (b + 1)) || (sink.p[t] != -1) {
+      *>
+    }
+    ? opt_ends_block(L.p[c.bs.p[b] - 1].k) && opt_ends_block(L.p[c.bs.p[t] - 1].k) {
+      sink.p[t] = b
+      moved.p[b] = 1
+      any = 1
+    }
+  }
+  ? any {
+    $~ out %Vec<%Ins> = vnew<%Ins>()
+    vreserve(&out, L.n)
+    * b 0 c.nb {
+      ? moved.p[b] == 0 {
+        opt_put_block(&c, L, &sink, b, &out)
+      }
+    }
+    opt_adopt(L, &out)
+  }
+  vfree(&sink)
+  vfree(&moved)
+  cfg_free(&c)
+  ^
+}

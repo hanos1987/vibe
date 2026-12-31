@@ -1,0 +1,46 @@
+<<"std.vibe"
+@ sort (a *s64, lo s64, hi s64) v {
+  ? lo >= hi {
+    ^
+  }
+  $ pivot = a[(lo + hi) / 2]
+  $~ i = lo
+  $~ j = hi
+  * i <= j {
+    * a[i] < pivot {
+      i += 1
+    }
+    * a[j] > pivot {
+      j -= 1
+    }
+    ? i <= j {
+      $ t = a[i]
+      a[i] = a[j]
+      a[j] = t
+      i += 1
+      j -= 1
+    }
+  }
+  ? lo < j {
+    sort(a, lo, j)
+  }
+  ? i < hi {
+    sort(a, i, hi)
+  }
+}
+@! () s64 {
+  $ n = 2000000
+  $ a = *s64(mm(n * 8))
+  $~ state u32 = 1
+  * i 0 n {
+    state = (state * 1664525) + 1013904223
+    a[i] = s64(state)
+  }
+  sort(a, 0, n - 1)
+  $~ sum u64 = 0
+  * i 0 n {
+    sum += u64(a[i]) * u64(i + 1)
+  }
+  pnl(s64(sum % 1000000007))
+  ^ 0
+}

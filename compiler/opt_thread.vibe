@@ -1,0 +1,267 @@
+; opt_thread.vibe: native only pass that takes the detour out of && and || in a condition.
+; Included by opt.vibe; opt_all (opt_inline.vibe) calls it first.
+;
+;   opt_thread(f, k, L) v   a label followed only by `br v X Y`, where every way to the label sets v
+;                           right before it jumps, goes away: each way branches to X or Y itself
+;
+; `a && b` leaves its value in a vreg v and meets at such a label, whether a or b decided. The way
+; from a knows that v is false there, so it can go to Y, and the way from b branches on b. The same
+; holds for `!a`, which branches on a with the labels the other way round, and for a function that was
+; put into its caller and whose result is only tested. As v is read nowhere else, nothing has to set
+; it any more.
+
+<<"heap.vibe"
+<<"coll.vibe"
+<<"opt_util.vibe"
+<<"opt_loop.vibe"
+<<"opt_tail.vibe"
+
+; the labels by name with a number each, and per label the instructions that may jump to it (a chain
+; in who and next; an instruction that was changed since may jump elsewhere now)
+%Ways { id %SMap<s64>, first %Vec<s64>, who %Vec<s64>, next %Vec<s64> }
+
+@ th_way (f *%Front, w *%Ways, label s64, i s64) v {
+  $~ n s64 = smget(&w.id, ivt(f, label), -1)
+  ? n == -1 {
+    n = w.first.n
+    smset(&w.id, ivt(f, label), n)
+    vpush(&w.first, -1)
+  }
+  vpush(&w.who, i)
+  vpush(&w.next, w.first.p[n])
+  w.first.p[n] = w.who.n - 1
+  ^
+}
+
+; the next instruction from i on in direction by that is still there, or -1
+@ th_step (L *%Vec<%Ins>, i s64, by s64) s64 {
+  $~ q s64 = i + by
+  * (q >= 0) && (q < L.n) && (L.p[q].op.n == 0) {
+    q += by
+  }
+  ? q >= L.n {
+    ^ -1
+  }
+  ^ q
+}
+
+@ th_drop (L *%Vec<%Ins>, i s64) v {
+  L.p[i] = ins_new("", 0, 0, 0, 0, 0)
+  ^
+}
+
+; the jumps to the label at i go to out, when every one of them has `mov v c` right before it and a
+; branch among them is on that c
+@ th_ways (f *%Front, L *%Vec<%Ins>, w *%Ways, i s64, v s64, out *%Vec<s64>) b {
+  $ name %Str = ivt(f, L.p[i].o1)
+  out.n = 0
+  $ n s64 = smget(&w.id, name, -1)
+  ? n == -1 {
+    ^ 0
+  }
+  $~ e s64 = w.first.p[n]
+  * e != -1 {
+    $ at s64 = w.who.p[e]
+    e = w.next.p[e]
+    $ x %Ins = L.p[at]
+    $~ here b = 0
+    ? x.k == OP_JMP {
+      here = seq(ivt(f, x.o1), name)
+    } : ? x.k == OP_BR {
+      $ yes b = seq(ivt(f, x.o2), name)
+      $ no b = seq(ivt(f, x.o3), name)
+      here = yes || no
+      ? yes && no {
+        ^ 0
+      }
+    }
+    ? !here || opt_has(out, at) {
+      *>
+    }
+    $ p s64 = th_step(L, at, -1)
+    ? (p == -1) || (L.p[p].k != OP_MOV) || (ivn(f, L.p[p].o1) != v) || (ivn(f, L.p[p].o2) == v) {
+      ^ 0
+    }
+    ? (x.k == OP_BR) && (ivn(f, x.o1) != ivn(f, L.p[p].o2)) {
+      ^ 0
+    }
+    vpush(out, at)
+  }
+  ^ out.n > 0
+}
+
+; does one of the jumps in ways enter a loop that has the label at j in it from outside. It must stay a
+; jump: the passes for loops put what they move out of a loop right before it, where the way in falls
+; through, and expect no other way in. lp is what opt_loops gives.
+@ th_enters (lp *%Vec<s64>, ways *%Vec<s64>, j s64) b {
+  $ n s64 = lp.n / 2
+  * i 0 n {
+    $ h s64 = lp.p[2 * i]
+    $ e s64 = lp.p[(2 * i) + 1]
+    ? (h <= j) && (j <= e) {
+      * q 0 ways.n {
+        ? (ways.p[q] < h) || (ways.p[q] > e) {
+          ^ 1
+        }
+      }
+    }
+  }
+  ^ 0
+}
+
+; a branch at i on z == 0, made right before it for the branch alone, becomes one on z with its
+; labels the other way round
+@ th_unnot (f *%Front, L *%Vec<%Ins>, defs *%Vec<s64>, uses *%Vec<s64>, i s64) v {
+  $ x %Ins = L.p[i]
+  $ c s64 = th_step(L, i, -1)
+  ? (x.k != OP_BR) || (c == -1) || (L.p[c].k != OP_CMP) || !seq(ivt(f, L.p[c].o2), "==") {
+    ^
+  }
+  $ v s64 = ivn(f, x.o1)
+  $ o s64 = th_step(L, c, -1)
+  ? (ivn(f, L.p[c].o1) != v) || (uses.p[v] != 1) || (o == -1) || (L.p[o].k != OP_CONST) || (ivn(f, L.p[o].o2) != 0) {
+    ^
+  }
+  $ zero s64 = ivn(f, L.p[o].o1)
+  ? (ivn(f, L.p[c].o4) != zero) || (ivn(f, L.p[c].o3) == zero) {
+    ^
+  }
+  ; only when z is a condition itself: a compare right before, or what && or || left at this label
+  $ z s64 = th_step(L, o, -1)
+  $ of s64 = ivn(f, L.p[c].o3)
+  ? (z == -1) || !(((L.p[z].k == OP_LABEL) && (uses.p[of] == 1) && (defs.p[of] > 1)) || (((L.p[z].k == OP_CMP) || (L.p[z].k == OP_FCMP)) && (ivn(f, L.p[z].o1) == of))) {
+    ^
+  }
+  L.p[i] = ins_new("br", L.p[c].o3, x.o3, x.o2, 0, 0)
+  th_drop(L, c)
+  uses.p[v] = 0
+  defs.p[v] -= 1
+  uses.p[zero] -= 1
+  ? uses.p[zero] == 0 {
+    th_drop(L, o)
+    defs.p[zero] -= 1
+  }
+  ^
+}
+
+@ opt_thread (f *%Front, k s64, L *%Vec<%Ins>) v {
+  $~ w %Ways = %Ways{ id: smnew<s64>(), first: vnew<s64>(), who: vnew<s64>(), next: vnew<s64>() }
+  $~ joins s64 = 0
+  * i 0 L.n {
+    ? L.p[i].k == OP_JMP {
+      th_way(f, &w, L.p[i].o1, i)
+    } : ? L.p[i].k == OP_BR {
+      th_way(f, &w, L.p[i].o2, i)
+      th_way(f, &w, L.p[i].o3, i)
+    } : ? (L.p[i].k == OP_BRC) || (L.p[i].k == OP_FBRC) {
+      ; not made yet at this point; without them every jump is known
+      joins = -1
+      *<
+    } : ? L.p[i].k == OP_LABEL {
+      joins += 1
+    }
+  }
+  $ defs %Vec<s64> = opt_defcnt(f, k, L)
+  $ uses %Vec<s64> = opt_usecnt(f, L, f.funcs.p[k].nvreg)
+  $~ ways %Vec<s64> = vnew<s64>()
+  $~ lp %Vec<s64> = opt_loops(f, L)
+  ; from the last label back: the inner conditions of a && b && c meet at a label whose own branch goes
+  ; to the outer one, and are free of it when the outer one is done
+  $~ i s64 = L.n - 1
+  * (joins > 0) && (i > 0) {
+    $ j s64 = i
+    i -= 1
+    ? L.p[j].k != OP_LABEL {
+      *>
+    }
+    ; the label must be reached by jumps alone, and hold nothing but the branch
+    $ before s64 = th_step(L, j, -1)
+    $~ a s64 = th_step(L, j, 1)
+    ? (before == -1) || (a == -1) || !opt_ends_block(L.p[before].k) {
+      *>
+    }
+    ; the branch of this block may be on the opposite of a value
+    $~ end s64 = a
+    * q 0 3 {
+      ? (end != -1) && (L.p[end].k != OP_BR) {
+        end = th_step(L, end, 1)
+      }
+    }
+    ? (end != -1) && (L.p[end].k == OP_BR) {
+      th_unnot(f, L, &defs, &uses, end)
+      a = th_step(L, j, 1)
+    }
+    $~ copy s64 = -1
+    $~ v s64 = -1
+    ? L.p[a].k == OP_MOV {
+      ; a copy read by the branch alone
+      copy = a
+      $ t s64 = ivn(f, L.p[a].o1)
+      v = ivn(f, L.p[a].o2)
+      a = th_step(L, a, 1)
+      ? (a == -1) || (L.p[a].k != OP_BR) || (ivn(f, L.p[a].o1) != t) || (uses.p[t] != 1) || (defs.p[t] != 1) {
+        *>
+      }
+    } : ? L.p[a].k == OP_BR {
+      v = ivn(f, L.p[a].o1)
+    } : {
+      *>
+    }
+    ? (uses.p[v] != 1) || !th_ways(f, L, &w, j, v, &ways) || (ways.n != defs.p[v]) || th_enters(&lp, &ways, j) {
+      *>
+    }
+    $ yes s64 = L.p[a].o2
+    $ no s64 = L.p[a].o3
+    $ name %Str = ivt(f, L.p[j].o1)
+    ? seq(ivt(f, yes), name) || seq(ivt(f, no), name) {
+      *>
+    }
+    * q 0 ways.n {
+      $ at s64 = ways.p[q]
+      $ p s64 = th_step(L, at, -1)
+      $ c s64 = L.p[p].o2
+      $ cv s64 = ivn(f, c)
+      ? L.p[at].k == OP_JMP {
+        L.p[at] = ins_new("br", c, yes, no, 0, 0)
+        th_way(f, &w, yes, at)
+        th_way(f, &w, no, at)
+      } : ? seq(ivt(f, L.p[at].o2), name) {
+        L.p[at].o2 = yes
+        th_way(f, &w, yes, at)
+        uses.p[cv] -= 1
+      } : {
+        L.p[at].o3 = no
+        th_way(f, &w, no, at)
+        uses.p[cv] -= 1
+      }
+      th_drop(L, p)
+    }
+    th_drop(L, j)
+    th_drop(L, a)
+    ? copy != -1 {
+      th_drop(L, copy)
+    }
+    uses.p[v] = 0
+    defs.p[v] = 0
+  }
+  ? joins >= 0 {
+    * q 1 L.n {
+      th_unnot(f, L, &defs, &uses, q)
+    }
+    $~ n s64 = 0
+    * q 0 L.n {
+      ? L.p[q].op.n != 0 {
+        L.p[n] = L.p[q]
+        n += 1
+      }
+    }
+    L.n = n
+  }
+  smfree(&w.id)
+  vfree(&w.first)
+  vfree(&w.who)
+  vfree(&w.next)
+  vfree(&ways)
+  vfree(&lp)
+  ^
+}

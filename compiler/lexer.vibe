@@ -272,17 +272,6 @@ $ PUNCT [56]%Str = [
   ex(1)
 }
 
-; a crash of the Python compiler, which prints a traceback and exits 1. msg is the
-; last line of it, the exception.
-@ crash (msg %Str) v {
-  $~ o = bnew()
-  bps(&o, "Traceback (most recent call last):\n")
-  bps(&o, msg)
-  bpc(&o, 0x0a)
-  out_buf(2, &o)
-  ex(1)
-}
-
 ; write all of the buffer to fd
 @ out_buf (fd s64, o *%Buf) v {
   $~ off s64 = 0

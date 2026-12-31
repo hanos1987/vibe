@@ -1,0 +1,358 @@
+; opt_reuse.vibe: native only pass that reads memory once. Included by
+; opt.vibe; opt_all (opt_inline.vibe) calls opt_reuse after opt_fn, and opt_fn calls opt_offsets.
+;
+;   opt_reuse(f, k, L) v   a load of what the code just loaded or stored becomes a mov, and the uses
+;                          of a copy read the value it was copied from while that stays the same
+;   opt_offsets(f, k, L) b a constant added to an index or an address moves out to the load or store:
+;                          (i - 1) * 24 is i * 24 - 24, b + (t + 8) is (b + t) + 8, and a load at
+;                          t + 8 is one at t with 8 more displacement
+;
+; It walks a block, and goes on into the next one when only the branch right before leads there. A
+; store forgets every known value it could change: all but those at the same address registers and a
+; displacement that does not overlap. A call, a system call or a copy forgets them all.
+
+<<"heap.vibe"
+<<"opt_util.vibe"
+<<"opt_tail.vibe"
+
+$$ REUSE_MAX s64 = 24             ; how many known values are kept
+
+; the size bytes at base + idx * scale + disp (idx is -1 for none) are known to be in vreg v; sg is
+; the sign a narrow integer was extended with
+%Known { base s64, idx s64, scale s64, disp s64, size s64, isf b, sg b, v s64 }
+
+; the copies that hold (d reads as s), and the known values
+%Reuse { cd %Vec<s64>, cs %Vec<s64>, mem %Vec<%Known> }
+
+; the address, size and kind of a load or a store, with the vreg it fills or stores in v; base is -1
+; for another instruction
+@ ru_access (f *%Front, x %Ins) %Known {
+  $~ m %Known = %Known{ base: -1, idx: -1, scale: 1, disp: 0, size: 0, isf: 0, sg: 0, v: -1 }
+  $~ addr s64 = 0                 ; the operand with the index, the scale and the displacement
+  $~ kind s64 = 0                 ; the operand with the size and the kind
+  $ store b = (x.k == OP_STORE) || (x.k == OP_STORED) || (x.k == OP_STOREX)
+  ? x.k == OP_LOAD {
+    m.size = ivn(f, x.o3)
+    m.sg = ivnum(f, x.o4) == 1
+    m.isf = ivnum(f, x.o5) == 1
+  } : ? x.k == OP_STORE {
+    m.size = ivn(f, x.o3)
+    m.isf = ivnum(f, x.o4) == 1
+    m.v = ivn(f, x.o2)
+  } : ? x.k == OP_LOADD {
+    m.disp = ivn(f, x.o3)
+    kind = x.o4
+  } : ? x.k == OP_STORED {
+    m.disp = ivn(f, x.o2)
+    kind = x.o4
+    m.v = ivn(f, x.o3)
+  } : ? x.k == OP_LOADX {
+    addr = x.o3
+    kind = x.o4
+  } : ? x.k == OP_STOREX {
+    addr = x.o2
+    kind = x.o4
+    m.v = ivn(f, x.o3)
+  } : {
+    ^ m
+  }
+  ? addr != 0 {
+    m.idx = ivn(f, ivitem(f, addr, 0))
+    m.scale = ivn(f, ivitem(f, addr, 1))
+    m.disp = ivn(f, ivitem(f, addr, 2))
+  }
+  ? kind != 0 {
+    m.size = ivn(f, ivitem(f, kind, 0))
+    ? store {
+      m.isf = ivnum(f, ivitem(f, kind, 1)) == 1
+    } : {
+      m.sg = ivnum(f, ivitem(f, kind, 1)) == 1
+      m.isf = ivnum(f, ivitem(f, kind, 2)) == 1
+    }
+  }
+  ? store {
+    m.base = ivn(f, x.o1)
+  } : {
+    m.base = ivn(f, x.o2)
+    m.v = ivn(f, x.o1)
+  }
+  ^ m
+}
+
+; vreg v gets a new value: what was known through it is gone
+@ ru_changed (r *%Reuse, v s64) v {
+  $~ w s64 = 0
+  * i 0 r.cd.n {
+    ? (r.cd.p[i] != v) && (r.cs.p[i] != v) {
+      r.cd.p[w] = r.cd.p[i]
+      r.cs.p[w] = r.cs.p[i]
+      w += 1
+    }
+  }
+  r.cd.n = w
+  r.cs.n = w
+  w = 0
+  * i 0 r.mem.n {
+    $ m %Known = r.mem.p[i]
+    ? (m.base != v) && (m.idx != v) && (m.v != v) {
+      r.mem.p[w] = m
+      w += 1
+    }
+  }
+  r.mem.n = w
+  ^
+}
+
+; the bytes of the store s get a new value
+@ ru_stored (r *%Reuse, s *%Known) v {
+  $~ w s64 = 0
+  * i 0 r.mem.n {
+    $ m %Known = r.mem.p[i]
+    ? (m.base == s.base) && (m.idx == s.idx) && ((m.idx == -1) || (m.scale == s.scale)) && ((m.disp >= (s.disp + s.size)) || (s.disp >= (m.disp + m.size))) {
+      r.mem.p[w] = m
+      w += 1
+    }
+  }
+  r.mem.n = w
+  ^
+}
+
+@ ru_add (r *%Reuse, m *%Known) v {
+  ? (m.v == m.base) || (m.v == m.idx) {
+    ^
+  }
+  ? r.mem.n >= REUSE_MAX {
+    ; the oldest one goes
+    vdel(&r.mem, 0)
+  }
+  vpush(&r.mem, m')
+  ^
+}
+
+; may what is known be used after the label at i: only the branch right before it goes there
+@ ru_follows (f *%Front, L *%Vec<%Ins>, i s64, refs *%SMap<s64>) b {
+  $ name %Str = ivt(f, L.p[i].o1)
+  ? (i == 0) || (smget(refs, name, 0) != 1) {
+    ^ 0
+  }
+  $ x %Ins = L.p[i - 1]
+  ? x.k == OP_JMP {
+    ^ seq(ivt(f, x.o1), name)
+  }
+  ? x.k == OP_BR {
+    ^ seq(ivt(f, x.o2), name) || seq(ivt(f, x.o3), name)
+  }
+  ? (x.k == OP_BRC) || (x.k == OP_FBRC) {
+    ^ seq(ivt(f, ivitem(f, x.o5, 0)), name) || seq(ivt(f, ivitem(f, x.o5, 1)), name)
+  }
+  ^ 0
+}
+
+@ ru_ref (f *%Front, refs *%SMap<s64>, t s64) v {
+  $ name %Str = ivt(f, t)
+  smset(refs, name, smget(refs, name, 0) + 1)
+  ^
+}
+
+; how many jumps and branches go to each label
+@ ru_refs (f *%Front, L *%Vec<%Ins>, refs *%SMap<s64>) v {
+  * i 0 L.n {
+    $ x %Ins = L.p[i]
+    ? x.k == OP_JMP {
+      ru_ref(f, refs, x.o1)
+    } : ? x.k == OP_BR {
+      ru_ref(f, refs, x.o2)
+      ru_ref(f, refs, x.o3)
+    } : ? (x.k == OP_BRC) || (x.k == OP_FBRC) {
+      ru_ref(f, refs, ivitem(f, x.o5, 0))
+      ru_ref(f, refs, ivitem(f, x.o5, 1))
+    }
+  }
+  ^
+}
+
+@ opt_reuse (f *%Front, k s64, L *%Vec<%Ins>) v {
+  $ cnt %Vec<s64> = opt_defcnt(f, k, L)
+  $~ refs %SMap<s64> = smnew<s64>()
+  ru_refs(f, L, &refs)
+  $~ r %Reuse = %Reuse{ cd: vnew<s64>(), cs: vnew<s64>(), mem: vnew<%Known>() }
+  $~ mt %Vec<s64> = ivec(cnt.n, OPT_NOV)
+  $~ dv %Vec<s64> = vnew<s64>()
+  * i 0 L.n {
+    ? L.p[i].k == OP_LABEL {
+      ? !ru_follows(f, L, i, &refs) {
+        r.cd.n = 0
+        r.cs.n = 0
+        r.mem.n = 0
+      }
+      *>
+    }
+    ? r.cd.n > 0 {
+      ; mt holds the copies only for this instruction
+      * q 0 r.cd.n {
+        mt.p[r.cd.p[q]] = r.cs.p[q]
+      }
+      opt_replace_range(f, L, i, i + 1, &mt)
+      * q 0 r.cd.n {
+        mt.p[r.cd.p[q]] = OPT_NOV
+      }
+    }
+    $~ m %Known = ru_access(f, L.p[i])
+    $ load b = opt_pure(L.p[i].k)
+    ? (m.base != -1) && load {
+      * q 0 r.mem.n {
+        $ o %Known = r.mem.p[q]
+        ? (o.base == m.base) && (o.idx == m.idx) && ((m.idx == -1) || (o.scale == m.scale)) && (o.disp == m.disp) && (o.size == m.size) && (o.isf == m.isf) && (m.isf || (m.size == 8) || (o.sg == m.sg)) {
+          L.p[i] = ins_new("mov", L.p[i].o1, kint(f, o.v), 0, 0, 0)
+          m.base = -1
+          *<
+        }
+      }
+    }
+    dv.n = 0
+    defs_of(f, L.p[i], &dv)
+    * q 0 dv.n {
+      ru_changed(&r, dv.p[q])
+    }
+    ? m.base != -1 {
+      ? !load {
+        ru_stored(&r, &m)
+      }
+      ; a narrow integer may be stored with anything above its bytes
+      ? load || m.isf || (m.size == 8) {
+        ru_add(&r, &m)
+      }
+    } : ? L.p[i].k == OP_MOV {
+      $ d s64 = ivn(f, L.p[i].o1)
+      $ s s64 = ivn(f, L.p[i].o2)
+      ? (cnt.p[d] == 1) && (d != s) {
+        vpush(&r.cd, d)
+        vpush(&r.cs, s)
+      }
+    } : ? cse_load_barrier(L.p[i].k) || (L.p[i].k == OP_RAWBYTES) {
+      r.mem.n = 0
+    }
+  }
+  vfree(&r.cd)
+  vfree(&r.cs)
+  vfree(&r.mem)
+  vfree(&mt)
+  vfree(&dv)
+  smfree(&refs)
+  ^
+}
+
+$$ OFFSETS_SPAN s64 = 64          ; how far back the constant may have been added
+
+; vreg v, when it is a 64-bit z + C (or z - C) with z the same at i as where v was made: z, with C in
+; add; else -1
+@ of_split (f *%Front, L *%Vec<%Ins>, cnt *%Vec<s64>, def *%Vec<s64>, v s64, i s64, add *s64) s64 {
+  $ j s64 = def.p[v]
+  ? (j == -1) || (j >= i) || (L.p[j].k != OP_BINI) || !opt_plain_int(f, ivty(f, L.p[j].o5)) {
+    ^ -1
+  }
+  $ minus b = seq(ivt(f, L.p[j].o2), "-")
+  ? !minus && !seq(ivt(f, L.p[j].o2), "+") {
+    ^ -1
+  }
+  $ z s64 = ivn(f, L.p[j].o3)
+  ? cnt.p[z] != 1 {
+    ? (i - j) > OFFSETS_SPAN {
+      ^ -1
+    }
+    $~ dv %Vec<s64> = vnew<s64>()
+    ~ vfree(&dv)
+    $ after s64 = j + 1
+    * q after i {
+      dv.n = 0
+      defs_of(f, L.p[q], &dv)
+      ? (L.p[q].k == OP_LABEL) || opt_has(&dv, z) {
+        ^ -1
+      }
+    }
+  }
+  add[0] = ivn(f, L.p[j].o4)
+  ? minus {
+    add[0] = -add[0]
+  }
+  ^ z
+}
+
+@ opt_offsets (f *%Front, k s64, L *%Vec<%Ins>) b {
+  $ cnt0 %Vec<s64> = opt_defcnt(f, k, L)
+  $~ cnt %Vec<s64> = vnew<s64>()
+  ~ vfree(&cnt)
+  * v 0 cnt0.n {
+    vpush(&cnt, cnt0.p[v])
+  }
+  $~ def %Vec<s64> = ivec(cnt.n, -1)
+  ~ vfree(&def)
+  $~ dv %Vec<s64> = vnew<s64>()
+  ~ vfree(&dv)
+  $~ out %Vec<%Ins> = vnew<%Ins>()
+  vreserve(&out, L.n + 16)
+  $~ changed b = 0
+  * i 0 L.n {
+    $~ x %Ins = L.p[i]
+    $~ add s64 = 0
+    ; the look back is over what is already in out
+    ? (x.k == OP_BINI) && seq(ivt(f, x.o2), "*") && opt_plain_int(f, ivty(f, x.o5)) && (cnt.p[ivn(f, x.o1)] == 1) {
+      $ z s64 = of_split(f, &out, &cnt, &def, ivn(f, x.o3), out.n, &add)
+      $ by s64 = ivn(f, x.o4)
+      ? (z != -1) && opt_imm32(add) && opt_imm32(by) && opt_imm32(add * by) {
+        $ t s64 = ov_new(f, k, 0)
+        vpush(&cnt, 1)
+        vpush(&def, out.n)
+        vpush(&out, ins_new("bini", kint(f, t), x.o2, kint(f, z), x.o4, x.o5))
+        x = ins_new("bini", x.o1, kstr(f, "+"), kint(f, t), kint(f, add * by), x.o5)
+        changed = 1
+      }
+    } : ? (x.k == OP_BIN) && seq(ivt(f, x.o2), "+") && opt_plain_int(f, ivty(f, x.o5)) && (cnt.p[ivn(f, x.o1)] == 1) {
+      $~ keep s64 = x.o3
+      $~ z s64 = of_split(f, &out, &cnt, &def, ivn(f, x.o4), out.n, &add)
+      ? z == -1 {
+        keep = x.o4
+        z = of_split(f, &out, &cnt, &def, ivn(f, x.o3), out.n, &add)
+      }
+      ; z - C with the smallest 32-bit C is z + 2^31, which no instruction can hold
+      ? (z != -1) && opt_imm32(add) {
+        $ t s64 = ov_new(f, k, 0)
+        vpush(&cnt, 1)
+        vpush(&def, out.n)
+        ; the address stays the first input
+        ? keep == x.o3 {
+          vpush(&out, ins_new("bin", kint(f, t), x.o2, keep, kint(f, z), x.o5))
+        } : {
+          vpush(&out, ins_new("bin", kint(f, t), x.o2, kint(f, z), keep, x.o5))
+        }
+        x = ins_new("bini", x.o1, kstr(f, "+"), kint(f, t), kint(f, add), x.o5)
+        changed = 1
+      }
+    } : ? (x.k == OP_LOAD) || (x.k == OP_LOADD) || (x.k == OP_STORE) || (x.k == OP_STORED) {
+      $ m %Known = ru_access(f, x)
+      $ z s64 = of_split(f, &out, &cnt, &def, m.base, out.n, &add)
+      ? (z != -1) && opt_imm32(m.disp + add) {
+        $~ kind %Vec<s64> = vnew<s64>()
+        vpush(&kind, kint(f, m.size))
+        ? (x.k == OP_LOAD) || (x.k == OP_LOADD) {
+          vpush(&kind, kbool(f, m.sg))
+          vpush(&kind, kbool(f, m.isf))
+          x = ins_new("loadd", x.o1, kint(f, z), kint(f, m.disp + add), ktup(f, kind), 0)
+        } : {
+          vpush(&kind, kbool(f, m.isf))
+          x = ins_new("stored", kint(f, z), kint(f, m.disp + add), kint(f, m.v), ktup(f, kind), 0)
+        }
+        vfree(&kind)
+        changed = 1
+      }
+    }
+    dv.n = 0
+    defs_of(f, x, &dv)
+    ? (dv.n == 1) && (cnt.p[dv.p[0]] == 1) {
+      def.p[dv.p[0]] = out.n
+    }
+    vpush(&out, x)
+  }
+  opt_adopt(L, &out)
+  ^ changed
+}

@@ -1,0 +1,247 @@
+; a branch whose condition is a constant is a jump (opt_tidy): conditions that inlining leaves
+; constant, loops that are always or never entered, with break, continue and defer in them, and
+; flags that look constant but are set in two places
+; out: 123 0 77
+; out: 10 0 5
+; out: 12 7 3
+; out: 0 1 2 -1 4 5 .
+; out: 35 0
+; out: 1 2 1 2 .
+; out: 6 60 599
+; out: 9 0 9 1
+; out: 0 1 2 4 5 -1
+<<"std.vibe"
+<<"heap.vibe"
+
+@ yes () b {
+  ^ 1
+}
+
+@ no () b {
+  ^ 0
+}
+
+; 1 on one way and 0 on the other: after inlining each way branches on a known value
+@ is_digit (c s64) b {
+  ? (c >= 48) && (c <= 57) {
+    ^ 1
+  }
+  ^ 0
+}
+
+@ digits (s %Str) v {
+  $~ n s64 = 0
+  $~ other s64 = 0
+  $~ sum s64 = 0
+  * i 0 s.n {
+    ? is_digit(s64(s.p[i])) {
+      n = (n * 10) + (s64(s.p[i]) - 48)
+    } : {
+      other += 1
+      sum += 11
+    }
+  }
+  \print("{} {} {}\n", n, other - 7, sum)
+  ^
+}
+
+@ plain () v {
+  $~ a s64 = 0
+  $~ b2 s64 = 0
+  ? yes() {
+    a += 10
+  } : {
+    b2 += 1000
+  }
+  ? no() {
+    b2 += 1000
+  }
+  ? !no() && yes() {
+    a += 0
+  }
+  $~ c s64 = 0
+  * i 0 5 {
+    ? no() || yes() {
+      c += 1
+    }
+  }
+  \print("{} {} {}\n", a, b2, c)
+  ^
+}
+
+; loops that are always entered: only a break or a return leaves them
+@ forever (k s64) s64 {
+  $~ t s64 = 0
+  $~ i s64 = 0
+  * yes() {
+    i += 1
+    ? i == 3 {
+      *>
+    }
+    ? i > k {
+      *<
+    }
+    t += i
+  }
+  ^ t
+}
+
+@ out_of_forever () s64 {
+  $~ i s64 = 0
+  * 0 < 1 {
+    ? i == 7 {
+      ^ i
+    }
+    i += 1
+  }
+  ^ -1
+}
+
+@ never () s64 {
+  $~ t s64 = 3
+  * no() {
+    ? t > 0 {
+      *>
+    }
+    t += 100
+    *<
+  }
+  ? no() {
+    * yes() {
+      t += 1
+    }
+  }
+  ^ t
+}
+
+; a defer in a branch that is taken, one in a branch that is not, and one in a loop
+@ deferred () v {
+  $~ i s64 = 0
+  * yes() {
+    ? yes() {
+      ~ i += 1
+      ? i == 3 {
+        \print("{} ", -1 + 0)
+      } : {
+        \print("{} ", i)
+      }
+    }
+    ? no() {
+      ~ i += 100
+    }
+    ? i == 3 {
+      *>
+    }
+    ? i > 5 {
+      *<
+    }
+  }
+  ^
+}
+
+@ order () v {
+  $~ i s64 = 0
+  * yes() {
+    ~ i += 1
+    ? i == 3 {
+      *>
+    }
+    ? i >= 6 {
+      *<
+    }
+    \print("{} ", i)
+  }
+  \print("{}\n", -1)
+  ^
+}
+
+; a flag with no value is 0 until a branch sets it: two places set it, so it is not a constant
+@ flag (x s64) s64 {
+  $~ c b
+  $~ t s64 = 0
+  ? x > 3 {
+    c = 1
+  }
+  ? c {
+    t += 35
+  }
+  ^ t
+}
+
+; a flag set in a loop, read before and after it is set
+@ later () v {
+  $~ seen b
+  * i 0 4 {
+    ? seen {
+      \print("{} ", 2)
+    } : {
+      \print("{} ", 1)
+    }
+    seen = (i & 1) == 0
+  }
+  ps(".\n")
+  ^
+}
+
+@ nested (k s64) s64 {
+  $~ t s64 = 0
+  * i 0 k {
+    * yes() {
+      * no() {
+        t += 1000
+      }
+      t += 1
+      *<
+    }
+    ? i == 1 {
+      *>
+    }
+    t += 1
+  }
+  ^ t
+}
+
+; a constant zero and a constant that is only low bits zero
+@ widths () v {
+  $ a u8 = 0
+  $ b2 u8 = 128
+  $ c s32 = 65536
+  $ d s64 = 1 << 32
+  $~ t s64 = 0
+  ? a != 0 {
+    t += 1
+  }
+  $~ u s64 = 0
+  ? b2 != 0 {
+    u += 9
+  }
+  $~ v s64 = 0
+  ? c != 0 {
+    v += 9
+  }
+  $~ w s64 = 0
+  ? d != 0 {
+    w += 1
+  }
+  \print("{} {} {} {}\n", u, t, v, w)
+  ^
+}
+
+@! () s64 {
+  digits("1a2b3cdefg")
+  plain()
+  $ f1 s64 = forever(5)
+  $ f2 s64 = out_of_forever()
+  $ f3 s64 = never()
+  \print("{} {} {}\n", f1, f2, f3)
+  deferred()
+  ps(".\n")
+  $ h s64 = flag(9)
+  $ l s64 = flag(1)
+  \print("{} {}\n", h, l)
+  later()
+  \print("{} {} {}\n", nested(4) - 1, nested(30) + 1, nested(300))
+  widths()
+  order()
+  ^ 0
+}

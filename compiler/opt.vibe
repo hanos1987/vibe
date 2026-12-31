@@ -25,6 +25,19 @@
 <<"opt_fold.vibe"
 <<"opt_loop.vibe"
 <<"opt_inline.vibe"
+<<"opt_div.vibe"
+<<"opt_tail.vibe"
+<<"opt_live.vibe"
+<<"opt_join.vibe"
+<<"opt_sched.vibe"
+<<"opt_near.vibe"
+<<"opt_slots.vibe"
+<<"opt_reuse.vibe"
+<<"opt_carry.vibe"
+<<"opt_sel.vibe"
+<<"opt_lift.vibe"
+<<"opt_low.vibe"
+<<"opt_thread.vibe"
 
 ; Drop the functions that cannot be reached from the entry point, so a program pays only for
 ; the library functions it actually uses. A call or leaf names its target by its text; a name
@@ -106,17 +119,17 @@
 
 ; the op codes whose o1 defs_of pushes (1), by Ins.k: every op that defines a vreg. Rows follow
 ; the OP_ numbers, OP_NONE first.
-$ OPT_DEF_O1 [38]s64 = [
+$ OPT_DEF_O1 [39]s64 = [
   0, 1, 1, 1, 1, 1, 1, 1, 1, 1,
   1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
   0, 0, 0, 1, 1, 1, 1, 1, 0, 0,
-  0, 0, 0, 0, 0, 0, 0, 0
+  0, 0, 0, 0, 0, 0, 0, 0, 1
 ]
 
 ; the operands uses_of pushes, per op code: 4 slots in push order (0 = none), rows in Ins.k order.
 ; 1..4 = o1..o4, 5 = the first item of list o2, 6 = the first item of list o3, 7 = every item of
-; list o3 (opt_push_items)
-$ OPT_USE_SLOT [152]s64 = [
+; list o3 (opt_push_items), 8 = o5
+$ OPT_USE_SLOT [156]s64 = [
   0, 0, 0, 0, 0, 0, 0, 0,
   0, 0, 0, 0, 2, 0, 0, 0,
   0, 0, 0, 0, 0, 0, 0, 0,
@@ -135,7 +148,8 @@ $ OPT_USE_SLOT [152]s64 = [
   1, 0, 0, 0, 2, 3, 0, 0,
   2, 3, 0, 0, 0, 0, 0, 0,
   1, 0, 0, 0, 0, 0, 0, 0,
-  0, 0, 0, 0, 0, 0, 0, 0
+  0, 0, 0, 0, 0, 0, 0, 0,
+  1, 2, 3, 8
 ]
 
 ; the vregs an instruction defines (opt.py defs_of)
@@ -165,6 +179,8 @@ $ OPT_USE_SLOT [152]s64 = [
       opt_push(f, ivitem(f, ins.o3, 0), out)
     } : ? c == 7 {
       opt_push_items(f, ins.o3, out)
+    } : ? c == 8 {
+      opt_push(f, ins.o5, out)
     }
   }
   ^

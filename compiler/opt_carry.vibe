@@ -1,0 +1,352 @@
+; opt_carry.vibe: native only pass that keeps what one turn of a loop stores for the next turn's load.
+; Included by opt.vibe; opt_all (opt_inline.vibe) calls it after opt_fn.
+;
+;   opt_carry(f, k, L) b   in * i 1 n { p[i] = g(p[i - 1]) } the load of p[i - 1] becomes the value
+;                          stored one turn before, in a vreg; the first turn's is loaded in front of
+;                          the loop
+;
+; A load that waits for a store of the turn before costs four cycles or more each turn. It is done
+; only when all of this holds, else the loop stays as it is:
+;   - no loop is inside, and one place outside leads into the loop: to its first instruction, or to
+;     its test at the end, which is then made once more in front, so that a loop without turns
+;     loads nothing
+;   - the loop has one instruction that writes memory, a store at base + i * scale + disp, where base
+;     stays the same and i goes up or down by the same constant once in every turn
+;   - that store and that step are made in every turn: nothing jumps over them
+;   - a load of the same size and kind at the place the store wrote one turn before stands above
+;     the store. One such load at least is made in every turn before anything can leave the turn: the
+;     load in front of the loop reads no place that the loop would not have read.
+; A value of 1, 2 or 4 bytes is extended again as the load would have extended it.
+
+<<"heap.vibe"
+<<"opt_util.vibe"
+<<"opt_tail.vibe"
+<<"opt_reuse.vibe"
+
+$$ CARRY_SPAN s64 = 240           ; the longest loop looked at
+
+; the position of the label named by operand t in L[j..e], or -1
+@ ca_label (f *%Front, L *%Vec<%Ins>, j s64, e s64, t s64) s64 {
+  $ name %Str = ivt(f, t)
+  * q j (e + 1) {
+    ? (L.p[q].k == OP_LABEL) && seq(ivt(f, L.p[q].o1), name) {
+      ^ q
+    }
+  }
+  ^ -1
+}
+
+; the label operands of the jump or branch x go to out
+@ ca_targets (f *%Front, x %Ins, out *%Vec<s64>) v {
+  out.n = 0
+  ? x.k == OP_JMP {
+    vpush(out, x.o1)
+  } : ? x.k == OP_BR {
+    vpush(out, x.o2)
+    vpush(out, x.o3)
+  } : ? (x.k == OP_BRC) || (x.k == OP_FBRC) {
+    vpush(out, ivitem(f, x.o5, 0))
+    vpush(out, ivitem(f, x.o5, 1))
+  }
+  ^
+}
+
+; is the instruction at q made in every full turn of the loop L[j..e]: nothing above it in the loop
+; jumps past it, back to the head, or with all out of the loop
+@ ca_always (f *%Front, L *%Vec<%Ins>, j s64, e s64, q s64, all b) b {
+  $~ to %Vec<s64> = vnew<s64>()
+  ~ vfree(&to)
+  * p j q {
+    ? (L.p[p].k == OP_RET) || (L.p[p].k == OP_TRAP) {
+      ? all {
+        ^ 0
+      }
+    }
+    ca_targets(f, L.p[p], &to)
+    * t 0 to.n {
+      $ at s64 = ca_label(f, L, j, e, to.p[t])
+      ? (at > q) || (at == j) || ((at == -1) && all) {
+        ^ 0
+      }
+    }
+  }
+  ^ 1
+}
+
+; the way into the loop L[j..e] from outside: the position of the jump or branch right in front of it
+; that leads to its head or to its test, or j when the code before it runs into it. -1 when anything
+; else leads in.
+@ ca_entry (f *%Front, L *%Vec<%Ins>, j s64, e s64) s64 {
+  $~ to %Vec<s64> = vnew<s64>()
+  ~ vfree(&to)
+  $~ way s64 = -1
+  $~ ways s64 = 0
+  * p 0 L.n {
+    ? (p >= j) && (p <= e) {
+      *>
+    }
+    ca_targets(f, L.p[p], &to)
+    * t 0 to.n {
+      ? ca_label(f, L, j, e, to.p[t]) != -1 {
+        ways += 1
+        way = p
+      }
+    }
+  }
+  ? j == 0 {
+    ^ -1
+  }
+  $ last s64 = L.p[j - 1].k
+  $ falls b = (last != OP_JMP) && (last != OP_BR) && (last != OP_BRC) && (last != OP_FBRC) && (last != OP_RET) && (last != OP_TRAP)
+  ? falls && (ways == 0) {
+    ^ j
+  }
+  ? !falls && (ways == 1) && (way == (j - 1)) {
+    ^ way
+  }
+  ^ -1
+}
+
+; how many instructions of L[j..e] define v; the last one's position goes to at
+@ ca_defs (f *%Front, L *%Vec<%Ins>, j s64, e s64, v s64, at *s64) s64 {
+  $~ dv %Vec<s64> = vnew<s64>()
+  ~ vfree(&dv)
+  $~ n s64 = 0
+  * q j (e + 1) {
+    dv.n = 0
+    defs_of(f, L.p[q], &dv)
+    ? opt_has(&dv, v) {
+      n += 1
+      at' = q
+    }
+  }
+  ^ n
+}
+
+; the branch x with the label operand to in place of the one that names the head of the loop at j
+@ ca_retarget (f *%Front, x %Ins, L *%Vec<%Ins>, j s64, to s64) %Ins {
+  $ head %Str = ivt(f, L.p[j].o1)
+  $~ y %Ins = x
+  ? x.k == OP_BR {
+    ? seq(ivt(f, x.o2), head) {
+      y.o2 = to
+    }
+    ? seq(ivt(f, x.o3), head) {
+      y.o3 = to
+    }
+    ^ y
+  }
+  $~ both %Vec<s64> = vnew<s64>()
+  ~ vfree(&both)
+  * q 0 2 {
+    ? seq(ivt(f, ivitem(f, x.o5, q)), head) {
+      vpush(&both, to)
+    } : {
+      vpush(&both, ivitem(f, x.o5, q))
+    }
+  }
+  y.o5 = klist(f, both)
+  ^ y
+}
+
+; the loop L[j..e], when it is one of these: changed, and 1
+@ ca_loop (f *%Front, k s64, L *%Vec<%Ins>, j s64, e s64) b {
+  ; the one store
+  $~ s s64 = -1
+  * q j (e + 1) {
+    $ c s64 = L.p[q].k
+    ? (c == OP_STORE) || (c == OP_STORED) || (c == OP_STOREX) {
+      ? s != -1 {
+        ^ 0
+      }
+      s = q
+    } : ? cse_load_barrier(c) || (c == OP_RAWBYTES) || (c == OP_NONE) {
+      ^ 0
+    }
+  }
+  ? s == -1 {
+    ^ 0
+  }
+  $ m %Known = ru_access(f, L.p[s])
+  $~ v s64 = m.base
+  $~ scale s64 = 1
+  $~ st s64 = -1
+  ? m.idx != -1 {
+    v = m.idx
+    scale = m.scale
+    ? (m.idx == m.base) || (ca_defs(f, L, j, e, m.base, &st) != 0) {
+      ^ 0
+    }
+  }
+  ? ca_defs(f, L, j, e, v, &st) != 1 {
+    ^ 0
+  }
+  ; the step
+  $ y %Ins = L.p[st]
+  ? (y.k != OP_BINI) || (ivn(f, y.o3) != v) || !opt_plain_int(f, ivty(f, y.o5)) || !opt_imm32(ivn(f, y.o4)) {
+    ^ 0
+  }
+  $~ by s64 = ivn(f, y.o4) * scale
+  ? seq(ivt(f, y.o2), "-") {
+    by = -by
+  } : ? !seq(ivt(f, y.o2), "+") {
+    ^ 0
+  }
+  ? (by < m.size) && (by > -m.size) {
+    ^ 0
+  }
+  ? !ca_always(f, L, j, e, s, 0) || !ca_always(f, L, j, e, st, 0) {
+    ^ 0
+  }
+  ; where the store of the turn before wrote, from the counter as the turn begins
+  $~ place s64 = m.disp - by
+  ? st < s {
+    place += by
+  }
+  ? !opt_imm32(place) {
+    ^ 0
+  }
+  $~ at %Vec<s64> = vnew<s64>()   ; the loads of that place
+  ~ vfree(&at)
+  $~ sure b = 0
+  $~ sg b = 0
+  * q j s {
+    $ kl s64 = L.p[q].k
+    ? (kl != OP_LOAD) && (kl != OP_LOADD) && (kl != OP_LOADX) {
+      *>
+    }
+    $~ o %Known = ru_access(f, L.p[q])
+    ? st < q {
+      o.disp += by
+    }
+    ? (o.base != m.base) || (o.idx != m.idx) || ((m.idx != -1) && (o.scale != m.scale)) || (o.disp != place) || (o.size != m.size) || (o.isf != m.isf) {
+      *>
+    }
+    ? at.n == 0 {
+      sg = o.sg
+    }
+    ? !m.isf && (m.size < 8) && (o.sg != sg) {
+      *>
+    }
+    vpush(&at, q)
+    sure = sure || ca_always(f, L, j, e, q, 1)
+  }
+  ? !sure {
+    ^ 0
+  }
+  ; the way in
+  $ way s64 = ca_entry(f, L, j, e)
+  ? way == -1 {
+    ^ 0
+  }
+  $~ enter %Ins = L.p[way]
+  $~ guard b = 0                  ; the branch at way decides whether there is a first turn
+  ? way != j {
+    $~ to %Vec<s64> = vnew<s64>()
+    ~ vfree(&to)
+    ca_targets(f, enter, &to)
+    ? enter.k == OP_JMP {
+      $ c s64 = ca_label(f, L, j, e, to.p[0])
+      ? c != j {
+        ; to the test at the end, which nothing but the label may stand before
+        ? (c + 1) != e {
+          ^ 0
+        }
+        ? (L.p[e].k != OP_BRC) && (L.p[e].k != OP_FBRC) && (L.p[e].k != OP_BR) {
+          ^ 0
+        }
+        enter = L.p[e]
+        guard = 1
+      }
+    } : {
+      guard = 1
+    }
+    ? guard {
+      ; one side is the head, the other one leaves
+      ca_targets(f, enter, &to)
+      $ c0 s64 = ca_label(f, L, j, e, to.p[0])
+      $ c1 s64 = ca_label(f, L, j, e, to.p[1])
+      ? !(((c0 == j) && (c1 == -1)) || ((c0 == -1) && (c1 == j))) {
+        ^ 0
+      }
+    }
+  }
+  $ h s64 = ov_new(f, k, m.isf)
+  $~ kind %Vec<s64> = vnew<s64>()
+  ~ vfree(&kind)
+  vpush(&kind, kint(f, m.size))
+  vpush(&kind, kbool(f, sg))
+  vpush(&kind, kbool(f, m.isf))
+  $~ first %Ins = ins_new("loadd", kint(f, h), kint(f, m.base), kint(f, place), ktup(f, kind), 0)
+  ? m.idx != -1 {
+    $~ how %Vec<s64> = vnew<s64>()
+    vpush(&how, kint(f, m.idx))
+    vpush(&how, kint(f, m.scale))
+    vpush(&how, kint(f, place))
+    first = ins_new("loadx", kint(f, h), kint(f, m.base), ktup(f, how), ktup(f, kind), 0)
+    vfree(&how)
+  }
+  $~ out %Vec<%Ins> = vnew<%Ins>()
+  vreserve(&out, L.n + 5)
+  * q 0 L.n {
+    ? q == way {
+      ? guard {
+        $ pre s64 = kstr(f, \fmt(".carry{}_{}", h, f.funcs.p[k].name))
+        vpush(&out, ca_retarget(f, enter, L, j, pre))
+        vpush(&out, ins_new("label", pre, 0, 0, 0, 0))
+        vpush(&out, first)
+        vpush(&out, ins_new("jmp", L.p[j].o1, 0, 0, 0, 0))
+        *>
+      }
+      vpush(&out, first)
+    }
+    ? opt_has(&at, q) {
+      vpush(&out, ins_new("mov", L.p[q].o1, kint(f, h), 0, 0, 0))
+      *>
+    }
+    vpush(&out, L.p[q])
+    ? q == s {
+      ? m.isf || (m.size == 8) {
+        vpush(&out, ins_new("mov", kint(f, h), kint(f, m.v), 0, 0, 0))
+      } : {
+        vpush(&out, ins_new("cvt", kint(f, h), kint(f, m.v), kty(f, sl_type(f, 8, 0)), kty(f, sl_type(f, m.size, sg)), 0))
+      }
+    }
+  }
+  opt_adopt(L, &out)
+  ^ 1
+}
+
+@ opt_carry (f *%Front, k s64, L *%Vec<%Ins>) b {
+  $~ any b = 0
+  $~ again b = 1
+  * again {
+    again = 0
+    $~ lp %Vec<s64> = opt_loops(f, L)
+    $ nl s64 = lp.n / 2
+    * n 0 nl {
+      $ j s64 = lp.p[2 * n]
+      $ e s64 = lp.p[(2 * n) + 1]
+      ? (e - j) > CARRY_SPAN {
+        *>
+      }
+      ; no other loop shares an instruction with it, unless it is around it
+      $~ alone b = 1
+      * m 0 nl {
+        $ j2 s64 = lp.p[2 * m]
+        $ e2 s64 = lp.p[(2 * m) + 1]
+        ? (m != n) && (j2 <= e) && (e2 >= j) && !((j2 < j) && (e2 > e)) {
+          alone = 0
+        }
+      }
+      ? alone && ca_loop(f, k, L, j, e) {
+        ; the positions have moved
+        any = 1
+        again = 1
+        *<
+      }
+    }
+    vfree(&lp)
+  }
+  ^ any
+}

@@ -190,7 +190,8 @@ $$ OPT_INL_GROW s64 = 4000
 }
 
 ; inline: two rounds; each round copies the inlinable bodies, then splices the calls to them
-@ opt_inline (f *%Front) v {
+; In native code a call of a function to itself waits for opt_selfinline.
+@ opt_inline (f *%Front, native b) v {
   $~ serial s64 = 0
   $~ rnd s64 = 0
   * rnd < 2 {
@@ -230,7 +231,7 @@ $$ OPT_INL_GROW s64 = 4000
       $ i1 s64 = f.funcs.p[k].i1
       $~ hasc b = 0
       * i i0 i1 {
-        ? (f.ins.p[i].k == OP_CALL) && smhas(&names, ivt(f, f.ins.p[i].o2)) {
+        ? (f.ins.p[i].k == OP_CALL) && smhas(&names, ivt(f, f.ins.p[i].o2)) && !(native && opt_self_call(f, k, f.ins.p[i])) {
           hasc = 1
         }
       }
@@ -242,7 +243,7 @@ $$ OPT_INL_GROW s64 = 4000
       }
       * i i0 i1 {
         $ ins %Ins = f.ins.p[i]
-        ? (ins.k == OP_CALL) && smhas(&names, ivt(f, ins.o2)) && (out.n < OPT_INL_GROW) {
+        ? (ins.k == OP_CALL) && smhas(&names, ivt(f, ins.o2)) && (out.n < OPT_INL_GROW) && !(native && opt_self_call(f, k, ins)) {
           serial += 1
           $ ci s64 = smget(&names, ivt(f, ins.o2), -1)
           $ sp %Snap = snaps.p[ci]
@@ -274,22 +275,38 @@ $$ OPT_INL_GROW s64 = 4000
 @ opt_fn (f *%Front, k s64, L *%Vec<%Ins>, native b) v {
   * rep 0 3 {
     $~ c b = 0
+    ? native {
+      c = opt_or(c, opt_tidy(f, k, L))
+    }
     c = opt_or(c, opt_fold_consts(f, k, L))
     c = opt_or(c, opt_fold_unary(f, k, L))
     c = opt_or(c, opt_copy_prop(f, k, L))
     c = opt_or(c, opt_fold_addr(f, k, L))
+    ? native {
+      c = opt_or(c, opt_divmod(f, k, L))
+    }
     c = opt_or(c, opt_imm(f, k, L, native))
-    c = opt_or(c, opt_fuse_index(f, k, L))
+    ? native {
+      c = opt_or(c, opt_fold_bini(f, k, L))
+      c = opt_or(c, opt_offsets(f, k, L))
+    }
+    c = opt_or(c, opt_fuse_index(f, k, L, native))
     c = opt_or(c, opt_index_offsets(f, k, L))
     c = opt_or(c, opt_dce(f, k, L))
     c = opt_or(c, opt_cse(f, k, L))
     c = opt_or(c, opt_coalesce(f, k, L))
-    c = opt_or(c, opt_skip_narrow(f, k, L))
+    ? !native {
+      ; opt_low does it for machine code, and keeps the types
+      c = opt_or(c, opt_skip_narrow(f, k, L))
+    }
     c = opt_or(c, opt_fuse_br(f, k, L))
     c = opt_or(c, opt_clean_labels(f, L))
     c = opt_or(c, opt_licm(f, k, L))
+    ? native {
+      c = opt_or(c, opt_lift(f, k, L))
+    }
     c = opt_or(c, opt_strength(f, k, L))
-    c = opt_or(c, opt_reduce(f, k, L))
+    c = opt_or(c, opt_reduce(f, k, L, native))
     ? !c {
       *<
     }
@@ -300,7 +317,14 @@ $$ OPT_INL_GROW s64 = 4000
 ; optimise(prog): inline and prune, then the passes of every function. The run of each function
 ; is copied out, optimised, and put in a new pool, which replaces f.ins.
 @ opt_all (f *%Front, native b) v {
-  opt_inline(f)
+  ? native {
+    opt_tailrec(f)
+    opt_dead_pars(f)
+  }
+  opt_inline(f, native)
+  ? native {
+    opt_selfinline(f)
+  }
   $~ nins %Vec<%Ins> = vnew<%Ins>()
   vreserve(&nins, f.ins.n)
   ; reloc_fn copies every function's vregs and slots to the pools' ends: the pools are sized for that
@@ -324,7 +348,30 @@ $$ OPT_INL_GROW s64 = 4000
     * i i0 i1 {
       vpush(&L, f.ins.p[i])
     }
+    ? native {
+      opt_thread(f, k, &L)
+    }
+    ? native && (f.funcs.p[k].nslot > 0) {
+      ; what opt_fn does first makes the addresses of the slots plain
+      opt_tidy(f, k, &L)
+      opt_fold_consts(f, k, &L)
+      opt_copy_prop(f, k, &L)
+      opt_fold_addr(f, k, &L)
+      opt_slots(f, k, &L)
+    }
     opt_fn(f, k, &L, native)
+    ? native {
+      opt_carry(f, k, &L)
+      opt_reuse(f, k, &L)
+      opt_twice(f, k, &L)
+      opt_low(f, k, &L)
+      opt_sweep(f, k, &L)
+      opt_join(f, k, &L)
+      opt_select(f, k, &L)
+      opt_sched(f, k, &L)
+      opt_near(f, k, &L)
+      opt_layout(f, &L)
+    }
     f.funcs.p[k].i0 = nins.n
     * q 0 L.n {
       vpush(&nins, L.p[q])

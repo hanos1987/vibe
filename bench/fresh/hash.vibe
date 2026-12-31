@@ -1,0 +1,31 @@
+<<"std.vibe"
+@! () s64 {
+  $ size = 4194304
+  $ n = 2000000
+  $ keys = *s64(mm(size * 8))
+  $ values = *s64(mm(size * 8))
+  $~ state u32 = 1
+  * i 0 n {
+    state = (state * 1664525) + 1013904223
+    $ key = s64(state) + 1
+    $~ slot = s64((u64(key) * 2654435761) % u64(size))
+    * (keys[slot] != 0) && (keys[slot] != key) {
+      slot = (slot + 1) % size
+    }
+    keys[slot] = key
+    values[slot] = i + 1
+  }
+  state = 1
+  $~ sum = 0
+  * i 0 n {
+    state = (state * 1664525) + 1013904223
+    $ key = s64(state) + 1
+    $~ slot = s64((u64(key) * 2654435761) % u64(size))
+    * (keys[slot] != 0) && (keys[slot] != key) {
+      slot = (slot + 1) % size
+    }
+    sum += values[slot]
+  }
+  pnl(sum)
+  ^ 0
+}

@@ -119,6 +119,14 @@ $$ WA_TAG_F64 s64 = 2
   ^ 0
 }
 
+; the negation of a float tag (f32x4.neg, f64x2.neg): it flips the sign bit of every lane
+@ wa_simd_neg (tag s64) s64 {
+  ? tag == WA_TAG_F32 {
+    ^ 0xE1
+  }
+  ^ 0xED
+}
+
 ; the scalar add of a tag, for the sums
 @ wa_scalar_add (tag s64) s64 {
   ? tag == WA_TAG_F32 {
@@ -240,6 +248,11 @@ $$ WA_TAG_F64 s64 = 2
     wa_get(fg, x0)
     wa_simd(fg, sq)
     wa_put(fg, a)
+  } : ? seq(name, "vneg") {
+    $ ng s64 = wa_simd_neg(tag)
+    wa_get(fg, x0)
+    wa_simd(fg, ng)
+    wa_put(fg, a)
   } : {
     ; min: x < y ? x : y per lane, max: x > y ? x : y (NaN picks y)
     $ cmp s64 = wa_simd_cmp(tag, seq(name, "vmin"))
@@ -321,6 +334,13 @@ $$ WA_TAG_F64 s64 = 2
     * h 0 2 {
       wa_get_half(fg, x0, h)
       wa_simd(fg, sq)
+      wa_put_half(fg, a, h)
+    }
+  } : ? seq(name, "vneg") {
+    $ ng s64 = wa_simd_neg(tag)
+    * h 0 2 {
+      wa_get_half(fg, x0, h)
+      wa_simd(fg, ng)
       wa_put_half(fg, a, h)
     }
   } : {

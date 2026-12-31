@@ -1,0 +1,65 @@
+<<"std.vibe"
+@! () s64 {
+  $ n = 10
+  $ perm = *s64(mm(n * 8))
+  $ work = *s64(mm(n * 8))
+  $ count = *s64(mm(n * 8))
+  * i 0 n {
+    perm[i] = i
+  }
+  $~ r = n
+  $~ checksum = 0
+  $~ maxflips = 0
+  $~ index = 0
+  * 1 == 1 {
+    * r > 1 {
+      count[r - 1] = r
+      r -= 1
+    }
+    * i 0 n {
+      work[i] = perm[i]
+    }
+    $~ flips = 0
+    * work[0] != 0 {
+      $ k = work[0]
+      $~ i = 0
+      $~ j = k
+      * i < j {
+        $ t = work[i]
+        work[i] = work[j]
+        work[j] = t
+        i += 1
+        j -= 1
+      }
+      flips += 1
+    }
+    ? flips > maxflips {
+      maxflips = flips
+    }
+    ? (index % 2) == 0 {
+      checksum += flips
+    } : {
+      checksum -= flips
+    }
+    * 1 == 1 {
+      ? r == n {
+        pn(checksum)
+        ps(" ")
+        pnl(maxflips)
+        ^ 0
+      }
+      $ first = perm[0]
+      * i 0 r {
+        perm[i] = perm[i + 1]
+      }
+      perm[r] = first
+      count[r] -= 1
+      ? count[r] > 0 {
+        *<
+      }
+      r += 1
+    }
+    index += 1
+  }
+  ^ 0
+}

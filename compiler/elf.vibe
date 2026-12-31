@@ -1,6 +1,7 @@
 ; elf.vibe: the static ELF64 executable writer, in VIBE. The
 ; port of vibelang/elf.py: a freestanding x86-64 Linux binary, with no interpreter, no dynamic
-; sections and no libc. Two PT_LOAD segments: r-x for the code and rodata, rw- for the data.
+; sections and no libc. A PT_LOAD segment r-x for the code and rodata, and a second one rw- for
+; the data when there is data or bss.
 ;
 ; The byte blobs (code, rodata, data) are %Str, so a %Buf gives one with bstr(&b). The functions
 ; are %ElfSym records (name, code offset, size) in a %Vec. The result is a %Buf holding the whole
@@ -8,12 +9,12 @@
 ; addresses from plan_layout.
 ;
 ;   align_up(x s64, a s64) s64          x rounded up to a multiple of a (a power of 2)
-;   plan_layout(code_len s64, rodata_len s64) %ElfLayout
+;   plan_layout(code_len s64, rodata_len s64, phnum s64, al %ElfAlign) %ElfLayout
 ;                                        the file offsets and addresses of the three parts
-;   build_elf(code %Str, rodata %Str, data %Str, entry_off s64, syms %Vec<%ElfSym>, bss s64) %Buf
-;                                        the file; entry_off is an offset into code
+;   build_elf(code %Str, rodata %Str, data %Str, entry_off s64, syms %Vec<%ElfSym>, bss s64,
+;             al %ElfAlign) %Buf          the file; entry_off is an offset into code
 ;   symtab(out *%Buf, code_off s64, code_len s64, ro_off s64, ro_len s64, data_off s64,
-;          data_len s64, text_vaddr s64, data_vaddr s64, syms %Vec<%ElfSym>) v
+;          data_len s64, text_vaddr s64, data_vaddr s64, syms %Vec<%ElfSym>, al %ElfAlign) v
 ;                                        appends the string tables, the symbols and the section
 ;                                        headers to out, and patches e_shoff, e_shnum, e_shstrndx
 ;
@@ -26,6 +27,10 @@
 ; one function: its name, its offset in the code, and its size
 %ElfSym { name %Str, off s64, size s64 }
 
+; the alignment each part needs (a power of 2)
+; note is what the section table says of rodata and data at -O0, 0 for what they really have
+%ElfAlign { code s64, rodata s64, data s64, note s64 }
+
 ; where each part goes: file offsets and virtual addresses
 %ElfLayout { code_off s64, code_vaddr s64, ro_off s64, ro_vaddr s64, data_off s64, data_vaddr s64 }
 
@@ -33,19 +38,29 @@ $$ ELF_BASE s64 = 0x400000
 $$ ELF_PAGE s64 = 0x1000
 $$ ELF_EHSIZE s64 = 64
 $$ ELF_PHENTSIZE s64 = 56
-$$ ELF_PHNUM s64 = 2
 
 @ align_up (x s64, a s64) s64 {
   ^ ((x + (a - 1)) & ~(a - 1))
 }
 
-@ plan_layout (code_len s64, rodata_len s64) %ElfLayout {
-  $ hdr_size s64 = (ELF_EHSIZE + (ELF_PHENTSIZE * ELF_PHNUM))
-  $ code_off s64 = align_up(hdr_size, 16)
-  $ ro_off s64 = align_up((code_off + code_len), 16)
+; the program headers a file needs: the data segment only when there is data or bss
+@ elf_phnum (data_len s64, bss s64) s64 {
+  ? (data_len > 0) || (bss != 0) {
+    ^ 2
+  }
+  ^ 1
+}
+
+@ plan_layout (code_len s64, rodata_len s64, phnum s64, al %ElfAlign) %ElfLayout {
+  $ hdr_size s64 = (ELF_EHSIZE + (ELF_PHENTSIZE * phnum))
+  $ code_off s64 = align_up(hdr_size, al.code)
+  $ ro_off s64 = align_up((code_off + code_len), al.rodata)
   $ text_end s64 = (ro_off + rodata_len)
-  ; any offset congruent to the vaddr mod PAGE
-  $ data_off s64 = text_end
+  ; any offset congruent to the vaddr mod PAGE; aligned, so that the globals are
+  $~ data_off s64 = text_end
+  ? phnum == 2 {
+    data_off = align_up(text_end, al.data)
+  }
   ^ %ElfLayout{ code_off: code_off, code_vaddr: (ELF_BASE + code_off), ro_off: ro_off,
     ro_vaddr: (ELF_BASE + ro_off), data_off: data_off, data_vaddr: ((ELF_BASE + 0x200000) + data_off) }
 }
@@ -93,8 +108,9 @@ $$ ELF_PHNUM s64 = 2
   elf_le(b, ent, 8)
 }
 
-@ build_elf (code %Str, rodata %Str, data %Str, entry_off s64, syms %Vec<%ElfSym>, bss s64) %Buf {
-  $ lay %ElfLayout = plan_layout(code.n, rodata.n)
+@ build_elf (code %Str, rodata %Str, data %Str, entry_off s64, syms %Vec<%ElfSym>, bss s64, al %ElfAlign) %Buf {
+  $ phnum s64 = elf_phnum(data.n, bss)
+  $ lay %ElfLayout = plan_layout(code.n, rodata.n, phnum, al)
   $ text_end s64 = (lay.ro_off + rodata.n)
   $~ out %Buf = bnew()
 
@@ -115,7 +131,7 @@ $$ ELF_PHNUM s64 = 2
   elf_le(&out, 0, 4)                              ; e_flags
   elf_le(&out, ELF_EHSIZE, 2)
   elf_le(&out, ELF_PHENTSIZE, 2)
-  elf_le(&out, ELF_PHNUM, 2)
+  elf_le(&out, phnum, 2)
   elf_le(&out, 64, 2)                             ; e_shentsize
   elf_le(&out, 0, 2)                              ; e_shnum
   elf_le(&out, 0, 2)                              ; e_shstrndx
@@ -129,31 +145,33 @@ $$ ELF_PHNUM s64 = 2
   elf_le(&out, text_end, 8)
   elf_le(&out, text_end, 8)
   elf_le(&out, ELF_PAGE, 8)
-  elf_le(&out, 1, 4)                              ; PT_LOAD
-  elf_le(&out, 6, 4)                              ; PF_R | PF_W
-  elf_le(&out, lay.data_off, 8)
-  elf_le(&out, lay.data_vaddr, 8)
-  elf_le(&out, lay.data_vaddr, 8)
-  elf_le(&out, data.n, 8)
-  elf_le(&out, (data.n + bss), 8)
-  elf_le(&out, ELF_PAGE, 8)
+  ? phnum == 2 {
+    elf_le(&out, 1, 4)                              ; PT_LOAD
+    elf_le(&out, 6, 4)                              ; PF_R | PF_W
+    elf_le(&out, lay.data_off, 8)
+    elf_le(&out, lay.data_vaddr, 8)
+    elf_le(&out, lay.data_vaddr, 8)
+    elf_le(&out, data.n, 8)
+    elf_le(&out, (data.n + bss), 8)
+    elf_le(&out, ELF_PAGE, 8)
+  }
 
   elf_pad(&out, lay.code_off)
   bpb(&out, code.p, code.n)
   elf_pad(&out, lay.ro_off)
   bpb(&out, rodata.p, rodata.n)
-  ? (data.n > 0) || (bss != 0) {
+  ? phnum == 2 {
     elf_pad(&out, lay.data_off)
     bpb(&out, data.p, data.n)
   }
   ? syms.n > 0 {
-    symtab(&out, lay.code_off, code.n, lay.ro_off, rodata.n, lay.data_off, data.n, ELF_BASE, lay.data_vaddr, syms)
+    symtab(&out, lay.code_off, code.n, lay.ro_off, rodata.n, lay.data_off, data.n, ELF_BASE, lay.data_vaddr, syms, al)
   }
   ^ out
 }
 
 ; the symbol table and the section headers, after the loaded bytes in out
-@ symtab (out *%Buf, code_off s64, code_len s64, ro_off s64, ro_len s64, data_off s64, data_len s64, text_vaddr s64, data_vaddr s64, syms %Vec<%ElfSym>) v {
+@ symtab (out *%Buf, code_off s64, code_len s64, ro_off s64, ro_len s64, data_off s64, data_len s64, text_vaddr s64, data_vaddr s64, syms %Vec<%ElfSym>, al %ElfAlign) v {
   $~ strtab %Buf = bnew()
   $~ tab %Buf = bnew()
   bpc(&strtab, 0)
@@ -196,9 +214,15 @@ $$ ELF_PHNUM s64 = 2
 
   ; the null section, then .text, .rodata, .data, .symtab, .strtab, .shstrtab
   elf_sh(&body, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0)
-  elf_sh(&body, n_text, 1, 6, (text_vaddr + code_off), code_off, code_len, 0, 0, 16, 0)
-  elf_sh(&body, n_ro, 1, 2, (text_vaddr + ro_off), ro_off, ro_len, 0, 0, 8, 0)
-  elf_sh(&body, n_data, 1, 3, data_vaddr, data_off, data_len, 0, 0, 8, 0)
+  elf_sh(&body, n_text, 1, 6, (text_vaddr + code_off), code_off, code_len, 0, 0, al.code, 0)
+  $~ ro_al s64 = al.rodata
+  $~ data_al s64 = al.data
+  ? al.note != 0 {
+    ro_al = al.note
+    data_al = al.note
+  }
+  elf_sh(&body, n_ro, 1, 2, (text_vaddr + ro_off), ro_off, ro_len, 0, 0, ro_al, 0)
+  elf_sh(&body, n_data, 1, 3, data_vaddr, data_off, data_len, 0, 0, data_al, 0)
   elf_sh(&body, n_symtab, 2, 0, 0, sym_off, tab.n, 5, 1, 8, 24)
   elf_sh(&body, n_strtab, 3, 0, 0, str_off, strtab.n, 0, 0, 1, 0)
   elf_sh(&body, n_shstr, 3, 0, 0, shstr_off, shs.n, 0, 0, 1, 0)
