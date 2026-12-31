@@ -56,7 +56,8 @@
   mergef %Vec<s64>,
   pc %Vec<s64>,
   ps %Vec<s64>,
-  pe %Vec<s64>
+  pe %Vec<s64>,
+  notm1 %Vec<s64>
 }
 
 $$ WA_FORM_S s64 = 1

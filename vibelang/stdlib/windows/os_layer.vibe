@@ -13,7 +13,8 @@
 ;
 ; Text is UTF-8 on the Vibe side and UTF-16 on the Windows side. Paths may use / or \, and what
 ; comes back (the current folder, this program's path) uses /. "/tmp" is the user's temp
-; folder, "/dev/null" is NUL, "/proc/self/exe" is this program. It needs Windows 10 or later.
+; folder, "/dev/null" is NUL, "/proc/self/exe" is this program, and "/dev/stdin", "/dev/stdout",
+; "/dev/stderr" and "/proc/self/fd/N" are files that are open already. It needs Windows 10 or later.
 
 <<"os_files.vibe"
 <<"os_proc.vibe"
@@ -243,8 +244,11 @@ $$ WIN_KILLED s64 = 0xE0564200
   ? (e == 2) || (e == 3) || (e == 15) || (e == 53) || (e == 67) || (e == 161) || (e == 303) {
     ^ -2      ; not found
   }
-  ? (e == 5) || (e == 32) || (e == 33) || (e == 1224) {
-    ^ -13     ; access denied, or another program keeps the file to itself
+  ? (e == 5) || (e == 32) || (e == 33) || (e == 1224) || (e == 1920) {
+    ^ -13     ; access denied, another program keeps the file to itself, or it can only be run
+  }
+  ? (e == 1260) || (e == 4551) || (e == 225) {
+    ^ -13     ; a rule of this computer blocks the program, or its virus scanner does
   }
   ? (e == 80) || (e == 183) {
     ^ -17     ; exists
@@ -273,6 +277,9 @@ $$ WIN_KILLED s64 = 0xE0564200
   ? (e == 39) || (e == 112) {
     ^ -28     ; disk full
   }
+  ? e == 1295 {
+    ^ -122    ; this user has no more room on the disk
+  }
   ? e == 145 {
     ^ -39     ; the folder is not empty
   }
@@ -282,10 +289,10 @@ $$ WIN_KILLED s64 = 0xE0564200
   ? e == 267 {
     ^ -20     ; not a folder
   }
-  ? e == 193 {
-    ^ -8      ; not a program
+  ? ((e >= 188) && (e <= 202)) || (e == 129) || (e == 216) || (e == 1150) || (e == 1151) {
+    ^ -8      ; not a program, a damaged one, or one for another processor or version of Windows
   }
-  ? e == 1314 {
+  ? (e == 1314) || (e == 740) {
     ^ -1      ; needs a right this user does not have
   }
   ? e == 1921 {
@@ -310,7 +317,9 @@ $$ WIN_KILLED s64 = 0xE0564200
 }
 
 @ __w_del (p *u8) v {
-  HeapFree(GetProcessHeap(), 0, p)
+  ? p != *u8(0) {
+    HeapFree(GetProcessHeap(), 0, p)
+  }
 }
 
 @ __w_lock (l *s64) v {
@@ -497,7 +506,7 @@ $$ WIN_KILLED s64 = 0xE0564200
 }
 
 ; the path p as Windows wants it, whole from its drive on, as a new string; __w_del gives it
-; back. 0 for an empty path.
+; back. 0 for an empty path, and when there is no memory: __w_no_path tells which.
 @ __w_path (p *u8) *u16 {
   $ n s64 = __w_len8(p)
   ? n == 0 {
@@ -508,7 +517,9 @@ $$ WIN_KILLED s64 = 0xE0564200
   }
   ? (n == 14) && __w_starts(p, "/proc/self/exe") {
     $ me *u16 = *u16(__w_new(65536))
-    __w_exe(me)
+    ? me != *u16(0) {
+      __w_exe(me)
+    }
     ^ me
   }
   $ raw *u16 = *u16(__w_new((n + 300) * 2))
@@ -534,13 +545,20 @@ $$ WIN_KILLED s64 = 0xE0564200
   }
   ; the whole path, with 8 units free in front of it
   $~ room s64 = 520
-  $~ out *u16 = *u16(__w_new((room + 8) * 2))
-  $~ got s64 = s64(GetFullPathNameW(raw, u32(room), out + 8, 0))
-  ? got >= room {
-    room = got + 1
+  $~ out *u16 = *u16(0)
+  $~ got s64 = room
+  * got >= room {
     __w_del(*u8(out))
     out = *u16(__w_new((room + 8) * 2))
+    ? out == *u16(0) {
+      __w_del(*u8(raw))
+      ^ out
+    }
     got = s64(GetFullPathNameW(raw, u32(room), out + 8, 0))
+    ? got >= room {
+      room = got + 1
+      got = room
+    }
   }
   ? got == 0 {
     __w_del(*u8(out))
@@ -564,6 +582,14 @@ $$ WIN_KILLED s64 = 0xE0564200
     out[i] = out[start + i]
   }
   ^ out
+}
+
+; the errno when __w_path gave 0 for p
+@ __w_no_path (p *u8) s64 {
+  ? p[0] == 0 {
+    ^ -2
+  }
+  ^ -12
 }
 
 ; put plain ASCII text at out
@@ -612,8 +638,9 @@ $$ WF_SOCKET s64 = 7
 $$ WF_RANDOM s64 = 8     ; /dev/urandom
 
 ; append: every write goes to the end of the file. dir: the listing in progress of a folder.
-; more: for a console, bytes of a character that has not come whole yet.
-%WinFd { kind s64, h s64, append b, dir *%WinDir, more [4]u8, nmore s64 }
+; more: for a console, bytes of a character that has not come whole yet. way: opened to read (0), to
+; write (1) or for both (2). nowait, soft, most_in and most_out are for sockets, see os_net.vibe.
+%WinFd { kind s64, h s64, append b, nowait b, soft b, way s64, most_in s64, most_out s64, dir *%WinDir, more [4]u8, nmore s64 }
 
 $~ __w_fds [WIN_FDS]%WinFd
 $~ __w_fds_lock s64 = 0
@@ -621,7 +648,7 @@ $~ __w_std_done s64 = 0
 
 ; what sockets add to read, write and close. os_net.vibe fills it in when the first socket is
 ; made, so a program without sockets does not carry the network library.
-%WinNet { get @(s64, s64, s64) s64, put @(s64, s64, s64) s64, close @(s64) s64 }
+%WinNet { get @(s64, s64, s64) s64, put @(s64, s64, s64) s64, close @(s64) s64, mode @(s64, b) s64 }
 $~ __w_net %WinNet
 
 ; 0, 1 and 2 are the standard streams from the start
@@ -657,6 +684,10 @@ $~ __w_net %WinNet
       f.h = h
       f.kind = __w_kind(h)
     }
+    f.way = __w_min(fd, 1)
+    ? f.kind == WF_CONSOLE {
+      f.way = 2
+    }
   }
   ? f.kind == WF_FREE {
     ^ *%WinFd(0)
@@ -681,11 +712,19 @@ $~ __w_net %WinNet
 
 ; the lowest free number for the handle h, or -24 when all are taken; h is closed then
 @ __w_fd_new (kind s64, h s64) s64 {
+  ^ __w_fd_from(kind, h, 0)
+}
+
+; the same, but not below least
+@ __w_fd_from (kind s64, h s64, least s64) s64 {
   __w_std()
+  $~ f %WinFd
+  f.kind = kind
+  f.h = h
   __w_lock(&__w_fds_lock)
-  * i 0 WIN_FDS {
+  * i least WIN_FDS {
     ? __w_fds[i].kind == WF_FREE {
-      __w_fds[i] = %WinFd{ kind: kind, h: h, append: 0, dir: *%WinDir(0), more: [0, 0, 0, 0], nmore: 0 }
+      __w_fds[i] = f
       __w_unlock(&__w_fds_lock)
       ^ i
     }
@@ -721,8 +760,8 @@ $~ __w_net %WinNet
   ^ __w_shut(old.kind, old.h)
 }
 
-; a second number for the same open file: the lowest free one, or to
-@ __w_dup (fd s64, to s64) s64 {
+; a second number for the same open file: to, or the lowest free one from least on when to is -1
+@ __w_dup (fd s64, to s64, least s64) s64 {
   $ f *%WinFd = __w_fd(fd)
   ? (f == *%WinFd(0)) || (to >= WIN_FDS) {
     ^ -9
@@ -739,31 +778,77 @@ $~ __w_net %WinNet
       ^ __w_err()
     }
   }
-  $ append b = f.append
-  $ kind s64 = f.kind
+  $~ twin %WinFd
+  twin.kind = f.kind
+  twin.h = h
+  twin.append = f.append
+  twin.way = f.way
   $~ made s64 = to
   ? to >= 0 {
     __sys3(to, 0, 0, 0, 0, 0)
-    __w_fds[to] = %WinFd{ kind: kind, h: h, append: 0, dir: *%WinDir(0), more: [0, 0, 0, 0], nmore: 0 }
   } : {
-    made = __w_fd_new(kind, h)
+    made = __w_fd_from(twin.kind, h, least)
   }
   ? made >= 0 {
-    __w_fds[made].append = append
+    __w_fds[made] = twin
   }
   ^ made
 }
 
 ; dup and dup2
 @ __sys32 (fd s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
-  ^ __w_dup(fd, -1)
+  ^ __w_dup(fd, -1, 0)
 }
 
 @ __sys33 (fd s64, to s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
   ? to < 0 {
     ^ -9
   }
-  ^ __w_dup(fd, to)
+  ^ __w_dup(fd, to, 0)
+}
+
+; fcntl. 0 and 1030: a second number for the file, a not being above it. 1 and 2: closed when another
+; program starts, as every file here is. 3: how the file was opened, with 1024 (O_APPEND) and 2048
+; (O_NONBLOCK). 4: set those two. Only a socket can be set not to wait; for a file on a disk it makes
+; no difference, as on Linux, and a pipe or a console refuses it
+@ __sys72 (fd s64, what s64, a s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ f *%WinFd = __w_fd(fd)
+  ? f == *%WinFd(0) {
+    ^ -9
+  }
+  ? (what == 0) || (what == 1030) {
+    ? (a < 0) || (a >= WIN_FDS) {
+      ^ -22
+    }
+    ^ __w_dup(fd, -1, a)
+  }
+  ? what == 1 {
+    ^ 1
+  }
+  ? what == 2 {
+    ^ 0
+  }
+  ? what == 3 {
+    $~ how s64 = f.way
+    ? f.append {
+      how = how | 1024
+    }
+    ? f.nowait {
+      how = how | 2048
+    }
+    ^ how
+  }
+  ? what != 4 {
+    ^ -22
+  }
+  ? f.kind == WF_SOCKET {
+    ^ __w_net.mode(fd, (a & 2048) != 0)
+  }
+  ? ((a & 2048) != 0) && ((f.kind == WF_PIPE) || (f.kind == WF_CONSOLE)) {
+    ^ -22
+  }
+  f.append = (f.kind == WF_FILE) && ((a & 1024) != 0)
+  ^ 0
 }
 
 ; pipe and pipe2: the end to read and the end to write, as two s32
@@ -783,6 +868,7 @@ $~ __w_net %WinNet
     __sys3(rfd, 0, 0, 0, 0, 0)
     ^ wfd
   }
+  __w_fds[wfd].way = 1
   $ out *s32 = *s32(fds)
   out[0] = s32(rfd)
   out[1] = s32(wfd)
@@ -827,6 +913,9 @@ $$ WIN_MOST s64 = 0x40000000
       ? (e == 38) || (e == 109) {
         ^ 0             ; the end of the file, or a pipe with nobody left to write to it
       }
+      ? e == 5 {
+        ^ -9            ; it was opened only to write
+      }
       ^ __w_errno(e)
     }
     ; a pipe gives 0 bytes when the other side wrote 0 bytes: that is not its end
@@ -861,16 +950,27 @@ $$ WIN_MOST s64 = 0x40000000
   ? f.append {
     how = &end
   }
-  $~ put u32 = 0
-  ? WriteFile(f.h, *u8(p), u32(__w_min(n, WIN_MOST)), &put, how) == 0 {
-    $ e s64 = __w_err()
-    ? (e == -32) && (f.kind == WF_PIPE) {
-      ; nobody reads the pipe any more. Linux stops the program with SIGPIPE (13).
-      ExitProcess(u32(WIN_KILLED + 13))
+  * 1 {
+    $~ put u32 = 0
+    ? WriteFile(f.h, *u8(p), u32(__w_min(n, WIN_MOST)), &put, how) == 0 {
+      $ code s64 = s64(GetLastError())
+      ? code == 5 {
+        ^ -9            ; it was opened only to read
+      }
+      $ e s64 = __w_errno(code)
+      ? (e == -32) && (f.kind == WF_PIPE) {
+        ; nobody reads the pipe any more. Linux stops the program with SIGPIPE (13).
+        ExitProcess(u32(WIN_KILLED + 13))
+      }
+      ^ e
     }
-    ^ e
+    ; a full pipe takes 0 bytes when the program that made it set it not to wait: try again
+    ? (put != 0) || (f.kind != WF_PIPE) {
+      ^ s64(put)
+    }
+    Sleep(1)
   }
-  ^ s64(put)
+  ^ 0
 }
 
 ; ---- the console ---------------------------------------------------------------------------
@@ -1010,7 +1110,7 @@ $~ __w_line_half u16 = 0      ; the first half of a character that needs two uni
   ? (flags & 0x20) == 0 {
     ^ -19               ; a file in memory
   }
-  ? (n <= 0) || ((flags & 0x10) != 0) {
+  ? (n <= 0) || ((flags & 0x10) != 0) || ((off & 4095) != 0) {
     ^ -22
   }
   $ p s64 = VirtualAlloc(0, n, 0x3000, __w_prot(prot))
@@ -1151,14 +1251,15 @@ $$ WIN_1970 s64 = 116444736000000000
   ? (t.sec < 0) || (t.nsec < 0) || (t.nsec > 999999999) {
     ^ -22
   }
-  $~ due s64 = -((t.sec * 10000000) + ((t.nsec + 99) / 100))
+  ; steps of 100 ns, and 3000 years at most: a longer time would not fit
+  $~ due s64 = -((__w_min(t.sec, 100000000000) * 10000000) + ((t.nsec + 99) / 100))
   ? due == 0 {
     Sleep(0)
     ^ 0
   }
   $ h s64 = CreateWaitableTimerExW(0, 0, 2, 0x1F0003)
   ? h == 0 {
-    Sleep(u32((t.sec * 1000) + ((t.nsec + 999999) / 1000000)))
+    Sleep(u32(__w_min((__w_min(t.sec, 4294967) * 1000) + ((t.nsec + 999999) / 1000000), 0xFFFFFFFE)))
     ^ 0
   }
   SetWaitableTimer(h, &due, 0, 0, 0, 0)

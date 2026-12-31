@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""vibec stage 0: the Python compiler, run from a checkout.
+"""This is a test tool and not Vibe: the old Python compiler, run from a checkout.
 
-This is today's vibec, the compiler that builds the first native stage.
-The checkout is two folders up from here, and it goes on sys.path, so this runs from any
-working folder. The vibec entry at the repo root runs the native compiler once the switch is made
-(tools/vibec-switch.sh); this file stays as the Python compiler.
+It has known faults that the real compiler, ./vibec at the root of the repo, doesn't have. The tests
+compare against it. The checkout is two folders up from here, and it goes on sys.path, so this runs
+from any working folder.
 """
 
 import os

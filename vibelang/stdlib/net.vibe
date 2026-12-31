@@ -10,8 +10,9 @@
 ;   conn_line, conn_read, conn_send, conn_close
 ;
 ; host is an IPv4 address in dotted form, "localhost", or "0.0.0.0" to listen on
-; every address. ms is the wait in milliseconds, 0 for no limit. A call that times
-; out gives Err(NET_ETIME). Errors are negative errnos, as in fs.vibe. A %Conn
+; every address. ms is the wait in milliseconds, 0 for no limit: for the whole call, however
+; many pieces the data comes in, except that tcp_send and conn_send begin it again when the
+; peer takes more. A call that times out gives Err(NET_ETIME). Errors are negative errnos, as in fs.vibe. A %Conn
 ; owns its fd and its buffer: conn_close releases both, once.
 
 <<"std.vibe"
@@ -43,10 +44,51 @@ $$ CONN_EOF    s64 = 0      ; conn_line's Err at the end of the stream
 ; wait until fd is ready for ev (NET_POLLIN or NET_POLLOUT): 1 when ready, 0 when
 ; the time ran out, or the negative errno
 @ net_wait (fd s64, ev s64, ms s64) s64 {
+  $ until s64 = net_until(ms)
+  $~ left s64 = ms
   * 1 {
     $~ pf %NetPoll = %NetPoll{ fd: s32(fd), ev: s16(ev), rev: s16(0) }
-    $ r s64 = \7(&pf, 1, ms)
+    $ r s64 = \7(&pf, 1, left)
     ? r != EINTR {
+      ^ r
+    }
+    ; after a signal only for what is left; with no limit, and for just a look, the same again
+    ? until != 0 {
+      left = min(max(0, (until - now_ns()) + 999999) / 1000000, 2147483647)
+    }
+  }
+  ^ 0
+}
+
+; A deadline is a now_ns() time, and 0 stands for none. until' is 0 as well while a call with a
+; limit of ms has not had to wait yet: the clock is read at its first wait, so a call that finds
+; its data in the buffer costs nothing.
+
+; ms from now as a deadline (a wait of 285 years or more is none)
+@ net_until (ms s64) s64 {
+  ? (ms <= 0) || (ms > 9000000000000) {
+    ^ 0
+  }
+  ^ now_ns() + (ms * 1000000)
+}
+
+; as net_wait, up to the deadline until', which is set to ms from now if it is 0
+@ net_ready (fd s64, ev s64, ms s64, until *s64) s64 {
+  ? until' == 0 {
+    until' = net_until(ms)
+  }
+  * 1 {
+    $~ left s64 = -1
+    ? until' != 0 {
+      left = until' - now_ns()
+      ? left <= 0 {
+        ^ 0
+      }
+      left = min((left + 999999) / 1000000, 2147483647)
+    }
+    $~ pf %NetPoll = %NetPoll{ fd: s32(fd), ev: s16(ev), rev: s16(0) }
+    $ r s64 = \7(&pf, 1, left)
+    ? (r != 0) && (r != EINTR) {
       ^ r
     }
   }
@@ -122,6 +164,11 @@ $$ CONN_EOF    s64 = 0      ; conn_line's Err at the end of the stream
 
 ; connect to host:port; the socket is non-blocking afterwards, and it is closed on failure
 @ tcp_dial (host %Str, port s64, ms s64) %Res<s64, s64> {
+  $~ until s64 = 0
+  ^ net_dial(host, port, ms, &until)
+}
+
+@ net_dial (host %Str, port s64, ms s64, until *s64) %Res<s64, s64> {
   $ addr u32 = ip_parse(host)!
   $ fd s64 = \41(AF_INET, ((SOCK_STREAM | SOCK_NONBLOCK) | SOCK_CLOEXEC), 0)
   ? fd < 0 {
@@ -129,7 +176,7 @@ $$ CONN_EOF    s64 = 0      ; conn_line's Err at the end of the stream
   }
   $~ e s64 = sock_connect(fd, addr, port)
   ? e == NET_EINPROG {
-    $ w s64 = net_wait(fd, NET_POLLOUT, net_ms(ms))
+    $ w s64 = net_ready(fd, NET_POLLOUT, ms, until)
     ? w == 0 {
       e = NET_ETIME
     } : ? w < 0 {
@@ -145,20 +192,27 @@ $$ CONN_EOF    s64 = 0      ; conn_line's Err at the end of the stream
   ^ %Res|Ok(fd)
 }
 
-; a listening socket on host:port (port 0 picks a free port)
+; a listening socket on host:port (port 0 picks a free port). It is non-blocking (F_SETFL is 4): when another thread or
+; process takes the connection that tcp_accept has waited for, accept has to come back, or it would wait past the limit
 @ tcp_listen (host %Str, port s64) %Res<s64, s64> {
   $ addr u32 = ip_parse(host)!
   $ fd s64 = srv_at(addr, port, 16)
   ? fd < 0 {
     ^ %Res|Err(fd)
   }
+  $ r s64 = \72(fd, 4, SOCK_NONBLOCK)
+  ? r < 0 {
+    fc(fd)
+    ^ %Res|Err(r)
+  }
   ^ %Res|Ok(fd)
 }
 
-; the next connection on lfd, as a non-blocking fd
+; the next connection on lfd, as a non-blocking fd. A blocking lfd (from srv_at) keeps the limit only while nobody else accepts on it
 @ tcp_accept (lfd s64, ms s64) %Res<s64, s64> {
+  $~ until s64 = 0
   * 1 {
-    $ w s64 = net_wait(lfd, NET_POLLIN, net_ms(ms))
+    $ w s64 = net_ready(lfd, NET_POLLIN, ms, &until)
     ? w == 0 {
       ^ %Res|Err(NET_ETIME)
     }
@@ -177,8 +231,14 @@ $$ CONN_EOF    s64 = 0      ; conn_line's Err at the end of the stream
   ^ %Res|Err(NET_ETIME)
 }
 
-; write all n bytes of p; the count written, or the error
+; write all n bytes of p; the count written, or the error. ms is the wait for the peer to take
+; the next piece
 @ tcp_send (fd s64, p *u8, n s64, ms s64) %Res<s64, s64> {
+  ^ net_send(fd, p, n, ms, 0)
+}
+
+; the same, but with everything sent by the deadline until (0: ms for each piece)
+@ net_send (fd s64, p *u8, n s64, ms s64, until s64) %Res<s64, s64> {
   $~ done s64 = 0
   * done < n {
     $ k s64 = \44(fd, &p[done], (n - done), MSG_NOSIGNAL, 0, 0)
@@ -186,7 +246,8 @@ $$ CONN_EOF    s64 = 0      ; conn_line's Err at the end of the stream
       *>
     }
     ? k == NET_EAGAIN {
-      $ w s64 = net_wait(fd, NET_POLLOUT, net_ms(ms))
+      $~ by s64 = until
+      $ w s64 = net_ready(fd, NET_POLLOUT, ms, &by)
       ? w == 0 {
         ^ %Res|Err(NET_ETIME)
       }
@@ -208,6 +269,11 @@ $$ CONN_EOF    s64 = 0      ; conn_line's Err at the end of the stream
 
 ; read up to n bytes into p: the count (at least 1), or 0 when the peer has closed
 @ tcp_read (fd s64, p *u8, n s64, ms s64) %Res<s64, s64> {
+  $~ until s64 = 0
+  ^ net_read(fd, p, n, ms, &until)
+}
+
+@ net_read (fd s64, p *u8, n s64, ms s64, until *s64) %Res<s64, s64> {
   * 1 {
     $ k s64 = \0(fd, p, n)
     ? k == EINTR {
@@ -219,7 +285,7 @@ $$ CONN_EOF    s64 = 0      ; conn_line's Err at the end of the stream
       }
       ^ %Res|Ok(k)
     }
-    $ w s64 = net_wait(fd, NET_POLLIN, net_ms(ms))
+    $ w s64 = net_ready(fd, NET_POLLIN, ms, until)
     ? w == 0 {
       ^ %Res|Err(NET_ETIME)
     }
@@ -268,55 +334,80 @@ $$ CONN_EOF    s64 = 0      ; conn_line's Err at the end of the stream
 
 ; move the unread bytes to the front, then read more after them; 0 at end of stream
 @ conn_fill (c *%Conn) %Res<s64, s64> {
+  $~ until s64 = 0
+  ^ conn_more(c, &until)
+}
+
+@ conn_more (c *%Conn, until *s64) %Res<s64, s64> {
   $ keep s64 = (c.end - c.pos)
-  cp(c.buf, &c.buf[c.pos], keep)
+  ? c.pos > 0 {
+    cp(c.buf, &c.buf[c.pos], keep)
+  }
   c.pos = 0
   c.end = keep
-  $ k s64 = tcp_read(c.fd, &c.buf[keep], (CONN_SIZE - keep), c.ms)!
+  $ k s64 = net_read(c.fd, &c.buf[keep], (CONN_SIZE - keep), c.ms, until)!
   c.end = (keep + k)
   ^ %Res|Ok(k)
 }
 
-; the next line without its CR LF or LF. Err(CONN_EOF) at the end of the stream,
-; and Err(NET_EOVER) for a line longer than the buffer
-@ conn_line (c *%Conn) %Res<%Str, s64> {
+; a line without its end, and what ended it: 0 the end of the stream, 1 LF, 2 CR LF
+%ConnLine { s %Str, nl s64 }
+
+; the next line, as conn_line gives it, by the deadline until'
+@ conn_cut (c *%Conn, until *s64) %Res<%ConnLine, s64> {
+  ; the bytes that have been looked at
+  $~ seen s64 = 0
   * 1 {
-    $~ i s64 = c.pos
-    * (i < c.end) && (c.buf[i] != `\n) {
-      i += 1
-    }
-    ? i < c.end {
-      $~ n s64 = (i - c.pos)
+    $ have s64 = (c.end - c.pos)
+    $ at s64 = sidx(%Str{ p: &c.buf[(c.pos + seen)], n: (have - seen) }, `\n)
+    ? at >= 0 {
+      $~ n s64 = (seen + at)
+      $~ nl s64 = 1
       ? (n > 0) && (c.buf[((c.pos + n) - 1)] == `\r) {
         n -= 1
+        nl = 2
       }
       $ line %Str = %Str{ p: &c.buf[c.pos], n: n }
-      c.pos = (i + 1)
-      ^ %Res|Ok(line)
+      c.pos += (seen + at) + 1
+      ^ %Res|Ok(%ConnLine{ s: line, nl: nl })
     }
-    ? (c.end - c.pos) >= CONN_SIZE {
+    seen = have
+    ? have >= CONN_SIZE {
       ^ %Res|Err(NET_EOVER)
     }
-    $ k s64 = conn_fill(c)!
+    $ k s64 = conn_more(c, until)!
     ? k == 0 {
       ? c.end == c.pos {
         ^ %Res|Err(CONN_EOF)
       }
       $ rest %Str = %Str{ p: &c.buf[c.pos], n: (c.end - c.pos) }
       c.pos = c.end
-      ^ %Res|Ok(rest)
+      ^ %Res|Ok(%ConnLine{ s: rest, nl: 0 })
     }
   }
   ^ %Res|Err(CONN_EOF)
 }
 
+; the next line without its CR LF or LF. Err(CONN_EOF) at the end of the stream,
+; and Err(NET_EOVER) for a line longer than the buffer
+@ conn_line (c *%Conn) %Res<%Str, s64> {
+  $~ until s64 = 0
+  $ l %ConnLine = conn_cut(c, &until)!
+  ^ %Res|Ok(l.s)
+}
+
 ; up to n bytes: what is buffered first, then the socket. 0 at the end of the stream
 @ conn_read (c *%Conn, p *u8, n s64) %Res<s64, s64> {
+  $~ until s64 = 0
+  ^ conn_take(c, p, n, &until)
+}
+
+@ conn_take (c *%Conn, p *u8, n s64, until *s64) %Res<s64, s64> {
   ? n <= 0 {
     ^ %Res|Ok(0)
   }
   ? c.pos == c.end {
-    $ k s64 = conn_fill(c)!
+    $ k s64 = conn_more(c, until)!
     ? k == 0 {
       ^ %Res|Ok(0)
     }
