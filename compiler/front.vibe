@@ -259,6 +259,14 @@
   ^ bstr(&o)
 }
 
+; more for that line when the library folder, the last one searched, isn't there at all
+@ no_lib_text (f *%Front) %Str {
+  ? (f.incs.n == 0) || sc_isdir(f.incs.p[f.incs.n - 1]) {
+    ^ ""
+  }
+  ^ fs_cat("; vibec has no library: ", sc_lib_help())
+}
+
 ; ---- loading -----------------------------------------------------------------
 
 ; the file an include name finds from folder here, or "" when none (include_path)
@@ -366,7 +374,7 @@
       $ fnd b = 0
       $ c %Str = include_path(f, here, inc, &fnd)
       ? fnd == 0 {
-        front_plain(f, \fmt("{}:{}: cannot find include {}; searched {}", bname, a.nodes.p[n].line, pyrepr(inc), search_dirs_text(f, here)))
+        front_plain(f, \fmt("{}:{}: cannot find include {}; searched {}{}", bname, a.nodes.p[n].line, pyrepr(inc), search_dirs_text(f, here), no_lib_text(f)))
         ^
       }
       $ nsv s64 = nd_val(a, n, "ns")

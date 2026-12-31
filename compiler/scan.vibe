@@ -349,13 +349,18 @@ $~ os_lib %Str = ""
   ^ "0.6.0"
 }
 
+; what to do without the right library: the end of both error lines about it
+@ sc_lib_help () %Str {
+  ^ \fmt("install Vibe {} again and keep its folder whole, or set VIBE_LIB to the vibelang/stdlib folder of Vibe {}", vibec_version(), vibec_version())
+}
+
 ; stops when lib isn't the library of this compiler: with another one a program can build and then crash.
 ; VIBE_LIB_ANY=1 lets it through, to build the next compiler with this one
 @ sc_lib_check (lib %Str) %Str {
   ? env("VIBE_LIB_ANY").n > 0 {
     ^ lib
   }
-  $~ have = "no version"
+  $~ have = ""
   ?? read_file(pjoin(lib, "VERSION")) {
     |Ok(t) {
       have = strim(t)
@@ -364,7 +369,10 @@ $~ os_lib %Str = ""
     }
   }
   ? have != vibec_version() {
-    \eprint("vibec: this is vibec {}, but its library is another one ({}): {}\n", vibec_version(), have, lib)
+    ? have.n == 0 {
+      have = "without a version"
+    }
+    \eprint("vibec: this is vibec {}, but the library in {} is {}; {}\n", vibec_version(), lib, have, sc_lib_help())
     ex(2)
   }
   ^ lib

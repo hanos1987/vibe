@@ -59,10 +59,10 @@ $version = Join-Path (Join-Path (Join-Path $p "vibelang") "stdlib") "VERSION"
 $ErrorActionPreference = "Continue"
 [IO.File]::WriteAllText($version, "9.0`n")
 $r = & $exe (Join-Path $p "my hello.vibe") -o (Join-Path $p "no.exe") 2>&1 | Out-String
-Check "a library of another version is refused" (($LASTEXITCODE -eq 2) -and ($r -match "another one") -and -not (Test-Path (Join-Path $p "no.exe"))) $r
+Check "a library of another version is refused" (($LASTEXITCODE -eq 2) -and (($r -replace "\s", "") -match "butthelibrary") -and -not (Test-Path (Join-Path $p "no.exe"))) $r
 Remove-Item $version
 $r = & $exe (Join-Path $p "my hello.vibe") -o (Join-Path $p "no.exe") 2>&1 | Out-String
-Check "a library without a version is refused" (($LASTEXITCODE -eq 2) -and ($r -match "no version")) $r
+Check "a library without a version is refused" (($LASTEXITCODE -eq 2) -and (($r -replace "\s", "") -match "withoutaversion")) $r
 $ErrorActionPreference = "Stop"
 Works "and the installer puts it right" $p (Run $script @("-From", $release, "-Prefix", $p))
 

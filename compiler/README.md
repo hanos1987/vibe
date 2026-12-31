@@ -57,10 +57,10 @@ Without it, the first folder that exists wins:
 2. `/usr/lib/vibe/lib`
 3. `/usr/local/lib/vibe/lib`
 
-If none exists, the first include says which folder it looked in.
+If none exists, the first include says which folder it looked in, and what to do.
 
 The folder has a file `VERSION`. When that isn't the version of the compiler, or there is none, the compiler stops with
-one line and exit 2, also when `VIBE_LIB` names the folder. `VIBE_LIB_ANY=1` switches the check off: a new
+one line that says what to do and exit 2, also when `VIBE_LIB` names the folder. `VIBE_LIB_ANY=1` switches the check off: a new
 compiler is built by an older one with the new library. A new version changes three places: `vibec_version` in
 `compiler/scan.vibe`, `vibelang/stdlib/VERSION` and `VERSION` in `vibelang/cli.py`.
 

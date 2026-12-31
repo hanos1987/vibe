@@ -25,7 +25,7 @@ def text(*parts):
 
 class LibraryVersion(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp(prefix="lib-version-")
+        self.dir = os.path.realpath(tempfile.mkdtemp(prefix="lib-version-"))
         self.addCleanup(shutil.rmtree, self.dir, True)
         os.mkdir(self.at("bin"))
         shutil.copy2(VIBEC, self.at("bin", "vibec"))
@@ -51,10 +51,17 @@ class LibraryVersion(unittest.TestCase):
                            capture_output=True, text=True, timeout=120)
         return r.returncode, r.stdout, r.stderr
 
+    def help(self, line):
+        """The line ends with what to do."""
+        v = text("vibelang", "stdlib", "VERSION").strip()
+        self.assertTrue(line.endswith(" install Vibe %s again and keep its folder whole, or set VIBE_LIB to the "
+                                      "vibelang/stdlib folder of Vibe %s\n" % (v, v)), line)
+
     def refused(self, got, version):
         self.assertEqual(got[:2], (2, ""))
         self.assertEqual(got[2].count("\n"), 1, got[2])
-        self.assertIn("another one (%s)" % version, got[2])
+        self.assertIn("/vibelang/stdlib is %s; " % version, got[2])
+        self.help(got[2])
         self.assertFalse(os.path.exists(self.at("out")))
 
     def test_alone_it_finds_no_library(self):
@@ -63,11 +70,21 @@ class LibraryVersion(unittest.TestCase):
         code, out, err = self.build()
         self.assertEqual((code, out, err.count("\n")), (1, "", 1), err)
         self.assertIn("cannot find include 'std.vibe'", err)
-        self.assertIn(self.at("vibelang", "stdlib"), err)
+        self.assertIn(self.at("vibelang", "stdlib") + "; vibec has no library: install Vibe ", err)
+        self.help(err)
         with open(self.at("hello.vibe"), "w") as fh:
             fh.write("@! () s64 {\n  ^ 7\n}\n")
         self.assertEqual(self.build(), (0, "", ""))
         self.assertEqual(subprocess.run([self.at("out")]).returncode, 7)
+
+    def test_a_wrong_name_is_not_about_the_library(self):
+        self.library(text("vibelang", "stdlib", "VERSION").strip())
+        with open(self.at("hello.vibe"), "w") as fh:
+            fh.write('<<"nosuch.vibe"\n' + HELLO)
+        code, out, err = self.build()
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("cannot find include 'nosuch.vibe'", err)
+        self.assertTrue(err.endswith(self.at("vibelang", "stdlib") + "\n"), err)
 
     def test_own_version(self):
         self.library(text("vibelang", "stdlib", "VERSION").strip())
@@ -75,7 +92,7 @@ class LibraryVersion(unittest.TestCase):
         self.assertEqual(subprocess.run([self.at("out")], capture_output=True).stdout, b"hello\n")
 
     def test_another_version_is_refused(self):
-        for version, said in (("0.5.0", "0.5.0"), ("9.0", "9.0"), ("", ""), (None, "no version")):
+        for version, said in (("0.5.0", "0.5.0"), ("9.0", "9.0"), ("", "without a version"), (None, "without a version")):
             self.library(version)
             for args in ([], ["-O0"], ["--target=wasm"], ["--target=web"], ["--run"]):
                 with self.subTest(version=version, args=args):
