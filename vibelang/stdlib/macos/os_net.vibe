@@ -4,6 +4,7 @@
 ; accept4 and no flags in socket: they are set after the call.
 
 @< "System" __m_c_socket = socket (s32, s32, s32) s32
+@< "System" __m_c_socketpair = socketpair (s32, s32, s32, *s32) s32
 @< "System" __m_c_connect = connect (s32, *u8, u32) s32
 @< "System" __m_c_accept = accept (s32, *u8, *u32) s32
 @< "System" __m_c_sendto = sendto (s32, *u8, u64, s32, *u8, u32) s64
@@ -81,6 +82,23 @@ $$ MAC_ADDR s64 = 128              ; room for any address, as 16 words: an addre
   }
   __m_unlock(&__m_fork_lock)
   ^ fd
+}
+
+; socketpair. AF_UNIX has SOCK_STREAM and SOCK_DGRAM here; Linux's SOCK_SEQPACKET is an error, and a
+; datagram has 2048 bytes at most until SO_SNDBUF is set higher.
+@ __sys53 (family s64, kind s64, proto s64, fds s64, a4 s64, a5 s64) s64 {
+  ? family != 1 {
+    ^ -97
+  }
+  $ p *s32 = *s32(fds)
+  __m_lock(&__m_fork_lock)
+  $ r s64 = __m_ret(s64(__m_c_socketpair(1, s32(kind & 15), s32(proto), p)))
+  ? r == 0 {
+    __m_sock_flags(s64(p[0]), kind)
+    __m_sock_flags(s64(p[1]), kind)
+  }
+  __m_unlock(&__m_fork_lock)
+  ^ r
 }
 
 @ __sys42 (fd s64, addr s64, n s64, a3 s64, a4 s64, a5 s64) s64 {

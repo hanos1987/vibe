@@ -1939,6 +1939,14 @@
       ^ %RV{ v: nv, t: want }
     }
   }
+  ? seq(op, "-") && (a.nodes.p[ae].kind == K_INTLIT) && (want >= 0) && (tk(f, want) == TY_INT) {
+    $ lit %Big = int_bg(a, ae)
+    $ nl %Big = bg_neg(&lit)
+    ? !fe_fits(f, &nl, want) {
+      front_at(f, e, \fmt("{} does not fit in {}", bg_dec_text(&nl), ts(f, want)))
+      ^ dead_rv(f)
+    }
+  }
   ? seq(op, "!") {
     $ r RV = rval(f, ae, tp(f, "b"))
     ? sh_bvec(f, r.t) {

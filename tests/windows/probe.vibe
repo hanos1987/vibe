@@ -1,0 +1,178 @@
+; for a try on real Windows, no test: where the time goes when a program takes its own memory away, what a
+; limit on the program's memory would do in its place, and whether calls that start nothing lose memory
+<<"jobs.vibe"
+<<"heap.vibe"
+<<"help.vibe"
+
+; nothing is printed while there is no memory: the numbers are kept until then
+$~ names [60]%Str
+$~ took [60]s64
+$~ count [60]s64
+$~ laps s64 = 0
+$~ last s64 = 0
+
+@ lap (what %Str, n s64) v {
+  took[laps] = now_ns() - last
+  names[laps] = what
+  count[laps] = n
+  laps += 1
+  last = now_ns()
+}
+
+@ show () v {
+  * i 0 laps {
+    \print("{}: {} us, {}\n", names[i], took[i] / 1000, count[i])
+  }
+  laps = 0
+  last = now_ns()
+}
+
+; as mem_leave did it before: any place, from large pieces to small ones. How often Windows refused
+@ any_place () s64 {
+  $~ size s64 = 1 << 46
+  $~ no s64 = 0
+  * (size >= 65536) && (mem_n < 8192) {
+    $ p s64 = VirtualAlloc(0, size, 0x2000, 1)
+    ? p == 0 {
+      no += 1
+      size /= 2
+    } : {
+      mem_took[mem_n] = p
+      mem_n += 1
+    }
+  }
+  ^ no
+}
+
+$~ blocks s64 = 0
+
+; blocks of this size from the heap until it refuses; how many
+@ fill_heap (size s64) s64 {
+  $~ n s64 = 0
+  $~ more b = 1
+  * more {
+    $ x *s64 = *s64(__w_new(size))
+    ? x == *s64(0) {
+      more = 0
+    } : {
+      x' = blocks
+      blocks = s64(x)
+      n += 1
+    }
+  }
+  ^ n
+}
+
+@ fills () v {
+  lap("heap, 65536", fill_heap(65536))
+  * i 0 10 {
+    __w_new(65536)
+  }
+  lap("heap, 10 more of 65536", 0)
+  lap("heap, 4096", fill_heap(4096))
+  lap("heap, 256", fill_heap(256))
+  lap("heap, 16", fill_heap(16))
+}
+
+@ unfill () v {
+  $~ n s64 = 0
+  * blocks != 0 {
+    $ x *s64 = *s64(blocks)
+    blocks = x'
+    __w_del(*u8(x))
+    n += 1
+  }
+  lap("heap, given back", n)
+}
+
+@ child (what %Str) s64 {
+  $~ a [2]%Str = [me(), what]
+  ?? run(&a[0], 2, 0) {
+    |Ok(r) {
+      ^ r.code + (r.sig * 1000)
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+}
+
+@ space () v {
+  last = now_ns()
+  $ p s64 = VirtualAlloc(0, 1 << 46, 0x2000, 1)
+  lap("64 TB in one piece, was it given", s64(p != 0))
+  VirtualFree(p, 0, 0x8000)
+  lap("given back", 0)
+  $ no s64 = any_place()
+  lap("all, from large to small, pieces", mem_n)
+  lap("and refused", no)
+  mem_back()
+  lap("given back", 0)
+  mem_leave(0)
+  lap("all, gap by gap, pieces", mem_n)
+  * i 0 10 {
+    VirtualAlloc(0, 65536, 0x2000, 1)
+  }
+  lap("10 times 64 KB, refused", 0)
+  fills()
+  unfill()
+  mem_back()
+  lap("given back", 0)
+  show()
+}
+
+@ limit () v {
+  $ job s64 = CreateJobObjectW(0, 0)
+  $ ok s64 = s64(AssignProcessToJobObject(job, -1))
+  $~ l %WinLimits
+  l.flags = 0x100
+  l.one_mem = 4096
+  last = now_ns()
+  $ done s64 = s64(SetInformationJobObject(job, 9, &l, u32(#%WinLimits)))
+  lap("limit of 4096 bytes, set", done)
+  $~ e s64 = 0
+  ? VirtualAlloc(0, 65536, 0x3000, 4) == 0 {
+    e = s64(GetLastError())
+  }
+  lap("64 KB, the error", e)
+  fills()
+  unfill()
+  l.flags = 0
+  SetInformationJobObject(job, 9, &l, u32(#%WinLimits))
+  lap("limit gone, 64 KB is given", s64(VirtualAlloc(0, 65536, 0x3000, 4) != 0))
+  \print("in a job {}\n", ok)
+  show()
+}
+
+; does the memory grow with the number of calls?
+@ grows (what %Str, name %Str, arg %Str) v {
+  $~ a [2]%Str = [name, arg]
+  \print("{}: KB after each 200:", what)
+  * i 0 20 {
+    * k 0 200 {
+      err(run(&a[0], 2, 0))
+    }
+    \print(" {}", mem_kb())
+  }
+  \print(", handles {}\n", handles())
+}
+
+@! () s64 {
+  ? argc() > 1 {
+    ? arg(1) == "full" {
+      mem_leave(0)
+    }
+    ^ 7
+  }
+  \print("processor {}, memory {} KB, handles {}\n", env("PROCESSOR_IDENTIFIER"), mem_kb(), handles())
+  space()
+  space()
+  lap("a child", child("empty"))
+  lap("a child that ends without memory", child("full"))
+  show()
+  grows("no such program", "no-such-program-of-vibe", "x")
+  grows("an argument with a NUL", me(), "a\0b")
+  ; last, because nobody knows whether a program lives through it
+  limit()
+  ^ 0
+}

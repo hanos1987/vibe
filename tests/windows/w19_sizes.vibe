@@ -1,0 +1,238 @@
+; limits for what comes in: inflate stops at the size it is given, while it writes, and refuses code tables
+; and streams that are damaged; a body stops at the max the program sets, however it is sent, and a length
+; is only a promise; an event has a limit too. JSON strings are measured before they are decoded
+; out: bomb in 1 MB: inflate: output is over the limit, grown by less than 3 MB 1
+; out: bomb in 9999999: inflate: output is over the limit
+; out: bomb in 10000000: 10000000 bytes
+; out: 7748 bytes in 7748: 7748 bytes
+; out: 7748 bytes in 7747: inflate: output is over the limit
+; out: 7748 bytes in 0: inflate: output is over the limit
+; out: 7748 bytes in -1: inflate: output is over the limit
+; out: stored in 53: inflate: output is over the limit
+; out: stored in 54: 54 bytes
+; out: nothing in 0: 0 bytes
+; out: incomplete literal code: inflate: bad literal and length code
+; out: incomplete distance code: inflate: bad distance code lengths
+; out: incomplete code length code: inflate: bad code length code
+; out: one distance code of one bit: 4 bytes
+; out: its other bit: inflate: bad Huffman code
+; out: no distance code, none used: 1 bytes
+; out: no distance code, one used: inflate: bad Huffman code
+; out: every cut of 7748 bytes is an error 1
+; out: 3000 damaged streams, 0 over the limit, 0 without a NUL
+; out: length over 1 GiB -75
+; out: length just under it, ten bytes come -5, grown 0 MB
+; out: max 9 of 10 bytes -75
+; out: max 10 of 10 bytes 0 [0123456789]
+; out: max 9, chunked -75
+; out: max 9, to the close -75
+; out: a long line -75
+; out: event over the limit -75
+; out: strings {"a":"\"\\/","\u0001é😀":["","é"]} 1
+; exit: 0
+<<"inflate.vibe"
+<<"sse.vibe"
+<<"json.vibe"
+<<"heap.vibe"
+<<"help.vibe"
+
+$ F_BOMB %Str = \embed("../zlib/bomb.z")
+$ F_DYN %Str = \embed("../zlib/dyn.z")
+$ F_RAW %Str = \embed("../zlib/raw.deflate")
+$ F_STORED %Str = \embed("../zlib/stored.z")
+
+; incomplete literal code
+$ T0 %Str = "\x05\xe0\x01\x0c\xc3\x30\x0c\xc3\x30\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08\x08"
+; incomplete distance code
+$ T1 %Str = "\x0d\xe1\x01\x0c\xc3\x30\x0c\xc3\x30\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x48\x12\x13"
+; incomplete code length code
+$ T2 %Str = "\x05\xe0\x01\x08\x00\x00\x00\x80\x20\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x20\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x88"
+; one distance code of one bit
+$ T3 %Str = "\x0d\xe0\x01\x0c\xc3\x30\x0c\xc3\x30\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x48\x64\x01"
+; its other bit
+$ T4 %Str = "\x0d\xe0\x01\x0c\xc3\x30\x0c\xc3\x30\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x48\xe4\x01\0\0\0"
+; no distance code, none used
+$ T5 %Str = "\x05\xe0\x01\x0c\xc3\x30\x0c\xc3\x30\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10\x02"
+; no distance code, one used
+$ T6 %Str = "\x0d\xe0\x01\x0c\xc3\x30\x0c\xc3\x30\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x48\x60\x01\x00\x00"
+
+@ show (name %Str, r %Res<%Str, %Str>) v {
+  ?? r {
+    |Ok(d) {
+      \print("{}: {} bytes\n", name, d.n)
+      del(d.p)
+    }
+    |Err(e) {
+      \print("{}: {}\n", name, e)
+    }
+  }
+}
+
+$~ seed u64 = 7
+
+@ rnd (n s64) s64 {
+  seed = (seed * 6364136223846793005) + 1442695040888963407
+  ^ s64((seed >> 33) % u64(n))
+}
+
+; the most memory this program has had at any time, in KB: mem_kb after a call doesn't show what the call had and gave back
+@ peak_kb () s64 {
+  $~ m [9]s64
+  ? K32GetProcessMemoryInfo(-1, &m[0], 72) == 0 {
+    ^ -1
+  }
+  ; Wine gives what there is now for the most that was asked for, and knows only the most that was used
+  ? on_wine() {
+    ^ m[1] / 1024
+  }
+  ^ m[8] / 1024
+}
+
+@ inflating () v {
+  $ first s64 = peak_kb()
+  ; a small one before: Windows on ARM translates code when it runs for the first time, and may keep that in the
+  ; memory of the program
+  ?? zlib_inflate_max(F_DYN, 7748) {
+    |Ok(d) {
+      del(d.p)
+    }
+    |Err(e) {
+    }
+  }
+  $ before s64 = peak_kb()
+  $~ msg %Str = "no error"
+  ?? zlib_inflate_max(F_BOMB, 1000000) {
+    |Ok(d) {
+    }
+    |Err(e) {
+      msg = e
+    }
+  }
+  $ grown s64 = peak_kb() - before
+  told_time("memory for the small one", before - first, "KB")
+  told_time("memory for the bomb", grown, "KB")
+  $~ less %Str = "1"
+  ? (before <= 0) || (grown >= 3000) {
+    less = \fmt("0: {} KB after {}", grown, before)
+  }
+  \print("bomb in 1 MB: {}, grown by less than 3 MB {}\n", msg, less)
+  show("bomb in 9999999", zlib_inflate_max(F_BOMB, 9999999))
+  show("bomb in 10000000", zlib_inflate_max(F_BOMB, 10000000))
+  show("7748 bytes in 7748", zlib_inflate_max(F_DYN, 7748))
+  show("7748 bytes in 7747", zlib_inflate_max(F_DYN, 7747))
+  show("7748 bytes in 0", inflate_max(F_RAW, 0))
+  show("7748 bytes in -1", inflate_max(F_RAW, -1))
+  show("stored in 53", zlib_inflate_max(F_STORED, 53))
+  show("stored in 54", zlib_inflate_max(F_STORED, 54))
+  show("nothing in 0", inflate_max("\x03\0", 0))
+  show("incomplete literal code", inflate(T0))
+  show("incomplete distance code", inflate(T1))
+  show("incomplete code length code", inflate(T2))
+  show("one distance code of one bit", inflate(T3))
+  show("its other bit", inflate(T4))
+  show("no distance code, none used", inflate(T5))
+  show("no distance code, one used", inflate(T6))
+  $~ cuts b = 1
+  * n 0 F_RAW.n {
+    cuts = cuts && (err_text(inflate(ssub(F_RAW, 0, n))) > 0)
+  }
+  \print("every cut of 7748 bytes is an error {}\n", cuts)
+  $~ over s64 = 0
+  $~ nul s64 = 0
+  $ copy *u8 = new(F_RAW.n)
+  * i 0 3000 {
+    cp(copy, F_RAW.p, F_RAW.n)
+    * k 0 (1 + rnd(3)) {
+      $ at s64 = rnd(200)
+      copy[at] = copy[at] ^ u8(1 + rnd(255))
+    }
+    ?? inflate_max(%Str{ p: copy, n: F_RAW.n }, 9000) {
+      |Ok(d) {
+        over += s64(d.n > 9000)
+        nul += s64(d.p[d.n] != 0)
+        del(d.p)
+      }
+      |Err(e) {
+      }
+    }
+  }
+  \print("3000 damaged streams, {} over the limit, {} without a NUL\n", over, nul)
+}
+
+; the length of the error's text, or 0
+@ err_text (r %Res<%Str, %Str>) s64 {
+  ?? r {
+    |Ok(d) {
+      del(d.p)
+      ^ 0
+    }
+    |Err(e) {
+      ^ e.n
+    }
+  }
+}
+
+@ body (c *%Conn, max s64) %Res<%Str, s64> {
+  $~ r %Resp = http_head(c)!
+  ? max >= 0 {
+    r.body.max = max
+  }
+  $ b %Str = body_all(&r.body)!
+  resp_free(&r)
+  ^ %Res|Ok(b)
+}
+
+@ comes (what %Str, text %Str, max s64) v {
+  $~ c %Conn = net_given(text, 5000)
+  $ a s64 = mem_kb()
+  ?? body(&c, max) {
+    |Ok(b) {
+      \print("{} 0 [{}]\n", what, b)
+      del(b.p)
+    }
+    |Err(e) {
+      ? e == EIO {
+        \print("{} {}, grown {} MB\n", what, e, (mem_kb() - a) / 1024)
+      } : {
+        \print("{} {}\n", what, e)
+      }
+    }
+  }
+  conn_close(&c)
+}
+
+@ nothing (ctx *u8, e *%SseEv) v {
+}
+
+@! () s64 {
+  inflating()
+  comes("length over 1 GiB", "HTTP/1.1 200 OK\r\nContent-Length: 1073741825\r\n\r\n0123456789", -1)
+  comes("length just under it, ten bytes come", "HTTP/1.1 200 OK\r\nContent-Length: 1073741824\r\n\r\n0123456789", -1)
+  $ ten %Str = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789"
+  comes("max 9 of 10 bytes", ten, 9)
+  comes("max 10 of 10 bytes", ten, 10)
+  comes("max 9, chunked", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n01234\r\n5\r\n56789\r\n0\r\n\r\n", 9)
+  comes("max 9, to the close", "HTTP/1.1 200 OK\r\n\r\n0123456789", 9)
+  $~ long %Buf = bnew()
+  bps(&long, "HTTP/1.1 200 OK\r\nX: ")
+  * i 0 20000 {
+    bpc(&long, `x)
+  }
+  comes("a long line", bstr(&long), -1)
+  $~ s %Sse
+  s.max = 20
+  sse_feed(&s, "data: 0123456789\ndata: 0123456789\n\n".p, 35, @nothing, *u8(0))
+  \print("event over the limit {}\n", s.bad)
+  sse_free(&s)
+  ; strings are now measured before they are decoded: escapes, characters of two and four bytes, and none
+  ?? jparse(" { \"a\" : \"\\\"\\\\\\/\" , \"\\u0001\\u00e9\\ud83d\\ude00\" : [ \"\" , \"é\" ] } ") {
+    |Ok(v) {
+      $ s %Str = jstr(v)
+      \print("strings {} {}\n", s, s.p[s.n] == 0)
+    }
+    |Err(e) {
+      \print("strings {} at {}\n", e.msg, e.at)
+    }
+  }
+  ^ 0
+}

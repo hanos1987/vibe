@@ -1,0 +1,479 @@
+; fs.vibe on a Mac, where t211, t212, t230, t236 and t238 can't run: they use paths of up to 4095
+; bytes, /proc, /dev/full and files in memory. A path can have 1023 bytes here.
+; out: a leak of 2 MB is seen 1
+; out: exists, stat, lstat 0 MB
+; out: open_fd, read_file, write_file 0 MB
+; out: mkdirp, rename, rmdir, unlink, ls 0 MB
+; out: trees made and removed 0 MB
+; out: 1023 bytes: -2 -2 -2 -2 -2 -2 0
+; out: 1024 bytes: -36 -36 -36 -36 -36 -36 0
+; out: 4095 bytes: -36 -36 -36 -36 -36 -36 0
+; out: 4096 bytes: -36 -36 -36 -36 -36 -36 0
+; out: a name of 256 bytes: -36 -36 -36 -36 -36 -36 0
+; out: with a NUL: -22 -22 -22 -22 -22 -22 0
+; out: a file whose path has 1023 bytes: 5 hello
+; out: one byte more: -36, and no other file came of it 1
+; out: norm and pjoin /a/c a/b .. / a/b /b
+; out: 3000 names, 0 out of order, 0 wrong paths
+; out: relative x:x y:y
+; out: deep tree made 1, removed 0, there 0
+; out: links: removed 1, what they point to is kept 1
+; out: a file, a link and nothing 0 0 -2 1
+; out: files of all sizes 0 wrong
+; out: a file that grows: 0 wrong, 30000 bytes at the end
+; out: read_all of a pipe 300000 whole
+; out: fall, a pipe: hello
+; out: fall, an empty pipe: read 1, 0 bytes
+; out: fall, a long pipe in pieces, under signals 300000 whole
+; out: fall, just one block 4095 whole
+; out: fall, one byte more 4096 whole
+; out: fall, a file 300000 whole
+; out: fall, an empty file: read 1, 0 bytes
+; out: fall, no such file: read 0, 0 bytes
+; out: fall, a folder: read 0, 0 bytes
+; out: under signals: write_file 0, read_file 500000 whole
+; out: no room: write_file -27, write_all -27, wr -27, nothing at all 0
+; out: write_all closed -9, read only -9
+; out: read_all closed -9, write only -9
+; out: write_file a folder -21, no such folder -2, read_file a folder -21
+; out: size limit, signal ignored: 27, in the file 65536 whole
+; out: size limit, signal as it is: 1025, in the file 65536 whole
+; out: broken pipe: write_all -32, with the signal as it is 1013
+; out: file numbers left as they were 1
+; exit: 0
+<<"room.vibe"
+<<"heap.vibe"
+
+$~ dir %Str = ""
+$~ file %Str = ""
+
+@ err<T> (r %Res<T, s64>) s64 {
+  ?? r {
+    |Ok(v) {
+      ^ 0
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+}
+
+@ in (name %Str) %Str {
+  ^ fs_cat(dir, name)
+}
+
+; ---- memory -------------------------------------------------------------------------------------
+
+; the most memory this program has had, in KB
+@ peak () s64 {
+  $~ use [18]s64
+  \98(0, &use[0])
+  ^ use[4]
+}
+
+@ looks (i s64) v {
+  exists(file)
+  err(stat(file))
+  err(lstat("/no/such/file/at/all"))
+}
+
+@ opens (i s64) v {
+  ?? open_fd(file, O_RDONLY, 0) {
+    |Ok(fd) {
+      fc(fd)
+    }
+    |Err(e) {
+    }
+  }
+  err(read_file(dir))
+  ? (i % 4) == 0 {
+    err(write_file(file, "x"))
+    err(read_file(file))
+  }
+}
+
+@ names (i s64) v {
+  err(mkdirp(dir))
+  err(rename(file, file))
+  err(rmdir("/no/such/folder/at/all"))
+  err(unlink("/no/such/file/at/all"))
+  err(ls("/no/such/folder/at/all"))
+}
+
+$~ sub %Str = ""
+$~ one %Str = ""
+
+@ trees (i s64) v {
+  ? (i % 8) == 0 {
+    err(mkdirp(sub))
+    err(rmtree(one))
+  }
+}
+
+@ leak (i s64) v {
+  \store(*s64(alloc(104)), i)
+}
+
+; how many MB 20,000 calls of f leave behind
+@ grown (f @(s64) v) s64 {
+  f(0)
+  $ a s64 = peak()
+  * i 0 20000 {
+    f(i)
+  }
+  ^ (peak() - a) / 1024
+}
+
+@ memory () v {
+  ; first, while the peak is what is in use now
+  \print("a leak of 2 MB is seen {}\n", grown(@leak) >= 1)
+  \print("exists, stat, lstat {} MB\n", grown(@looks))
+  \print("open_fd, read_file, write_file {} MB\n", grown(@opens))
+  \print("mkdirp, rename, rmdir, unlink, ls {} MB\n", grown(@names))
+  \print("trees made and removed {} MB\n", grown(@trees))
+}
+
+; ---- how long a path may be -----------------------------------------------------------------------
+
+@ all (what %Str, p %Str) v {
+  \print("{}: {} {} {} {} {} {} {}\n", what, err(stat(p)), err(open_fd(p, O_WRONLY | O_CREAT, 384)), err(mkdirp(p)), err(unlink(p)), err(rename(file, p)), err(rmtree(p)), exists(p))
+}
+
+; dir, then names of 100 bytes, n bytes in all
+@ long (n s64) %Str {
+  $ p *u8 = mm(n + 1)
+  cp(p, dir.p, dir.n)
+  $ first s64 = dir.n
+  * i first n {
+    p[i] = `x
+    ? ((i - dir.n) % 101) == 0 {
+      p[i] = `/
+    }
+  }
+  ? p[n - 1] == `/ {
+    p[n - 1] = `y
+  }
+  ^ %Str{ p: p, n: n }
+}
+
+@ paths () v {
+  ; no folder of these names is there: mkdirp would make them, so it gets its answer from a path in a file's place
+  $ l1 %Str = long(1023)
+  \print("1023 bytes: {} {} {} {} {} {} {}\n", err(stat(l1)), err(open_fd(l1, O_WRONLY | O_CREAT, 384)), err(ls(l1)), err(unlink(l1)), err(rename(file, l1)), err(rmtree(l1)), exists(l1))
+  all("1024 bytes", long(1024))
+  all("4095 bytes", long(4095))
+  all("4096 bytes", long(4096))
+  $ name *u8 = mm(300)
+  set(name, `n, 256)
+  all("a name of 256 bytes", in(fs_cat("/", %Str{ p: name, n: 256 })))
+  all("with a NUL", in("/a\0b"))
+
+  ; the longest path that works, and one more: no file with a shorter name may come of it
+  $~ n s64 = 1022
+  * l1.p[n] != `/ {
+    n -= 1
+  }
+  $ above %Str = ssub(l1, 0, n)
+  err(mkdirp(above))
+  ?? write_file(l1, "hello") {
+    |Ok(k) {
+      \print("a file whose path has 1023 bytes: {} ", k)
+      ?? read_file(l1) {
+        |Ok(s) {
+          println(s)
+        }
+        |Err(e) {
+          pnl(e)
+        }
+      }
+    }
+    |Err(e) {
+      \print("a file whose path has 1023 bytes: {}\n", e)
+    }
+  }
+  $ r s64 = num(write_file(fs_cat(l1, "x"), "longer"))
+  $~ alone b = 0
+  ?? ls(above) {
+    |Ok(e) {
+      alone = (e.n == 1) && (snum(read_file(l1)) == 5)
+    }
+    |Err(e) {
+    }
+  }
+  \print("one byte more: {}, and no other file came of it {}\n", r, alone)
+  \print("norm and pjoin {} {} {} {} {} {}\n", norm("/a/./b/../c/"), norm("a//b"), norm("a/../.."), norm("/.."), pjoin("a", "b"), pjoin("a", "/b"))
+}
+
+; ---- folders ------------------------------------------------------------------------------------
+
+@ folders () %Res<s64, s64> {
+  $ many %Str = in("/many")
+  mkdirp(many)!
+  * i 0 3000 {
+    ; 1789 has no factor in common with 3000: every number once, far from sorted
+    $ k s64 = (i * 1789) % 3000
+    $ name %Str = \fmt("{}/f{}{}{}{}", many, k / 1000, (k / 100) % 10, (k / 10) % 10, k % 10)
+    write_file(name, "")!
+    del(name.p)
+  }
+  $ e %Ents = ls(many)!
+  $~ order s64 = 0
+  $~ wrong s64 = 0
+  * i 0 e.n {
+    order += s64((i > 0) && (fs_scmp(e.p[(i - 1)].name, e.p[i].name) >= 0))
+    wrong += s64((e.p[i].path != \fmt("{}/{}", many, e.p[i].name)) || (e.p[i].kind != `f))
+  }
+  \print("{} names, {} out of order, {} wrong paths\n", e.n, order, wrong)
+  rmtree(many)!
+
+  ; from inside the folder "." gives bare names
+  mkdirp(in("/rel"))!
+  write_file(in("/rel/x"), "")!
+  write_file(in("/rel/y"), "")!
+  \80(in("/rel").p)
+  $ r %Ents = ls(".")!
+  ps("relative")
+  * i 0 r.n {
+    \print(" {}:{}", r.p[i].name, r.p[i].path)
+  }
+  nl()
+  \80("/".p)
+
+  ; as deep as a path can go
+  $~ deep %Buf = bnew()
+  bps(&deep, in("/deep"))
+  $ root s64 = deep.n
+  * (deep.n + 2) <= 1023 {
+    bps(&deep, "/d")
+  }
+  $ made s64 = err(mkdirp(bstr(&deep)))
+  $ there b = exists(bstr(&deep))
+  $ top %Str = in("/deep")
+  $ gone s64 = err(rmtree(top))
+  \print("deep tree made {}, removed {}, there {}\n", there && (made == 0) && ((deep.n - root) > 900), gone, exists(top))
+
+  mkdirp(in("/keep"))!
+  mkdirp(in("/tree/sub"))!
+  write_file(in("/keep/file"), "here")!
+  \88(in("/keep").p, in("/tree/sub/link").p)
+  \88("/no/such/place".p, in("/tree/sub/dangling").p)
+  rmtree(in("/tree"))!
+  \print("links: removed {}, what they point to is kept {}\n", !exists(in("/tree")), exists(in("/keep/file")))
+  \88(in("/keep").p, in("/lone").p)
+  $ r1 s64 = err(rmtree(in("/keep/file")))
+  $ r2 s64 = err(rmtree(in("/lone")))
+  \print("a file, a link and nothing {} {} {} {}\n", r1, r2, err(rmtree(in("/lone"))), exists(in("/keep")))
+  ^ %Res|Ok(0)
+}
+
+; ---- reading ------------------------------------------------------------------------------------
+
+; a child that writes n bytes of the pattern to a pipe, 7001 at a time; the end to read from
+@ source (d *u8, n s64, kid *s64) s64 {
+  $~ p [2]s32
+  os_pipe(&p[0], 0)
+  $ k s64 = os_kid()
+  ? k == 0 {
+    os_shut(s64(p[0]))
+    $~ at s64 = 0
+    * at < n {
+      at += max(0, \1(s64(p[1]), &d[at], min(7001, n - at)))
+      os_rest(300)
+    }
+    ex(0)
+  }
+  os_shut(s64(p[1]))
+  kid' = k
+  ^ s64(p[0])
+}
+
+; the name of an open file number
+@ by_number (fd s64) %Str {
+  ^ \fmt("/dev/fd/{}", fd)
+}
+
+@ whole (what %Str, s %Str, n s64) v {
+  $~ sum %OsSum = os_new()
+  os_feed(&sum, s.p, s.n)
+  os_tell(what, &sum, n)
+}
+
+@ shape (what %Str, s %Str) v {
+  \print("fall, {}: read {}, {} bytes\n", what, s.p != *u8(0), s.n)
+}
+
+@ piped (d *u8, n s64) %Str {
+  $~ k s64 = 0
+  $ fd s64 = source(d, n, &k)
+  $ s %Str = fall(by_number(fd).p)
+  os_shut(fd)
+  os_end(k)
+  ^ s
+}
+
+@ reading (d *u8) %Res<s64, s64> {
+  $ f %Str = in("/f")
+  $ sizes [24]s64 = [0, 1, 4094, 4095, 4096, 4097, 4102, 4103, 4104, 4105, 8192, 65534, 65535, 65536, 65537, 131071, 1048558, 1048559, 1048560, 1048575, 1048576, 1048577, 1052671, 1199999]
+  $~ wrong s64 = 0
+  * i 0 24 {
+    write_file(f, %Str{ p: d, n: sizes[i] })!
+    $ s %Str = read_file(f)!
+    wrong += s64((s.n != sizes[i]) || (s.p[s.n] != 0) || !beq(s.p, d, s.n))
+  }
+  \print("files of all sizes {} wrong\n", wrong)
+
+  ; another process adds to the file: each time at least what was there before the call, and every byte right
+  wrong = 0
+  write_file(f, %Str{ p: d, n: 5000 })!
+  $ kid s64 = os_kid()
+  ? kid == 0 {
+    $ to s64 = open_fd(f, O_WRONLY | O_APPEND, 0)!
+    * at 5000 30000 {
+      \1(to, &d[at], 1)
+    }
+    ex(0)
+  }
+  $~ last s64 = 0
+  $~ on b = 1
+  * on {
+    on = \61(kid, 0, 1, 0) == 0
+    $ st %Stat = stat(f)!
+    $ s %Str = read_file(f)!
+    wrong += s64((s.n < st.size) || (s.p[s.n] != 0) || !beq(s.p, d, s.n))
+    last = s.n
+  }
+  \print("a file that grows: {} wrong, {} bytes at the end\n", wrong, last)
+
+  $~ k s64 = 0
+  $ fd s64 = source(d, 300000, &k)
+  whole("read_all of a pipe", read_all(fd)!, 300000)
+  os_shut(fd)
+  os_end(k)
+
+  $~ p [2]s32
+  os_pipe(&p[0], 0)
+  \1(s64(p[1]), "hello".p, 5)
+  os_shut(s64(p[1]))
+  \print("fall, a pipe: {}\n", fall(by_number(s64(p[0])).p))
+  os_shut(s64(p[0]))
+  shape("an empty pipe", piped(d, 0))
+  os_tick_on()
+  $ tick s64 = os_tick(300)
+  $ s %Str = piped(d, 300000)
+  os_tock(tick)
+  whole("fall, a long pipe in pieces, under signals", s, 300000)
+  whole("fall, just one block", piped(d, 4095), 4095)
+  whole("fall, one byte more", piped(d, 4096), 4096)
+  ^ %Res|Ok(0)
+}
+
+@ rest_of_fall (d *u8) %Res<s64, s64> {
+  write_file(in("/f"), %Str{ p: d, n: 300000 })!
+  whole("fall, a file", fall(in("/f").p), 300000)
+  write_file(in("/f"), "")!
+  shape("an empty file", fall(in("/f").p))
+  shape("no such file", fall(in("/no_such_file").p))
+  shape("a folder", fall(dir.p))
+
+  $ tick s64 = os_tick(300)
+  $ w s64 = num(write_file(in("/f"), %Str{ p: d, n: 500000 }))
+  $ back %Str = read_file(in("/f"))!
+  os_tock(tick)
+  \print("under signals: write_file {}, ", w - 500000)
+  whole("read_file", back, 500000)
+  ^ %Res|Ok(0)
+}
+
+; ---- writing that fails ----------------------------------------------------------------------------
+
+@ no_room () v {
+  $ k s64 = os_kid()
+  ? k == 0 {
+    room(0)
+    $ fd s64 = no_name(dir)
+    \print("no room: write_file {}, ", num(write_file(in("/full"), "hello\n")))
+    \print("write_all {}, wr {}, nothing at all {}\n", num(write_all(fd, "hello".p, 5)), wr(fd, "hello".p, 5), num(write_all(fd, "".p, 0)))
+    ex(0)
+  }
+  os_end(k)
+  $ rof s64 = \2("/dev/null".p, 0, 0)
+  $ ro s64 = num(write_all(rof, "hello".p, 5))
+  os_shut(rof)
+  \print("write_all closed {}, read only {}\n", num(write_all(rof, "hello".p, 5)), ro)
+  $ wof s64 = \2("/dev/null".p, 1, 0)
+  $ wo s64 = snum(read_all(wof))
+  os_shut(wof)
+  \print("read_all closed {}, write only {}\n", snum(read_all(wof)), wo)
+  \print("write_file a folder {}, no such folder {}, ", num(write_file(dir, "x")), num(write_file(in("/no_such_folder/x"), "x")))
+  \print("read_file a folder {}\n", snum(read_file(dir)))
+}
+
+; 100000 bytes to a file that may only grow to 65536
+@ size_limit (d *u8, ignored s64) v {
+  $ k s64 = os_kid()
+  ? k == 0 {
+    room(65536)
+    os_plain(25, ignored)
+    os_limit(4, 1)
+    ex(-num(write_file(in("/part"), %Str{ p: d, n: 100000 })))
+  }
+  $ e s64 = os_end(k)
+  ? ignored == 1 {
+    \print("size limit, signal ignored: {}, ", e)
+  } : {
+    \print("size limit, signal as it is: {}, ", e)
+  }
+  ?? read_file(in("/part")) {
+    |Ok(s) {
+      whole("in the file", s, 65536)
+    }
+    |Err(x) {
+      pnl(x)
+    }
+  }
+}
+
+; write_all to a pipe whose reader is gone
+@ broken (ignored s64) s64 {
+  $ k s64 = os_kid()
+  ? k == 0 {
+    os_plain(13, ignored)
+    $~ p [2]s32
+    os_pipe(&p[0], 0)
+    os_shut(s64(p[0]))
+    ex(-num(write_all(s64(p[1]), "text".p, 4)))
+  }
+  ^ os_end(k)
+}
+
+@! () s64 {
+  os_dog(110)      ; below the 120 s of the runner, and enough for a busy computer
+  $ free s64 = os_free_fd()
+  dir = folder()
+  file = in("/a file with a name that is long enough to fill 1 MB in 20,000 calls")
+  num(write_file(file, "x"))
+  sub = in("/one/two/three")
+  one = in("/one")
+  memory()
+  paths()
+  $ f s64 = err(folders())
+  ? f != 0 {
+    say("folders: errno", f)
+  }
+  $ d *u8 = os_fill(1200000)
+  $ r s64 = err(reading(d))
+  ? r != 0 {
+    say("reading: errno", r)
+  }
+  $ g s64 = err(rest_of_fall(d))
+  ? g != 0 {
+    say("fall: errno", g)
+  }
+  no_room()
+  size_limit(d, 1)
+  size_limit(d, 0)
+  \print("broken pipe: write_all {}, with the signal as it is {}\n", -broken(1), broken(0))
+  num(rmtree(dir))
+  say("file numbers left as they were", s64(os_free_fd() == free))
+  ^ 0
+}
