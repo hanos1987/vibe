@@ -8,6 +8,8 @@
 @< "System" __m_c_openat = openat (s32, *u8, s32, ...) s32
 @< "System" __m_c_fcntl = fcntl (s32, s32, ...) s32
 @< "System" __m_c_lseek = lseek (s32, s64, s32) s64
+@< "System" __m_c_pread = pread (s32, *u8, u64, s64) s64
+@< "System" __m_c_pwrite = pwrite (s32, *u8, u64, s64) s64
 @< "System" __m_c_fsync = fsync (s32) s32
 @< "System" __m_c_ftruncate = ftruncate (s32, s64) s32
 ; the plain names: for Intel the compiler asks for fstat$INODE64 and fstatat$INODE64, whose struct
@@ -31,6 +33,7 @@
 @< "System" __m_c_dup = dup (s32) s32
 @< "System" __m_c_dup2 = dup2 (s32, s32) s32
 @< "System" __m_c_pipe = pipe (*s32) s32
+@< "System" __m_c_tablesize = getdtablesize () s32
 @< "System" __m_c_exe = _NSGetExecutablePath (*u8, *u32) s32
 @< "System" __m_c_realpath = realpath (*u8, *u8) *u8
 
@@ -97,18 +100,243 @@
   ^ s32(dir)
 }
 
+; open and openat
 @ __sys2 (path s64, flags s64, mode s64, a3 s64, a4 s64, a5 s64) s64 {
-  ? (flags & 0x400000) != 0 {
-    ^ -95                          ; O_TMPFILE: macOS has no files without a name
-  }
-  ^ __m_ret(s64(__m_c_open(*u8(path), s32(__m_open_flags(flags)), mode & 0xFFF)))
+  ^ __sys257(-100, path, flags, mode, 0, 0)
 }
 
 @ __sys257 (dir s64, path s64, flags s64, mode s64, a4 s64, a5 s64) s64 {
   ? (flags & 0x400000) != 0 {
-    ^ -95
+    ^ -95                          ; O_TMPFILE: macOS has no files without a name
   }
-  ^ __m_ret(s64(__m_c_openat(__m_at(dir), *u8(path), s32(__m_open_flags(flags)), mode & 0xFFF)))
+  $ f s64 = __m_open_flags(flags)
+  ; only a program with a handler for some signal needs more than one call here: the kind of the file
+  ; first. It doesn't matter for O_NONBLOCK, for O_CREAT with O_EXCL, and for read and write at once
+  ? (__m_handled != 0) && ((f & 4) == 0) && ((f & 0xA00) != 0xA00) && ((f & 3) < 2) {
+    $~ st %MacStat
+    ? (__m_c_fstatat(__m_at(dir), *u8(path), &st, 0) == 0) && ((s64(st.mode) & 0xF000) == 0x1000) {
+      ? (f & 3) == 1 {
+        ^ __m_fifo_write(dir, path, f)
+      }
+      ^ __m_fifo_read(dir, path, f, &st)
+    }
+  }
+  ^ __m_open(dir, path, f, mode)
+}
+
+; openat with macOS flags
+@ __m_open (dir s64, path s64, f s64, mode s64) s64 {
+  ^ __m_ret(s64(__m_c_openat(__m_at(dir), *u8(path), s32(f), mode & 0xFFF)))
+}
+
+; ---- a named pipe while signals come ----------------------------------------------------------------
+;
+; open waits here until the other side comes. On a Mac a signal can end that wait after the other side has
+; seen this one and gone on: it then writes to nobody, or reads an empty text, and the next open waits for
+; somebody who is gone (fifo_open of bsd/miscfs/fifofs/fifo_vnops.c). On Linux such an open succeeds. So a
+; program with signal handlers opens a named pipe in another way.
+
+$~ __m_handled s64 = 0           ; 1 from the first handler on
+
+; for writing: ask again and again, without waiting. That says ENXIO (6 on both) while nobody reads, and
+; this side doesn't count as there in between, so a signal can end it at any time
+@ __m_fifo_write (dir s64, path s64, f s64) s64 {
+  $~ r s64 = __m_open(dir, path, f | 4, 0)
+  * r == -6 {
+    $ n s64 = __sys35(s64(&__m_ms), 0, 0, 0, 0, 0)
+    ? n < 0 {
+      ^ n
+    }
+    r = __m_open(dir, path, f | 4, 0)
+  }
+  ? r >= 0 {
+    __m_nonblock(r, 0)
+  }
+  ^ r
+}
+
+; for reading: a thread of its own, which gets no signals, does the open, and the caller waits for its answer.
+; A signal ends only the caller's wait. The thread goes on: the next open of the same pipe takes its answer,
+; so a writer that came in between is not lost. Until then a writer finds a reader here, unlike on Linux.
+;
+; state is 0: free, 1: the thread opens and the caller waits, 5: the same, and a signal came, 2: the thread
+; opens and nobody waits, 3: the answer is there for the caller, 4: it is there and nobody waits
+%MacPending { state s64, caller s64, result s64, dir s64, flags s64, dev s64, ino s64, path [1024]u8 }
+
+$$ MAC_PENDING s64 = 8
+$~ __m_pending [MAC_PENDING]%MacPending
+$~ __m_pending_lock s64 = 0      ; held by who looks for a place, with all signals held back
+
+@ __m_fifo_read (dir s64, path s64, f s64, st *%MacStat) s64 {
+  ; SIG_SETMASK is 3 (bsd/sys/signal.h); a new thread has the mask of the one that makes it
+  $~ all u32 = 0xFFFFFFFF
+  $~ was u32 = 0
+  __m_c_thread_mask(3, &all, &was)
+  __m_lock(&__m_pending_lock)
+  $ p *%MacPending = __m_fifo_ask(dir, path, f, st)
+  __m_unlock(&__m_pending_lock)
+  __m_c_thread_mask(3, &was, *u32(0))
+  ? p == *%MacPending(0) {
+    ^ __m_open(dir, path, f, 0)    ; no place or no thread for it: this waits as any program does
+  }
+  * 1 {
+    $ now s64 = \load(&p.state)
+    ? now == 3 {
+      $ r s64 = p.result
+      p.result = -1
+      p.caller = 0
+      \store(&p.state, 0)
+      ? (r >= 0) && ((f & 0x1000000) == 0) {
+        __m_c_fcntl(s32(r), 2, 0)
+      }
+      ^ r
+    }
+    ? now == 5 {
+      p.caller = 0
+      ; it fails when the thread is done at this moment: then the open succeeds
+      ? \cas(&p.state, 5, 2) {
+        ^ -4
+      }
+      *>
+    }
+    __m_c_ulock_wait(MAC_UL_WAIT, *u8(&p.state), 1, 0)
+  }
+  ^ -4
+}
+
+; the place where a thread opens this pipe for the caller, or 0
+@ __m_fifo_ask (dir s64, path s64, f s64, st *%MacStat) *%MacPending {
+  $ me s64 = __m_c_thread_self()
+  $ how s64 = f | 0x1000000         ; O_CLOEXEC: a program that starts meanwhile must not get the pipe
+  $~ place *%MacPending = *%MacPending(0)
+  $~ old *%MacPending = *%MacPending(0)
+  * i 0 MAC_PENDING {
+    $ p *%MacPending = &__m_pending[i]
+    $~ now s64 = \load(&p.state)
+    ? ((now == 2) || (now == 4)) && (p.dev == s64(st.dev)) && (p.ino == s64(st.ino)) && (p.flags == how) {
+      p.caller = me
+      ? \cas(&p.state, 2, 1) || \cas(&p.state, 4, 3) {
+        ^ p
+      }
+      p.caller = 0                 ; it was 2 and the open failed just now
+      now = \load(&p.state)
+    }
+    ? now == 0 {
+      place = p
+    } : ? now == 4 {
+      old = p
+    }
+  }
+  ? place == *%MacPending(0) {
+    ? old == *%MacPending(0) {
+      ^ place
+    }
+    __m_c_close(s32(old.result))   ; the answer for another pipe that nobody came back for
+    old.result = -1
+    \store(&old.state, 0)
+    place = old
+  }
+  place.caller = me
+  place.result = -1
+  place.dir = dir
+  place.flags = how
+  place.dev = s64(st.dev)
+  place.ino = s64(st.ino)
+  ; the caller's copy may be gone before the thread is done. fstatat took this path, so it fits
+  $ from *u8 = *u8(path)
+  $~ n s64 = 0
+  * (n < 1023) && (from[n] != 0) {
+    place.path[n] = from[n]
+    n += 1
+  }
+  place.path[n] = 0
+  \store(&place.state, 1)
+  $~ attr [8]s64
+  $~ thread s64 = 0
+  __m_c_attr_init(&attr[0])
+  __m_c_attr_stack(&attr[0], 65536)
+  __m_c_attr_detach(&attr[0], 2)
+  $ made s32 = __m_c_thread(&thread, &attr[0], @__m_fifo_thread, *%MacThread(place))
+  __m_c_attr_end(&attr[0])
+  ? made != 0 {
+    place.caller = 0
+    \store(&place.state, 0)
+    ^ *%MacPending(0)
+  }
+  ^ place
+}
+
+; the thread that waits in open
+@ __m_fifo_thread (t *%MacThread) *u8 {
+  $ p *%MacPending = *%MacPending(t)
+  $~ r s64 = -4
+  * r == -4 {
+    r = __m_open(p.dir, s64(&p.path[0]), p.flags, 0)
+  }
+  ? r >= 0 {
+    __m_fifo_end(p)
+  }
+  p.result = r
+  ; without \select: that word would make every program one of shaders
+  $~ alone s64 = 0
+  ? r >= 0 {
+    alone = 4
+  }
+  * 1 {
+    ? \cas(&p.state, 1, 3) || \cas(&p.state, 5, 3) {
+      __m_c_ulock_wake(MAC_UL_WAKE_ALL, *u8(&p.state), 0)
+      *<
+    }
+    ? \cas(&p.state, 2, alone) {
+      *<
+    }
+  }
+  ^ *u8(0)
+}
+
+; A Mac can fail to wake a read of a named pipe when the last writer closes it at that moment without having written
+; anything: the read then waits for ever, or until a signal comes. Any program on a Mac can meet that. Reading in a
+; thread of its own made the hang about four times as frequent; this brings it back to that of any program on a
+; Mac. It doesn't cure it. Once more a writer comes and goes: when it was the last one, the end is marked again, and
+; while the real one is still there, nothing changes.
+@ __m_fifo_end (p *%MacPending) v {
+  $~ st %MacStat
+  ? (__m_c_fstatat(__m_at(p.dir), &p.path[0], &st, 0) != 0) || (s64(st.dev) != p.dev) || (s64(st.ino) != p.ino) {
+    ^                              ; another file has this name now
+  }
+  ; no fork while this is open: the child would be a writer that stays. Not for ever, though: a handler may wait for
+  ; this thread, and have come in while its own thread had the lock
+  ? !__m_lock_for(&__m_fork_lock, MAC_HEAP_WAIT) {
+    ^
+  }
+  $ w s64 = __m_open(p.dir, s64(&p.path[0]), 0x1000005, 0)    ; O_CLOEXEC, O_NONBLOCK, O_WRONLY
+  ? w >= 0 {
+    __m_c_close(s32(w))
+  }
+  __m_unlock(&__m_fork_lock)
+}
+
+; a signal handler is about to run on this thread, one without SA_RESTART: end its wait for a named pipe
+@ __m_fifo_signal () v {
+  $ me s64 = __m_c_thread_self()
+  * i 0 MAC_PENDING {
+    ? __m_pending[i].caller == me {
+      \cas(&__m_pending[i].state, 1, 5)
+    }
+  }
+}
+
+; in the child of a fork: the threads that open are not here, and what they opened is not for it
+@ __m_fifo_child () v {
+  * i 0 MAC_PENDING {
+    $ p *%MacPending = &__m_pending[i]
+    ? (p.state != 0) && (p.result >= 0) {
+      __m_c_close(s32(p.result))
+    }
+    p.state = 0
+    p.caller = 0
+  }
+  __m_pending_lock = 0
 }
 
 ; lseek. From the start, from here and from the end are 0, 1 and 2 on both; the next data (3)
@@ -119,6 +347,15 @@
     w = 7 - w
   }
   ^ __m_ret(__m_c_lseek(s32(fd), off, s32(w)))
+}
+
+; pread and pwrite: from a place in the file, which lseek's place does not follow
+@ __sys17 (fd s64, p s64, n s64, off s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(__m_c_pread(s32(fd), *u8(p), __m_io_len(n), off))
+}
+
+@ __sys18 (fd s64, p s64, n s64, off s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(__m_c_pwrite(s32(fd), *u8(p), __m_io_len(n), off))
 }
 
 ; fsync and fdatasync. The disk itself may still hold the bytes in its own memory for a while.
@@ -162,6 +399,77 @@
   }
 }
 
+; fcntl. F_DUPFD, F_GETFD, F_SETFD, F_GETFL and F_SETFL are 0 to 4 on both, F_DUPFD_CLOEXEC is 1030
+; on Linux and 67 here (bsd/sys/fcntl.h). Linux's 1031, the room of a pipe, and the locks answer
+; -22: a pipe here has 16384 bytes and grows by itself to 65536.
+@ __sys72 (fd s64, cmd s64, x s64, a3 s64, a4 s64, a5 s64) s64 {
+  ? (cmd == 0) || (cmd == 1030) {
+    $~ how s32 = 0
+    ? cmd == 1030 {
+      how = 67
+    }
+    ^ __m_ret(s64(__m_c_fcntl(s32(fd), how, s64(s32(x)))))
+  }
+  ? cmd == 1 {
+    ^ __m_ret(s64(__m_c_fcntl(s32(fd), 1, 0)))
+  }
+  ? cmd == 2 {
+    ^ __m_ret(s64(__m_c_fcntl(s32(fd), 2, x & 1)))
+  }
+  ? (cmd != 3) && (cmd != 4) {
+    ^ -22
+  }
+  $ now s64 = __m_ret(s64(__m_c_fcntl(s32(fd), 3, 0)))
+  ? now < 0 {
+    ^ now
+  }
+  ? cmd == 3 {
+    ^ __m_flags_back(now)
+  }
+  ; as on Linux only these change: O_APPEND 8, O_NONBLOCK 4 and O_ASYNC 0x40
+  $~ want s64 = (now & ~0x4C) | (__m_open_flags(x) & 12)
+  ? (x & 0x2000) != 0 {
+    want = want | 0x40
+  }
+  ^ __m_ret(s64(__m_c_fcntl(s32(fd), 4, want)))
+}
+
+; what F_GETFL says, macOS to Linux: the way back of __m_open_flags, for the flags an open file keeps
+@ __m_flags_back (m s64) s64 {
+  $~ f s64 = m & 3
+  ? (m & 4) != 0 {
+    f = f | 0x800                  ; O_NONBLOCK
+  }
+  ? (m & 8) != 0 {
+    f = f | 0x400                  ; O_APPEND
+  }
+  ? (m & 0x40) != 0 {
+    f = f | 0x2000                 ; O_ASYNC
+  }
+  ? (m & 0x80) != 0 {
+    f = f | 0x101000               ; O_SYNC
+  } : ? (m & 0x400000) != 0 {
+    f = f | 0x1000                 ; O_DSYNC
+  }
+  ^ f
+}
+
+; close_range: every file number from first to last. With flags 4 they stay open here, but not in a
+; program that this one starts
+@ __sys436 (first s64, last s64, flags s64, a3 s64, a4 s64, a5 s64) s64 {
+  ? (first < 0) || (last < first) || ((flags & ~4) != 0) {
+    ^ -22
+  }
+  * fd first (__m_min(last, s64(__m_c_tablesize()) - 1) + 1) {
+    ? flags == 4 {
+      __m_cloexec(fd)
+    } : {
+      __m_c_close(s32(fd))
+    }
+  }
+  ^ 0
+}
+
 @ __sys22 (fds s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
   ^ __m_ret(s64(__m_c_pipe(*s32(fds))))
 }
@@ -170,7 +478,7 @@
 ; starting a program in between, which would then hold the pipe open.
 @ __sys293 (fds s64, flags s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
   $ p *s32 = *s32(fds)
-  __m_lock(&__m_fork_lock)
+  $ mine b = __m_take(&__m_fork_lock)
   $ r s64 = __sys22(fds, 0, 0, 0, 0, 0)
   ? r == 0 {
     * i 0 2 {
@@ -182,7 +490,7 @@
       }
     }
   }
-  __m_unlock(&__m_fork_lock)
+  __m_give(&__m_fork_lock, mine)
   ^ r
 }
 

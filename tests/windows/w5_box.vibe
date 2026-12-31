@@ -67,7 +67,7 @@ $$ MAC b = HOST_OS == 2
     }
     ^ 0
   } : ? what == "sleep" {
-    nap(20000)
+    nap(600000)                      ; longer than any test: it is always stopped
   } : ? what == "crash" {
     $ p *s64 = *s64(zero + 8)
     p' = 1

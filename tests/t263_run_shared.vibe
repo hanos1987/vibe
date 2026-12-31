@@ -1,0 +1,76 @@
+; run_shared gives a negative errno when the program could not be started, as it promises. Before, it gave 127, as
+; a program may end by itself, a path with a NUL in it started what the part before the NUL names, and without
+; memory for the path the child crashed, which looked like the program's own end.
+; out: exit 5: 5
+; out: ended by signal 9: 137
+; out: missing: -2
+; out: a folder: -13
+; out: an empty path: -2
+; out: a path of 5000 bytes: -36
+; out: a path with a NUL: -22
+; out: no file number: -24
+; out: file numbers left open: 0
+; out: no memory: 5
+; exit: 0
+<<"lib/os_no.vibe"
+<<"heap.vibe"
+<<"proc.vibe"
+
+@ told (label %Str, path %Str) v {
+  ps(label)
+  ps(": ")
+  pnl(run_shared(path))
+}
+
+@ script (d %Str, name %Str, text %Str) %Str {
+  $ f %Str = pjoin(d, name)
+  write_file(f, text)
+  \90(fs_cstr(f), 448)
+  ^ f
+}
+
+@! () s64 {
+  os_dog(OS_DOG)
+  ?? tmpdir("t263") {
+    |Ok(d) {
+      $ five %Str = script(d, "five", "#!/bin/sh\nexit 5\n")
+      $ free s64 = os_free_fd()
+      told("exit 5", five)
+      told("ended by signal 9", script(d, "nine", "#!/bin/sh\nkill -9 $$\n"))
+      told("missing", pjoin(d, "none"))
+      told("a folder", d)
+      told("an empty path", "")
+      $~ long [5000]u8
+      set(&long[0], `/, 5000)
+      told("a path of 5000 bytes", %Str{ p: &long[0], n: 5000 })
+      cp(&long[0], five.p, five.n)
+      long[five.n] = 0
+      told("a path with a NUL", %Str{ p: &long[0], n: five.n + 2 })
+      os_limit(7, free)                 ; RLIMIT_NOFILE
+      told("no file number", five)
+      os_limit(7, 256)
+      ps("file numbers left open: ")
+      pnl(os_free_fd() - free)
+
+      ; no room for one more arena, and nothing left in this one
+      $ k s64 = os_kid()
+      ? k == 0 {
+        os_limit(9, 200000000)          ; RLIMIT_AS; enough for the shell of the script
+        * mm(4096 * 256) != *u8(0) {
+        }
+        * alloc(4096) != *u8(0) {
+        }
+        * alloc(16) != *u8(0) {
+        }
+        told("no memory", five)
+        ex(0)
+      }
+      os_end(k)
+      rmtree(d)
+    }
+    |Err(_) {
+      println("tmpdir gave an error")
+    }
+  }
+  ^ 0
+}

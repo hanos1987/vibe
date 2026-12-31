@@ -1,0 +1,149 @@
+; nat stops at the ends of s64, however many digits follow. Below them it reads as before, and it always
+; agrees with sint, which works the number out by itself.
+; out: 9223372036854775806
+; out: 9223372036854775807
+; out: 9223372036854775807
+; out: 9223372036854775807
+; out: 9223372036854775807
+; out: 9223372036854775807
+; out: 9223372036854775807
+; out: -9223372036854775807
+; out: -9223372036854775808
+; out: -9223372036854775808
+; out: -9223372036854775808
+; out: -9223372036854775808
+; out: 0
+; out: 0
+; out: 9223372036854775807
+; out: -9223372036854775808
+; out: 42
+; out: 922337203685477580
+; out: 0
+; out: 0
+; out: -0 0
+; out: around the ends 0
+; out: 1 to 100 digits 0
+; out: leading zeros 0
+<<"std.vibe"
+
+$~ dice_at u64 = 88172645463325252
+
+@ dice () u64 {
+  dice_at ^= dice_at << 13
+  dice_at ^= dice_at >> 7
+  dice_at ^= dice_at << 17
+  ^ dice_at * 0x9E3779B97F4A7C15
+}
+
+$~ text [256]u8
+
+@ least (a u64, b u64) u64 {
+  ? a < b {
+    ^ a
+  }
+  ^ b
+}
+
+; u in decimal at text[at]; gives the end
+@ write (at s64, u u64) s64 {
+  $~ t [20]u8
+  $~ i = 20
+  $~ r = u
+  $~ more b = 1
+  * more {
+    i -= 1
+    t[i] = u8(r % 10) + `0
+    r /= 10
+    more = r != 0
+  }
+  $~ e = at
+  * k i 20 {
+    text[e] = t[k]
+    e += 1
+  }
+  ^ e
+}
+
+; text up to n, and the same with a minus in front (text[0] is kept free for it); want is the value
+; without the minus. Gives the number of wrong answers
+@ both (n s64, want u64) s64 {
+  $ plus = nat(%Str{ p: &text[1], n: n - 1 })
+  text[0] = `-
+  $ minus = nat(%Str{ p: &text[0], n: n })
+  $ top = u64(0x7FFFFFFFFFFFFFFF)
+  $~ bad = 0
+  bad += s64(plus != s64(least(want, top)))
+  bad += s64(minus != s64(0 - least(want, top + 1)))
+  bad += s64(plus != sint(%Str{ p: &text[1], n: n - 1 }))
+  bad += s64(minus != sint(%Str{ p: &text[0], n: n }))
+  ^ bad
+}
+
+@! () s64 {
+  pnl(nat("9223372036854775806"))
+  pnl(nat("9223372036854775807"))
+  pnl(nat("9223372036854775808"))
+  pnl(nat("9223372036854775817"))
+  pnl(nat("18446744073709551616"))                    ; 2**64: the low 64 bits are 0
+  pnl(nat("99999999999999999999"))                    ; 20 digits
+  pnl(nat("1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"))
+  pnl(nat("-9223372036854775807"))
+  pnl(nat("-9223372036854775808"))
+  pnl(nat("-9223372036854775809"))
+  pnl(nat("-18446744073709551616"))
+  pnl(nat("-99999999999999999999"))
+  pnl(nat(""))
+  pnl(nat("-"))
+  pnl(nat("0000000000000000000000000000009223372036854775808"))
+  pnl(nat("-000000000000000000000000000009223372036854775809"))
+  pnl(nat("000000000000000000000000000000000000000042"))
+  pnl(nat("922337203685477580x8"))                    ; stops at the letter
+  pnl(nat("x9"))
+  pnl(nat("+9"))
+  ps("-")
+  pn(nat("-0"))
+  pc(` )
+  pnl(nat("--5"))
+  $~ bad = 0
+  * k 0 2001 {
+    $ u = (u64(0x7FFFFFFFFFFFFFFF) - 1000) + u64(k)
+    bad += both(write(1, u), u)
+  }
+  ps("around the ends ")
+  pnl(bad)
+  ; any digits: the value is worked out here with a stop of its own, 19 digits always fitting in u64
+  bad = 0
+  * n 1 101 {
+    * k 0 200 {
+      $~ want u64 = 0
+      $~ big b = 0
+      * i 0 n {
+        $ d = dice() >> 33
+        text[1 + i] = u8(d % 10) + `0
+        ? i < 19 {
+          want = (want * 10) + (d % 10)
+        } : ? want != 0 {
+          big = (want > 999999999999999999) || big
+          want = ((want % 1000000000000000000) * 10) + (d % 10)
+        }
+      }
+      ? big {
+        want = u64(0) - 1
+      }
+      bad += both(1 + n, want)
+    }
+  }
+  ps("1 to 100 digits ")
+  pnl(bad)
+  bad = 0
+  * zeros 0 200 {
+    * i 0 zeros {
+      text[1 + i] = `0
+    }
+    $ u = dice() >> (dice() >> 58)
+    bad += both(write(1 + zeros, u), u)
+  }
+  ps("leading zeros ")
+  pnl(bad)
+  ^ 0
+}

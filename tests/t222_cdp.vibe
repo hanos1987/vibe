@@ -1,0 +1,493 @@
+; cdp.vibe against a small fake browser: this program itself, started by cdp_open as Chrome would be. It listens on a port of 127.0.0.1,
+; writes DevToolsActivePort, and answers over a WebSocket: with events in between, with errors, with replies nobody asked for, or not at all
+; out: page: 0
+; out: target T11 session S1
+; out: goto: 0
+; out: > [console: a "b" 3 Object ]
+; out: > [pageerror: Error: e]
+; out: > [console: 404]
+; out: > [pageerror: ]
+; out: > asked for http://a/x.js
+; out: goto bad: error: navigate to http://a/bad: net::ERR_NAME
+; out: goto slow: error: the load event did not come
+; out: 2: 2
+; out: list: [1,{"a":null}]
+; out: text: "téxt"
+; out: nothing: undefined
+; out: throw 1: error: evaluate throw 1: Error: one
+; out: throw 2: error: evaluate throw 2: two
+; out: throw 3: error: evaluate throw 3: Uncaught
+; out: error: error: Runtime.evaluate: no such thing
+; out: error 2: error: Runtime.evaluate: {"code":-32001}
+; out: others first: "right"
+; out: no result: undefined
+; out: 2: 2
+; out: > [[1,{"a":null}]]
+; out: > [téxt]
+; out: > []
+; out: ready: 1
+; out: never: error: timed out waiting for never
+; out: pump: 0
+; out: rect: error: no element matches a[b="c"]
+; out: move: 0
+; out: > [,"method":"Input.dispatchMouseEvent","params":{"type":"mouseMoved","x":1.500,"y":2.250,"button":"none","buttons":0,"clickCount":0,"modifiers":0},"sessionId":"S1"}]
+; out: down: 0
+; out: > [,"method":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":1.500,"y":2.250,"button":"left","buttons":1,"clickCount":1,"modifiers":0},"sessionId":"S1"}]
+; out: wheel: 0
+; out: > [,"method":"Input.dispatchMouseEvent","params":{"type":"mouseWheel","x":1.500,"y":2.250,"deltaX":0,"deltaY":-3.000,"button":"none","buttons":0,"clickCount":0,"modifiers":0},"sessionId":"S1"}]
+; out: key: 0
+; out: > [,"method":"Input.dispatchKeyEvent","params":{"type":"keyDown","key":"\"","code":"Quote","windowsVirtualKeyCode":222,"nativeVirtualKeyCode":222,"autoRepeat":false,"modifiers":0,"text":"\"","unmodifiedText":"\""},"sessionId":"S1"}]
+; out: key up: 0
+; out: > [,"method":"Input.dispatchKeyEvent","params":{"type":"keyUp","key":"a","code":"KeyA","windowsVirtualKeyCode":65,"nativeVirtualKeyCode":65,"autoRepeat":false,"modifiers":0},"sessionId":"S1"}]
+; out: full shot: 4
+; out: > [PNG!]
+; out: shot without a picture: error: no data in the reply
+; out: > a file 0
+; out: 1500 evaluations: 1500, memory the same 1
+; out: folder left 0, child left 0
+; out: page: 0
+; out: die: error: Runtime.evaluate: errno -104
+; out: goto: error: Page.navigate: errno -104
+; out: pump: error: events: errno -104
+; out: soon 1, folder left 0, child left 0
+; out: page: 0
+; out: die in a reply: error: Runtime.evaluate: errno -104
+; out: goto: error: Page.navigate: errno -104
+; out: pump: error: events: errno -104
+; out: soon 1, folder left 0, child left 0
+; out: page: 0
+; out: close: error: Runtime.evaluate: errno -104
+; out: goto: error: Page.navigate: errno -104
+; out: pump: error: events: errno -104
+; out: soon 1, folder left 0, child left 0
+; out: page: 0
+; out: garbage: error: Runtime.evaluate: errno -22
+; out: goto: 0
+; out: pump: 0
+; out: soon 1, folder left 0, child left 0
+; out: odd file: 0
+; out: quiet: error: Chrome did not write DevToolsActivePort in time
+; out: broken: error: Chrome exited with code 3 before it listened: no display
+; out: no browser: error: [Chrome exited with code 127 before it listened: ]
+; out: folder left 0, child left 0
+; exit: 0
+<<"cdp.vibe"
+<<"http.vibe"
+<<"lib/netpair.vibe"
+
+; ---- the browser ------------------------------------------------------------------------
+
+; one frame to the client; s is shorter than 65536 bytes
+@ put (c *%Conn, first u8, s %Str) v {
+  $~ hd [4]u8 = [first, 126, u8(s.n >> 8), u8(s.n & 255)]
+  ? s.n < 126 {
+    hd[1] = u8(s.n)
+    err(conn_send(c, &hd[0], 2))
+  } : {
+    err(conn_send(c, &hd[0], 4))
+  }
+  err(conn_send(c, s.p, s.n))
+}
+
+@ text (c *%Conn, s %Str) v {
+  put(c, 0x81, s)
+}
+
+; all of n bytes, or the end of the browser
+@ whole (c *%Conn, p *u8, n s64) v {
+  $~ got s64 = 0
+  * got < n {
+    ?? conn_read(c, p + got, n - got) {
+      |Ok(k) {
+        ? k == 0 {
+          ex(0)
+        }
+        got += k
+      }
+      |Err(e) {
+        ex(4)
+      }
+    }
+  }
+}
+
+; the next text message of the client in buf
+@ next (c *%Conn, buf *u8) %Str {
+  * 1 {
+    $~ h [2]u8
+    whole(c, &h[0], 2)
+    $~ n s64 = s64(h[1]) - 128
+    ? n == 126 {
+      $~ l [2]u8
+      whole(c, &l[0], 2)
+      n = (s64(l[0]) << 8) | s64(l[1])
+    }
+    $~ key [4]u8
+    whole(c, &key[0], 4)
+    whole(c, buf, n)
+    * i 0 n {
+      buf[i] = buf[i] ^ key[i % 4]
+    }
+    ? h[0] == 0x88 {
+      ex(0)
+    }
+    ? h[0] == 0x81 {
+      ^ %Str{ p: buf, n: n }
+    }
+  }
+  ^ ""
+}
+
+@ browser (mode %Str, prof %Str) %Res<s64, s64> {
+  ? seq(mode, "quiet") {
+    nap(500)
+    ^ %Res|Ok(0)
+  }
+  ? seq(mode, "broken") {
+    pe("no display\n")
+    ex(3)
+  }
+  $ lfd s64 = tcp_listen("127.0.0.1", 0)!
+  $ port s64 = tcp_port(lfd)!
+  $ file %Str = \fmt("{}/DevToolsActivePort", prof)
+  ? seq(mode, "odd") {
+    ; what a half-written file could look like
+    write_file(file, "")!
+    nap(50)
+    write_file(file, "4x\n/devtools")!
+    nap(50)
+  }
+  write_file(file, \fmt("{}\n/devtools/browser/1", port))!
+  $~ c %Conn = conn_accept(lfd, 3000)!
+  ; TCP_NODELAY: every small piece goes out at once
+  $~ one s32 = 1
+  \54(c.fd, 6, 1, &one, 4)
+  $ q %Req = http_req(&c)!
+  $~ b [60]u8
+  cp(&b[0], hdr_get(q.head, "Sec-WebSocket-Key").p, 24)
+  cp(&b[24], WS_GUID.p, 36)
+  $ d [20]u8 = sha1(&b[0], 60)
+  $ up %Str = \fmt("HTTP/1.1 101 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", b64_enc(%Str{ p: &d[0], n: 20 }))
+  conn_send(&c, up.p, up.n)!
+  $ buf *u8 = mm(100000)
+  $ last *u8 = mm(100000)
+  $~ lastn s64 = 0
+  $~ polls s64 = 0
+  * 1 {
+    $ s %Str = next(&c, buf)
+    $~ v *%JV
+    ?? jparse(s) {
+      |Ok(x) {
+        v = x
+      }
+      |Err(e) {
+        ex(5)
+      }
+    }
+    $ id s64 = s64(jnum(jget(v, "id")))
+    $ m %Str = cdp_text(jget(v, "method"))
+    $ p *%JV = jget(v, "params")
+    $ sid %Str = cdp_text(cdp_get(v, "sessionId"))
+    $~ res %Str = "{}"
+    ? seq(m, "Browser.close") {
+      ex(0)
+    } : ? seq(m, "Target.createTarget") {
+      text(&c, "{\"method\":\"Target.targetCreated\",\"params\":{}}")
+      res = "{\"targetId\":\"T\\u00311\"}"
+    } : ? seq(m, "Target.attachToTarget") {
+      res = "{\"sessionId\":\"S1\"}"
+    } : ? seq(m, "Page.navigate") {
+      $ url %Str = cdp_text(jget(p, "url"))
+      ? seq(url, "http://a/bad") {
+        res = "{\"errorText\":\"net::ERR_NAME\"}"
+      } : {
+        text(&c, "{\"method\":\"Network.requestWillBeSent\",\"sessionId\":\"S1\",\"params\":{\"request\":{\"url\":\"http://a/x.js\"}}}")
+        text(&c, "{\"method\":\"Runtime.consoleAPICalled\",\"sessionId\":\"S1\",\"params\":{\"type\":\"error\",\"args\":[{\"value\":\"a \\\"b\\\"\"},{\"value\":3},{\"description\":\"Object\"},{}]}}")
+        text(&c, "{\"method\":\"Runtime.consoleAPICalled\",\"sessionId\":\"S1\",\"params\":{\"type\":\"log\",\"args\":[{\"value\":\"not this\"}]}}")
+        text(&c, "{\"method\":\"Runtime.consoleAPICalled\",\"sessionId\":\"S2\",\"params\":{\"type\":\"error\",\"args\":[{\"value\":\"another page\"}]}}")
+        text(&c, "{\"method\":\"Runtime.exceptionThrown\",\"sessionId\":\"S1\",\"params\":{\"exceptionDetails\":{\"text\":\"Uncaught\",\"exception\":{\"description\":\"Error: e\"}}}}")
+        text(&c, "{\"method\":\"Log.entryAdded\",\"sessionId\":\"S1\",\"params\":{\"entry\":{\"level\":\"error\",\"text\":\"404\"}}}")
+        text(&c, "{\"method\":\"Runtime.consoleAPICalled\",\"sessionId\":\"S1\"}")
+        text(&c, "{\"method\":\"Runtime.exceptionThrown\",\"sessionId\":\"S1\",\"params\":[]}")
+        put(&c, 0x82, "\x00\x01")
+        ? !seq(url, "http://a/slow") {
+          text(&c, "{\"method\":\"Page.loadEventFired\",\"sessionId\":\"S1\",\"params\":{}}")
+        }
+      }
+    } : ? seq(m, "Runtime.evaluate") {
+      $ e %Str = cdp_text(jget(p, "expression"))
+      ? seq(e, "2") {
+        res = "{\"result\":{\"type\":\"number\",\"value\":2}}"
+      } : ? seq(e, "list") {
+        res = "{\"result\":{\"value\":[1,{\"a\":null}]}}"
+      } : ? seq(e, "text") {
+        res = "{\"result\":{\"value\":\"t\\u00e9xt\"}}"
+      } : ? seq(e, "last") {
+        ; the message before this one, as it came
+        $~ r %Buf = bnew()
+        bps(&r, "{\"result\":{\"value\":")
+        jesc(&r, %Str{ p: last, n: lastn })
+        bps(&r, "}}")
+        res = bstr(&r)
+      } : ? seq(e, "throw 1") {
+        res = "{\"exceptionDetails\":{\"text\":\"Uncaught\",\"exception\":{\"description\":\"Error: one\"}}}"
+      } : ? seq(e, "throw 2") {
+        res = "{\"exceptionDetails\":{\"text\":\"Uncaught\",\"exception\":{\"value\":\"two\"}}}"
+      } : ? seq(e, "throw 3") {
+        res = "{\"exceptionDetails\":{\"text\":\"Uncaught\"}}"
+      } : ? seq(e, "!!(ready)") {
+        polls += 1
+        res = "{\"result\":{\"value\":false}}"
+        ? polls == 3 {
+          res = "{\"result\":{\"value\":true}}"
+        }
+      } : ? seq(e, "!!(never)") {
+        res = "{\"result\":{\"value\":\"true\"}}"
+      } : ? seq(e, "error") {
+        text(&c, \fmt("{{\"id\":{},\"error\":{{\"code\":-32000,\"message\":\"no such thing\"}}}}", id))
+        *>
+      } : ? seq(e, "error 2") {
+        text(&c, \fmt("{{\"id\":{},\"error\":{{\"code\":-32001}}}}", id))
+        *>
+      } : ? seq(e, "others first") {
+        ; replies to other ids, one with a string for an id, and values that are no reply at all
+        text(&c, "{\"id\":0,\"result\":{\"result\":{\"value\":\"wrong\"}}}")
+        text(&c, \fmt("{{\"id\":\"{}\",\"result\":{{\"result\":{{\"value\":\"wrong\"}}}}}}", id))
+        text(&c, "[]")
+        text(&c, "7")
+        res = "{\"result\":{\"value\":\"right\"}}"
+      } : ? seq(e, "no result") {
+        text(&c, \fmt("{{\"id\":{}}}", id))
+        *>
+      } : ? seq(e, "garbage") {
+        text(&c, "{\"id\":")
+        *>
+      } : ? seq(e, "die") {
+        ex(0)
+      } : ? seq(e, "die in a reply") {
+        err(conn_send(&c, "\x81\x7E\x10\x00{\"id\"".p, 9))
+        ex(0)
+      } : ? seq(e, "close") {
+        put(&c, 0x88, "\x03\xE8")
+        *>
+      } : {
+        res = "{\"result\":{\"type\":\"undefined\"}}"
+      }
+    } : ? seq(m, "Page.captureScreenshot") {
+      ; "PNG!" for a picture, or none
+      ? sfind(s, "\"width\":11,") >= 0 {
+        res = "{\"data\":\"UE5HIQ==\"}"
+      }
+    } : ? seq(m, "Page.getLayoutMetrics") {
+      res = "{\"cssContentSize\":{\"width\":11,\"height\":2000.5}}"
+    }
+    ; without its id, which depends on how often cdp_wait_true asked
+    $ from s64 = sidx(s, `,)
+    lastn = s.n - from
+    cp(last, s.p + from, lastn)
+    ; the reply in two fragments with a ping in between
+    $ r %Str = \fmt("{{\"id\":{},\"result\":{}}}", id, res)
+    put(&c, 0x01, ssub(r, 0, 5))
+    put(&c, 0x89, "p")
+    put(&c, 0x80, ssub(r, 5, r.n))
+    del(r.p)
+    jfree(v)
+  }
+  ^ %Res|Ok(0)
+}
+
+; ---- the driver ------------------------------------------------------------------------------
+
+@ show (what %Str, r %Res<s64, %Str>) v {
+  ?? r {
+    |Ok(x) {
+      \print("{}: {}\n", what, x)
+    }
+    |Err(e) {
+      \print("{}: error: {}\n", what, e)
+    }
+  }
+}
+
+@ eval (c *%Cdp, e %Str) v {
+  ?? cdp_eval(c, e) {
+    |Ok(v) {
+      ? v == *%JV(0) {
+        \print("{}: undefined\n", e)
+      } : {
+        \print("{}: {}\n", e, jstr(v))
+      }
+    }
+    |Err(x) {
+      \print("{}: error: {}\n", e, x)
+    }
+  }
+}
+
+@ evals (c *%Cdp, e %Str) v {
+  ?? cdp_eval_str(c, e) {
+    |Ok(t) {
+      \print("> [{}]\n", t)
+    }
+    |Err(x) {
+      \print("> error: {}\n", x)
+    }
+  }
+}
+
+@ flags (mode %Str) %Vec<%Str> {
+  $~ v %Vec<%Str> = vnew<%Str>()
+  vpush(&v, "--fake")
+  vpush(&v, mode)
+  ^ v
+}
+
+; the folder and the browser are gone
+@ gone (dir %Str) v {
+  $~ st s32 = 0
+  \print("folder left {}, child left {}\n", exists(dir), \61(-1, &st, 1, 0) != -10)
+}
+
+; a browser in which one page is open
+@ start (what %Str, mode %Str, ms s64) %Cdp {
+  $~ c %Cdp
+  ?? cdp_open("/proc/self/exe", flags(mode), ms) {
+    |Ok(x) {
+      c = x
+      show(what, cdp_new_page(&c, 640, 480))
+    }
+    |Err(e) {
+      \print("{}: error: {}\n", what, e)
+    }
+  }
+  ^ c
+}
+
+@ main_run () v {
+  $~ c %Cdp = start("page", "ok", 3000)
+  $ dir %Str = c.dir
+  \print("target {} session {}\n", c.target, c.session)
+  show("goto", cdp_goto(&c, "http://a/\"q\"", 1000))
+  * i 0 c.errors.n {
+    \print("> [{}]\n", c.errors.p[i])
+  }
+  * i 0 c.requests.n {
+    \print("> asked for {}\n", c.requests.p[i])
+  }
+  show("goto bad", cdp_goto(&c, "http://a/bad", 1000))
+  show("goto slow", cdp_goto(&c, "http://a/slow", 50))
+  $ es [12]%Str = ["2", "list", "text", "nothing", "throw 1", "throw 2", "throw 3", "error", "error 2", "others first", "no result", "2"]
+  * i 0 12 {
+    eval(&c, es[i])
+  }
+  evals(&c, "list")
+  evals(&c, "text")
+  evals(&c, "nothing")
+  show("ready", cdp_wait_true(&c, "ready", 2000))
+  show("never", cdp_wait_true(&c, "never", 60))
+  show("pump", cdp_pump(&c, 20))
+  ?? cdp_rect(&c, "a[b=\"c\"]") {
+    |Ok(r) {
+      ps("rect\n")
+    }
+    |Err(e) {
+      \print("rect: error: {}\n", e)
+    }
+  }
+  show("move", cdp_move(&c, 1.5, 2.25, 0))
+  evals(&c, "last")
+  show("down", cdp_down(&c))
+  evals(&c, "last")
+  show("wheel", cdp_wheel(&c, -3.0))
+  evals(&c, "last")
+  show("key", cdp_key(&c, 1, "\"", "Quote", 222, "\""))
+  evals(&c, "last")
+  show("key up", cdp_key(&c, 0, "a", "KeyA", 65, "a"))
+  evals(&c, "last")
+  $ shot %Str = \fmt("{}/shot.png", dir)
+  show("full shot", cdp_full_shot(&c, shot))
+  ?? read_file(shot) {
+    |Ok(t) {
+      \print("> [{}]\n", t)
+    }
+    |Err(e) {
+      \print("> no file {}\n", e)
+    }
+  }
+  show("shot without a picture", cdp_shot(&c, \fmt("{}/none.png", dir), ""))
+  \print("> a file {}\n", exists(\fmt("{}/none.png", dir)))
+
+  ; nothing stays behind for a command
+  $~ before s64 = 0
+  $~ good s64 = 0
+  * i 0 1500 {
+    ? i == 200 {
+      before = net_rss()
+    }
+    ?? cdp_eval_str(&c, "text") {
+      |Ok(t) {
+        ? seq(t, "téxt") {
+          good += 1
+          del(t.p)
+        }
+      }
+      |Err(e) {
+      }
+    }
+    show_not(cdp_move(&c, 1.0, 2.0, 0))
+  }
+  \print("1500 evaluations: {}, memory the same {}\n", good, (net_rss() - before) < 300)
+  cdp_close_page(&c)
+  cdp_close_page(&c)
+  cdp_close(&c)
+  cdp_close(&c)
+  gone(dir)
+}
+
+@ show_not (r %Res<s64, %Str>) v {
+}
+
+@! () s64 {
+  * i 1 argc() {
+    ? seq(arg(i), "--fake") {
+      $~ prof %Str = ""
+      * k 1 argc() {
+        ? sstarts(arg(k), "--user-data-dir=") {
+          prof = ssub(arg(k), 16, arg(k).n)
+        }
+      }
+      err(browser(arg(i + 1), prof))
+      ex(0)
+    }
+  }
+  main_run()
+  ; the ways to end while an answer is awaited; every later call has to come back as well
+  $ ends [4]%Str = ["die", "die in a reply", "close", "garbage"]
+  * i 0 4 {
+    $~ c %Cdp = start("page", "ok", 3000)
+    $ dir %Str = c.dir
+    $ t0 s64 = now_ns()
+    eval(&c, ends[i])
+    show("goto", cdp_goto(&c, "http://a/", 1000))
+    show("pump", cdp_pump(&c, 10))
+    cdp_close_page(&c)
+    cdp_close(&c)
+    \print("soon {}, ", (now_ns() - t0) < 2000000000)
+    gone(dir)
+  }
+  ; browsers that don't start
+  $~ c1 %Cdp = start("odd file", "odd", 3000)
+  cdp_close(&c1)
+  start("quiet", "quiet", 100)
+  start("broken", "broken", 3000)
+  ?? cdp_open("/no/such/browser", vnew<%Str>(), 3000) {
+    |Ok(x) {
+      ps("no browser: opened\n")
+    }
+    |Err(e) {
+      \print("no browser: error: [{}]\n", e)
+    }
+  }
+  gone("")
+  ^ 0
+}

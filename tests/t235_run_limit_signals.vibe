@@ -1,0 +1,52 @@
+; run() with a time limit while a signal comes every 0.1 ms: the program is killed, reaped and
+; reported as timed out, with what it had written. Before, a signal between the kill and the
+; child's end gave Err(-4), lost the output and left a zombie.
+; out: of 20 runs, timed out 20
+; out: errors 0
+; out: zombies 0
+; out: what a stopped program had written: here
+; exit: 0
+<<"lib/os_no.vibe"
+<<"proc.vibe"
+
+@! () s64 {
+  os_dog(OS_DOG)
+  os_tick_on()
+  $~ a [3]%Str = ["/bin/sh", "-c", "echo here; exec sleep 30"]
+  $~ timed s64 = 0
+  $~ errors s64 = 0
+  $ t s64 = os_tick(100)
+  * i 0 20 {
+    ?? run(&a[0], 3, 20) {
+      |Ok(r) {
+        timed += s64(r.timed_out && (r.sig == 9))
+      }
+      |Err(e) {
+        errors += 1
+      }
+    }
+  }
+  ; time enough to start and write, on a busy PC too
+  $~ out %Str = ""
+  ?? run(&a[0], 3, 1500) {
+    |Ok(r) {
+      out = r.out
+    }
+    |Err(e) {
+    }
+  }
+  os_tock(t)
+  $~ zombies s64 = 0
+  * os_end(-1) != -10 {
+    zombies += 1
+  }
+  ps("of 20 runs, timed out ")
+  pnl(timed)
+  ps("errors ")
+  pnl(errors)
+  ps("zombies ")
+  pnl(zombies)
+  ps("what a stopped program had written: ")
+  ps(out)
+  ^ 0
+}

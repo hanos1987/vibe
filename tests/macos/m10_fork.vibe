@@ -1,0 +1,337 @@
+; fork on a Mac, where the memory of a program with threads is copied piece by piece, and where a child that a
+; signal handler makes can't go back from that handler. In place of t262. Each part runs in a child of its own
+; and is ended after 25 s, so that one that waits for ever shows. What is wrong goes to stderr, and with an
+; argument also how long fork took at most.
+; out: threads use the heap: 200 children, 0 bad
+; out: a handler, somewhere in new and del: 100 children, 0 bad
+; out: a handler, and the lock is held: 20 children, 0 bad
+; out: another thread keeps the lock: 20 children, 0 bad
+; out: signals that use the heap: 200 children, 0 bad
+; out: signals that fork: 200 children, 0 bad, theirs 0 bad
+; out: a handler, somewhere in pipe2 and fork: 100 children, 0 bad
+; out: back from the handler: 133 error: on a Mac a child that a signal handler makes has to end, or start another program, in that handler
+; out: back from a handler in a handler: 133 error: on a Mac a child that a signal handler makes has to end, or start another program, in that handler
+; exit: 0
+<<"room.vibe"
+<<"heap.vibe"
+<<"thread.vibe"
+
+$~ stop s64 = 0
+$~ rounds s64 = 0
+
+; the lists hold free blocks of their size and end, and new blocks don't overlap
+@ heap_good () b {
+  * i 0 HCLASSES {
+    $~ p *u8 = hfree[i]
+    $~ n = 0
+    * p != *u8(0) {
+      n += 1
+      ? ((s64(p) & 15) != 0) || (n > 1000000) {
+        ^ 0
+      }
+      ? *s64(p)[0] != i {
+        ^ 0
+      }
+      p = *u8(*s64(p + 16)[0])
+    }
+  }
+  $~ at [60]*u8
+  * i 0 60 {
+    $ n = 8 << (i % 10)
+    at[i] = new(n)
+    ? at[i] == *u8(0) {
+      ^ 0
+    }
+    set(at[i], u8(i + 1), n)
+  }
+  * i 0 60 {
+    * k 0 (8 << (i % 10)) {
+      ? at[i][k] != u8(i + 1) {
+        ^ 0
+      }
+    }
+    del(at[i])
+  }
+  ^ 1
+}
+
+@ churn (x s64) v {
+  $ p = new(40)
+  $ q = new(500 + (x & 4095))
+  p[0] = 1
+  q[0] = 2
+  del(p)
+  del(q)
+}
+
+@ busy (a s64) v {
+  $~ x = a
+  * \load(&stop) == 0 {
+    x = (x * 6364136223846793005) + 1
+    churn(x >> 40)
+    \xadd(&rounds, 1)
+  }
+}
+
+; the longest fork so far, in ns
+$~ longest s64 = 0
+
+; fork, and a child that ends with 0 when its heap works
+@ forked () s64 {
+  $ t s64 = now_ns()
+  $ k = fork()
+  ? k == 0 {
+    os_dog(10)
+    ex(\select(2, 0, heap_good()))
+  }
+  longest = max(longest, now_ns() - t)
+  ^ k
+}
+
+; how many of the n children at k ended otherwise than with 0; it stops at the third that hangs
+@ wrong (what %Str, k *s64, n s64) s64 {
+  $~ bad s64 = 0
+  $~ slow s64 = 0
+  * i 0 n {
+    ? slow > 2 {
+      bad += 1
+      \62(k[i], 9)
+      *>
+    }
+    $ c = os_end_ms(k[i], 4000)
+    ? c != 0 {
+      bad += 1
+      slow += s64(c == -110)
+      ? bad < 10 {
+        \eprint("{}, child {}: fork gave {}, it ended with {}\n", what, i, k[i], c)
+      }
+    }
+  }
+  ^ bad
+}
+
+@ told (n s64, bad s64) v {
+  \print("{} children, {} bad", n, bad)
+  ? !heap_good() {
+    ps(", and the heap of the parent is broken")
+  }
+  ? argc() > 1 {
+    \eprint("  fork took {} us at most\n", longest / 1000)
+  }
+}
+
+$~ kids [200]s64
+$~ made s64 = 0
+$~ most s64 = 0
+
+; a handler that forks, until there are as many children as wanted
+@ on_fork (sig s64) v {
+  ? made < most {
+    kids[made] = forked()
+    \store(&made, made + 1)
+  }
+}
+
+@ on_heap (sig s64) v {
+  churn(made)
+  made += 1
+}
+
+; ---- the parts --------------------------------------------------------------------------------------------
+
+@ threads () v {
+  $ a = spawn(@busy, 1)
+  $ b = spawn(@busy, 2)
+  * \load(&rounds) < 1000 {
+    \24()
+  }
+  $~ bad s64 = 0
+  * i 0 200 {
+    ? bad < 10 {
+      kids[0] = forked()
+      bad += wrong("threads", &kids[0], 1)
+    }
+  }
+  \store(&stop, 1)
+  join(a)
+  join(b)
+  told(200, bad)
+}
+
+@ in_heap () v {
+  most = 100
+  os_on(OS_SIGTICK, @on_fork)
+  $ t = os_tick(1000)
+  $~ x = 1
+  * \load(&made) < most {
+    x = (x * 6364136223846793005) + 1
+    churn(x >> 40)
+  }
+  os_tock(t)
+  told(most, wrong("in new and del", &kids[0], most))
+}
+
+; this thread has the heap's lock, as in the middle of new, and the signal comes for certain
+@ with_lock () v {
+  most = 20
+  os_on(OS_SIGTICK, @on_fork)
+  churn(1)
+  * i 0 20 {
+    lock(&hlock)
+    \62(\39(), OS_SIGTICK)
+    ; the lock is still this thread's
+    ? \load(&hlock) != 1 {
+      ps("fork opened a lock that wasn't its own, ")
+    }
+    unlock(&hlock)
+    churn(i)
+  }
+  ? made != 20 {
+    \print("only {} signals came, ", made)
+  }
+  told(20, wrong("with the lock", &kids[0], made))
+}
+
+$~ has s64 = 0
+
+; hold the heap's lock until the main thread has forked
+@ keeper (x s64) v {
+  lock(&hlock)
+  \store(&has, 1)
+  * \load(&has) == 1 {
+    \24()
+  }
+  unlock(&hlock)
+}
+
+@ kept () v {
+  churn(1)
+  * i 0 20 {
+    \store(&has, 0)
+    $ t = spawn(@keeper, 0)
+    * \load(&has) == 0 {
+      \24()
+    }
+    kids[i] = forked()
+    \store(&has, 2)
+    join(t)
+  }
+  told(20, wrong("another thread", &kids[0], 20))
+}
+
+; fork over and over with a signal every 200 us, whose handler is h
+@ in_fork (h @(s64) v) v {
+  $~ mine [200]s64
+  os_on(OS_SIGTICK, h)
+  $ t = os_tick(200)
+  * i 0 200 {
+    $ k = fork()
+    ? k == 0 {
+      ex(0)
+    }
+    mine[i] = k
+    ; not all of them at once: a Mac has a limit
+    ? (i % 20) == 19 {
+      os_rest(3000)
+    }
+  }
+  * (made == 0) || (made < most) {
+    os_rest(1000)
+  }
+  os_tock(t)
+  told(200, wrong("fork with signals", &mine[0], 200))
+}
+
+@ use_heap () v {
+  in_fork(@on_heap)
+}
+
+@ use_fork () v {
+  most = 100
+  in_fork(@on_fork)
+  \print(", theirs {} bad", wrong("of the handler", &kids[0], made))
+}
+
+; pipe2 has the lock that fork takes too
+@ in_pipe () v {
+  most = 100
+  os_on(OS_SIGTICK, @on_fork)
+  $ t = os_tick(1000)
+  * \load(&made) < most {
+    $~ p [2]s32
+    os_pipe(&p[0], 0)
+    os_shut(s64(p[0]))
+    os_shut(s64(p[1]))
+  }
+  os_tock(t)
+  told(most, wrong("in pipe2", &kids[0], most))
+}
+
+$~ nested b = 0
+
+@ on_back (sig s64) v {
+  ? nested && (sig == OS_SIGTICK) {
+    \62(\39(), 12)
+    ^
+  }
+  $ k = fork()
+  ? k != 0 {
+    kids[0] = k
+  }
+}
+
+@ back () v {
+  $~ p [2]s32
+  os_pipe(&p[0], 0)
+  \33(s64(p[1]), 2)
+  os_shut(s64(p[1]))
+  os_on(OS_SIGTICK, @on_back)
+  os_on(12, @on_back)
+  $ me s64 = \39()
+  \62(me, OS_SIGTICK)
+  ? \39() != me {
+    ex(3)                           ; it did go back
+  }
+  os_shut(2)
+  pn(os_end_ms(kids[0], 5000))
+  ps(" ")
+  $~ said [300]u8
+  $ n s64 = \0(s64(p[0]), &said[0], 300)
+  ps(%Str{ p: &said[0], n: max(n - 1, 0) })
+}
+
+@ back_twice () v {
+  nested = 1
+  back()
+}
+
+; ---- a part in a child of its own ------------------------------------------------------------------------------
+
+@ part (name %Str, f @() v) v {
+  ps(name)
+  ps(": ")
+  $ k s64 = os_kid()
+  ? k == 0 {
+    f()
+    ex(0)
+  }
+  $ e s64 = os_end_ms(k, 25000)
+  ? e != 0 {
+    \print(" this part ended with {}", e)
+  }
+  nl()
+}
+
+@! () s64 {
+  os_dog(115)
+  part("threads use the heap", @threads)
+  part("a handler, somewhere in new and del", @in_heap)
+  part("a handler, and the lock is held", @with_lock)
+  part("another thread keeps the lock", @kept)
+  part("signals that use the heap", @use_heap)
+  part("signals that fork", @use_fork)
+  part("a handler, somewhere in pipe2 and fork", @in_pipe)
+  part("back from the handler", @back)
+  part("back from a handler in a handler", @back_twice)
+  ^ 0
+}

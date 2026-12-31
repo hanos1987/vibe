@@ -26,9 +26,59 @@
   ^
 }
 
+; What the C text needs because gcc makes wrong code of right C in three places. It is in the text and not
+; in our flags, so it also holds for somebody who compiles the text by hand. None of it costs an
+; instruction in bench/. clang gets the plain form.
+;   fp-contract        no fault: gcc may turn a * b + c into one step, rounded once, on a processor that has it,
+;                      and Vibe rounds twice
+;   loop distribution  its test for overlap leaves out the last turn of a load that stands behind a
+;                      condition, so a loop is split that must stay whole (13.3; t152). Switched off, and
+;                      with it the pass that makes the loop in our own memcpy a call of memcpy
+;   VIBE_SUM           the range pass works out a float sum in a loop as start + n * step, rounded once and
+;                      not n times (13.3; t153). It doesn't look through the barrier
+;   VIBE_ADDR          an address in one array gets written as a distance from another array, by gcc's
+;                      ivopts or by the program itself. Later passes then take it for a place in that other
+;                      array and lose a store (gcc bug 113255, put right in gcc 14; t154, t155). They can't when
+;                      the addresses of the globals come out of a table; vibe_num does the same for an
+;                      address that the program turns into a number. A global of one number keeps its plain
+;                      address: no loop walks over it, and counters stay as fast as they were
+@ cb_gcc_faults (o *%Buf) v {
+  cb_ln(o, "#if defined(__GNUC__) && !defined(__clang__)")
+  cb_ln(o, "#pragma GCC optimize (\"no-tree-loop-distribution\", \"no-tree-loop-distribute-patterns\")")
+  cb_ln(o, "#pragma GCC optimize (\"fp-contract=off\")")
+  cb_ln(o, "#endif")
+  cb_ln(o, "#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12")
+  cb_ln(o, "#define VIBE_SUM(x) __builtin_assoc_barrier(x)")
+  cb_ln(o, "#else")
+  cb_ln(o, "#define VIBE_SUM(x) (x)")
+  cb_ln(o, "#endif")
+  cb_ln(o, "#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 14")
+  cb_ln(o, "#define VIBE_TABLE(g) extern const s64 a_##g __attribute__((visibility(\"hidden\"))); \\")
+  cb_ln(o, "  __asm__(\".pushsection .data.rel.ro,\\\"aw\\\"\\n.balign 8\\na_\" #g \": .quad \" #g \"\\n.popsection\");")
+  cb_ln(o, "#define VIBE_ADDR(g) a_##g")
+  cb_ln(o, "#define VIBE_NUM(a) __asm__(\"\" : \"+r\"(a))")
+  cb_ln(o, "#else")
+  cb_ln(o, "#define VIBE_TABLE(g)")
+  cb_ln(o, "#define VIBE_ADDR(g) ((s64)g)")
+  cb_ln(o, "#define VIBE_NUM(a)")
+  cb_ln(o, "#endif")
+}
+
+; is label a global of one number? Its address doesn't come out of the table (cb_gcc_faults). What is as small but has
+; parts, 8 bytes say, is aligned to a part only, and a loop can walk over it
+@ cb_single (f *%Front, label %Str) b {
+  $ gi s64 = omfind(&f.pglobals, label)
+  ? gi < 0 {
+    ^ 0
+  }
+  $ pg %PGlob = oval(&f.pglobals, gi)
+  ^ (pg.size <= 8) && (pg.align == pg.size)
+}
+
 ; the C prelude, the entry stub and the main of a hosted program (cback.py PRELUDE and ENTRY)
 @ cb_prelude (o *%Buf) v {
   cb_ln(o, "")
+  cb_gcc_faults(o)
   cb_ln(o, "typedef signed char s8; typedef short s16; typedef int s32; typedef long long s64;")
   cb_ln(o, "typedef unsigned char u8; typedef unsigned short u16; typedef unsigned u32;")
   cb_ln(o, "typedef unsigned long long u64;")
@@ -79,6 +129,8 @@
   cb_ln(o, "static inline s64 vibe_bits(double d) { s64 r; __builtin_memcpy(&r, &d, 8); return r; }")
   cb_ln(o, "static inline double vibe_fbits(s64 x) { double d; __builtin_memcpy(&d, &x, 8); return d; }")
   cb_ln(o, "static inline __attribute__((always_inline))")
+  cb_ln(o, "s64 vibe_num(s64 a) { VIBE_NUM(a); return a; }")
+  cb_ln(o, "static inline __attribute__((always_inline))")
   cb_ln(o, "s64 vibe_sys(s64 n, s64 a, s64 b, s64 c, s64 d, s64 e, s64 f) {")
   cb_ln(o, "  register s64 rax __asm__(\"rax\") = n;")
   cb_ln(o, "  register s64 rdi __asm__(\"rdi\") = a; register s64 rsi __asm__(\"rsi\") = b;")
@@ -93,12 +145,13 @@
 }
 @ cb_entry_stub (o *%Buf, sym %Str) v {
   cb_ln(o, "")
-  cb_ln(o, "__asm__(\".globl _start\\n_start:\\n\"")
+  ; .pushsection .text: gcc -O0 writes this block where it stands, after the data
+  cb_ln(o, "__asm__(\".pushsection .text\\n.globl _start\\n_start:\\n\"")
   bps(o, "        \"  mov %rsp, ")
   bps(o, sym)
   cb_ln(o, "(%rip)\\n\"")
   cb_ln(o, "        \"  call vibe_entry\\n\"")
-  cb_ln(o, "        \"  mov %eax, %edi\\n  mov $231, %eax\\n  syscall\\n  ud2\\n\");")
+  cb_ln(o, "        \"  mov %eax, %edi\\n  mov $231, %eax\\n  syscall\\n  ud2\\n.popsection\\n\");")
   cb_ln(o, "")
 }
 
@@ -475,6 +528,9 @@
       bps(&body, "}")
     }
     cb_ln(o, \fmt("static u8 g_{}[{}] __attribute__((aligned({}), used)){};", cb_mangle(label), max(pg.size, 1), max(pg.align, 1), bstr(&body)))
+    ? !cb_single(f, label) {
+      cb_ln(o, \fmt("VIBE_TABLE(g_{})", cb_mangle(label)))
+    }
     gi = onext(&f.pglobals, &pos)
   }
   * k 0 f.rodata.n {
@@ -488,7 +544,8 @@
       bpn(&rl, s64(rb.data.p[j]))
     }
     bps(&rl, "};")
-    cb_ln(o, \fmt("static const u8 g_{}[{}] __attribute__((aligned(8))) = {}", cb_mangle(rb.label), max(rb.data.n, 1), bstr(&rl)))
+    cb_ln(o, \fmt("static const u8 g_{}[{}] __attribute__((aligned(8), used)) = {}", cb_mangle(rb.label), max(rb.data.n, 1), bstr(&rl)))
+    cb_ln(o, \fmt("VIBE_TABLE(g_{})", cb_mangle(rb.label)))
   }
   * k 0 f.funcs.n {
     cb_ln(o, \fmt("{};", cb_proto(f, k)))
