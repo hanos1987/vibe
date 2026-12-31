@@ -74,6 +74,13 @@ class LibraryVersion(unittest.TestCase):
         self.help(err)
         with open(self.at("hello.vibe"), "w") as fh:
             fh.write("@! () s64 {\n  ^ 7\n}\n")
+        if sys.platform != "linux":
+            # there every program has the library's system layer in it, so none can be built without a library
+            code, out, err = self.build()
+            self.assertEqual((code, out, err.count("\n")), (1, "", 1), err)
+            self.assertIn("os_layer.vibe", err)
+            self.assertFalse(os.path.exists(self.at("out")))
+            return
         self.assertEqual(self.build(), (0, "", ""))
         self.assertEqual(subprocess.run([self.at("out")]).returncode, 7)
 
