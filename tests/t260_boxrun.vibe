@@ -1,0 +1,153 @@
+; boxrun when the system says no. Without 0, 1 or 2 the program it started got a closed input. With no
+; memory for the arguments it crashed, and with none for its buffer the program's text was lost
+; without a word; both are Err(-12) now. Text that this program's stdout doesn't take sets cut and
+; counts as a failed print; it was lost, and all looked well. A stdout set not to wait is waited for.
+; For each set of closed numbers: the code, the bytes of text ("input empty" and its line end), and cut.
+; out: closed 0: 5 12 0
+; out: closed 1: 5 12 0
+; out: closed 2: 5 12 1
+; out: closed 3: 5 12 1
+; out: closed 4: 5 12 0
+; out: closed 5: 5 12 0
+; out: closed 6: 5 12 1
+; out: closed 7: 5 12 1
+; out: no memory for 300 arguments: -12
+; out: no memory for the buffer: -12
+; out: stdout takes nothing: 5 12 1, print_failed 9
+; out: stdout set not to wait: 0 300000 0, print_failed 0
+; out: arrived 300000 whole
+; exit: 0
+<<"lib/os_no.vibe"
+<<"boxrun.vibe"
+
+$ LOOK %Str = "cat && echo input empty; exit 5"
+
+; run script with n arguments: the code, the bytes of text and cut as one number, or the error
+@ boxed (script %Str, n s64) s64 {
+  $~ a [300]%Str
+  * i 0 300 {
+    a[i] = "x"
+  }
+  a[0] = "/bin/sh"
+  a[1] = "-c"
+  a[2] = script
+  $~ x %Box = box(&a[0], n)
+  x.secs = 30
+  x.mem = 1 << 32
+  ?? boxrun(&x) {
+    |Ok(e) {
+      ^ (((e.code * 10) + s64(e.cut)) * 1000000) + e.text
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+}
+
+@ show (label %Str, r s64) v {
+  ps(label)
+  ps(": ")
+  ? r < 0 {
+    pn(r)
+    ^
+  }
+  pn(r / 10000000)
+  ps(" ")
+  pn(r % 1000000)
+  ps(" ")
+  pn((r / 1000000) % 10)
+}
+
+; what f gives in a child of its own
+@ apart (f @(s64) s64, arg s64) s64 {
+  $~ p [2]s32
+  os_pipe(&p[0], 4096)
+  ; far above 0, 1 and 2, which the child closes
+  $ to s64 = \72(s64(p[1]), 0, 20)
+  $ k s64 = os_kid()
+  ? k == 0 {
+    $~ r s64 = f(arg)
+    \1(to, *u8(&r), 8)
+    ex(0)
+  }
+  os_shut(s64(p[1]))
+  os_shut(to)
+  $~ r s64 = -1
+  \0(s64(p[0]), *u8(&r), 8)
+  os_shut(s64(p[0]))
+  os_end(k)
+  ^ r
+}
+
+; without the numbers in mask, and with a file as the stdout that stays
+@ closed (mask s64) s64 {
+  \33(os_memfile(), 1)
+  * i 0 3 {
+    ? ((mask >> i) & 1) == 1 {
+      os_shut(i)
+    }
+  }
+  ^ boxed(LOOK, 3)
+}
+
+; with n arguments when about 1000 bytes are left and no more can be had
+@ poor (n s64) s64 {
+  alloc(16)
+  alloc(s64((u64(arena) >> 48) << 4) - 1000)
+  os_limit(9, 4096)
+  ^ boxed(LOOK, n)
+}
+
+@! () s64 {
+  os_dog(OS_DOG)
+  $ names [8]%Str = ["closed 0", "closed 1", "closed 2", "closed 3", "closed 4", "closed 5", "closed 6", "closed 7"]
+  * mask 0 8 {
+    show(names[mask], apart(@closed, mask))
+    nl()
+  }
+  show("no memory for 300 arguments", apart(@poor, 300))
+  nl()
+  show("no memory for the buffer", apart(@poor, 3))
+  nl()
+
+  ; a stdout that can only be read
+  $ save s64 = \32(1)
+  $ shut s64 = fo("/proc/self/exe".p, O_RDONLY, 0)
+  \33(shut, 1)
+  $~ r s64 = boxed(LOOK, 3)
+  $~ failed s64 = print_failed()
+  \33(save, 1)
+  show("stdout takes nothing", r)
+  ps(", print_failed ")
+  pnl(failed)
+
+  ; a full pipe that doesn't wait, and a slow reader
+  $~ p [2]s32
+  os_pipe(&p[0], 4096)
+  $ k s64 = os_kid()
+  ? k == 0 {
+    \33(s64(p[1]), 1)
+    os_shut(s64(p[0]))
+    os_shut(s64(p[1]))
+    \72(1, 4, \72(1, 3, 0) | OS_NONBLOCK)
+    ; the pattern comes from a file in memory
+    $ mem s64 = os_memfile()
+    $ d *u8 = os_fill(300000)
+    \1(mem, d, 300000)
+    \8(mem, 0, 0)
+    \33(mem, 9)
+    r = boxed("cat /proc/$PPID/fd/9", 3)
+    failed = print_failed()
+    \33(save, 1)
+    show("stdout set not to wait", r)
+    ps(", print_failed ")
+    pnl(failed)
+    ex(0)
+  }
+  os_shut(s64(p[1]))
+  $~ s %OsSum = os_new()
+  os_take(s64(p[0]), &s, 5000, 200)
+  os_end(k)
+  os_tell("arrived", &s, 300000)
+  ^ 0
+}

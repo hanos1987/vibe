@@ -1,10 +1,9 @@
 ; os_proc.vibe: processes, signals, limits, threads and waiting on memory for a macOS program.
 ; Part of the system layer; os_layer.vibe includes it.
 ;
-; What macOS does not have: pidfd_open (434), so proc.vibe and jobs.vibe have versions of their
-; own in this folder; prctl (157), so a child does not end by itself when its parent goes; and
-; a useful limit on memory: RLIMIT_AS counts the libraries that all programs share, many GB, and
-; a limit below that is refused. boxrun.vibe has a version here that looks at the memory itself.
+; What macOS does not have: prctl (157), so a child does not end by itself when its parent goes.
+; boxrun.vibe has a version here that looks at the memory in use itself, of a program and all it
+; started together.
 
 @< "System" __m_c_getpid = getpid () s32
 @< "System" __m_c_getppid = getppid () s32
@@ -15,6 +14,14 @@
 @< "System" __m_c_setpgid = setpgid (s32, s32) s32
 @< "System" __m_c_setpriority = setpriority (s32, u32, s32) s32
 @< "System" __m_c_setrlimit = setrlimit (s32, *u64) s32
+@< "System" __m_c_getrlimit = getrlimit (s32, *u64) s32
+@< "System" __m_c_getrusage = getrusage (s32, *s64) s32
+@< "System" __m_c_setuid = setuid (u32) s32
+@< "System" __m_c_kqueue = kqueue () s32
+@< "System" __m_c_kevent = kevent (s32, *%MacEvent, s32, *%MacEvent, s32, *%MacTime) s32
+@< "System" __m_c_sigaction = sigaction (s32, *%MacAct, *%MacAct) s32
+@< "System" __m_c_alarm = alarm (u32) u32
+@< "System" __m_c_setitimer = setitimer (s32, *s64, *s64) s32
 @< "System" __m_c_yield = sched_yield () s32
 @< "System" __m_c_attr_init = pthread_attr_init (*s64) s32
 @< "System" __m_c_attr_stack = pthread_attr_setstacksize (*s64, u64) s32
@@ -23,6 +30,9 @@
 @< "System" __m_c_thread = pthread_create (*s64, *s64, @(*%MacThread) *u8, *%MacThread) s32
 @< "System" __m_c_thread_exit = pthread_exit (*u8) v
 @< "System" __m_c_thread_id = pthread_threadid_np (s64, *s64) s32
+@< "System" __m_c_thread_self = pthread_self () s64
+@< "System" __m_c_thread_kill = pthread_kill (s64, s32) s32
+@< "System" __m_c_thread_mask = pthread_sigmask (s32, *u32, *u32) s32
 @< "System" __m_c_key_new = pthread_key_create (*u64, s64) s32
 @< "System" __m_c_key_set = pthread_setspecific (u64, *u8) s32
 @< "System" __m_c_key_get = pthread_getspecific (u64) *u8
@@ -47,6 +57,40 @@
   \store(l, 0)
 }
 
+; the same, but it gives up after so many ns, and says whether it has the lock
+@ __m_lock_for (l *s64, ns s64) b {
+  ? \cas(l, 0, 1) {
+    ^ 1
+  }
+  $ until s64 = __m_timer_now() + ns
+  * !\cas(l, 0, 1) {
+    ? __m_timer_now() > until {
+      ^ 0
+    }
+    __m_c_yield()
+  }
+  ^ 1
+}
+
+; a lock that knows its thread. It is not taken a second time when this thread has it already, which happens
+; in a signal handler that came in between: then the answer is 0, and the lock is not this call's to give back
+@ __m_take (l *s64) b {
+  $ me s64 = __m_c_thread_self()
+  ? \load(l) == me {
+    ^ 0
+  }
+  * !\cas(l, 0, me) {
+    __m_c_yield()
+  }
+  ^ 1
+}
+
+@ __m_give (l *s64, taken b) v {
+  ? taken {
+    \store(l, 0)
+  }
+}
+
 ; ---- signals and the status of a child -------------------------------------------------------------
 
 ; the Linux number of each macOS signal, 0 to 31 (bsd/sys/signal.h). SIGEMT (7) and SIGINFO (29)
@@ -69,6 +113,197 @@ $ __m_signals [32]u8 = [
     }
   }
   ^ -1
+}
+
+; struct sigaction as sigaction takes it (bsd/sys/signal.h), and that of the Linux kernel
+%MacAct { h s64, mask u32, flags s32 }
+%MacLinuxAct { h s64, flags s64, back s64, mask u64 }
+
+; what the program wants done with each signal, by its Linux number: __m_on_signal looks here
+$~ __m_handlers [32]s64
+; and the flags it gave with it, as on Linux. The kernel's own copy is no answer for the old action:
+; SA_SIGINFO is always on there, and SA_RESETHAND makes it forget SA_SIGINFO and SA_NODEFER
+$~ __m_asked [32]s64
+%MacHandler { f @(s64, *u8, *u8) v }
+
+; how many signals without SA_RESTART this thread has had. Those that come while another handler runs count for
+; that handler only: they don't end the call that it came into
+$~ __m_cut_key u64 = 0           ; ready when __m_cut_made is 1, before the first handler
+$~ __m_cut_made s64 = 0
+
+@ __m_cuts () s64 {
+  ^ s64(__m_c_key_get(__m_cut_key))
+}
+
+; make the key. A signal must not come in while the lock is held
+@ __m_cuts_on () b {
+  $~ all u32 = 0xFFFFFFFF
+  $~ was u32 = 0
+  __m_c_thread_mask(3, &all, &was)
+  __m_lock(&__m_key_lock)
+  ? (__m_cut_made == 0) && (__m_c_key_new(&__m_cut_key, 0) == 0) {
+    \store(&__m_cut_made, 1)
+  }
+  __m_unlock(&__m_key_lock)
+  __m_c_thread_mask(3, &was, *u32(0))
+  ^ __m_cut_made != 0
+}
+
+; a set of signals, a bit for each from signal 1 on: Linux to macOS, and back
+@ __m_mask (l u64) u32 {
+  $~ m s64 = 0
+  * i 1 32 {
+    ? ((s64(l) >> (__m_signal_back(i) - 1)) & 1) != 0 {
+      m = m | (1 << (i - 1))
+    }
+  }
+  ^ u32(m)
+}
+
+@ __m_mask_back (m u32) u64 {
+  $~ l s64 = 0
+  * i 1 32 {
+    ? ((s64(m) >> (i - 1)) & 1) != 0 {
+      l = l | (1 << (__m_signal_back(i) - 1))
+    }
+  }
+  ^ u64(l)
+}
+
+; the flags of a handler, Linux on the left, macOS on the right. SA_RESTORER, 0x04000000, is not
+; needed: libSystem brings the program back from a handler.
+$ __m_act_flags [14]s64 = [
+  1, 8,                            ; SA_NOCLDSTOP
+  2, 0x20,                         ; SA_NOCLDWAIT
+  4, 0x40,                         ; SA_SIGINFO
+  0x08000000, 1,                   ; SA_ONSTACK
+  0x10000000, 2,                   ; SA_RESTART
+  0x40000000, 0x10,                ; SA_NODEFER
+  0x80000000, 4                    ; SA_RESETHAND
+]
+
+; every handler runs from here: the program's own gets the Linux number, the start of a Linux
+; siginfo, and never a context. A Mac promises info only to a handler with SA_SIGINFO, so this one
+; always has it, also when the program did not ask. errno is that of the call the signal came into.
+@ __m_on_signal (sig s32, info *s32, context *u8) v {
+  $ e *s32 = __m_c_errno()
+  $ keep s32 = e'
+  $ born s64 = __m_born
+  $ linux s64 = __m_signal_back(s64(sig))
+  ; siginfo_t here: number, errno, code, pid, uid, status, address; the kernel's on Linux: number,
+  ; errno, code, a gap, then pid, uid and status, or the address
+  $~ l [16]s64
+  $ w *s32 = *s32(&l[0])
+  w[0] = s32(linux)
+  w[2] = info[2]
+  ? (linux == 4) || (linux == 5) || (linux == 7) || (linux == 8) || (linux == 11) {
+    $ at *s64 = *s64(info)
+    l[2] = at[3]
+  } : {
+    w[4] = info[3]
+    w[5] = info[4]
+    w[6] = info[5]
+  }
+  ; SA_RESETHAND: from now on the signal does what it does by itself. The kernel sees to that; this says it
+  ; once more, because it does not hold for a program that runs through Rosetta
+  ? (__m_asked[linux] & 0x80000000) != 0 {
+    $~ plain %MacAct = %MacAct{ h: 0, mask: 0, flags: 0 }
+    __m_c_sigaction(sig, &plain, *%MacAct(0))
+  }
+  $~ cuts s64 = __m_cuts()
+  ? (__m_asked[linux] & 0x10000000) == 0 {
+    cuts += 1
+    __m_fifo_signal()
+  }
+  $ to *%MacHandler = *%MacHandler(&__m_handlers[linux])
+  to.f(linux, *u8(&l[0]), *u8(0))
+  __m_c_key_set(__m_cut_key, *u8(cuts))
+  ? __m_born != born {
+    ; the handler forked, and this is the child. macOS lets only the process that got the signal go back from
+    ; its handler, and would end this one without a word
+    $ why %Str = "error: on a Mac a child that a signal handler makes has to end, or start another program, in that handler\n"
+    __m_c_write(2, why.p, u64(why.n))
+    __m_c_exit(133)
+  }
+  e' = keep
+}
+
+; rt_sigaction: 0 does what the signal does by itself, 1 ignores it, all else is the address of a
+; handler. size is the length of a set of signals, 8 on Linux. The handler and its flags are stored
+; before the kernel gets __m_on_signal, because the signal can come at once. A handler that is taken
+; away stays stored: another thread may be on its way to it.
+@ __sys13 (sig s64, act s64, old s64, size s64, a4 s64, a5 s64) s64 {
+  $ s s64 = __m_signal(sig)
+  ? (s <= 0) || (size != 8) {
+    ^ -22
+  }
+  $ was s64 = __m_handlers[sig]
+  $ asked s64 = __m_asked[sig]
+  $~ new %MacAct
+  $~ before %MacAct
+  $~ p *%MacAct = *%MacAct(0)
+  ? act != 0 {
+    $ a *%MacLinuxAct = *%MacLinuxAct(act)
+    p = &new
+    new.h = a.h
+    new.mask = __m_mask(a.mask)
+    $~ f s64 = 0
+    $~ known s64 = 0
+    * i 0 7 {
+      ? (a.flags & __m_act_flags[2 * i]) != 0 {
+        known = known | __m_act_flags[2 * i]
+        f = f | __m_act_flags[(2 * i) + 1]
+      }
+    }
+    __m_asked[sig] = known
+    ? (a.h != 0) && (a.h != 1) {
+      ? (\load(&__m_cut_made) == 0) && !__m_cuts_on() {
+        __m_asked[sig] = asked
+        ^ -12
+      }
+      new.h = s64(@__m_on_signal)
+      __m_handlers[sig] = a.h
+      __m_handled = 1
+      f = f | 0x40                 ; SA_SIGINFO
+    }
+    new.flags = s32(f)
+  }
+  ? __m_c_sigaction(s32(s), p, &before) < 0 {
+    __m_handlers[sig] = was
+    __m_asked[sig] = asked
+    ^ __m_err()
+  }
+  ? old != 0 {
+    $ o *%MacLinuxAct = *%MacLinuxAct(old)
+    o.h = before.h
+    ? before.h == s64(@__m_on_signal) {
+      o.h = was
+    }
+    o.back = 0
+    o.mask = __m_mask_back(before.mask)
+    o.flags = asked
+  }
+  ^ 0
+}
+
+; alarm: SIGALRM after this many seconds
+@ __sys37 (seconds s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ s64(__m_c_alarm(u32(seconds & 0xFFFFFFFF)))
+}
+
+; setitimer: the three timers have the same numbers (bsd/sys/time.h). The microseconds of a timeval
+; are 4 bytes and 4 unused ones here.
+@ __sys38 (which s64, new s64, old s64, a3 s64, a4 s64, a5 s64) s64 {
+  $~ was [4]s64
+  $ r s64 = __m_ret(s64(__m_c_setitimer(s32(which), *s64(new), &was[0])))
+  ? (r == 0) && (old != 0) {
+    $ o *s64 = *s64(old)
+    o[0] = was[0]
+    o[1] = was[1] & 0xFFFFFFFF
+    o[2] = was[2]
+    o[3] = was[3] & 0xFFFFFFFF
+  }
+  ^ r
 }
 
 ; the status of wait4 (bsd/sys/wait.h) has the layout of Linux: 7 bits for the signal that ended
@@ -111,19 +346,74 @@ $ __m_signals [32]u8 = [
   ^ s64(__m_c_getppid())
 }
 
-; held while this process copies itself, and while a pipe or a socket has yet to be marked as
-; not for child programs
+; the thread that copies this process, or that has yet to mark a pipe or a socket as not for child
+; programs: they wait for each other (__m_take)
 $~ __m_fork_lock s64 = 0
 
-; fork. The lock is copied in its held state, so the child opens its own.
+; how many forks lie between this process and the first one: a child counts one more
+$~ __m_born s64 = 0
+
+; how long fork waits for the heap's lock, in ns
+$$ MAC_HEAP_WAIT s64 = 3000000
+
+; fork
 @ __sys57 (a0 s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
-  __m_lock(&__m_fork_lock)
+  ^ __m_fork(*s64(0))
+}
+
+; fork, with the lock heap held while the memory is copied, if there is one and it is to be had in time. In the
+; child it is open when it was held here, so that what it guards is whole, and else it reads as held. This
+; thread gets no signals meanwhile: a handler that needs one of the locks would wait for ever.
+@ __m_fork (heap *s64) s64 {
+  ; SIG_SETMASK is 3 (bsd/sys/signal.h)
+  $~ all u32 = 0xFFFFFFFF
+  $~ was u32 = 0
+  __m_c_thread_mask(3, &all, &was)
+  $ mine b = __m_take(&__m_fork_lock)
+  $~ held b = 0
+  ? heap != *s64(0) {
+    held = __m_lock_for(heap, MAC_HEAP_WAIT)
+  }
   $ r s64 = __m_ret(s64(__m_c_fork()))
-  __m_unlock(&__m_fork_lock)
+  ? held {
+    __m_unlock(heap)
+  }
+  __m_give(&__m_fork_lock, mine)
+  ? r == 0 {
+    ? (heap != *s64(0)) && !held {
+      \store(heap, 1)
+    }
+    __m_fork_lock = 0
+    __m_born += 1
+    ; as on Linux a child has none of the timers, and the thread that serves them is not here
+    __m_timer_runs = 0
+    __m_timer_lock = 0
+    __m_known_lock = 0
+    __m_fifo_child()
+    * i 0 MAC_TIMERS {
+      __m_timers[i].sig = 0
+    }
+    ; nor the other threads: this one is the first now, also when it was not before
+    __m_threads = 0
+    __m_key_lock = 0
+    ? __m_key_made != 0 {
+      __m_c_key_set(__m_key, *u8(0))
+    }
+  }
+  __m_c_thread_mask(3, &was, *u32(0))
   ^ r
 }
 
+; execve. "/proc/self/exe" is this program's own file, as for readlink
 @ __sys59 (path s64, argv s64, envs s64, a3 s64, a4 s64, a5 s64) s64 {
+  ? __m_same(*u8(path), "/proc/self/exe") {
+    $~ own [4096]u8
+    $~ size u32 = 4096
+    ? __m_c_exe(&own[0], &size) != 0 {
+      ^ -36
+    }
+    ^ __m_ret(s64(__m_c_execve(&own[0], **u8(argv), **u8(envs))))
+  }
   ^ __m_ret(s64(__m_c_execve(*u8(path), **u8(argv), **u8(envs))))
 }
 
@@ -149,6 +439,41 @@ $~ __m_fork_lock s64 = 0
   ^ r
 }
 
+; struct kevent (bsd/sys/event.h)
+%MacEvent { ident u64, filter s16, flags u16, what u32, data s64, own *u8 }
+
+; pidfd_open: a file that poll finds ready to read when the process pid has ended. macOS has kqueue,
+; a queue of events that is a file as well: one with NOTE_EXIT of EVFILT_PROC in it does the same.
+; So proc.vibe and jobs.vibe give a queue to poll(), next to their pipes; pidfd_... in
+; tests/macos_layer.vibe checks that. Nobody takes the event out, so the file stays ready. It comes
+; a moment before the child can be waited for: after it use wait4 without WNOHANG. A process that has ended and is not waited
+; for yet can't be watched any more: the answer is ESRCH as for one that is not there, but kill still
+; finds it. Then an event that has already come goes in (NOTE_TRIGGER of EVFILT_USER).
+; A queue is never open in a child or in a program that this one starts.
+@ __sys434 (pid s64, flags s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ? (pid <= 0) || (flags != 0) {
+    ^ -22
+  }
+  $ q s32 = __m_c_kqueue()
+  ? q < 0 {
+    ^ __m_err()
+  }
+  ; EVFILT_PROC -5, EV_ADD 1, NOTE_EXIT 0x80000000
+  $~ e %MacEvent = %MacEvent{ ident: u64(pid), filter: s16(-5), flags: u16(1), what: 0x80000000, data: 0, own: *u8(0) }
+  $~ r s64 = __m_ret(s64(__m_c_kevent(q, &e, 1, *%MacEvent(0), 0, *%MacTime(0))))
+  ? (r == -3) && (__m_c_kill(s32(pid), 0) == 0) {
+    ; EVFILT_USER -10, NOTE_TRIGGER 0x01000000
+    e.filter = s16(-10)
+    e.what = 0x01000000
+    r = __m_ret(s64(__m_c_kevent(q, &e, 1, *%MacEvent(0), 0, *%MacTime(0))))
+  }
+  ? r < 0 {
+    __m_c_close(q)
+    ^ r
+  }
+  ^ s64(q)
+}
+
 ; kill. For a group whose programs have all ended but are not waited for yet, macOS answers EPERM
 ; where Linux answers 0
 @ __sys62 (pid s64, sig s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
@@ -171,16 +496,31 @@ $~ __m_fork_lock s64 = 0
   ^ __m_ret(s64(__m_c_setpriority(s32(which), u32(who & 0xFFFFFFFF), s32(__m_min(nice, 19)))))
 }
 
+; getrusage: this process 0, its children that have ended -1
+@ __sys98 (who s64, usage s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $~ ru [18]s64
+  $ r s64 = __m_ret(s64(__m_c_getrusage(s32(who), &ru[0])))
+  ? r == 0 {
+    __m_rusage(&ru[0], *s64(usage))
+  }
+  ^ r
+}
+
+; setuid
+@ __sys105 (user s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(s64(__m_c_setuid(u32(user & 0xFFFFFFFF))))
+}
+
 ; prctl: macOS has nothing like it, so nothing can be asked of it
 @ __sys157 (what s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
   ^ -22
 }
 
-; the macOS number of a Linux limit (bsd/sys/resource.h), or -1. The first five, processor time,
+; the macOS number of a Linux limit (bsd/sys/resource.h), or -1. For RLIMIT_AS see __m_space. The first five, processor time,
 ; file size, data, stack and memory dump, are the same.
 @ __m_limit (l s64) s64 {
-  ? (l >= 0) && (l <= 5) {
-    ^ l                            ; 5 is RLIMIT_RSS, which neither system enforces
+  ? (l >= 0) && (l <= 4) {
+    ^ l
   }
   ? l == 6 {
     ^ 7                            ; RLIMIT_NPROC
@@ -192,7 +532,7 @@ $~ __m_fork_lock s64 = 0
     ^ 6                            ; RLIMIT_MEMLOCK
   }
   ? l == 9 {
-    ^ 5                            ; RLIMIT_AS: -22 when it is below what is mapped now
+    ^ 5                            ; RLIMIT_AS
   }
   ^ -1
 }
@@ -205,8 +545,67 @@ $~ __m_fork_lock s64 = 0
   ^ x
 }
 
-; setrlimit
+; RLIMIT_AS on Linux is the most that a program may have mapped. macOS counts the libraries that all
+; programs share as well, many GB, and refuses a limit below what is mapped now. So the limit for the
+; kernel is most plus what does not come from this program's own calls of mmap, and never less than
+; what is mapped now: then nothing more can be mapped.
+$~ __m_space_cur u64 = 0xFFFFFFFFFFFFFFFF    ; what was asked for, for getrlimit
+$~ __m_space_max u64 = 0xFFFFFFFFFFFFFFFF
+
+@ __m_space (cur u64, most u64) s64 {
+  $~ two [2]u64
+  ? __m_c_getrlimit(5, &two[0]) < 0 {
+    ^ __m_err()
+  }
+  $ hard u64 = two[1]
+  ? cur > most {
+    ^ -22
+  }
+  ; the kernel tells what is mapped only by what it refuses: halve the range until it is one page
+  $~ low s64 = 0
+  $~ high s64 = 1 << 47
+  * (high - low) > 4096 {
+    $ half s64 = (low + ((high - low) / 2)) & -4096
+    two[0] = u64(half)
+    ? __m_c_setrlimit(5, &two[0]) == 0 {
+      high = half
+    } : {
+      low = half
+    }
+  }
+  $ others s64 = high - \load(&__m_mapped)
+  two[0] = __m_space_of(cur, others, high)
+  two[1] = __m_space_of(most, others, high)
+  ? two[1] > hard {
+    two[1] = hard
+  }
+  ? __m_c_setrlimit(5, &two[0]) < 0 {
+    ^ __m_err()
+  }
+  __m_space_cur = cur
+  __m_space_max = most
+  ^ 0
+}
+
+@ __m_space_of (x u64, others s64, least s64) u64 {
+  ? x > (1 << 47) {
+    ^ 0x7FFFFFFFFFFFFFFF
+  }
+  ? (s64(x) + others) < least {
+    ^ u64(least)
+  }
+  ^ u64(s64(x) + others)
+}
+
+; setrlimit. RLIMIT_RSS, 5 on Linux, is taken and does nothing, as there
 @ __sys160 (what s64, limits s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ? what == 5 {
+    ^ 0
+  }
+  ? what == 9 {
+    $ s *u64 = *u64(limits)
+    ^ __m_space(s[0], s[1])
+  }
   $ w s64 = __m_limit(what)
   ? w < 0 {
     ^ -22
@@ -216,6 +615,48 @@ $~ __m_fork_lock s64 = 0
   two[0] = __m_most(l[0])
   two[1] = __m_most(l[1])
   ^ __m_ret(s64(__m_c_setrlimit(s32(w), &two[0])))
+}
+
+; getrlimit
+@ __sys97 (what s64, limits s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ l *u64 = *u64(limits)
+  ? (what == 5) || (what == 9) {
+    l[0] = __m_space_cur
+    l[1] = __m_space_max
+    ? what == 5 {
+      l[0] = 0xFFFFFFFFFFFFFFFF
+      l[1] = l[0]
+    }
+    ^ 0
+  }
+  $ w s64 = __m_limit(what)
+  ? w < 0 {
+    ^ -22
+  }
+  $ r s64 = __m_ret(s64(__m_c_getrlimit(s32(w), l)))
+  ? r == 0 {
+    * i 0 2 {
+      ? l[i] == 0x7FFFFFFFFFFFFFFF {
+        l[i] = 0xFFFFFFFFFFFFFFFF
+      }
+    }
+  }
+  ^ r
+}
+
+; prlimit, for this process only: old gets the limits, then new sets them
+@ __sys302 (pid s64, what s64, new s64, old s64, a4 s64, a5 s64) s64 {
+  ? (pid != 0) && (pid != s64(__m_c_getpid())) {
+    ^ -1
+  }
+  $~ r s64 = 0
+  ? old != 0 {
+    r = __sys97(what, old, 0, 0, 0, 0)
+  }
+  ? (r == 0) && (new != 0) {
+    r = __sys160(what, new, 0, 0, 0, 0)
+  }
+  ^ r
 }
 
 ; ---- threads ------------------------------------------------------------------------------------------
@@ -302,11 +743,215 @@ $ __m_ms %MacTime = %MacTime{ sec: 0, nsec: 1000000 }
   ^ __m_ret(s64(__m_c_yield()))
 }
 
+; the threads that asked for their number, for tgkill: macOS finds a thread by its pthread_t only
+%MacKnown { tid s64, thread s64 }
+$$ MAC_KNOWN s64 = 256
+$~ __m_known [MAC_KNOWN]%MacKnown
+$~ __m_known_lock s64 = 0
+
 ; gettid
 @ __sys186 (a0 s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
   $~ id s64 = 0
   __m_c_thread_id(0, &id)
+  $~ i s64 = id & (MAC_KNOWN - 1)
+  ? __m_known[i].tid == id {
+    ^ id
+  }
+  ; a place that is free, or that of a thread that is gone. When there is none, tgkill won't find this one
+  $ me s64 = __m_c_thread_self()
+  __m_lock(&__m_known_lock)
+  * k 0 MAC_KNOWN {
+    $ o *%MacKnown = &__m_known[i]
+    ? (o.tid == 0) || (o.tid == id) || (o.thread == me) || (__m_c_thread_kill(o.thread, 0) != 0) {
+      o.thread = me
+      \store(&o.tid, id)
+      *<
+    }
+    i = (i + 1) & (MAC_KNOWN - 1)
+  }
+  __m_unlock(&__m_known_lock)
   ^ id
+}
+
+; tgkill: a signal for one thread of this program, by the number that gettid gave it
+@ __sys234 (group s64, tid s64, sig s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ s s64 = __m_signal(sig)
+  ? (group <= 0) || (tid <= 0) || (s < 0) {
+    ^ -22
+  }
+  ? group != s64(__m_c_getpid()) {
+    ^ -3
+  }
+  * i 0 MAC_KNOWN {
+    ? \load(&__m_known[i].tid) == tid {
+      ^ -__m_errno(s64(__m_c_thread_kill(__m_known[i].thread, s32(s))))
+    }
+  }
+  ^ -3
+}
+
+; ---- timers of one thread ------------------------------------------------------------------------------
+
+; macOS has alarm and setitimer, which are for the whole program, but no timer_create. A thread of
+; this layer keeps these timers: it sleeps until the first is due and sends its signal. It takes no
+; signals itself, and it doesn't keep the program from ending.
+; sig is 0 when the place is free. first and every are nanoseconds of now_ns; first 0: not running.
+%MacTimer { sig s64, thread s64, first s64, every s64 }
+$$ MAC_TIMERS s64 = 64
+$~ __m_timers [MAC_TIMERS]%MacTimer
+$~ __m_timer_lock s64 = 0
+$~ __m_timer_runs s64 = 0        ; 1 when the thread is there
+$~ __m_timer_cell s64 = 0        ; counts the changes: the thread sleeps on it
+
+@ __m_timer_now () s64 {
+  $~ t %MacTime
+  __sys228(1, s64(&t), 0, 0, 0, 0)
+  ^ (t.sec * 1000000000) + t.nsec
+}
+
+; the signals that the threads get, one for each timer that is due; how long until the next one
+@ __m_timer_turn () s64 {
+  $~ wait s64 = 3600000000000
+  __m_lock(&__m_timer_lock)
+  $ now s64 = __m_timer_now()
+  * i 0 MAC_TIMERS {
+    $ t *%MacTimer = &__m_timers[i]
+    ? (t.sig == 0) || (t.first == 0) {
+      *>
+    }
+    ? t.first <= now {
+      __m_c_thread_kill(t.thread, s32(__m_signal(t.sig)))
+      ? t.every == 0 {
+        t.first = 0
+        *>
+      }
+      ; the ones that were missed are not made up for, as on Linux
+      t.first += t.every * (1 + ((now - t.first) / t.every))
+    }
+    wait = __m_min(wait, t.first - now)
+  }
+  __m_unlock(&__m_timer_lock)
+  ^ wait
+}
+
+@ __m_timer_thread (none *%MacThread) *u8 {
+  * 1 {
+    $ seen s64 = \load(&__m_timer_cell)
+    $ wait s64 = __m_timer_turn()
+    $~ t %MacTime = %MacTime{ sec: wait / 1000000000, nsec: wait % 1000000000 }
+    __sys202(s64(&__m_timer_cell), 128, seen, s64(&t), 0, 0)
+  }
+  ^ *u8(0)
+}
+
+; timer_create: only a signal for the thread that makes the timer (SIGEV_THREAD_ID 4), and only
+; CLOCK_MONOTONIC. None of the timer calls are for a signal handler: it could have
+; come in while its thread holds the lock.
+@ __sys222 (clock s64, event s64, id s64, a3 s64, a4 s64, a5 s64) s64 {
+  $ e *s32 = *s32(event)
+  ? (clock != 1) || (event == 0) {
+    ^ -22
+  }
+  ? (e[3] != 4) || (__m_signal(s64(e[2])) <= 0) || (s64(e[4]) != __sys186(0, 0, 0, 0, 0, 0)) {
+    ^ -22
+  }
+  $~ r s64 = -11
+  __m_lock(&__m_timer_lock)
+  * i 0 MAC_TIMERS {
+    $ t *%MacTimer = &__m_timers[i]
+    ? t.sig == 0 {
+      t.sig = s64(e[2])
+      t.thread = __m_c_thread_self()
+      t.first = 0
+      t.every = 0
+      $ out *s32 = *s32(id)
+      out' = s32(i)
+      r = 0
+      *<
+    }
+  }
+  ? (r == 0) && (__m_timer_runs == 0) {
+    $~ attr [8]s64
+    $~ thread s64 = 0
+    __m_c_attr_init(&attr[0])
+    __m_c_attr_detach(&attr[0], 2)
+    ; a new thread has the mask of the one that makes it: SIG_SETMASK is 3 (bsd/sys/signal.h)
+    $~ all u32 = 0xFFFFFFFF
+    $~ was u32 = 0
+    __m_c_thread_mask(3, &all, &was)
+    $ made s32 = __m_c_thread(&thread, &attr[0], @__m_timer_thread, *%MacThread(0))
+    __m_c_thread_mask(3, &was, *u32(0))
+    ? made == 0 {
+      __m_timer_runs = 1
+    } : {
+      $ mine *s32 = *s32(id)
+      __m_timers[s64(mine')].sig = 0
+      r = -11
+    }
+    __m_c_attr_end(&attr[0])
+  }
+  __m_unlock(&__m_timer_lock)
+  ^ r
+}
+
+; timer_settime: new is the time between two signals and then that to the first one, 0 stops the
+; timer. With flags 1 the first is a time of the clock and not from now on.
+@ __sys223 (id s64, flags s64, new s64, old s64, a4 s64, a5 s64) s64 {
+  $ n *s64 = *s64(new)
+  ? (id < 0) || (id >= MAC_TIMERS) || (new == 0) || ((flags & ~1) != 0) {
+    ^ -22
+  }
+  ? (n[0] < 0) || (n[2] < 0) || (n[1] < 0) || (n[1] > 999999999) || (n[3] < 0) || (n[3] > 999999999) {
+    ^ -22
+  }
+  ; 100 years are for ever
+  $ every s64 = (__m_min(n[0], 3153600000) * 1000000000) + n[1]
+  $~ first s64 = (__m_min(n[2], 3153600000) * 1000000000) + n[3]
+  __m_lock(&__m_timer_lock)
+  $ t *%MacTimer = &__m_timers[id]
+  ? t.sig == 0 {
+    __m_unlock(&__m_timer_lock)
+    ^ -22
+  }
+  $ now s64 = __m_timer_now()
+  ? old != 0 {
+    $ o *s64 = *s64(old)
+    $~ left s64 = 0
+    ? t.first != 0 {
+      left = t.first - now
+      ? left < 1 {
+        left = 1
+      }
+    }
+    o[0] = t.every / 1000000000
+    o[1] = t.every % 1000000000
+    o[2] = left / 1000000000
+    o[3] = left % 1000000000
+  }
+  ? (first != 0) && (flags == 0) {
+    first += now
+  }
+  t.first = first
+  t.every = every
+  __m_unlock(&__m_timer_lock)
+  \xadd(&__m_timer_cell, 1)
+  __m_c_ulock_wake(MAC_UL_WAKE_ALL, *u8(&__m_timer_cell), 0)
+  ^ 0
+}
+
+; timer_delete
+@ __sys226 (id s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
+  ? (id < 0) || (id >= MAC_TIMERS) {
+    ^ -22
+  }
+  __m_lock(&__m_timer_lock)
+  $ was s64 = __m_timers[id].sig
+  __m_timers[id].sig = 0
+  __m_unlock(&__m_timer_lock)
+  ? was == 0 {
+    ^ -22
+  }
+  ^ 0
 }
 
 ; ---- waiting on memory ---------------------------------------------------------------------------------

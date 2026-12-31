@@ -24,20 +24,94 @@
 
 ; ---- text output -----------------------------------------------------------
 
-@ ps (s %Str) v {
-  \1(1, s.p, s.n)
+$$ PR_EINTR  s64 = -4                   ; a signal came before anything was written
+$$ PR_EAGAIN s64 = -11                  ; the other end reads too slowly, and the file is set not to wait
+
+$$ PR_EPIPE  s64 = -32                  ; nobody reads the pipe any more
+
+$$ PR_LINE   s64 = 4097                 ; println and pf write 4096 bytes and a newline in one piece
+
+; the first error of a print to standard output, as a positive number (28: the disk is full); 0 is none.
+; Printing to stderr does not count, and neither does a reader that went away.
+$~ print_err s64 = 0
+
+; the kept error, and forgets it: a program that asks takes care of it itself
+@ print_failed () s64 {
+  $ e = \load(&print_err)
+  ? e != 0 {
+    \store(&print_err, 0)
+  }
+  ^ e
+}
+
+; the code a program ends with: c, but 1 and a line on stderr when c says success (the kernel keeps its low
+; 8 bits) and a print failed. In a program that prints, the compiler puts this before the return of @!, and
+; ex_end in the place of ex.
+@ print_end (c s64) s64 {
+  ? ((c & 255) != 0) || (\load(&print_err) == 0) {
+    ^ c
+  }
+  pe("error: not all output could be written\n")
+  ^ 1
+}
+
+@ ex_end (c s64) v {
+  \231(print_end(c))
   ^
 }
 
+; all n bytes at p to fd: every print function ends here
+@ put (fd s64, p *u8, n s64) v {
+  $ r = \1(fd, p, n)
+  ? r != n {
+    put_rest(fd, p, n, r)
+  }
+}
+
+; put for a host whose write always takes everything: the compiler puts it in the place of put for wasm
+@ put_all (fd s64, p *u8, n s64) v {
+  \1(fd, p, n)
+}
+
+; put goes on after a write that gave r. The kernel may have taken only a part, or nothing when a signal
+; came first; then the rest follows. Where there was no room and the file is set not to wait, this waits.
+; Any other error ends it, and the rest is lost; the first one is kept in print_err. So does EAGAIN from a
+; file that does wait: that is a socket whose own time limit (SO_SNDTIMEO) is over.
+@ put_rest (fd s64, p *u8, n s64, r s64) v {
+  * (r < n) && (n > 0) {
+    ? r < 0 {
+      ? (r == PR_EAGAIN) && ((\72(fd, 3, 0) & 2048) != 0) {      ; F_GETFL, O_NONBLOCK
+        ; poll with no time limit: a struct pollfd is the file in 4 bytes, and the event, POLLOUT
+        $~ ask = u64(u32(fd)) | (u64(4) << 32)
+        \7(&ask, 1, -1)
+      } : ? r != PR_EINTR {
+        ? (fd == 1) && (r != PR_EPIPE) {
+          \cas(&print_err, 0, -r)
+        }
+        ^
+      }
+      r = 0
+    }
+    p += r
+    n -= r
+    r = \1(fd, p, n)
+    ? r == 0 {
+      r = -5                          ; a file that takes nothing and says nothing: an i/o error
+    }
+  }
+}
+
+@ ps (s %Str) v {
+  put(1, s.p, s.n)
+}
+
 @ pe (s %Str) v {
-  \1(2, s.p, s.n)
-  ^
+  put(2, s.p, s.n)
 }
 
 @ pc (c u8) v {
   $~ b u8 = c
-  \1(1, &b, 1)
-  ^
+  put(1, &b, 1)
 }
 
 @ nl () v {
@@ -45,36 +119,44 @@
   ^
 }
 
-; signed decimal
-@ pn (x s64) v {
-  $~ buf [24]u8
-  $~ i = 24
+; the digits of x, with a minus where it needs one, the last one just before p[end]; where they start in p
+@ num_text (p *u8, end s64, x s64) s64 {
+  $~ i = end
   ; the magnitude as u64, so the most negative value prints too
   $~ u u64 = u64(x)
   ? x < 0 {
     u = u64(0) - u
   }
-  ? u == 0 {
+  $~ more b = 1
+  * more {
     i -= 1
-    buf[i] = `0
-  }
-  * u > 0 {
-    i -= 1
-    buf[i] = u8(u % 10) + `0
-    u = u / 10
+    p[i] = u8(u % 10) + `0
+    u /= 10
+    more = u != 0
   }
   ? x < 0 {
     i -= 1
-    buf[i] = `-
+    p[i] = `-
   }
-  \1(1, &buf[i], 24 - i)
+  ^ i
+}
+
+; Every call below hands its text to put as one piece, a newline included, so that two programs that
+; print to one file do not mix inside a line.
+
+; signed decimal
+@ pn (x s64) v {
+  $~ buf [24]u8
+  $ i = num_text(&buf[0], 24, x)
+  put(1, &buf[i], 24 - i)
 }
 
 ; signed decimal followed by a newline
 @ pnl (x s64) v {
-  pn(x)
-  nl()
-  ^
+  $~ buf [24]u8
+  buf[23] = `\n
+  $ i = num_text(&buf[0], 23, x)
+  put(1, &buf[i], 24 - i)
 }
 
 ; lowercase hex, no prefix
@@ -96,8 +178,7 @@
     }
     v >>= 4
   }
-  \1(1, &buf[i], (16 - i))
-  ^
+  put(1, &buf[i], 16 - i)
 }
 
 ; ---- memory ----------------------------------------------------------------
@@ -248,8 +329,29 @@
 }
 
 @ println (s %Str) v {
-  ps(s)
-  nl()
+  ? u64(s.n) < 128 {
+    $~ buf [128]u8
+    * i 0 s.n {
+      buf[i] = s.p[i]
+    }
+    buf[s.n] = `\n
+    put(1, &buf[0], s.n + 1)
+    ^
+  }
+  println_long(s)
+}
+
+; println of 128 bytes and more, by itself so that a short one does not pay for clearing the large buffer
+@ println_long (s %Str) v {
+  ? u64(s.n) >= u64(PR_LINE) {
+    ps(s)
+    nl()
+    ^
+  }
+  $~ buf [PR_LINE]u8
+  cp(&buf[0], s.p, s.n)
+  buf[s.n] = `\n
+  put(1, &buf[0], s.n + 1)
 }
 
 @ printi (x s64) v {

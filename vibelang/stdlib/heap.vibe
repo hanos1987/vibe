@@ -14,9 +14,7 @@
 ; block of a bigger class is split for it. Requests of 1 MB and over get
 ; their own mapping, returned to the kernel by del.
 
-$$ HCLASSES s64 = 16
-$~ hfree [16]*u8
-$~ hlock = 0
+; HCLASSES, the lists hfree and their lock hlock are in sys.vibe, where fork needs them
 
 ; smallest class above k that has a free block, or HCLASSES if none
 @ hfind (k s64) s64 {
@@ -53,7 +51,8 @@ $~ hlock = 0
 $$ HMOST s64 = 70368744177664
 
 @ new (n s64) *u8 {
-  ? n > HMOST {
+  ; a negative n is far above HMOST as a u64
+  ? u64(n) > u64(HMOST) {
     ^ *u8(0)
   }
   $ need s64 = (n + 16)
@@ -82,6 +81,9 @@ $$ HMOST s64 = 70368744177664
     $~ j s64 = hfind(k)
     ? j < HCLASSES {
       blk = hfree[j]
+    }
+    ; 0 also when a signal handler forked just now, and this is the child: its lists are empty
+    ? blk != *u8(0) {
       $ nx *s64 = *s64((blk + 16))
       hfree[j] = *u8(nx[0])
       hsplit(blk, k, j)
@@ -155,7 +157,8 @@ $$ HMOST s64 = 70368744177664
     q = renew(p, c * size)
   }
   ? q == *u8(0) {
-    pe("out of memory\n")
+    $ why = "out of memory\n"
+    \1(2, why.p, why.n)                 ; not pe, which would bring the rest of printing along
     ex(1)
   }
   cap' = c
@@ -231,7 +234,8 @@ $$ HMOST s64 = 70368744177664
   bpb(b, &t[i], (24 - i))
 }
 
-; append a float rounded to dp decimal places
+; append a float with dp decimals: the decimal nearest to the exact value of x, a half away from 0.
+; From 1e18 on it is a digit, dp decimals and an exponent, e.g. 1.5e+300
 @ bpf (b *%Buf, x f64, dp s64) v {
   ? x != x {
     bps(b, "nan")
@@ -246,53 +250,43 @@ $$ HMOST s64 = 70368744177664
     bps(b, "inf")
     ^
   }
-  ? dp < 0 {
-    dp = 0
-  }
-  ? dp > 17 {
-    dp = 17
-  }
-  ; round at the last place asked for
-  $~ half = 0.5
-  * k 0 dp {
-    half /= 10.0
-  }
-  v += half
-  ; integer part: through s64 when it fits, digit by digit otherwise
-  $~ frac = 0.0
   ? v < 1.0e18 {
-    $ ip = s64(v)
-    bpu(b, u64(ip))
-    frac = v - f64(ip)
-  } : {
-    ; too big for s64: mantissa and a decimal exponent, e.g. 1.5e+300
-    $~ p10 = 1.0
-    $~ ex = 0
-    * (p10 * 10.0) <= v {
-      p10 *= 10.0
-      ex += 1
+    ? dp <= 18 {
+      bneed(b, F64_SHORT)
+    } : {
+      bneed(b, F64_TEXT)
     }
-    $~ m = v / p10
-    ? (m + half) >= 10.0 {
-      m /= 10.0
-      ex += 1
-    }
-    bpf(b, m, dp)
-    bps(b, "e+")
-    bpn(b, ex)
+    b.n += f64_text(b.p + b.n, v, dp)
+    bpzero(b, dp - 1074)
     ^
   }
+  ; all the digits, then rounded behind the last one asked for; a 0 in front takes the carry of 9.99
+  $~ d [F64_TEXT]u8
+  d[0] = `0
+  $~ ex = f64_text(&d[1], v, 0) - 1
+  $ shown = max(0, min(dp, ex))
+  $~ i = 1
+  ? (shown < ex) && (d[shown + 2] >= `5) {
+    round_up(&d[0], shown + 1)
+    ? d[0] != `0 {
+      i = 0
+      ex += 1
+    }
+  }
+  bpc(b, d[i])
   ? dp > 0 {
     bpc(b, `.)
-    * k 0 dp {
-      frac *= 10.0
-      $~ d = s64(frac)
-      ? d > 9 {
-        d = 9
-      }
-      bpc(b, u8(d) + `0)
-      frac -= f64(d)
-    }
+    bpb(b, &d[i + 1], shown)
+    bpzero(b, dp - shown)
+  }
+  bps(b, "e+")
+  bpn(b, ex)
+}
+
+; append n zeros
+@ bpzero (b *%Buf, n s64) v {
+  * k 0 n {
+    bpc(b, `0)
   }
 }
 

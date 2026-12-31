@@ -78,7 +78,8 @@ class LibraryVersion(unittest.TestCase):
             # there every program has the library's system layer in it, so none can be built without a library
             code, out, err = self.build()
             self.assertEqual((code, out, err.count("\n")), (1, "", 1), err)
-            self.assertIn("os_layer.vibe", err)
+            self.assertIn("os_layer.vibe; vibec has no library: ", err)
+            self.help(err)
             self.assertFalse(os.path.exists(self.at("out")))
             return
         self.assertEqual(self.build(), (0, "", ""))

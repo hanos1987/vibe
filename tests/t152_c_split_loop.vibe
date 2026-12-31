@@ -1,0 +1,56 @@
+; Turn i adds the old a[i + 21] to v and then puts something else there. With one turn v is the old value. gcc 13.3 -O3
+; split the loop in two behind a test for overlap that left out the last turn, and v got the new value
+; out: 7 84 133 0 119
+; out: 7 84 133 0 119
+<<"std.vibe"
+
+$~ a [512]f64
+$~ b [512]f64
+$ MS [5]s64 = [1, 12, 19, 0, 17]
+
+; i runs up to the largest number, so i - from is the turn
+@ far (m s64, x f64) f64 {
+  $~ v f64 = b[25]
+  $~ i s64 = 9223372036854775807 - m
+  $ from s64 = i
+  * i < 9223372036854775807 {
+    ? 0.0 >= b[26] {
+      v += a[((i - from) + 16) + 5]
+    }
+    a[((i - from) + 16) + 5] = a[((i - from) + 16) - 3] / x
+    i += 1
+  }
+  ^ v
+}
+
+; the same with two pointers to one array
+@ sum (p *f64, q *f64, m s64) f64 {
+  $~ v f64 = 0.0
+  * i 0 m {
+    ? b[26] <= 0.0 {
+      v += p[i + 8]
+    }
+    q[i + 8] = q[i] / 3.0
+  }
+  ^ v
+}
+
+@! () s64 {
+  * how 0 2 {
+    * k 0 5 {
+      * j 0 512 {
+        a[j] = 7.0
+      }
+      ? k > 0 {
+        ps(" ")
+      }
+      ? how == 0 {
+        pn(s64(far(MS[k], 2.0)))
+      } : {
+        pn(s64(sum(&a[0], &a[0], MS[k])))
+      }
+    }
+    nl()
+  }
+  ^ 0
+}

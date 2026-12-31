@@ -16,6 +16,7 @@
 ;   ty_layout_sum(t, variants)      variants: %Vec<%Var>; sets the offsets, size and align
 ;   ty_pool() %Vec<%Ty>             an empty pool
 
+<<"deep.vibe"
 <<"heap.vibe"
 
 $$ TY_VOID s64 = 0
@@ -201,6 +202,7 @@ $$ TY_RES s64 = 12
 }
 
 @ ty_size (tys *%Vec<%Ty>, t s64) s64 {
+  deep_here()
   $ k s64 = tys.p[t].k
   ? k == TY_ARR {
     ^ ty_stride(tys, tys.p[t].to) * tys.p[t].n
@@ -220,6 +222,7 @@ $$ TY_RES s64 = 12
 }
 
 @ ty_align (tys *%Vec<%Ty>, t s64) s64 {
+  deep_here()
   ? tys.p[t].k == TY_ARR {
     ^ ty_align(tys, tys.p[t].to)
   }
@@ -235,6 +238,7 @@ $$ TY_RES s64 = 12
 ; a GPU type holds a shader vector or matrix, directly or through arrays and structs
 ; such a struct uses the host-shareable layout, which is the one the layout code gives
 @ ty_is_gpu (tys *%Vec<%Ty>, t s64) b {
+  deep_here()
   $ k s64 = tys.p[t].k
   ? (k == TY_SHVEC) || (k == TY_MAT) {
     ^ 1

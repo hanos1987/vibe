@@ -1,4 +1,5 @@
 ; Write WGSL from the checked shader functions and their types.
+<<"deep.vibe"
 <<"lower.vibe"
 <<"proc.vibe"
 
@@ -66,6 +67,7 @@ $ WG_RESERVED [7]%Str = [
 }
 
 @ wg_ty (w *%Wgsl, id s64) %Str {
+  deep_here()
   $ t %Ty = w.f.tys.p[id]
   ? t.k == TY_STRUCT {
     ^ wg_name(w, ssub(t.s, 1, t.s.n), "%")
@@ -93,6 +95,7 @@ $ WG_RESERVED [7]%Str = [
 }
 
 @ wg_need_ty (w *%Wgsl, id s64) v {
+  deep_here()
   ? id < 0 {
     ^
   }
@@ -112,6 +115,7 @@ $ WG_RESERVED [7]%Str = [
 }
 
 @ wg_need_body (w *%Wgsl, value s64) v {
+  deep_here()
   $ a *%Ast = w.f.ast
   $ x %Val = a.vals.p[value]
   ? x.k == V_NODE {
@@ -306,6 +310,7 @@ $ WG_RESERVED [7]%Str = [
 %WgInt { known b, n s64 }
 
 @ wg_const_int (w *%Wgsl, n s64) %WgInt {
+  deep_node(w.f.ast, n)
   $ a *%Ast = w.f.ast
   $ k s64 = a.nodes.p[n].kind
   ? k == K_INTLIT {
@@ -330,6 +335,7 @@ $ WG_RESERVED [7]%Str = [
 
 ; WGSL treats even a vector constructor with all constant arguments as a constant.
 @ wg_const_expr (w *%Wgsl, n s64) b {
+  deep_node(w.f.ast, n)
   $ a *%Ast = w.f.ast
   $ k s64 = a.nodes.p[n].kind
   ? (k == K_INTLIT) || (k == K_FLTLIT) || a.nodes.p[n].shconst {
@@ -357,6 +363,7 @@ $ WG_RESERVED [7]%Str = [
 }
 
 @ wg_const_float (w *%Wgsl, n s64) %FV {
+  deep_node(w.f.ast, n)
   $ a *%Ast = w.f.ast
   $ k s64 = a.nodes.p[n].kind
   ? k == K_FLTLIT {
@@ -676,6 +683,7 @@ $ WG_RESERVED [7]%Str = [
 }
 
 @ wg_expr (w *%Wgsl, n s64) v {
+  deep_node(w.f.ast, n)
   $ a *%Ast = w.f.ast
   $ kind s64 = a.nodes.p[n].kind
   $ ty s64 = wg_expr_ty(w, n)
@@ -769,6 +777,7 @@ $ WG_RESERVED [7]%Str = [
 }
 
 @ wg_if (w *%Wgsl, n s64) v {
+  deep_here()
   $ a *%Ast = w.f.ast
   bps(&w.out, "if ")
   wg_expr(w, fnode(a, n, "cond"))
@@ -856,6 +865,7 @@ $ WG_RESERVED [7]%Str = [
 }
 
 @ wg_block (w *%Wgsl, value s64) v {
+  deep_here()
   $ a *%Ast = w.f.ast
   $ stmts %Vec<s64> = node_items(a, value)
   w.depth += 1
@@ -1000,6 +1010,7 @@ $ WG_RESERVED [7]%Str = [
 }
 
 @ wg_const_value (w *%Wgsl, n s64, ty s64, lanes *%Vec<%CV>, lane *s64) v {
+  deep_node(w.f.ast, n)
   $ t %Ty = w.f.tys.p[ty]
   ? (t.k == TY_SHVEC) || (t.k == TY_MAT) || (t.k == TY_ARR) {
     bps(&w.out, wg_ty(w, ty))

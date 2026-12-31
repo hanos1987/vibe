@@ -84,10 +84,12 @@
 
 ; the flags of the C compiler (cback.py CFLAGS), the -mavx2 of 256-bit vectors, and without
 ; the static and freestanding flags when the program has C functions to link
+; Only flags that gcc and clang both know: what gcc alone needs stands in the text (cb_gcc_faults)
 @ cb_flags (f *%Front, flags *%Vec<%Str>) v {
   $ cf = cb_strvec()
   vpush(&cf, "-O3")
   vpush(&cf, "-fno-math-errno")
+  vpush(&cf, "-ffp-contract=off")
   vpush(&cf, "-mpopcnt")
   vpush(&cf, "-static")
   vpush(&cf, "-nostdlib")
@@ -95,7 +97,6 @@
   vpush(&cf, "-fno-stack-protector")
   vpush(&cf, "-fno-strict-aliasing")
   vpush(&cf, "-fwrapv")
-  vpush(&cf, "-fno-tree-loop-distribute-patterns")
   vpush(&cf, "-fno-pie")
   vpush(&cf, "-no-pie")
   vpush(&cf, "-fno-asynchronous-unwind-tables")

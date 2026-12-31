@@ -177,6 +177,19 @@
   }
 }
 
+; is instruction k the subtraction of a pointer difference p - q? The front end writes that one as a
+; u64 "-", the size of an element, and an s64 "/" of the two, and nothing else of that form
+@ cb_ptrdiff (f *%Front, k s64) b {
+  ? (k + 2) >= f.ins.n {
+    ^ 0
+  }
+  $ d %Ins = f.ins.p[k + 2]
+  ? (seq(d.op, "bin") == 0) || (seq(f.ins.p[k + 1].op, "const") == 0) {
+    ^ 0
+  }
+  ^ seq(cb_str(f, d.o2), "/") && (cb_iv(f, d.o3) == cb_iv(f, f.ins.p[k].o1)) && (cb_iv(f, d.o4) == cb_iv(f, f.ins.p[k + 1].o1))
+}
+
 ; the conversions (cback.py cvt): float to and from int, float to float, int to int
 @ cb_cvt (f *%Front, i %Ins, o *%Buf) v {
   $ s s64 = cb_iv(f, i.o2)
@@ -206,6 +219,10 @@
     ? f.tys.p[tt].bits == 32 {
       e = \fmt("(double)(float){}", src)
     }
+  } : ? (fk == TY_PTR) && (tk == TY_INT) {
+    ; an address becomes a number: vibe_num hides from gcc 13 which array it came from, or it takes
+    ; p + (r - &a[0]) for a place in a, also when p points somewhere else (cb_gcc_faults)
+    e = cb_narrow(f, \fmt("vibe_num(v{})", s), tt)
   } : {
     e = cb_narrow(f, \fmt("v{}", s), tt)
   }
@@ -267,7 +284,11 @@
   } : ? seq(op, "leaf") {
     cb_ln(o, \fmt("  v{} = (s64)&{};", a, cb_fname(cb_str(f, i.o2))))
   } : ? seq(op, "leag") || seq(op, "leas") {
-    cb_ln(o, \fmt("  v{} = (s64)g_{};", a, cb_mangle(cb_str(f, i.o2))))
+    ? cb_single(f, cb_str(f, i.o2)) {
+      cb_ln(o, \fmt("  v{} = (s64)g_{};", a, cb_mangle(cb_str(f, i.o2))))
+    } : {
+      cb_ln(o, \fmt("  v{} = VIBE_ADDR(g_{});", a, cb_mangle(cb_str(f, i.o2))))
+    }
   } : ? seq(op, "bin") {
     $ ty s64 = cb_ty(f, i.o5)
     $ bo %Str = cb_str(f, i.o2)
@@ -276,12 +297,22 @@
       cs = "s64"
     }
     $~ e %Str = ""
-    ? seq(bo, "/") || seq(bo, "%") {
+    ? (seq(bo, "/") || seq(bo, "%")) && cb_signed(f, ty) && (f.tys.p[ty].size == 8) {
+      ; the smallest number divided by -1 is itself and leaves 0; in C it is undefined
+      $~ m1 %Str = "0"
+      ? seq(bo, "/") {
+        m1 = \fmt("(s64)(0 - (u64)v{})", c)
+      }
+      e = \fmt("(v{} == -1 ? {} : v{} {} v{})", cb_iv(f, i.o4), m1, c, bo, cb_iv(f, i.o4))
+    } : ? seq(bo, "/") || seq(bo, "%") {
       e = \fmt("(s64)(({})v{} {} ({})v{})", cs, c, bo, cs, cb_iv(f, i.o4))
     } : ? seq(bo, "<<") {
       e = \fmt("(s64)((u64)v{} << (v{} & 63))", c, cb_iv(f, i.o4))
     } : ? seq(bo, ">>") {
       e = \fmt("(s64)(({})v{} >> (v{} & 63))", cs, c, cb_iv(f, i.o4))
+    } : ? seq(bo, "-") && cb_ptrdiff(f, k) {
+      ; a number too, as in cb_cvt
+      e = \fmt("(s64)((u64)v{} - (u64)vibe_num(v{}))", c, cb_iv(f, i.o4))
     } : {
       e = \fmt("(s64)((u64)v{} {} (u64)v{})", c, bo, cb_iv(f, i.o4))
     }
@@ -297,6 +328,12 @@
     cb_ln(o, \fmt("  v{} = (({})v{} {} ({})v{});", a, cs, c, cb_str(f, i.o2), cs, cb_iv(f, i.o4)))
   } : ? seq(op, "fcmp") {
     cb_ln(o, \fmt("  v{} = (v{} {} v{});", a, c, cb_str(f, i.o2), cb_iv(f, i.o4)))
+  } : ? seq(op, "fbin") && (seq(cb_str(f, i.o2), "+") || seq(cb_str(f, i.o2), "-")) {
+    ? cb_iv(f, i.o5) == 32 {
+      cb_ln(o, \fmt("  v{} = (double)VIBE_SUM((float)v{} {} (float)v{});", a, c, cb_str(f, i.o2), cb_iv(f, i.o4)))
+    } : {
+      cb_ln(o, \fmt("  v{} = VIBE_SUM(v{} {} v{});", a, c, cb_str(f, i.o2), cb_iv(f, i.o4)))
+    }
   } : ? seq(op, "fbin") {
     ? cb_iv(f, i.o5) == 32 {
       cb_ln(o, \fmt("  v{} = (double)((float)v{} {} (float)v{});", a, c, cb_str(f, i.o2), cb_iv(f, i.o4)))
