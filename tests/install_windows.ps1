@@ -53,6 +53,19 @@ $p = Join-Path $Work "one"
 Works "from a vibe folder and the release files" $p (Run $script @("-From", $release, "-Prefix", $p))
 Works "once more over the same place" $p (Run $script @("-From", $release, "-Prefix", $p))
 
+# the library beside the compiler must be of the same version
+$exe = Join-Path (Join-Path $p "bin") "vibec.exe"
+$version = Join-Path (Join-Path (Join-Path $p "vibelang") "stdlib") "VERSION"
+$ErrorActionPreference = "Continue"
+[IO.File]::WriteAllText($version, "9.0`n")
+$r = & $exe (Join-Path $p "my hello.vibe") -o (Join-Path $p "no.exe") 2>&1 | Out-String
+Check "a library of another version is refused" (($LASTEXITCODE -eq 2) -and ($r -match "another one") -and -not (Test-Path (Join-Path $p "no.exe"))) $r
+Remove-Item $version
+$r = & $exe (Join-Path $p "my hello.vibe") -o (Join-Path $p "no.exe") 2>&1 | Out-String
+Check "a library without a version is refused" (($LASTEXITCODE -eq 2) -and ($r -match "no version")) $r
+$ErrorActionPreference = "Stop"
+Works "and the installer puts it right" $p (Run $script @("-From", $release, "-Prefix", $p))
+
 $p = Join-Path $Work "two"
 Works "without a vibe folder" $p (Run $lonely @("-From", $release, "-Prefix", $p))
 Check "only what is needed comes out of the source zip" (-not (Test-Path (Join-Path $p "tests")))

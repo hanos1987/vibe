@@ -62,6 +62,9 @@ jobs:
       - name: The mode of what -o makes
         if: always()
         run: sh tests/macos_output_mode.sh bin/vibec
+      - name: It takes only its own library
+        if: always()
+        run: python3 tests/test_library_version.py bin/vibec
       - name: The system layer, call by call
         if: always()
         run: |
@@ -93,5 +96,6 @@ jobs:
           lipo -info bin/vibec-both
           codesign --verify --strict --verbose=2 --all-architectures bin/vibec-both
           time bin/vibec-both compiler/vibec.vibe -o bin/made
+          python3 tests/test_library_version.py bin/vibec-both
           file bin/made
           if [ "$(uname -m)" = arm64 ]; then cmp bin/made bin/vibec; else cmp bin/made bin/vibec-intel; fi

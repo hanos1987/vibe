@@ -60,6 +60,9 @@ jobs:
       - name: The mode of what -o makes
         if: always()
         run: sh tests/macos_output_mode.sh bin/vibec
+      - name: It takes only its own library
+        if: always()
+        run: python3 tests/test_library_version.py bin/vibec
       - name: The system layer, call by call
         if: always()
         run: |

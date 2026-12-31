@@ -37,6 +37,7 @@ jobs:
           python3 tests/run.py -O0 >> log.txt || r=1
           grep -v '^PASS' log.txt
           python3 tests/test_output_mode.py || r=1
+          python3 tests/test_library_version.py || r=1
           exit $r
         shell: bash {0}
   windows:
