@@ -1,5 +1,13 @@
 ; sockets and poll: net.vibe and http.vibe with servers on threads, a refused connection,
-; timeouts, 3 MB through one connection, and poll on pipes and sockets. Runs on Linux too.
+; timeouts, 3 MB through one connection, and poll on pipes and sockets; addresses, a reply in chunks, and
+; the plain calls srv and acc. Runs on Linux too.
+; out: address 127.0.0.1 16777343
+; out: address localhost 16777343
+; out: address 256.0.0.1 -22
+; out: address 1.2.3 -22
+; out: address 1.2.3.4.5 -22
+; out: address x.1.1.1 -22
+; out: acc 1 x, no number -9
 ; out: accept timeout -110
 ; out: echo hello
 ; out: read timeout -110
@@ -8,6 +16,7 @@
 ; out: refused -111 soon
 ; out: http 200 hello world
 ; out: http 404 no
+; out: http 200 alphabeta-gamma
 ; out: poll on a pipe 0 1 16
 ; out: poll on both 1 1 0
 ; out: poll timeout ok
@@ -70,11 +79,17 @@ $$ BIG s64 = 3000000
 }
 
 @ answer (s *%Srv) %Res<s64, s64> {
-  * i 0 2 {
+  * i 0 3 {
     $~ c %Conn = conn_accept(s.lfd, 10000)!
     $ q %Req = http_req(&c)!
     ? q.path == "/hello" {
       $ a s64 = http_reply(&c, 200, "OK", "", "hello world")!
+    } : ? q.path == "/chunked" {
+      http_chunk_head(&c, 200, "OK", "")!
+      http_chunk(&c, "alpha".p, 5)!
+      http_chunk(&c, "".p, 0)!        ; no text is not the end
+      http_chunk(&c, "beta-gamma".p, 10)!
+      http_chunk_end(&c)!
     } : {
       $ a s64 = http_reply(&c, 404, "Not Found", "", "no")!
     }
@@ -128,7 +143,45 @@ $$ BIG s64 = 3000000
   ^ %Res|Ok(got)
 }
 
+@ address (s %Str) v {
+  $~ n s64 = 0
+  ?? ip_parse(s) {
+    |Ok(a) {
+      n = s64(a)
+    }
+    |Err(e) {
+      n = e
+    }
+  }
+  \print("address {} {}\n", s, n)
+}
+
+; a server without net.vibe: srv listens and acc waits
+@ plain () %Res<s64, s64> {
+  $ l s64 = srv(0)
+  ? l < 0 {
+    ^ %Res|Err(l)
+  }
+  $ out s64 = tcp_dial("127.0.0.1", tcp_port(l)!, 10000)!
+  tcp_send(out, "x".p, 1, 10000)!
+  $ in s64 = acc(l)
+  $~ b [2]u8
+  $~ n s64 = rd(in, &b[0], 1)
+  \print("acc {} {}, no number {}\n", n, %Str{ p: &b[0], n: max(n, 0) }, acc(-1))
+  fc(in)
+  fc(out)
+  fc(l)
+  ^ %Res|Ok(0)
+}
+
 @ all () %Res<s64, s64> {
+  address("127.0.0.1")
+  address("localhost")
+  address("256.0.0.1")
+  address("1.2.3")
+  address("1.2.3.4.5")
+  address("x.1.1.1")
+  plain()!
   $~ s1 %Srv = listen_on()!
   \print("accept timeout {}\n", code(tcp_accept(s1.lfd, 50)))
   $ t1 *%Thread = spawn(@echo_on, s64(&s1))
@@ -152,6 +205,8 @@ $$ BIG s64 = 3000000
   \print("http {} {}\n", h1.status, h1.body)
   $ h2 %Http = http_get("127.0.0.1", s2.port, "/other", 10000)!
   \print("http {} {}\n", h2.status, h2.body)
+  $ h3 %Http = http_get("127.0.0.1", s2.port, "/chunked", 10000)!
+  \print("http {} {}\n", h3.status, h3.body)
   join(t2)
   fc(s2.lfd)
 

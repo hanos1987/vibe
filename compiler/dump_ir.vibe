@@ -5,11 +5,13 @@
 ;
 ;   dump_ir(f, o)     the whole program, into the %Buf o, one line each, each with its "\n"
 
+<<"deep.vibe"
 <<"lower.vibe"
 <<"dump_ast.vibe"
 
 ; the value of operand v, in the shared format (fmt() in dump.py); pool index 0 is None
 @ iv_fmt (f *%Front, v s64, o *%Buf) v {
+  deep_here()
   $ kd s64 = ivk(f, v)
   ? kd == IV_BOOL {
     ? ivnum(f, v) == 1 {

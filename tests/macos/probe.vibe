@@ -1,0 +1,35 @@
+<<"room.vibe"
+<<"heap.vibe"
+@ show (what %Str, r s32, s *%MacStat) v {
+  \print("{}: {} dev {} ino {} nlink {} mode {} size {}\n", what, s64(r), s64(s.dev), s64(s.ino), s64(s.nlink), s64(s.mode), s.size)
+}
+@< "System" c_mkfifo = mkfifo (*u8, u32) s32
+@! () s64 {
+  $~ p [2]s32
+  os_pipe(&p[0], 0)
+  $~ s %MacStat
+  $ paths [6]%Str = [\fmt("/dev/fd/{}", p[1]), \fmt("/dev/fd/{}", p[0]), "/dev/stdout", "/dev", "/dev/fd", "/tmp"]
+  * i 0 6 {
+    show(paths[i], __m_c_fstatat(-2, paths[i].p, &s, 0), &s)
+  }
+  show("the pipe, to write", __m_c_fstat(p[1], &s), &s)
+  show("the pipe, to read", __m_c_fstat(p[0], &s), &s)
+  $ fd s64 = \2(paths[0].p, 1, 0)
+  show("opened again", __m_c_fstat(s32(fd), &s), &s)
+  $ d %Str = folder()
+  $ f %Str = \fmt("{}/pipe", d)
+  c_mkfifo(f.p, 384)
+  show("a named pipe", __m_c_fstatat(-2, f.p, &s, 0), &s)
+  $ r s64 = \2(f.p, OS_NONBLOCK, 0)
+  show("the same, open", __m_c_fstat(s32(r), &s), &s)
+  $ own %Str = \fmt("/dev/fd/{}", r)
+  show("/dev/fd of the named pipe", __m_c_fstatat(-2, own.p, &s, 0), &s)
+  $ w s64 = \2(f.p, 1, 0)
+  $ own2 %Str = \fmt("/dev/fd/{}", w)
+  \72(w, 4, OS_NONBLOCK)
+  $ x s64 = \2(own2.p, 1, 0)
+  \print("open through /dev/fd: {}, flags of the first {}, of the second {}\n", x, \72(w, 3, 0), \72(x, 3, 0))
+  show("that, open", __m_c_fstat(s32(x), &s), &s)
+  num(rmtree(d))
+  ^ 0
+}

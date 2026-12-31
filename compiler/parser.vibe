@@ -13,6 +13,7 @@
 ; validator (sp_...) that makes the same decision and undoes its token changes first, and
 ; only then parses for real, so nothing fails in the real parse.
 
+<<"deep.vibe"
 <<"heap.vibe"
 <<"lexer.vibe"
 <<"ast.vibe"
@@ -1093,7 +1094,16 @@ $ COMPOUND %Str = "+= -= *= /= %= &= |= ^= <<= >>="
   ^ name
 }
 
+; a source nested too deeply stops here with a message (deep.vibe)
+@ pa_deep (p *%Ps) v {
+  ? deep_low() {
+    pa_err(p, "nested too deep")
+  }
+  ^
+}
+
 @ pa_type (p *%Ps) s64 {
+  pa_deep(p)
   $ t %Tok = p.toks.p[p.i]
   ? pa_at(p, "@") {
     pa_next(p)
@@ -1168,6 +1178,7 @@ $ COMPOUND %Str = "+= -= *= /= %= &= |= ^= <<= >>="
 ; is the text at the current position a type-argument list (types, with an optional
 ; split >>), leaving the tokens as they were. Mirrors parse_type and parse_targs.
 @ sp_type (p *%Ps) b {
+  pa_deep(p)
   ? pa_at(p, "@") {
     pa_next(p)
     ? !pa_at(p, "(") {
@@ -1287,6 +1298,7 @@ $ COMPOUND %Str = "+= -= *= /= %= &= |= ^= <<= >>="
 
 ; { statements }: a list val of statement nodes
 @ pa_block (p *%Ps) s64 {
+  pa_deep(p)
   pa_expect(p, "{", "to open a block")
   pa_skip_nl(p)
   $ stmts s64 = v_seq(p.a, 0)
@@ -1303,6 +1315,7 @@ $ COMPOUND %Str = "+= -= *= /= %= &= |= ^= <<= >>="
 
 ; does the expression n contain a call (it does not look inside lists, as parser.py)
 @ pa_has_call (p *%Ps, n s64) b {
+  deep_node(p.a, n)
   $ k s64 = p.a.nodes.p[n].kind
   ? (k == K_CALL) || (k == K_CALLP) || (k == K_SYSCALL) || (k == K_INTRINSIC) {
     ^ 1
@@ -1363,6 +1376,7 @@ $ COMPOUND %Str = "+= -= *= /= %= &= |= ^= <<= >>="
 
 ; one statement
 @ pa_stmt (p *%Ps) s64 {
+  pa_deep(p)
   $ t0 s64 = p.i
   $ t %Tok = p.toks.p[p.i]
   ? pa_at(p, "$ $~") {
@@ -1639,6 +1653,7 @@ $ COMPOUND %Str = "+= -= *= /= %= &= |= ^= <<= >>="
 }
 
 @ pa_unary (p *%Ps) s64 {
+  pa_deep(p)
   $ t %Tok = p.toks.p[p.i]
   ? pa_at(p, "-") {
     pa_next(p)

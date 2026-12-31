@@ -9,10 +9,16 @@
 ; Output is read through two pipes with poll(), so a child that fills stderr
 ; while stdout is being read cannot deadlock. A timeout (0 means none) kills the
 ; child with SIGKILL and reaps it; the result then has timed_out set.
-; Memory comes from alloc() and is not freed, as in sys.vibe.
+;
+; Nothing is kept but the output: out and err are heap strings, and a program that runs
+; many children gives them back with del(r.out.p) and del(r.err.p) (heap.vibe). An argument,
+; an environment entry or a path with a NUL in it is Err(-22), because the child would
+; see only the part before it. When there is no memory for the output, the child still runs to
+; its end, and the result is Err(-12).
 
 <<"std.vibe"
 <<"fs.vibe"
+<<"heap.vibe"
 
 $$ POLLIN   s64 = 1
 $$ SIGKILL  s64 = 9
@@ -27,7 +33,7 @@ $$ SIGKILL  s64 = 9
 %Run { code s64, sig s64, timed_out b, out %Str, err %Str, wall_ns s64, user_ns s64 }
 
 %PollFd { fd s32, ev s16, rev s16 }
-%Acc { p *u8, n s64, cap s64 }
+%Acc { p *u8, n s64, cap s64, full b }     ; full: there was no memory for all of it
 %Timeval { sec s64, usec s64 }
 ; struct rusage: two timevals, then 14 longs
 %Rusage { utime %Timeval, stime %Timeval, rest [14]s64 }
@@ -35,10 +41,16 @@ $$ SIGKILL  s64 = 9
 ; ---- helpers ---------------------------------------------------------------
 
 @ pr_add (a *%Acc, src *u8, k s64) v {
+  ? a.full {
+    ^
+  }
   ? (a.n + k) > a.cap {
-    $ ncap s64 = (((a.n + k) * 2) + 4096)
-    $ np *u8 = alloc(ncap)
-    cp(np, a.p, a.n)
+    $ ncap s64 = max((a.n + k), (a.cap * 2))
+    $ np *u8 = renew(a.p, ncap)
+    ? np == *u8(0) {
+      a.full = 1
+      ^
+    }
     a.p = np
     a.cap = ncap
   }
@@ -98,19 +110,17 @@ $$ SIGKILL  s64 = 9
   ^ pth
 }
 
-; the program to run: argv0 itself when it has a "/", else the first PATH folder holding it
-@ pr_find (argv0 %Str, pth %Str) %Res<%Str, s64> {
-  $~ slash b = 0
-  * i 0 argv0.n {
-    ? argv0.p[i] == `/ {
-      slash = 1
-    }
+; the program to run into buf, which has FS_PATH bytes: argv0 itself when it has a "/", else
+; the first PATH folder holding it. 0 or the errno
+@ pr_exe (buf *u8, argv0 %Str, pth %Str) s64 {
+  ? sidx(argv0, `/) >= 0 {
+    ^ fs_path(buf, argv0)
   }
-  ? slash {
-    ^ %Res|Ok(argv0)
+  ? sidx(argv0, 0) >= 0 {
+    ^ FS_EINVAL
   }
   $~ start = 0
-  * 1 {
+  * argv0.n > 0 {
     $~ e s64 = start
     * (e < pth.n) && (pth.p[e] != `:) {
       e += 1
@@ -119,26 +129,71 @@ $$ SIGKILL  s64 = 9
     ? dir.n == 0 {
       dir = "."
     }
-    $ cand %Str = fs_cat(fs_cat(dir, "/"), argv0)
-    ? \21(fs_cstr(cand), 1) == 0 {
-      ^ %Res|Ok(cand)
+    $ n s64 = (dir.n + argv0.n) + 1
+    ? n < FS_PATH {
+      cp(buf, dir.p, dir.n)
+      buf[dir.n] = `/
+      cp(&buf[(dir.n + 1)], argv0.p, argv0.n)
+      buf[n] = 0
+      ? \21(buf, 1) == 0 {
+        ^ 0
+      }
     }
     ? e >= pth.n {
       *<
     }
     start = e + 1
   }
-  ^ %Res|Err(-2)
+  ^ -2
 }
 
-; the environment for execve: the entries given, or this process's own
+; the same as a string: argv0 itself when it has a "/", else one from alloc()
+@ pr_find (argv0 %Str, pth %Str) %Res<%Str, s64> {
+  ? sidx(argv0, `/) >= 0 {
+    ^ %Res|Ok(argv0)
+  }
+  $~ buf [4096]u8
+  $ e s64 = pr_exe(&buf[0], argv0, pth)
+  ? e < 0 {
+    ^ %Res|Err(e)
+  }
+  ^ %Res|Ok(fs_dupn(&buf[0], ln(&buf[0])))
+}
+
+; the n strings of a as execve wants them, addresses and then the bytes, in one block for del;
+; e' is the errno when it is 0
+@ pr_strs (a *%Str, n s64, e *s64) **u8 {
+  $~ size s64 = (n + 1) * 8
+  * i 0 n {
+    ? sidx(a[i], 0) >= 0 {
+      e' = FS_EINVAL
+      ^ **u8(0)
+    }
+    size += a[i].n + 1
+  }
+  $ v **u8 = **u8(new(size))
+  ? v == **u8(0) {
+    e' = FS_ENOMEM
+    ^ v
+  }
+  $~ t *u8 = *u8(v + (n + 1))
+  * i 0 n {
+    v[i] = t
+    cp(t, a[i].p, a[i].n)
+    t[a[i].n] = 0
+    t += a[i].n + 1
+  }
+  v[n] = *u8(0)
+  ^ v
+}
+
+; the environment of c as execve wants it, for a program that starts one by itself. It lives until the process ends
 @ pr_envp (c %Cmd) **u8 {
   ? c.envs == *%Str(0) {
     $ base *s64 = *s64(__sp)
-    $ n s64 = base'
-    ^ **u8(&base[(n + 2)])
+    ^ **u8(&base[(base' + 2)])
   }
-  $ ep **u8 = **u8(alloc(((c.nenvs + 1) * 8)))
+  $ ep **u8 = **u8(fs_mem((c.nenvs + 1) * 8))
   * i 0 c.nenvs {
     ep[i] = fs_cstr(c.envs[i])
   }
@@ -146,24 +201,77 @@ $$ SIGKILL  s64 = 9
   ^ ep
 }
 
+; what execve needs for a %Cmd
+%PrExec { path [4096]u8, cwd [4096]u8, argv **u8, envs **u8, envp **u8 }
+
+; get it ready: 0 or the errno. pr_drop gives the memory back, after an error too
+@ pr_prep (c *%Cmd, x *%PrExec) s64 {
+  $~ e s64 = 0
+  ? c.nargv < 1 {
+    ^ FS_EINVAL
+  }
+  e = pr_exe(&x.path[0], c.argv[0], pr_path(c'))
+  ? e == 0 {
+    e = fs_path(&x.cwd[0], c.cwd)
+  }
+  ? e == 0 {
+    x.argv = pr_strs(c.argv, c.nargv, &e)
+  }
+  ? e == 0 {
+    ? c.envs == *%Str(0) {
+      ; this process's own
+      $ base *s64 = *s64(__sp)
+      x.envp = **u8(&base[(base' + 2)])
+    } : {
+      x.envs = pr_strs(c.envs, c.nenvs, &e)
+      x.envp = x.envs
+    }
+  }
+  ^ e
+}
+
+@ pr_drop (x *%PrExec) v {
+  del(*u8(x.argv))
+  del(*u8(x.envs))
+}
+
+; in the child: /dev/null as its stdin, out and err as its stdout and stderr. In a program that was started with 0, 1 or 2 closed
+; they have such numbers themselves, so they move out of the way first (F_DUPFD_CLOEXEC, from 3 up)
+@ pr_ends (nul s64, out s64, err s64) v {
+  $~ fds [3]s64 = [nul, out, err]
+  * i 0 3 {
+    ? fds[i] < 3 {
+      fds[i] = \72(fds[i], 1030, 3)
+      ? fds[i] < 0 {
+        ex(126)
+      }
+    }
+  }
+  * i 0 3 {
+    dup2(fds[i], i)
+  }
+}
+
 ; ---- spawn -----------------------------------------------------------------
+
+; wait for the child to end, through any signal: its pid, or the errno
+@ pr_reap (kid s64, st *s32, ru *%Rusage) s64 {
+  * 1 {
+    $ r s64 = \61(kid, st, 0, ru)
+    ? r != EINTR {
+      ^ r
+    }
+  }
+  ^ 0
+}
 
 @ pspawn (c %Cmd) %Res<%Run, s64> {
   $ start s64 = now_ns()
-  ? c.nargv < 1 {
-    ^ %Res|Err(-22)
-  }
-  $ exe %Str = pr_find(c.argv[0], pr_path(c))!
-  $ path *u8 = fs_cstr(exe)
-  $ argv **u8 = **u8(alloc(((c.nargv + 1) * 8)))
-  * i 0 c.nargv {
-    argv[i] = fs_cstr(c.argv[i])
-  }
-  argv[c.nargv] = *u8(0)
-  $ envp **u8 = pr_envp(c)
-  $~ cwd *u8 = *u8(0)
-  ? c.cwd.n > 0 {
-    cwd = fs_cstr(c.cwd)
+  $~ x %PrExec
+  ~ pr_drop(&x)
+  $ bad s64 = pr_prep(&c, &x)
+  ? bad < 0 {
+    ^ %Res|Err(bad)
   }
   $ nul s64 = \2("/dev/null".p, O_RDONLY | O_CLOEXEC, 0)
   ? nul < 0 {
@@ -184,15 +292,13 @@ $$ SIGKILL  s64 = 9
 
   $ kid s64 = fork()
   ? kid == 0 {
-    dup2(s64(op[1]), 1)
-    dup2(s64(ep[1]), 2)
-    dup2(nul, 0)
-    ? cwd != *u8(0) {
-      ? \80(cwd) < 0 {
+    pr_ends(nul, s64(op[1]), s64(ep[1]))
+    ? c.cwd.n > 0 {
+      ? \80(&x.cwd[0]) < 0 {
         ex(126)
       }
     }
-    exec(path, argv, envp)
+    exec(&x.path[0], x.argv, x.envp)
     ex(127)
   }
   \3(nul)
@@ -211,13 +317,13 @@ $$ SIGKILL  s64 = 9
   $ pidfd s64 = \434(kid, 0)
   $~ ofd s64 = s64(op[0])
   $~ efd s64 = s64(ep[0])
-  $~ oacc %Acc = %Acc{ p: *u8(0), n: 0, cap: 0 }
-  $~ eacc %Acc = %Acc{ p: *u8(0), n: 0, cap: 0 }
+  $~ oacc %Acc = %Acc{ p: *u8(0), n: 0, cap: 0, full: 0 }
+  $~ eacc %Acc = %Acc{ p: *u8(0), n: 0, cap: 0, full: 0 }
   $~ timed b = 0
   ? pidfd < 0 {
     \62(kid, SIGKILL)
     $~ dead s32 = 0
-    \61(kid, &dead, 0, 0)
+    pr_reap(kid, &dead, *%Rusage(0))
     \3(ofd)
     \3(s64(ep[0]))
     ^ %Res|Err(pidfd)
@@ -273,7 +379,7 @@ $$ SIGKILL  s64 = 9
   }
   $~ st s32 = 0
   $~ ru %Rusage
-  $ w s64 = \61(kid, &st, 0, &ru)
+  $ w s64 = pr_reap(kid, &st, &ru)
   \3(pidfd)
   ofd = pr_drain(ofd, &oacc)
   efd = pr_drain(efd, &eacc)
@@ -283,8 +389,13 @@ $$ SIGKILL  s64 = 9
   ? efd >= 0 {
     \3(efd)
   }
-  ? w < 0 {
-    ^ %Res|Err(w)
+  ? (w < 0) || oacc.full || eacc.full {
+    del(oacc.p)
+    del(eacc.p)
+    ? w < 0 {
+      ^ %Res|Err(w)
+    }
+    ^ %Res|Err(FS_ENOMEM)
   }
 
   $ ws s64 = s64(st)
@@ -344,23 +455,43 @@ $$ SIGKILL  s64 = 9
 ; number when a signal ended it, or a negative errno when it could not be started.
 
 @ run_shared (path %Str) s64 {
-  $ child s64 = fork()
-  ? child < 0 {
-    ^ child
+  ; all that can fail comes before the child, which only has to start the program
+  $~ at [4096]u8
+  $ bad s64 = fs_path(&at[0], path)
+  ? bad < 0 {
+    ^ bad
   }
+  $~ av [2]*u8 = [&at[0], *u8(0)]
+  $ base *s64 = *s64(__sp)
+  $ envp **u8 = **u8(&base[(base' + 2)])
+  ; the child says here why execve failed; a program that started has it closed
+  $~ why [2]s32
+  $ pr s64 = \293(&why[0], O_CLOEXEC | 2048)      ; and O_NONBLOCK
+  ? pr < 0 {
+    ^ pr
+  }
+  $ child s64 = fork()
   ? child == 0 {
-    $ base *s64 = *s64(__sp)
-    $ n s64 = base'
-    $ av **u8 = **u8(alloc(16))
-    av[0] = fs_cstr(path)
-    av[1] = *u8(0)
-    exec(av[0], av, **u8(&base[(n + 2)]))
+    $~ e s64 = exec(&at[0], &av[0], envp)
+    \1(s64(why[1]), &e, 8)
     ex(127)
+  }
+  \3(s64(why[1]))
+  ? child < 0 {
+    \3(s64(why[0]))
+    ^ child
   }
   $~ st s32 = 0
   $~ r s64 = \61(child, &st, 0, 0)
   * r == EINTR {
     r = \61(child, &st, 0, 0)
+  }
+  ; the child has ended, so what it had to say is there: this doesn't wait
+  $~ e s64 = 0
+  \0(s64(why[0]), &e, 8)
+  \3(s64(why[0]))
+  ? e < 0 {
+    ^ e
   }
   ? r < 0 {
     ^ r

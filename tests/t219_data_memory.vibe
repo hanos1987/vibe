@@ -1,0 +1,179 @@
+; json.vibe, base64.vibe and sha256.vibe with no memory left: jparse, jlines and b64_dec return an error, and all that they had made is given back;
+; the calls that have no error to return end the program with a line on stderr and exit code 1. They used to write through address 0
+; out: jparse, many values: out of memory, afterwards 1
+; out: jparse, many members: out of memory, afterwards 1
+; out: jparse, one long string: out of memory, afterwards 1
+; out: jparse, one long number: out of memory, afterwards 1
+; out: jlines: out of memory, afterwards 1
+; out: b64_dec: base64: out of memory, afterwards 1
+; out: jstr 1 out of memory
+; out: b64_enc 1 out of memory
+; out: hexenc 1 out of memory
+; out: strings {"a":"\"\\/","\u0001é😀":["","é"]} 1
+<<"json.vibe"
+<<"base64.vibe"
+<<"sha256.vibe"
+
+; text n bytes long: head, then unit over and over, then tail
+@ made (n s64, head %Str, unit %Str, tail %Str) %Str {
+  $ p *u8 = mm(n + 100)
+  $~ m s64 = head.n
+  cp(p, head.p, head.n)
+  * m < (n - (unit.n + tail.n)) {
+    cp(p + m, unit.p, unit.n)
+    m += unit.n
+  }
+  cp(p + m, tail.p, tail.n)
+  ^ %Str{ p: p, n: m + tail.n }
+}
+
+; what is left can be used: the memory that was given back is enough for the same small work as before
+@ after () b {
+  ?? jparse("[1, \"two\", {\"three\": null}]") {
+    |Ok(v) {
+      $ s %Str = jstr(v)
+      $ ok b = (s == "[1,\"two\",{\"three\":null}]")
+      del(s.p)
+      jfree(v)
+      ; 8 MB is there again, in blocks as small as a value
+      $~ all **u8 = **u8(0)
+      * i 0 250000 {
+        $ q **u8 = **u8(new(32))
+        ? q == **u8(0) {
+          ^ 0
+        }
+        q' = *u8(all)
+        all = q
+      }
+      * all != **u8(0) {
+        $ q **u8 = all
+        all = **u8(q')
+        del(*u8(q))
+      }
+      ^ ok
+    }
+    |Err(e) {
+      ^ 0
+    }
+  }
+}
+
+@ parse (what %Str, s %Str) v {
+  ?? jparse(s) {
+    |Ok(v) {
+      \print("{}: parsed\n", what)
+    }
+    |Err(e) {
+      \print("{}: {}, afterwards {}\n", what, e.msg, after())
+    }
+  }
+}
+
+@ lines (s %Str) v {
+  ?? jlines(s) {
+    |Ok(v) {
+      ps("jlines: parsed\n")
+    }
+    |Err(e) {
+      \print("jlines: {}, afterwards {}\n", e.msg, after())
+    }
+  }
+}
+
+; f in a child with 40 MB of address space more than this process has; what it printed, or its exit code and stderr
+@ in_child (what %Str, s %Str, f @(%Str) v) v {
+  $~ two [2]s32
+  \22(&two[0])
+  $ pid s64 = \57()
+  ? pid == 0 {
+    \33(s64(two[1]), 2)
+    $~ lim [2]s64
+    ; the first number of statm: the address space in pages
+    $~ pages [100]u8
+    $ fd s64 = fo("/proc/self/statm".p, O_RDONLY, 0)
+    $ k s64 = rd(fd, &pages[0], 100)
+    lim[0] = (nat(%Str{ p: &pages[0], n: k }) * 4096) + 40000000
+    lim[1] = lim[0]
+    \160(9, &lim[0])
+    f(s)
+    ex(0)
+  }
+  \3(s64(two[1]))
+  $~ t [100]u8
+  $ n s64 = \0(s64(two[0]), &t[0], 100)
+  $~ st s32 = 0
+  \61(pid, &st, 0, 0)
+  \3(s64(two[0]))
+  ? st != 0 {
+    \print("{} {} {}", what, s64(st) >> 8, %Str{ p: &t[0], n: max(n, 0) })
+  }
+}
+
+@ c_values (s %Str) v {
+  parse("jparse, many values", s)
+}
+
+@ c_members (s %Str) v {
+  parse("jparse, many members", s)
+}
+
+@ c_string (s %Str) v {
+  parse("jparse, one long string", s)
+}
+
+@ c_number (s %Str) v {
+  parse("jparse, one long number", s)
+}
+
+@ c_dec (s %Str) v {
+  ?? b64_dec(s) {
+    |Ok(v) {
+      ps("b64_dec: decoded\n")
+    }
+    |Err(e) {
+      \print("b64_dec: {}, afterwards {}\n", e, after())
+    }
+  }
+}
+
+@ c_str (s %Str) v {
+  $~ v %JV = %JV|Str(s)
+  jstr(&v)
+}
+
+@ c_enc (s %Str) v {
+  b64_enc(s)
+}
+
+@ c_hex (s %Str) v {
+  hexenc(s.p, s.n)
+}
+
+@! () s64 {
+  $ values %Str = made(6000000, "[", "1,", "1]")
+  in_child("values", values, @c_values)
+  $ members %Str = made(6000000, "{", "\"k\":[],", "\"k\":[]}")
+  in_child("members", members, @c_members)
+  $ long %Str = made(50000000, "\"", "a", "\"")
+  in_child("string", long, @c_string)
+  $ number %Str = made(50000000, "1", "0", "")
+  in_child("number", number, @c_number)
+  in_child("lines", made(6000000, "", "1\n", ""), @lines)
+  $ b %Str = made(80000000, "", "AAAA", "")
+  in_child("b64_dec", ssub(b, 0, b.n - (b.n % 4)), @c_dec)
+  in_child("jstr", number, @c_str)
+  in_child("b64_enc", number, @c_enc)
+  in_child("hexenc", number, @c_hex)
+
+  ; strings are now measured before they are decoded: escapes, characters of two and four bytes, and none
+  ?? jparse(" { \"a\" : \"\\\"\\\\\\/\" , \"\\u0001\\u00e9\\ud83d\\ude00\" : [ \"\" , \"é\" ] } ") {
+    |Ok(v) {
+      $ s %Str = jstr(v)
+      \print("strings {} {}\n", s, s.p[s.n] == 0)
+    }
+    |Err(e) {
+      \print("strings {} at {}\n", e.msg, e.at)
+    }
+  }
+  ^ 0
+}

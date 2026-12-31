@@ -1,0 +1,280 @@
+; The first error of printing to standard output is kept in print_err until print_failed asks for it. Each
+; line of the output ends with the number of wrong answers.
+; out: nothing wrong 0
+; out: full disk, every function 0
+; out: asked twice 0
+; out: the first one counts 0
+; out: closed output 0
+; out: stderr does not count 0
+; out: wr is not a print 0
+; out: reader gone 0
+; out: a slow reader is no error 0
+; out: a socket with a time limit 0
+; out: the end of a file with a limit 0
+; out: threads 0
+; out: fork 0
+; exit: 0
+<<"heap.vibe"
+<<"thread.vibe"
+
+$$ ENOSPC s64 = 28
+$$ EFBIG  s64 = 27
+$$ EBADF  s64 = 9
+
+$~ screen s64 = 0                   ; the real standard output
+$~ bad s64 = 0
+
+; standard output goes to this file from now on
+@ to_file (path %Str) v {
+  $ fd = fo(path.p, O_WRONLY, 0)
+  dup2(fd, 1)
+  fc(fd)
+}
+
+@ say (what %Str) v {
+  dup2(screen, 1)
+  ps(what)
+  pc(` )
+  pnl(bad)
+  bad = 0
+}
+
+@ want (e s64) v {
+  $ got = print_failed()
+  ? got != e {
+    bad += 1
+    \eprint("print_failed gave {}, not {}\n", got, e)
+  }
+}
+
+@ exit_code (kid s64) s64 {
+  $~ st s32 = 0
+  \61(kid, &st, 0, 0)
+  ? (st & 127) != 0 {
+    ^ -1
+  }
+  ^ s64(st >> 8)
+}
+
+@ every_function () v {
+  $~ long [500]u8
+  set(&long[0], `x, 500)
+  * i 0 13 {
+    ? i == 0 { ps("text") }
+    ? i == 1 { pc(`x) }
+    ? i == 2 { nl() }
+    ? i == 3 { pn(-5) }
+    ? i == 4 { pnl(5) }
+    ? i == 5 { px(255) }
+    ? i == 6 { println("a line") }
+    ? i == 7 { println(%Str{ p: &long[0], n: 500 }) }
+    ? i == 8 { pf(1.5, 2) }
+    ? i == 9 { pfl(1.5, 2) }
+    ? i == 10 { pfl(\fbits(0x7E37E43C8800759C), 2) }
+    ? i == 11 { pfl(\fbits(1), 1200) }
+    ? i == 12 { pfl(1.0 / 0.0, 2) }
+    want(ENOSPC)
+  }
+  ; no text, no error
+  ps("")
+  want(0)
+}
+
+@ reader_gone () v {
+  $~ ignore [4]u64
+  ignore[0] = 1
+  \13(13, &ignore, 0, 8)
+  $~ ends [2]s32
+  \22(&ends)
+  fc(s64(ends[0]))
+  dup2(s64(ends[1]), 1)
+  fc(s64(ends[1]))
+  ps("text")
+  want(0)
+  ; it does not hide a real error that comes later
+  to_file("/dev/full")
+  ps("text")
+  want(ENOSPC)
+}
+
+@ slow_reader () v {
+  $~ ends [2]s32
+  \293(&ends, 2048)
+  $ kid = fork()
+  ? kid == 0 {
+    fc(s64(ends[1]))
+    $~ page [5000]u8
+    $~ sum = 0
+    * 1 {
+      nap(20)
+      $ n = rd(s64(ends[0]), &page[0], 5000)
+      ? n == 0 {
+        *<
+      }
+      ? n > 0 {
+        sum += n
+      }
+    }
+    ex(s64(sum == 90000))
+  }
+  fc(s64(ends[0]))
+  dup2(s64(ends[1]), 1)
+  fc(s64(ends[1]))
+  $ text = *u8(new(90000))
+  set(text, `x, 90000)
+  ps(%Str{ p: text, n: 90000 })
+  del(text)
+  want(0)
+  dup2(screen, 1)
+  ? exit_code(kid) != 1 {
+    bad += 1
+  }
+}
+
+; nobody reads, and the socket gives up after 50 ms: the print ends with that error (EAGAIN) and does not
+; wait on. A print that waits is ended by the alarm
+@ time_limit () v {
+  $~ ends [2]s32
+  \53(1, 1, 0, &ends)
+  $ kid = fork()
+  ? kid == 0 {
+    \37(5)
+    $~ limit [2]s64
+    limit[1] = 50000
+    \54(s64(ends[1]), 1, 21, &limit, 16)                  ; SO_SNDTIMEO
+    dup2(s64(ends[1]), 1)
+    $ text = *u8(new(1000000))
+    set(text, `x, 1000000)
+    ps(%Str{ p: text, n: 1000000 })
+    ex(1 + s64(print_failed() == 11))
+  }
+  ? exit_code(kid) != 2 {
+    bad += 1
+  }
+  fc(s64(ends[0]))
+  fc(s64(ends[1]))
+}
+
+; a file may not grow past 10 bytes: what fits is written, then the error is kept
+@ file_limit () v {
+  $ fd = \319("limit".p, 0)
+  $ kid = fork()
+  ? kid == 0 {
+    dup2(fd, 1)
+    $~ ignore [4]u64
+    ignore[0] = 1
+    \13(25, &ignore, 0, 8)
+    $~ most [2]u64
+    most[0] = 10
+    most[1] = 10
+    \160(1, &most, 0)
+    ps("1234567")
+    $ before = print_failed()
+    println("890abc")
+    ex(1 + s64((before == 0) && (print_failed() == EFBIG)))
+  }
+  ? (exit_code(kid) != 2) || (fsz(fd) != 10) {
+    bad += 1
+  }
+  $~ text [16]u8
+  \17(fd, &text[0], 16, 0)
+  ? !beq(&text[0], "1234567890".p, 10) {
+    bad += 1
+  }
+}
+
+@ worker (arg s64) v {
+  * i 0 200 {
+    pnl(arg)
+  }
+}
+
+@ threads () v {
+  $~ t [4]*%Thread
+  * round 0 20 {
+    * i 0 4 {
+      t[i] = spawn(@worker, i)
+    }
+    * i 0 4 {
+      join(t[i])
+    }
+    want(ENOSPC)
+    want(0)
+  }
+}
+
+@ in_child (bare b, e s64) v {
+  $~ kid = 0
+  ? bare {
+    kid = \57()
+  } : {
+    kid = fork()
+  }
+  ? kid == 0 {
+    $ first = print_failed()
+    ps("text")
+    ex(1 + s64((first == e) && (print_failed() == ENOSPC)))
+  }
+  ? exit_code(kid) != 2 {
+    bad += 1
+  }
+}
+
+@! () s64 {
+  screen = \32(1)
+  ps("nothing ")
+  println("wrong 0")
+  want(0)
+  to_file("/dev/full")
+  every_function()
+  say("full disk, every function")
+  to_file("/dev/full")
+  ps("text")
+  want(ENOSPC)
+  want(0)
+  say("asked twice")
+  to_file("/dev/full")
+  ps("text")
+  to_file("/dev/null")
+  ps("text")
+  fc(1)
+  ps("text")
+  want(ENOSPC)
+  want(0)
+  say("the first one counts")
+  fc(1)
+  pnl(1)
+  want(EBADF)
+  say("closed output")
+  $ err = \32(2)
+  dup2(fo("/dev/full".p, O_WRONLY, 0), 2)
+  pe("text")
+  eprint("text")
+  dup2(err, 2)
+  want(0)
+  say("stderr does not count")
+  to_file("/dev/full")
+  ? wr(1, "text".p, 4) != -ENOSPC {
+    bad += 1
+  }
+  want(0)
+  say("wr is not a print")
+  reader_gone()
+  say("reader gone")
+  slow_reader()
+  say("a slow reader is no error")
+  time_limit()
+  say("a socket with a time limit")
+  file_limit()
+  say("the end of a file with a limit")
+  to_file("/dev/full")
+  threads()
+  say("threads")
+  to_file("/dev/full")
+  ps("text")
+  in_child(0, 0)
+  in_child(1, ENOSPC)
+  want(ENOSPC)
+  say("fork")
+  ^ 0
+}

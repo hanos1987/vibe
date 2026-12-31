@@ -4,10 +4,12 @@
 ;
 ;   dump_ast(a, decls, o)   the lines of every top-level node in the list decls, into the %Buf o
 
+<<"deep.vibe"
 <<"ast.vibe"
 
 ; the shared value format (dump-format.md): one value, as fmt() writes it
 @ dv_fmt (a *%Ast, v s64, o *%Buf) v {
+  deep_here()
   $ x %Val = a.vals.p[v]
   ? x.k == V_NONE {
     bpc(o, 0x5f)
@@ -56,6 +58,7 @@
 
 ; does a value hold a node, directly or inside lists and tuples (_has_node)
 @ dv_has_node (a *%Ast, v s64) b {
+  deep_here()
   $ x %Val = a.vals.p[v]
   ? x.k == V_NODE {
     ^ 1
@@ -81,6 +84,7 @@
 ; a list item: a node as "- NAME", a list or tuple as "- [n]" and its items deeper,
 ; anything else as "- " and fmt
 @ dv_item (a *%Ast, v s64, ind s64, o *%Buf) v {
+  deep_here()
   $ x %Val = a.vals.p[v]
   ? x.k == V_NODE {
     dv_node(a, x.n, ind, "- ", o)
@@ -122,6 +126,7 @@
 
 ; one node: its header "NAME line:col" at ind (after head), then each field at ind + 2
 @ dv_node (a *%Ast, n s64, ind s64, head %Str, o *%Buf) v {
+  deep_node(a, n)
   $ nd %Nd = a.nodes.p[n]
   dv_spaces(ind, o)
   bps(o, head)
