@@ -111,7 +111,7 @@
     $~ kk s64 = 0
     ? go {
       kk = ivn(f, cv.p[ivn(f, x.o4)])
-      go = (f.tys.p[ty].k == TY_INT) && opt_imm32(kk) && (kk != 0) && (kk != -1)
+      go = (f.tys.p[ty].k == TY_INT) && opt_imm32(kk) && (kk != 0)
       ; an unsigned divisor is never negative
       go = go && ((kk > 0) || f.tys.p[ty].signed)
     }
@@ -127,6 +127,15 @@
       * j 0 i {
         vpush(&out, L.p[j])
       }
+    }
+    ? kk == -1 {
+      ; the smallest number stays itself, as the type wraps, and leaves no remainder
+      ? rem {
+        vpush(&out, ins_new("const", x.o1, kint(f, 0), 0, 0, 0))
+      } : {
+        vpush(&out, ins_new("un", x.o1, kstr(f, "-"), x.o3, x.o5, 0))
+      }
+      *>
     }
     $~ ab s64 = kk
     ? kk < 0 {

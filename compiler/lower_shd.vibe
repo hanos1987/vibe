@@ -13,6 +13,7 @@
 ; --check does not run the IR. With f.shcpu (a native build) sh_put calls sh_cpu (lower_cpu.vibe),
 ; which writes ordinary IR for the values, operators, maths and texture intrinsics.
 
+<<"deep.vibe"
 <<"heap.vibe"
 <<"front.vibe"
 
@@ -912,6 +913,7 @@ $ SH_TEX %Str = "textureSampleLevel textureSample textureLoad textureStore textu
 
 ; a type node the shader constant path takes: a vector or matrix name, or an array of them
 @ sh_const_node (a *%Ast, t s64) b {
+  deep_node(a, t)
   ? a.nodes.p[t].kind == K_TARR {
     ^ sh_const_node(a, fnode(a, t, "elem"))
   }
@@ -1155,6 +1157,7 @@ $ SH_TEX %Str = "textureSampleLevel textureSample textureLoad textureStore textu
 ; type, or -1 when a name it uses is not declared yet (the caller retries), after an error for
 ; anything that can never be a constant here.
 @ sh_fold (f *%Front, e s64, want s64, out *%Vec<%CV>) s64 {
+  deep_node(f.ast, e)
   $ a *%Ast = f.ast
   $ k s64 = a.nodes.p[e].kind
   $~ et s64 = want

@@ -1,0 +1,5 @@
+; err: 7 does not fit in b
+$$ A b = 7
+@! () s64 {
+  ^ 0
+}

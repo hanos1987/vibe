@@ -1,0 +1,238 @@
+; http.vibe: sizes, and memory. body_all stops at 1 GiB, or at the max the program sets; a Content-Length is only a promise, and memory
+; grows with what comes; a head has a limit; and what a call returns can be given back, so that a server can answer
+; for ever (each request used to keep its head, path, method, body and everything it was put together from)
+; out: length over 1 GiB -75
+; out: length just under it, ten bytes come -5, memory grown 0 MB
+; out: max 9 of 10 bytes -75
+; out: max 10 of 10 bytes 0 [0123456789]
+; out: max 9, chunked -75
+; out: max 9, to the close -75
+; out: endless body -75
+; out: endless head -75
+; out: endless lines after the last chunk -75
+; out: a head of 250 KB 0
+; out: a long line -75
+; out: 3000 requests and replies, 3000 right, memory grown 0 MB
+; out: 20000 events, memory grown 0 MB
+; out: event over the limit -75
+; out: no memory for the body -12, and then 0 [0123456789]
+; out: HEAD 200 [] 10
+; exit: 0
+<<"sse.vibe"
+<<"heap.vibe"
+<<"lib/netpair.vibe"
+
+@ body (c *%Conn, max s64) %Res<%Str, s64> {
+  $~ r %Resp = http_head(c)!
+  ? max >= 0 {
+    r.body.max = max
+  }
+  $ b %Str = body_all(&r.body)!
+  resp_free(&r)
+  ^ %Res|Ok(b)
+}
+
+@ show (what %Str, text %Str, max s64) v {
+  $~ c %Conn = net_given(text, 2000)
+  $ a s64 = net_rss()
+  ?? body(&c, max) {
+    |Ok(b) {
+      \print("{} 0 [{}]\n", what, b)
+      del(b.p)
+    }
+    |Err(e) {
+      ? e == EIO {
+        \print("{} {}, memory grown {} MB\n", what, e, (net_rss() - a) / 1024)
+      } : {
+        \print("{} {}\n", what, e)
+      }
+    }
+  }
+  conn_close(&c)
+}
+
+; a child writes first, then again and again more, until the reader is gone or it has written n times
+@ flood (what %Str, first %Str, more %Str, n s64, last %Str, max s64) v {
+  $~ a %Conn
+  $~ b %Conn
+  net_pair(&a, &b, 5000)
+  $ kid s64 = fork()
+  ? kid == 0 {
+    fc(b.fd)
+    $~ e s64 = err(conn_send(&a, first.p, first.n))
+    $~ i s64 = 0
+    * (e == 0) && (i < n) {
+      e = err(conn_send(&a, more.p, more.n))
+      i += 1
+    }
+    err(conn_send(&a, last.p, last.n))
+    ex(0)
+  }
+  conn_close(&a)
+  $ e s64 = err(body(&b, max))
+  conn_close(&b)
+  waitpid(kid)
+  \print("{} {}\n", what, e)
+}
+
+; one request and its reply over a pair, everything given back
+@ round () %Res<b, s64> {
+  $~ a %Conn
+  $~ b %Conn
+  net_pair(&a, &b, 2000)
+  ~ conn_close(&a)
+  ~ conn_close(&b)
+  http_send(&a, "POST", "example.org", "/a/path/of/some/length?with=a&query=too", "X-One: 1\r\nX-Two: 2\r\n", "the body")!
+  $~ q %Req = http_req(&b)!
+  $ got %Str = body_all(&q.body)!
+  http_reply(&b, 200, "OK", "X-Kind: test\r\n", got)!
+  $~ r %Resp = http_head(&a)!
+  $ back %Str = body_all(&r.body)!
+  $ ok b = (back == "the body") && (q.path == "/a/path/of/some/length?with=a&query=too") && (r.reason == "OK")
+  del(got.p)
+  del(back.p)
+  req_free(&q)
+  resp_free(&r)
+  ^ %Res|Ok(ok)
+}
+
+@ nothing (ctx *u8, e *%SseEv) v {
+}
+
+@ events () v {
+  $~ a %Conn
+  $~ b %Conn
+  net_pair(&a, &b, 2000)
+  $~ s %Sse
+  $~ t [4096]u8
+  $~ m s64 = 0
+  * i 0 20100 {
+    ? i == 100 {
+      m = net_rss()
+    }
+    err(sse_event(&a, "name", "12", "some data of an event"))
+    ?? conn_read(&b, &t[0], 4096) {
+      |Ok(k) {
+        sse_feed(&s, &t[0], k, @nothing, *u8(0))
+      }
+      |Err(e) {
+        ex(91)
+      }
+    }
+  }
+  \print("20000 events, memory grown {} MB\n", (net_rss() - m) / 1024)
+  sse_free(&s)
+  s.max = 20
+  sse_feed(&s, "data: 0123456789\ndata: 0123456789\n\n".p, 35, @nothing, *u8(0))
+  \print("event over the limit {}\n", s.bad)
+  sse_free(&s)
+  conn_close(&a)
+  conn_close(&b)
+}
+
+@ head () v {
+  ?? tcp_listen("127.0.0.1", 0) {
+    |Ok(l) {
+      $ port s64 = sock_port(l)
+      $ kid s64 = fork()
+      ? kid == 0 {
+        ?? conn_accept(l, 2000) {
+          |Ok(x) {
+            $~ c %Conn = x
+            err(http_req(&c))
+            $ t %Str = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n"
+            err(conn_send(&c, t.p, t.n))
+            conn_close(&c)
+          }
+          |Err(e) {
+          }
+        }
+        ex(0)
+      }
+      ?? http_call("HEAD", "127.0.0.1", port, "/", "", "", 2000) {
+        |Ok(h) {
+          \print("HEAD {} [{}] {}\n", h.status, h.body, hdr_get(h.head, "Content-Length"))
+        }
+        |Err(e) {
+          \print("HEAD {}\n", e)
+        }
+      }
+      waitpid(kid)
+    }
+    |Err(e) {
+    }
+  }
+}
+
+@! () s64 {
+  \37(30)
+  show("length over 1 GiB", "HTTP/1.1 200 OK\r\nContent-Length: 1073741825\r\n\r\n0123456789", -1)
+  show("length just under it, ten bytes come", "HTTP/1.1 200 OK\r\nContent-Length: 1073741824\r\n\r\n0123456789", -1)
+  $ ten %Str = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789"
+  show("max 9 of 10 bytes", ten, 9)
+  show("max 10 of 10 bytes", ten, 10)
+  show("max 9, chunked", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n01234\r\n5\r\n56789\r\n0\r\n\r\n", 9)
+  show("max 9, to the close", "HTTP/1.1 200 OK\r\n\r\n0123456789", 9)
+  $ kb *u8 = new(1024)
+  set(kb, `x, 1024)
+  $ line %Str = %Str{ p: kb, n: 1024 }
+  flood("endless body", "HTTP/1.1 200 OK\r\n\r\n", line, 1000000, "", 5000000)
+  kb[1] = `:
+  kb[1022] = `\r
+  kb[1023] = `\n
+  flood("endless head", "HTTP/1.1 200 OK\r\n", line, 1000000, "", -1)
+  flood("endless lines after the last chunk", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n", line, 1000000, "", -1)
+  flood("a head of 250 KB", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n", line, 250, "\r\n", -1)
+  kb[1022] = `x
+  kb[1023] = `x
+  flood("a long line", "HTTP/1.1 200 OK\r\n", line, 20, "", -1)
+
+  $~ right = 0
+  $~ m s64 = 0
+  * i 0 3100 {
+    ? i == 100 {
+      m = net_rss()
+      right = 0
+    }
+    ?? round() {
+      |Ok(ok) {
+        ? ok {
+          right += 1
+        }
+      }
+      |Err(e) {
+      }
+    }
+  }
+  \print("3000 requests and replies, {} right, memory grown {} MB\n", right, (net_rss() - m) / 1024)
+  events()
+
+  ; 100 MB of body and 40 MB of address space, in a child
+  $ kid s64 = fork()
+  ? kid == 0 {
+    $~ lim [2]s64 = [41943040, 41943040]
+    \160(9, &lim[0])
+    $~ a %Conn
+    $~ b %Conn
+    net_pair(&a, &b, 5000)
+    ? fork() == 0 {
+      fc(b.fd)
+      $ h %Str = "HTTP/1.1 200 OK\r\n\r\n"
+      err(conn_send(&a, h.p, h.n))
+      * i 0 100000 {
+        ? err(conn_send(&a, kb, 1024)) != 0 {
+          *<
+        }
+      }
+      ex(0)
+    }
+    conn_close(&a)
+    \print("no memory for the body {}, and then", err(body(&b, -1)))
+    conn_close(&b)
+    show("", ten, -1)
+    ex(0)
+  }
+  waitpid(kid)
+  head()
+  ^ 0
+}

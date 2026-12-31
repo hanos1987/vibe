@@ -13,6 +13,7 @@
 ; and the loop list keep that order too. A loop list is sorted by span with a stable sort, as
 ; list.sort does.
 
+<<"deep.vibe"
 <<"lower.vibe"
 <<"opt_util.vibe"
 
@@ -205,6 +206,7 @@
 }
 
 @ cfg_dfs (c *%Cfg, i s64, seen *%Vec<s64>, order *%Vec<s64>) v {
+  deep_here()
   seen.p[i] = 1
   * q 0 c.nsc.p[i] {
     $ s s64 = c.sc.p[(2 * i) + q]
@@ -426,7 +428,7 @@
     c = 16
   }
   del(*u8(t.ix))
-  t.ix = *s64(new(c * 8))
+  t.ix = *s64(heap_need(c, 8))
   set(*u8(t.ix), 255, (c * 8))
   t.icap = c
   * e 0 t.v.n {

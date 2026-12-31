@@ -1,0 +1,273 @@
+; Nothing is lost or doubled on a Mac while signals come, or while the program is stopped and goes on:
+; prints into a pipe that is read slowly, bytes that are copied, and a captured child. t209 and t238
+; check it on Linux with machine code of x86 and files in memory; t232, t233 and t239 run here as well.
+; out: print, a pipe that does not wait: 7, same text 1, slept while it waited 1
+; out: print, stopped and continued: 7, same text 1
+; out: print, signals in between: 7, same text 1
+; out: copied through a pipe 1000003 whole
+; out: copier 0, its reads were interrupted 1
+; out: run, standard output 200000 whole
+; out: run, standard error 200000 whole
+; out: run, exit code 3
+; exit: 0
+<<"room.vibe"
+<<"heap.vibe"
+<<"proc.vibe"
+
+$~ long_text %Str = ""
+
+; about 700,000 bytes from every kind of print
+@ speak () v {
+  * i 0 24 {
+    ps(long_text)
+    pnl(i)
+    println("a short line")
+    pfl(f64(i) / 8.0, 3)
+    px(u64(i))
+    pc(`;)
+    nl()
+    pn(-i)
+    ps("")
+    pf(\fbits(0x7E37E43C8800759C), 2)
+    println(ssub(long_text, 7, 7 + (i * 7)))
+    println(ssub(long_text, 1, 9000))
+  }
+}
+
+$$ NO_WAIT s64 = 0
+$$ STOPS   s64 = 1
+$$ SIGNALS s64 = 2
+
+; processor time of this program so far, in ns
+@ used_ns () s64 {
+  $~ t %TSpec
+  \228(2, &t)
+  ^ (t.sec * 1000000000) + t.nsec
+}
+
+; does a print sleep while a pipe that is set not to wait has too little room? Asking again and again would
+; take most of the 300 ms here. The count of waits in struct rusage is no answer: a Mac leaves out poll
+@ sleeps () b {
+  $~ p [2]s32
+  os_pipe(&p[0], 0)
+  \72(s64(p[1]), 4, OS_NONBLOCK)
+  $ d *u8 = os_fill(4096)
+  * \1(s64(p[1]), d, 4096) > 0 {
+  }
+  ; room for 100 bytes, and a print of 300, which goes in as one piece or not at all
+  \0(s64(p[0]), d, 100)
+  $ kid s64 = os_kid()
+  ? kid == 0 {
+    os_shut(s64(p[1]))
+    os_rest(300000)
+    * \0(s64(p[0]), d, 4096) > 0 {
+    }
+    ex(0)
+  }
+  os_shut(s64(p[0]))
+  $ t s64 = used_ns()
+  put(s64(p[1]), d, 300)
+  $ took s64 = used_ns() - t
+  os_shut(s64(p[1]))
+  os_end(kid)
+  ? took >= 50000000 {
+    \eprint("a print that waited 300 ms took {} us of the processor\n", took / 1000)
+  }
+  ^ took < 50000000
+}
+
+; a child speaks into a pipe that is read slowly, 3001 bytes at a time
+@ slowly (label %Str, how s64, want %Str) v {
+  $~ p [2]s32
+  os_pipe(&p[0], 0)
+  $ kid s64 = os_kid()
+  ? kid == 0 {
+    os_shut(s64(p[0]))
+    dup2(s64(p[1]), 1)
+    ? how == NO_WAIT {
+      \72(1, 4, OS_NONBLOCK)
+    }
+    ? how == SIGNALS {
+      os_tick_on()
+      os_tick(1000)
+    }
+    speak()
+    ; without a signal in it the third one shows nothing
+    ex(7 + s64((how == SIGNALS) && (\load(&os_hits) == 0)))
+  }
+  os_shut(s64(p[1]))
+  $~ got %Buf = bnew()
+  $~ turn s64 = 0
+  os_rest(200000)
+  * 1 {
+    bneed(&got, 5000)
+    $ n s64 = rd(s64(p[0]), got.p + got.n, 3001)
+    ? n <= 0 {
+      *<
+    }
+    got.n += n
+    ? (how == STOPS) && ((turn % 8) == 0) {
+      \62(kid, 19)
+      \62(kid, 18)
+    }
+    ? (turn % 16) == 0 {
+      os_rest(4000)
+    }
+    turn += 1
+  }
+  os_shut(s64(p[0]))
+  $~ st s32 = 0
+  $~ r s64 = OS_EINTR
+  * r == OS_EINTR {
+    r = \61(kid, &st, 0, 0)
+  }
+  \print("print, {}: {}, same text {}", label, os_code(s64(st)), bstr(&got) == want)
+  ? how == NO_WAIT {
+    \print(", slept while it waited {}", sleeps())
+  }
+  nl()
+}
+
+; the text of speak in a file, which takes every write whole
+@ into_file () %Str {
+  $ dir %Str = folder()
+  $ fd s64 = no_name(dir)
+  $ kid s64 = os_kid()
+  ? kid == 0 {
+    dup2(fd, 1)
+    speak()
+    ex(0)
+  }
+  os_end(kid)
+  num(rmtree(dir))
+  \8(fd, 0, 0)
+  ?? read_all(fd) {
+    |Ok(s) {
+      os_shut(fd)
+      ^ s
+    }
+    |Err(e) {
+      pnl(e)
+    }
+  }
+  ^ ""
+}
+
+; the child that copies in to out, 9000 bytes at a time. shared[0] counts the interrupted reads
+@ copier (in s64, out s64, shared *s64) %Res<s64, s64> {
+  $~ buf [9000]u8
+  $ t s64 = os_tick(300)
+  * 1 {
+    $ n s64 = rd(in, &buf[0], 9000)
+    ? n == OS_EINTR {
+      \xadd(&shared[0], 1)
+      *>
+    }
+    ? n < 0 {
+      ^ %Res|Err(n)
+    }
+    ? n == 0 {
+      *<
+    }
+    write_all(out, &buf[0], n)!
+  }
+  os_tock(t)
+  ^ %Res|Ok(0)
+}
+
+@ copying (d *u8) v {
+  $ shared *s64 = *s64(\9(0, 4096, 3, 33, -1, 0))
+  $ last s64 = 1000002
+  $~ p [2]s32
+  $~ q [2]s32
+  os_pipe(&p[0], 0)
+  $ a s64 = os_kid()
+  ? a == 0 {
+    os_shut(s64(p[0]))
+    $~ at s64 = 0
+    * at < last {
+      at += max(0, \1(s64(p[1]), &d[at], min(20011, last - at)))
+      ; first the copier waits for room, in the second half for bytes
+      ? at > (last / 2) {
+        os_rest(1500)
+      }
+    }
+    ; the last byte waits until a signal has interrupted the copier while it waits in rd
+    * \load(&shared[0]) == 0 {
+      os_rest(1000)
+    }
+    \1(s64(p[1]), &d[last], 1)
+    ex(0)
+  }
+  os_shut(s64(p[1]))
+  os_pipe(&q[0], 0)
+  $ k s64 = os_kid()
+  ? k == 0 {
+    os_shut(s64(q[0]))
+    ex(-num(copier(s64(p[0]), s64(q[1]), shared)))
+  }
+  os_shut(s64(p[0]))
+  os_shut(s64(q[1]))
+  $~ s %OsSum = os_new()
+  os_take(s64(q[0]), &s, 3001, 300)
+  os_shut(s64(q[0]))
+  os_tell("copied through a pipe", &s, 1000003)
+  $ e s64 = os_end(k)
+  os_end(a)
+  \print("copier {}, its reads were interrupted {}\n", e, \load(&shared[0]) > 0)
+}
+
+; this same program, run by run(): 200000 bytes on each stream, then exit code 3
+@ emit () s64 {
+  $ d *u8 = os_fill(200000)
+  * i 0 100 {
+    \1(1, &d[i * 2000], 2000)
+    \1(2, &d[i * 2000], 2000)
+    os_rest(300)
+  }
+  ^ 3
+}
+
+@ captured () v {
+  $~ a [2]%Str = ["/proc/self/exe", "emit"]
+  $ t s64 = os_tick(1000)
+  $ r %Res<%Run, s64> = run(&a[0], 2, OS_LONG)
+  os_tock(t)
+  ?? r {
+    |Ok(x) {
+      $~ s %OsSum = os_new()
+      os_feed(&s, x.out.p, x.out.n)
+      os_tell("run, standard output", &s, 200000)
+      s = os_new()
+      os_feed(&s, x.err.p, x.err.n)
+      os_tell("run, standard error", &s, 200000)
+      say("run, exit code", x.code + (x.sig * 1000))
+    }
+    |Err(e) {
+      say("run", e)
+    }
+  }
+}
+
+@! () s64 {
+  os_dog(110)      ; below the 120 s of the runner, and enough for a busy computer
+  ? argc() == 2 {
+    ^ emit()
+  }
+  $~ o %Buf = bnew()
+  * i 0 20000 {
+    bpc(&o, u8(33 + ((i * 7) % 89)))
+  }
+  long_text = bstr(&o)
+  $ want %Str = into_file()
+  ? want.n < 690000 {
+    say("the text is too short:", want.n)
+  }
+  slowly("a pipe that does not wait", NO_WAIT, want)
+  slowly("stopped and continued", STOPS, want)
+  slowly("signals in between", SIGNALS, want)
+  os_tick_on()
+  copying(os_fill(1000003))
+  captured()
+  ^ 0
+}
