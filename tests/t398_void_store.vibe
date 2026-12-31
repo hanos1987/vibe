@@ -1,0 +1,96 @@
+; a void value takes no room: a store of one writes nothing, and what lies beside it stays. It wrote 8 bytes.
+; out: struct 5 7 7
+; out: field 7 7 7
+; out: pointer 7
+; out: read 0 7
+; out: variant 9 8 1
+; out: generic 9 8 0 -5
+; out: array 9 8
+<<"std.vibe"
+<<"heap.vibe"
+@ nf (x s64) v { }
+%V { b s64, a v }
+%| O { |A(v), |B }
+%| R<T> { |Good(T), |Bad(s64) }
+$~ g [4]s64
+@ put (p *%V) v { p' = %V{ b: 5, a: nf(1) } }
+@ puta (p *%V) v { p.a = nf(1) }
+@ pute (p *v) v { p' = nf(1) }
+@ id<T> (x T) T { ^ x }
+@ see (p *u8) v { }
+
+@ try_it (x s64) %R<v> {
+  ? x > 0 {
+    ^ %R|Good(nf(x))
+  }
+  ^ %R|Bad(x)
+}
+
+@ code (r %R<v>) s64 {
+  ?? r {
+    |Good(x) {
+      ^ 0
+    }
+    |Bad(e) {
+      ^ e
+    }
+  }
+}
+
+@ variant () v {
+  $~ q s64 = 9
+  $~ o %O = %O|A(nf(1))
+  $~ r s64 = 8
+  see(*u8(&q))
+  see(*u8(&o))
+  see(*u8(&r))
+  $~ isa s64 = 0
+  ?? o {
+    |A(x) {
+      isa = 1
+    }
+    |B {
+      isa = 2
+    }
+  }
+  \print("variant {} {} {}\n", q, r, isa)
+}
+
+@ generic () v {
+  $~ q s64 = 9
+  $~ a %R<v> = try_it(3)
+  $~ r s64 = 8
+  see(*u8(&q))
+  see(*u8(&a))
+  see(*u8(&r))
+  \print("generic {} {} {} {}\n", q, r, code(a), code(try_it(-5)))
+}
+
+@ array () v {
+  $~ q s64 = 9
+  $~ l = [nf(1), nf(2)]
+  $~ r s64 = 8
+  see(*u8(&q))
+  see(*u8(&l))
+  see(*u8(&r))
+  l[1] = nf(3)
+  \print("array {} {}\n", q, r)
+}
+
+@! () s64 {
+  * i 0 4 {
+    g[i] = 7
+  }
+  put(*%V(&g[0]))
+  \print("struct {} {} {}\n", g[0], g[1], g[2])
+  puta(*%V(&g[1]))
+  \print("field {} {} {}\n", g[1], g[2], g[3])
+  pute(*v(&g[3]))
+  \print("pointer {}\n", g[3])
+  $ p *v = *v(&g[3])
+  \print("read {} {}\n", s64(id(p')), g[3])
+  variant()
+  generic()
+  array()
+  ^ 0
+}

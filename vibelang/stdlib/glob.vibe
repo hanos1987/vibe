@@ -11,18 +11,18 @@
 ;
 ; The matcher is glob-style, not a regular expression. A [ with no closing ] is a plain byte, and
 ; there is no escape character. Walking a folder to find the paths a glob names is the caller's
-; job (fs.vibe's walk does that).
+; job (fs.vibe's walk does that). A match takes at most the pattern's length times the text's
+; length in steps, however many stars there are.
 
 <<"std.vibe"
 
-; does the pattern element at pi (a byte, ?, or a [set]) match the byte c? Returns the index
-; after the element, or -1.
-@ gone (p %Str, pi s64, c u8) s64 {
+; does the pattern element at pi (a byte, ?, or a [set] that ends at close) match the byte c?
+; Returns the index after the element, or -1. close is -1 when the element is no set.
+@ gone (p %Str, pi s64, close s64, c u8) s64 {
   ? p.p[pi] == `? {
     ^ pi + 1
   }
   ? p.p[pi] == `[ {
-    $ close = gclose(p, pi)
     ? close > 0 {
       $~ k = pi + 1
       $~ neg b = 0
@@ -82,13 +82,22 @@
   $~ si s64 = 0
   $~ star s64 = -1
   $~ mark s64 = 0
+  ; a [ from here on has no ] after it. It is looked for once and not at every try
+  $~ plain s64 = p.n
   * si < s.n {
     ? (pi < p.n) && (p.p[pi] == `*) {
       star = pi
       pi += 1
       mark = si
     } : ? pi < p.n {
-      $ nx = gone(p, pi, s.p[si])
+      $~ close s64 = -1
+      ? (p.p[pi] == `[) && (pi < plain) {
+        close = gclose(p, pi)
+        ? close < 0 {
+          plain = pi
+        }
+      }
+      $ nx = gone(p, pi, close, s.p[si])
       ? nx >= 0 {
         pi = nx
         si += 1
@@ -113,44 +122,58 @@
   ^ pi == p.n
 }
 
-; the path pattern p against the path s, segment by segment
-@ gpath (p %Str, s %Str) b {
-  ; a leading ** segment: it takes zero or more whole segments of s
-  ? (p.n == 2) && (p.p[0] == `*) && (p.p[1] == `*) {
-    ^ 1
+; the end of the segment of s that starts at i
+@ gseg (s %Str, i s64) s64 {
+  $ n = sidx(ssub(s, i, s.n), `/)
+  ? n < 0 {
+    ^ s.n
   }
-  ? (p.n > 2) && (p.p[0] == `*) && (p.p[1] == `*) && (p.p[2] == `/) {
-    $ rest = ssub(p, 3, p.n)
-    $~ st s64 = 0
-    $~ go b = 1
-    * go {
-      ? gpath(rest, ssub(s, st, s.n)) {
+  ^ i + n
+}
+
+; the path pattern p against the path s, segment by segment. As in gmatch, only the last ** passed
+; has to be tried with more: whatever an earlier one took, the segments after it are found
+; again at least as early
+@ gpath (p %Str, s %Str) b {
+  $~ pi s64 = 0
+  $~ si s64 = 0
+  ; the pattern after the last **, and the segment of s that it was tried at
+  $~ star s64 = -1
+  $~ mark s64 = 0
+  * 1 {
+    $ pe = gseg(p, pi)
+    ? (pe == (pi + 2)) && (p.p[pi] == `*) && (p.p[pi + 1] == `*) {
+      ; at the end of the pattern it takes all the segments that are left
+      ? pe == p.n {
         ^ 1
       }
-      $ slash = sidx(ssub(s, st, s.n), `/)
-      ? slash < 0 {
-        go = 0
-      } : {
-        st = (st + slash) + 1
-      }
+      pi = pe + 1
+      star = pi
+      mark = si
+      *>
     }
-    ^ 0
-  }
-  $ ps = sidx(p, `/)
-  $ ss = sidx(s, `/)
-  ? ps < 0 {
-    ? ss >= 0 {
+    $ se = gseg(s, si)
+    $ ends b = (pe == p.n)
+    ? (ends == (se == s.n)) && gmatch(ssub(p, pi, pe), ssub(s, si, se)) {
+      ? ends {
+        ^ 1
+      }
+      pi = pe + 1
+      si = se + 1
+      *>
+    }
+    ; no match: the ** takes one segment more, if there is one
+    ? star < 0 {
       ^ 0
     }
-    ^ gmatch(p, s)
+    mark = gseg(s, mark) + 1
+    ? mark > s.n {
+      ^ 0
+    }
+    si = mark
+    pi = star
   }
-  ? ss < 0 {
-    ^ 0
-  }
-  ? !gmatch(ssub(p, 0, ps), ssub(s, 0, ss)) {
-    ^ 0
-  }
-  ^ gpath(ssub(p, ps + 1, p.n), ssub(s, ss + 1, s.n))
+  ^ 0
 }
 
 @ glob_match (pat %Str, s %Str) b {

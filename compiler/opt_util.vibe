@@ -264,6 +264,45 @@ $$ OPT_NOV s64 = -1
   ^ cv
 }
 
+; the constants of the finished function fr: 1 for every vreg that is only ever one constant other than -1, as a
+; number or, at -O0, as a minus and a number. A 64-bit signed division by such a vreg cannot be the smallest number
+; divided by -1, the one case that a back end has to write apart (SPEC.md section 5). The caller keeps the list.
+@ opt_not_m1 (f *%Front, fr *%IFn) %Vec<s64> {
+  $~ cnt %Vec<s64> = ivec(fr.nvreg, 0)
+  $~ out %Vec<s64> = ivec(fr.nvreg, 0)
+  $~ one %Vec<s64> = ivec(fr.nvreg, 0)
+  $~ dv %Vec<s64> = vnew<s64>()
+  * q 0 fr.pars.n {
+    $ home s64 = fr.pars.p[q].home
+    ? ivk(f, home) == IV_INT {
+      cnt.p[ivn(f, home)] = 1
+    }
+  }
+  $ i0 s64 = fr.i0
+  $ i1 s64 = fr.i1
+  * i i0 i1 {
+    dv.n = 0
+    defs_of(f, f.ins.p[i], &dv)
+    * j 0 dv.n {
+      cnt.p[dv.p[j]] += 1
+    }
+  }
+  * i i0 i1 {
+    $ x *%Ins = &f.ins.p[i]
+    ? (x.k == OP_CONST) && (cnt.p[ivn(f, x.o1)] == 1) {
+      out.p[ivn(f, x.o1)] = s64(ivn(f, x.o2) != -1)
+      one.p[ivn(f, x.o1)] = s64(ivn(f, x.o2) == 1)
+    } : ? (x.k == OP_UN) && (cnt.p[ivn(f, x.o1)] == 1) && seq(ivt(f, x.o2), "-") {
+      $ from s64 = ivn(f, x.o3)
+      out.p[ivn(f, x.o1)] = s64((out.p[from] == 1) && (one.p[from] == 0))
+    }
+  }
+  vfree(&dv)
+  vfree(&cnt)
+  vfree(&one)
+  ^ out
+}
+
 ; an operand read through a vreg mapping: the mapped vreg as a new operand, or idx itself
 @ opt_remap (f *%Front, idx s64, mt *%Vec<s64>) s64 {
   ? idx == 0 {

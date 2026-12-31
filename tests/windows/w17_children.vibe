@@ -1,0 +1,653 @@
+; child programs: how waitpid tells their end; run and jobs_run in a program that has none of the numbers
+; 0, 1 and 2, or only some of them; a program stopped at its limit gives what it had written, many
+; times over; what can't be started, and why; the environment; a child that another thread waits for
+; as well; a program found through PATH, and one from the Microsoft Store
+; Each child is this program again
+; out: ended with 0: 0, with 7: 7, with 255: 255
+; out: killed 137, asked to end 143, a wild pointer 139
+; out: any child 5, no child -1, a number that is no child -1
+; out: wait4 before the end 0, after it 1 code 7, again -10
+; out: closed: none, jobs [0 o1] [e1] 5 [0 o2] [e2] 5 [0 o3] [e3] 5 run [0 o4] [e4] 5, numbers as before 1
+; out: closed: 0, jobs [0 o1] [e1] 5 [0 o2] [e2] 5 [0 o3] [e3] 5 run [0 o4] [e4] 5, numbers as before 1
+; out: closed: 1, jobs [0 o1] [e1] 5 [0 o2] [e2] 5 [0 o3] [e3] 5 run [0 o4] [e4] 5, numbers as before 1
+; out: closed: 0 1, jobs [0 o1] [e1] 5 [0 o2] [e2] 5 [0 o3] [e3] 5 run [0 o4] [e4] 5, numbers as before 1
+; out: closed: 2, jobs [0 o1] [e1] 5 [0 o2] [e2] 5 [0 o3] [e3] 5 run [0 o4] [e4] 5, numbers as before 1
+; out: closed: 0 2, jobs [0 o1] [e1] 5 [0 o2] [e2] 5 [0 o3] [e3] 5 run [0 o4] [e4] 5, numbers as before 1
+; out: closed: 1 2, jobs [0 o1] [e1] 5 [0 o2] [e2] 5 [0 o3] [e3] 5 run [0 o4] [e4] 5, numbers as before 1
+; out: closed: 0 1 2, jobs [0 o1] [e1] 5 [0 o2] [e2] 5 [0 o3] [e3] 5 run [0 o4] [e4] 5, numbers as before 1
+; out: of 20 runs, timed out 20, errors 0
+; out: 16 jobs at once, timed out 16
+; out: what a stopped program had written: here
+; out: children left behind 0
+; out: argument with a NUL -22, job -22
+; out: environment with a NUL -22
+; out: folder too long -36, no such folder -2, a file -20
+; out: empty name -2, no name -22
+; out: name too long -36
+; out: environment A=1|B=two|
+; out: pr_find found 1, with a folder -2, missing -2
+; out: run finds a name in this program's own PATH 7, and not elsewhere -2
+; out: % in the path of a .bat -22, of a .cmd -22, without one 4
+; out: another thread waits for any child: 20 runs, 0 wrong
+; out: a child that is taken away from run: at once 7 [early late], later 7 [early late]
+; out: a child that is taken away from boxrun: at once early late 7, later early late 7
+; out: two threads wait for any child while one still runs: 5000 ended, told of 5000, no children 0
+; out: kills of a child that another thread forgets, 20000 or 10 s of them: hit another program 0
+; out: a file as for a program of the Store: a plain file 1, listed as f 1, found by pr_find 1, removed 1
+; or: a file as for a program of the Store: not tried, this user can't make one
+; out: winget, a program of the Store, is there for run 1
+; or: winget, a program of the Store: not tried, it isn't installed here
+; exit: 0
+<<"jobs.vibe"
+<<"boxrun.vibe"
+<<"heap.vibe"
+<<"help.vibe"
+
+@< "kernel32" DeviceIoControl (s64, u32, *u8, u32, *u8, u32, *u32, s64) s32
+
+$~ zero s64 = 0
+
+; ---- the children -----------------------------------------------------------------------
+
+@ child () s64 {
+  $ what %Str = arg(1)
+  ? what == "end" {
+    ^ nat(arg(2))
+  }
+  ? what == "nap" {
+    nap(600000)                    ; longer than any test: when it ends, somebody has stopped it
+  }
+  ? what == "wild" {
+    $ p *s64 = *s64(zero + 8)
+    p' = 1
+  }
+  ? what == "soon" {
+    nap(300)
+    ^ 7
+  }
+  ? what == "echo" {
+    ; how much there is to read, then a line on each output
+    $~ t [100]u8
+    \print("{} o{}\n", rd(0, &t[0], 100), arg(2))
+    \eprint("e{}\n", arg(2))
+    ^ 5
+  }
+  ? what == "path" {
+    $~ a [3]%Str = ["own w17", "end", "7"]
+    pn(outcome(run(&a[0], 3, 60000)))
+  }
+  ? what == "talks" {
+    ps("early ")
+    nap(700)
+    ps("late")
+    nap(300)
+    ^ 7
+  }
+  ? what == "here" {
+    ps("here")
+    nap(600000)
+  }
+  ? what == "env" {
+    $~ i s64 = 0
+    * envp(i) != *u8(0) {
+      $ s %Str = %Str{ p: envp(i), n: ln(envp(i)) }
+      ; Windows programs need SYSTEMROOT, so it is there always; Wine adds more for itself
+      ? sstarts(s, "A=") || sstarts(s, "B=") {
+        \print("{}|", s)
+      } : ? on_arm() && (s == "PROCESSOR_ARCHITECTURE=AMD64") {
+        ; Windows on ARM gives this to every x64 program, whatever environment it was started with
+      } : ? !sstarts(s, "SYSTEM") && !sstarts(s, "System") && !sstarts(s, "WINE") {
+        \print("[{}]", s)
+      }
+      i += 1
+    }
+  }
+  ? what == "closed" {
+    ^ closed(nat(arg(2)))
+  }
+  ^ 0
+}
+
+; ---- waitpid -----------------------------------------------------------------------------------
+
+; start this program with two arguments; its number
+@ start (what %Str, more %Str) s64 {
+  $~ a [3]%Str = [me(), what, more]
+  $~ c %Cmd = %Cmd{ argv: &a[0], nargv: 3, envs: *%Str(0), nenvs: 0, cwd: "", timeout_ms: 0 }
+  ^ pr_launch(&c, pr_give_nul(), pr_give_fd(1), pr_give_fd(2), *%WinLimits(0))
+}
+
+@ ended (what %Str, sig s64) s64 {
+  $ k s64 = start(what, "")
+  ? sig != 0 {
+    \62(k, sig)
+  }
+  ^ waitpid(k)
+}
+
+@ how_long (k s64, flags s64) %Waited {
+  ?? wait4(k, flags) {
+    |Ok(w) {
+      ^ w
+    }
+    |Err(e) {
+      ^ %Waited{ done: 1, code: e, sig: 0, user_ns: 0, sys_ns: 0, maxrss_kb: 0 }
+    }
+  }
+}
+
+@ waits () v {
+  $ e0 s64 = waitpid(start("end", "0"))
+  $ e7 s64 = waitpid(start("end", "7"))
+  \print("ended with 0: {}, with 7: {}, with 255: {}\n", e0, e7, waitpid(start("end", "255")))
+  $ k9 s64 = ended("nap", 9)
+  $ k15 s64 = ended("nap", 15)
+  \print("killed {}, asked to end {}, a wild pointer {}\n", k9, k15, ended("wild", 0))
+  start("end", "5")
+  $ any s64 = waitpid(-1)
+  $ none s64 = waitpid(-1)
+  \print("any child {}, no child {}, a number that is no child {}\n", any, none, waitpid(pid()))
+  $ k s64 = start("soon", "")
+  $ early %Waited = how_long(k, 1)
+  $ late %Waited = how_long(k, 0)
+  \print("wait4 before the end {}, after it {} code {}, again {}\n", early.done, late.done, late.code, how_long(k, 0).code)
+}
+
+; ---- without 0, 1 and 2 ----------------------------------------------------------------------------
+
+@ add (b *%Buf, out %Str, errs %Str, code s64) v {
+  bps(b, \fmt(" [{}] [{}] {}", strim(out), strim(errs), code))
+}
+
+; which of the numbers 0 to 40 are open, one bit for each
+@ open_now () s64 {
+  $~ m s64 = 0
+  * n 0 41 {
+    ? \72(n, 1, 0) >= 0 {
+      m |= (1 << n)
+    }
+  }
+  ^ m
+}
+
+@ closed (mask s64) s64 {
+  ; the way out, with a number that is in nobody's way
+  $ out s64 = \72(1, 1030, 100)
+  $~ b %Buf = bnew()
+  bps(&b, "closed:")
+  ? mask == 0 {
+    bps(&b, " none")
+  }
+  * i 0 3 {
+    ? ((mask >> i) & 1) == 1 {
+      bps(&b, \fmt(" {}", i))
+      fc(i)
+    }
+  }
+  $ before s64 = open_now()
+  $~ w [12]%Str
+  $~ jobs [4]%Cmd
+  $~ res [3]%JobRes
+  * i 0 4 {
+    w[i * 3] = me()
+    w[(i * 3) + 1] = "echo"
+    w[(i * 3) + 2] = \fmt("{}", i + 1)
+    jobs[i] = %Cmd{ argv: &w[i * 3], nargv: 3, cwd: "", envs: *%Str(0), nenvs: 0, timeout_ms: 60000 }
+  }
+  bps(&b, ", jobs")
+  err(jobs_run(&jobs[0], 3, 2, &res[0]))
+  * i 0 3 {
+    add(&b, res[i].out, res[i].errs, res[i].code + res[i].spawn_err)
+  }
+  bps(&b, " run")
+  ?? pspawn(jobs[3]) {
+    |Ok(r) {
+      add(&b, r.out, r.err, r.code)
+    }
+    |Err(e) {
+      add(&b, "", "", e)
+    }
+  }
+  bps(&b, \fmt(", numbers as before {}\n", open_now() == before))
+  \1(out, b.p, b.n)
+  ^ 0
+}
+
+; ---- limits ----------------------------------------------------------------------------------------------
+
+@ limits () v {
+  $~ a [2]%Str = [me(), "nap"]
+  $~ timed s64 = 0
+  $~ errors s64 = 0
+  * i 0 20 {
+    ?? run(&a[0], 2, 20) {
+      |Ok(r) {
+        timed += s64(r.timed_out && (r.sig == 9))
+      }
+      |Err(e) {
+        errors += 1
+      }
+    }
+  }
+  \print("of 20 runs, timed out {}, errors {}\n", timed, errors)
+  $~ jobs [16]%Cmd
+  $~ res [16]%JobRes
+  * i 0 16 {
+    jobs[i] = %Cmd{ argv: &a[0], nargv: 2, envs: *%Str(0), nenvs: 0, cwd: "", timeout_ms: 200 }
+  }
+  timed = 0
+  err(jobs_run(&jobs[0], 16, 16, &res[0]))
+  * i 0 16 {
+    timed += s64(res[i].timed_out && (res[i].sig == 9) && (res[i].spawn_err == 0))
+  }
+  \print("16 jobs at once, timed out {}\n", timed)
+  a[1] = "here"
+  ; time enough to start and write, on a busy computer too
+  ?? run(&a[0], 2, 3000) {
+    |Ok(r) {
+      \print("what a stopped program had written: {}\n", r.out)
+    }
+    |Err(e) {
+      \print("what a stopped program had written: {}\n", e)
+    }
+  }
+  \print("children left behind {}\n", \61(-1, 0, 1, 0) != -10)
+}
+
+; ---- what can't be started, and the environment -----------------------------------------------------------
+
+@ cmd (a *%Str, n s64) %Cmd {
+  ^ %Cmd{ argv: a, nargv: n, envs: *%Str(0), nenvs: 0, cwd: "", timeout_ms: 60000 }
+}
+
+@ refused () %Res<s64, s64> {
+  $~ n [2]%Str = [me(), "wri\0te"]
+  $~ job %Cmd = cmd(&n[0], 2)
+  $~ res %JobRes
+  err(jobs_run(&job, 1, 1, &res))
+  \print("argument with a NUL {}, job {}\n", err(pspawn(job)), res.spawn_err)
+  $~ ev [2]%Str = ["A=1", "B=\0two"]
+  $~ s [2]%Str = [me(), "env"]
+  $~ ce %Cmd = cmd(&s[0], 2)
+  ce.envs = &ev[0]
+  ce.nenvs = 2
+  \print("environment with a NUL {}\n", err(pspawn(ce)))
+  $~ cc %Cmd = cmd(&s[0], 2)
+  $ far *u8 = new(5000)
+  set(far, `x, 5000)
+  cc.cwd = %Str{ p: far, n: 5000 }
+  $ e1 s64 = err(pspawn(cc))
+  cc.cwd = pjoin(tmp_root(), "no such folder of w17")
+  $ e2 s64 = err(pspawn(cc))
+  cc.cwd = me()
+  \print("folder too long {}, no such folder {}, a file {}\n", e1, e2, err(pspawn(cc)))
+  $~ none [1]%Str = [""]
+  $ e3 s64 = err(pspawn(cmd(&none[0], 1)))
+  \print("empty name {}, no name {}\n", e3, err(pspawn(cmd(&none[0], 0))))
+  none[0] = %Str{ p: far, n: 5000 }
+  \print("name too long {}\n", err(pspawn(cmd(&none[0], 1))))
+  ev[1] = "B=two"
+  $ r %Run = pspawn(ce)!
+  \print("environment {}\n", r.out)
+
+  ; for a program that looks for one by itself
+  $ dir %Str = tmpdir("vibe-w17")!
+  ~ rmtree(dir)
+  err(write_file(pjoin(dir, "tool of w17.exe"), "x"))
+  $ way %Str = \fmt("C:/no/such/folder;{};", dir)
+  $~ found b = 0
+  ?? pr_find("tool of w17", way) {
+    |Ok(p) {
+      found = exists(p) && (base(p) == "tool of w17.exe")
+    }
+    |Err(e) {
+    }
+  }
+  \print("pr_find found {}, with a folder {}, missing {}\n", found, err(pr_find("./tool of w17", way)), err(pr_find("no such tool", way)))
+  ^ %Res|Ok(0)
+}
+
+; ---- PATH, and % in a path -----------------------------------------------------------------------------
+
+; the exit code, or the error; 1000 more when it was stopped at its limit
+@ outcome (r %Res<%Run, s64>) s64 {
+  ?? r {
+    |Ok(x) {
+      ^ x.code + (s64(x.timed_out) * 1000)
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+}
+
+; what the child "path" says when its PATH is this
+@ by_path (way %Str) %Res<%Str, s64> {
+  $~ a [2]%Str = [me(), "path"]
+  $~ ev [1]%Str = [\fmt("PATH={}", way)]
+  $~ c %Cmd = cmd(&a[0], 2)
+  c.envs = &ev[0]
+  c.nenvs = 1
+  $ r %Run = pspawn(c)!
+  ^ %Res|Ok(r.out)
+}
+
+@ script (path %Str) s64 {
+  $~ a [1]%Str = [path]
+  $~ ev [1]%Str = ["WHERE=other"]
+  $~ c %Cmd = cmd(&a[0], 1)
+  c.envs = &ev[0]
+  c.nenvs = 1
+  ^ outcome(pspawn(c))
+}
+
+@ paths () %Res<s64, s64> {
+  $ dir %Str = tmpdir("vibe-w17")!
+  ~ rmtree(dir)
+  write_file(pjoin(dir, "own w17.exe"), read_file(me())!)!
+  $ there %Str = by_path(\fmt("C:/no/such/folder;{}", dir))!
+  \print("run finds a name in this program's own PATH {}, and not elsewhere {}\n", there, by_path("C:/no/such/folder")!)
+  ; cmd.exe would run the one in the folder "other"
+  $ odd %Str = pjoin(dir, "%WHERE%")
+  $ other %Str = pjoin(dir, "other")
+  mkdirp(odd)!
+  mkdirp(other)!
+  write_file(pjoin(odd, "x.bat"), "@exit 3\r\n")!
+  write_file(pjoin(odd, "x.cmd"), "@exit 3\r\n")!
+  write_file(pjoin(other, "x.bat"), "@exit 4\r\n")!
+  write_file(pjoin(other, "x.cmd"), "@exit 4\r\n")!
+  $ b s64 = script(pjoin(odd, "x.bat"))
+  \print("% in the path of a .bat {}, of a .cmd {}, without one {}\n", b, script(pjoin(odd, "x.cmd")), script(pjoin(other, "x.bat")))
+  ^ %Res|Ok(0)
+}
+
+; ---- a child that another thread waits for as well -------------------------------------------------------
+
+$~ enough s64 = 0
+
+@ waits_for_any (arg s64) v {
+  * \load(&enough) == 0 {
+    \61(-1, 0, 1, 0)
+    \24()
+  }
+}
+
+; take the first child there is, as a wait in another thread would, but while it still runs: as soon as it can
+; be seen, or after ms, when it is waited for. Its handles are closed
+@ takes (ms s64) v {
+  $~ k %WinKid
+  * (k.pid == 0) && (\load(&enough) == 0) {
+    k = __w_kid(\load(&__w_kids[0].pid), 0)
+    \24()
+  }
+  ? ms > 0 {
+    nap(ms)
+  }
+  k = __w_kid(k.pid, 1)
+  ? k.pid != 0 {
+    __w_kid_close(&k)
+  }
+}
+
+@ stolen () v {
+  $~ a [3]%Str = [me(), "end", "7"]
+  $~ t *%Thread = spawn(@waits_for_any, 0)
+  $~ wrong s64 = 0
+  * i 0 20 {
+    wrong += s64(outcome(run(&a[0], 3, 20000)) != 7)
+  }
+  \store(&enough, 1)
+  join(t)
+  \print("another thread waits for any child: 20 runs, {} wrong\n", wrong)
+
+  a[1] = "talks"
+  ps("a child that is taken away from run: at once")
+  taken_run(&a[0], 0)
+  ps(", later")
+  taken_run(&a[0], 200)
+  nl()
+  ps("a child that is taken away from boxrun: at once ")
+  taken_box(&a[0], 0)
+  ps(", later ")
+  taken_box(&a[0], 200)
+  nl()
+}
+
+@ taken_run (a *%Str, ms s64) v {
+  \store(&enough, 0)
+  $ t *%Thread = spawn(@takes, ms)
+  ?? run(a, 2, 20000) {
+    |Ok(r) {
+      \print(" {} [{}]", r.code + (s64(r.timed_out) * 1000), r.out)
+    }
+    |Err(e) {
+      \print(" {}", e)
+    }
+  }
+  \store(&enough, 1)
+  join(t)
+}
+
+@ taken_box (a *%Str, ms s64) v {
+  \store(&enough, 0)
+  $ t *%Thread = spawn(@takes, ms)
+  $~ x %Box = box(a, 2)
+  x.secs = 20
+  ?? boxrun(&x) {
+    |Ok(r) {
+      \print(" {}", r.code + (r.sig * 1000))
+    }
+    |Err(e) {
+      \print(" {}", e)
+    }
+  }
+  \store(&enough, 1)
+  join(t)
+}
+
+; Many children in a short time: each is one more handle for a program that has ended, with a number that
+; Windows gives to no program
+$$ NO_PID s64 = 0x70000001
+
+@ again (h s64) s64 {
+  $~ out s64 = 0
+  DuplicateHandle(-1, h, -1, &out, 0, 0, 2)
+  ^ out
+}
+
+; a handle for a child that has ended and is waited for
+@ ended_one () s64 {
+  $ k s64 = start("end", "0")
+  $~ h s64 = 0
+  __w_kid_hold(k, &h)
+  waitpid(k)
+  ^ h
+}
+
+$~ told s64 = 0
+$~ said_none s64 = 0
+
+@ counts_ended (arg s64) v {
+  * \load(&enough) == 0 {
+    $ r s64 = \61(-1, 0, 1, 0)
+    ? r > 0 {
+      \xadd(&told, 1)
+    } : ? r == -10 {
+      \xadd(&said_none, 1)
+    }
+  }
+}
+
+@ two_wait () v {
+  $ long s64 = start("nap", "")
+  $ h s64 = ended_one()
+  \store(&enough, 0)
+  $ t *%Thread = spawn(@counts_ended, 0)
+  $ u *%Thread = spawn(@counts_ended, 0)
+  * i 0 5000 {
+    $ one s64 = again(h)
+    * !__w_kid_add(NO_PID + (i * 4), one, 0) {
+      \24()
+    }
+  }
+  $ limit s64 = now_ns() + 60000000000
+  * (\load(&told) < 5000) && (now_ns() < limit) {
+    nap(1)
+  }
+  \store(&enough, 1)
+  join(t)
+  join(u)
+  CloseHandle(h)
+  \print("two threads wait for any child while one still runs: 5000 ended, told of {}, no children {}\n", told, said_none)
+  \62(long, 9)
+  waitpid(long)
+}
+
+$~ killed s64 = 0
+
+@ kills (arg s64) v {
+  * \load(&enough) == 0 {
+    \62(NO_PID, 9)
+    \xadd(&killed, 1)
+    ; the other thread needs the lock too
+    * i 0 200 {
+      \pause()
+    }
+  }
+}
+
+; the number of a handle that is closed goes to the next one: here to one for a program that must stay
+@ kill_forgotten () v {
+  $ stays s64 = start("nap", "")
+  $~ other s64 = 0
+  __w_kid_hold(stays, &other)
+  $ h s64 = ended_one()
+  \store(&enough, 0)
+  $ t *%Thread = spawn(@kills, 0)
+  $ limit s64 = now_ns() + 10000000000
+  $~ i s64 = 0
+  ; a slow computer does fewer in that time, but 1000 in any case
+  * (i < 20000) && ((i < 1000) || (now_ns() < limit)) {
+    __w_kid_add(NO_PID, again(h), 0)
+    ; forget it at another moment of the kill each time
+    * j 0 ((i * 7) % 600) {
+      \pause()
+    }
+    $~ k %WinKid = __w_kid(NO_PID, 1)
+    __w_kid_close(&k)
+    $ next s64 = again(other)
+    ; until the kill that may have seen the old number is over
+    $ n s64 = \load(&killed)
+    * \load(&killed) < (n + 2) {
+      \pause()
+    }
+    CloseHandle(next)
+    i += 1
+  }
+  \store(&enough, 1)
+  join(t)
+  CloseHandle(h)
+  CloseHandle(other)
+  ? timing() {
+    \eprint("time: {} children forgotten, {} kills\n", i, killed)
+  }
+  ps("kills of a child that another thread forgets, 20000 or 10 s of them: ")
+  $ w %Waited = how_long(stays, 1)
+  ? !w.done || (w.sig == 9) {
+    \print("hit another program {}\n", w.done)
+  } : {
+    \print("the other program ended by itself with {} {}\n", w.code, w.sig)
+  }
+  \62(stays, 9)
+  waitpid(stays)
+}
+
+; ---- programs of the Microsoft Store -----------------------------------------------------------------------
+
+; Windows has a file of no bytes for each of them, with a mark that says which program it stands for: it
+; can be run, and not opened (error 1920). Everybody may make such a mark. 0, or what Windows says
+@ stands_for (path %Str) s64 {
+  $ w *u16 = __w_path(fs_cstr(path))
+  $ h s64 = CreateFileW(w, 0x40000000, WIN_SHARE, 0, 1, 0x02200000, 0)
+  __w_del(*u8(w))
+  ? h == -1 {
+    ^ s64(GetLastError())
+  }
+  $ text %Str = "Vibe.Test_0\0Vibe.Test_0!App\0C:\\no\\such\\program.exe\0000\0"
+  $~ b [200]u16
+  $ head *u32 = *u32(&b[0])
+  head[0] = 0x8000001B
+  head[2] = 3
+  b[2] = u16((text.n * 2) + 4)
+  $ n s64 = __w_to16(text.p, text.n, &b[6])
+  $~ got u32 = 0
+  $~ e s64 = 0
+  ? DeviceIoControl(h, 0x900A4, *u8(&b[0]), u32((n * 2) + 12), *u8(0), 0, &got, 0) == 0 {
+    e = s64(GetLastError())
+  }
+  CloseHandle(h)
+  ^ e
+}
+
+@ store () %Res<s64, s64> {
+  $ dir %Str = tmpdir("vibe-w17")!
+  ~ rmtree(dir)
+  $ path %Str = pjoin(dir, "store.exe")
+  $ e s64 = stands_for(path)
+  ? (e == 1314) || ((e != 0) && on_wine()) {
+    ; 1314: this user doesn't have the right to
+    ps("a file as for a program of the Store: not tried, this user can't make one\n")
+  } : ? e != 0 {
+    \print("a file as for a program of the Store: error {}\n", e)
+  } : {
+    $~ plain b = 0
+    ?? stat(path) {
+      |Ok(st) {
+        plain = ((st.mode & S_IFMT) == S_IFREG) && (st.size == 0) && exists(path)
+      }
+      |Err(e) {
+      }
+    }
+    $ l %Ents = ls(dir)!
+    $ listed b = (l.n == 1) && (l.p[0].kind == `f)
+    $ found b = err(pr_find("store", dir)) == 0
+    $ gone b = (err(unlink(path)) == 0) && (ls(dir)!.n == 0)
+    \print("a file as for a program of the Store: a plain file {}, listed as f {}, found by pr_find {}, removed {}\n", plain, listed, found, gone)
+  }
+  $ winget %Str = \fmt("{}/Microsoft/WindowsApps/winget.exe", env("LOCALAPPDATA"))
+  ? err(lstat(winget)) == -2 {
+    ps("winget, a program of the Store: not tried, it isn't installed here\n")
+  } : {
+    $~ a [2]%Str = [winget, "--version"]
+    \print("winget, a program of the Store, is there for run {}\n", err(run(&a[0], 2, 60000)) != -2)
+  }
+  ^ %Res|Ok(0)
+}
+
+@ show (r %Res<s64, s64>) v {
+  ?? r {
+    |Ok(n) {
+    }
+    |Err(e) {
+      \print("stopped with {}\n", e)
+    }
+  }
+}
+
+@! () s64 {
+  ? argc() > 1 {
+    ^ child()
+  }
+  waits()
+  * mask 0 8 {
+    waitpid(start("closed", \fmt("{}", mask)))
+  }
+  limits()
+  show(refused())
+  show(paths())
+  stolen()
+  two_wait()
+  kill_forgotten()
+  show(store())
+  ^ 0
+}

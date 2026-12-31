@@ -1,0 +1,209 @@
+; A print is never cut short: when the kernel takes only a part of the text, when a signal comes in
+; between, and when the other end reads slowly and the pipe is set not to wait, the rest still comes, in
+; order and once. A child prints into a pipe, and this program reads it slowly.
+; out: a pipe that does not wait: same text 1, asleep while it waits 1
+; out: stopped and continued: same text 1
+; out: signals in between: same text 1, signals came 1
+; out: full disk: goes on 1
+; out: closed output: goes on 1
+; out: reader gone, signal ignored: goes on 1
+; out: reader gone: ended by signal 13
+; exit: 0
+<<"heap.vibe"
+
+$$ LONG s64 = 20000                 ; more than the pipe holds, which is 4096 here
+
+$~ long_text %Str
+$~ want %Str                        ; what speak prints
+
+@ speak () v {
+  * i 0 24 {
+    ps(long_text)
+    pnl(i)
+    println("a short line")
+    pfl(f64(i) / 8.0, 3)
+    px(u64(i))
+    pc(`;)
+    nl()
+    pn(-i)
+    ps("")
+    pf(\fbits(0x7E37E43C8800759C), 2)
+    println(ssub(long_text, 7, 7 + (i * 7)))
+    println(ssub(long_text, 1, 9000))
+  }
+}
+
+; ---- signals ----------------------------------------------------------------------
+
+%SigAct { handler u64, flags u64, restorer u64, mask u64 }
+
+$ on_signal [16]u8 = [
+  0x48, 0xFF, 0x05, 0x39, 0, 0, 0, 0xC3,      ; inc qword [rip + 57]: the count, 64 bytes from here; ret
+  0xB8, 15, 0, 0, 0, 0x0F, 0x05, 0            ; mov eax, 15; syscall: back from the handler
+]
+
+; a signal every ms, and none restarts the write it interrupts; the count of them
+@ start_signals () *u64 {
+  $ code = *u8(\9(0, 4096, 7, 34, -1, 0))
+  cp(code, &on_signal[0], 16)
+  $~ act %SigAct
+  act.handler = u64(code)
+  act.flags = 0x04000000
+  act.restorer = u64(code + 8)
+  \13(14, &act, 0, 8)
+  $~ every [4]s64
+  every[1] = 1000
+  every[3] = 1000
+  \38(0, &every, 0)
+  ^ *u64(code + 64)
+}
+
+@ ignore_broken_pipe () v {
+  $~ act %SigAct
+  act.handler = 1
+  \13(13, &act, 0, 8)
+}
+
+; ---- the child and its reader ---------------------------------------------------------
+
+$$ NO_WAIT s64 = 0
+$$ STOPS   s64 = 1
+$$ SIGNALS s64 = 2
+
+$~ end_status s64 = 0
+$~ sleeps s64 = 0                   ; how often the child gave up the processor to wait
+
+@ await (kid s64) v {
+  $~ st s32 = 0
+  $~ use [20]s64
+  \61(kid, &st, 0, &use)
+  end_status = s64(st)
+  sleeps = use[16]
+}
+
+; the exit code, or -1
+@ code_of () s64 {
+  ? (end_status & 127) != 0 {
+    ^ -1
+  }
+  ^ end_status >> 8
+}
+
+@ slowly (how s64) b {
+  $~ ends [2]s32
+  \22(&ends)
+  \72(s64(ends[1]), 1031, 4096)
+  $ kid = fork()
+  ? kid == 0 {
+    fc(s64(ends[0]))
+    dup2(s64(ends[1]), 1)
+    ? how == NO_WAIT {
+      \72(1, 4, 2048)
+    }
+    ? how != SIGNALS {
+      speak()
+      ex(7)
+    }
+    $ count = start_signals()
+    speak()
+    ? \load(count) > 0 {
+      ex(7)
+    }
+    ex(1)
+  }
+  fc(s64(ends[1]))
+  $~ got = bnew()
+  $~ turn = 0
+  nap(200)
+  * 1 {
+    bneed(&got, 5000)
+    ; pieces that do not fit the pages of the pipe
+    $ n = rd(s64(ends[0]), got.p + got.n, 3001)
+    ? n <= 0 {
+      *<
+    }
+    got.n += n
+    ? (how == STOPS) && ((turn % 4) == 0) {
+      \62(kid, 19)
+      \62(kid, 18)
+    }
+    ? (turn % 32) == 0 {
+      nap(4)
+    }
+    turn += 1
+  }
+  fc(s64(ends[0]))
+  await(kid)
+  ^ (bstr(&got) == want) && (code_of() == 7)
+}
+
+; the text that speak prints into a file, which takes every write whole
+@ into_file () %Str {
+  $ fd = \319("speak".p, 0)
+  $ kid = fork()
+  ? kid == 0 {
+    dup2(fd, 1)
+    speak()
+    ex(0)
+  }
+  await(kid)
+  $~ got = bnew()
+  $ n = fsz(fd)
+  bneed(&got, n)
+  got.n = \17(fd, got.p, n, 0)
+  fc(fd)
+  ^ bstr(&got)
+}
+
+$$ FULL    s64 = 0
+$$ CLOSED  s64 = 1
+$$ IGNORED s64 = 2
+$$ GONE    s64 = 3
+
+; prints where nothing can be printed; the child ends with 7
+@ broken (how s64) v {
+  $~ ends [2]s32
+  \22(&ends)
+  fc(s64(ends[0]))
+  $ kid = fork()
+  ? kid == 0 {
+    dup2(s64(ends[1]), 1)
+    ? how == FULL {
+      dup2(fo("/dev/full".p, O_WRONLY, 0), 1)
+    } : ? how == CLOSED {
+      fc(1)
+    } : ? how == IGNORED {
+      ignore_broken_pipe()
+    }
+    speak()
+    ex(7)
+  }
+  fc(s64(ends[1]))
+  await(kid)
+}
+
+@! () s64 {
+  $~ o = bnew()
+  * i 0 LONG {
+    bpc(&o, u8(33 + ((i * 7) % 89)))
+  }
+  long_text = bstr(&o)
+  want = into_file()
+  ? want.n < (24 * 29000) {
+    ps("the text is too short\n")
+  }
+  $ first = slowly(NO_WAIT)
+  \print("a pipe that does not wait: same text {}, asleep while it waits {}\n", first, sleeps > 20)
+  \print("stopped and continued: same text {}\n", slowly(STOPS))
+  $ last = slowly(SIGNALS)
+  \print("signals in between: same text {}, signals came {}\n", last, code_of() == 7)
+  broken(FULL)
+  \print("full disk: goes on {}\n", code_of() == 7)
+  broken(CLOSED)
+  \print("closed output: goes on {}\n", code_of() == 7)
+  broken(IGNORED)
+  \print("reader gone, signal ignored: goes on {}\n", code_of() == 7)
+  broken(GONE)
+  \print("reader gone: ended by signal {}\n", end_status & 127)
+  ^ 0
+}

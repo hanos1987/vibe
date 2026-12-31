@@ -1,0 +1,5 @@
+; err: -129 does not fit in u8
+@! () s64 {
+  $ x u8 = -129
+  ^ s64(x)
+}

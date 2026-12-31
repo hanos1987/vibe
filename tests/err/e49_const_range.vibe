@@ -1,0 +1,5 @@
+; err: 300 does not fit in u8
+$$ A u8 = 300
+@! () s64 {
+  ^ 0
+}

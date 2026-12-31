@@ -11,6 +11,7 @@
 ;   fe_collect(f)                            Front.collect
 ; The decls dump (the --dump=decls check) is in dump_decls.vibe.
 
+<<"deep.vibe"
 <<"ast.vibe"
 <<"num.vibe"
 <<"types.vibe"
@@ -55,7 +56,7 @@
 %OptScr { dc %Vec<s64>, dv %Vec<s64>, uc %Vec<s64>, uv %Vec<s64>, cv %Vec<s64>, mt %Vec<s64>, has %Vec<s64>, dbase %Vec<s64>, dk %Vec<s64>, shas %Vec<s64>, sbase %Vec<s64>, sk %Vec<s64>, ihas %Vec<s64>, ibase %Vec<s64>, ii %Vec<s64>, ik %Vec<s64>, avx %Vec<s64>, head %Vec<s64> }
 
 ; the state of the front end
-%Front { srcs %SMap<%Str>, ast *%Ast, tys %Vec<%Ty>, prims %SMap<s64>, types %OMap<s64>, ttypes %OMap<%Decl>, tfns %OMap<%Decl>, fns %OMap<s64>, globals %OMap<%Glob>, constants %OMap<%Const>, fconsts %OMap<f64>, startup %Vec<%Reloc>, relocs %Vec<%Reloc>, pglobals %OMap<%PGlob>, externs %OMap<%Ext>, rodata %Vec<%Blob>, strn s64, namespaces %SMap<s64>, seen %SMap<s64>, decls %Vec<%Decl>, tbind %SMap<s64>, file %Str, incs %Vec<%Str>, root %Str, str_t s64, scopes %Vec<%Scope>, json s64, ivs %Vec<%IV>, bigs %Vec<%Big>, strs %Vec<%Str>, litems %Vec<s64>, lstart %Vec<s64>, llen %Vec<s64>, ins %Vec<%Ins>, slots %Vec<%ISlot>, vfl %Vec<s64>, vvt %Vec<s64>, funcs %Vec<%IFn>, ents %Vec<%Binding>, wide b, entry s64, check b, cur_name %Str, cur_ret s64, cur_sret s64, cur_sret_on b, cur_pars %Vec<%Par>, cur_vbase s64, cur_sbase s64, cur_nlab s64, cur_calls b, cur_i0 s64, cur_scope s64, cur_loops %Vec<%Loop>, cur_taken %SMap<s64>, lowering b, dead b, errmsg %Str, errs %Vec<%Str>, pend %Vec<%Pend>, ninst s64, dl %Vec<s64>, dsc %Vec<s64>, dn s64, osc %OptScr, shader b, binds %OMap<s64>, bfmt %OMap<%Str>, shc %OMap<%ShC>, shcpu b, shwgsl b, shrefs %SMap<s64>, shnot %Str, shfn %SMap<s64>, cur_shf b, os s64 }
+%Front { srcs %SMap<%Str>, ast *%Ast, tys %Vec<%Ty>, prims %SMap<s64>, types %OMap<s64>, ttypes %OMap<%Decl>, tfns %OMap<%Decl>, fns %OMap<s64>, globals %OMap<%Glob>, constants %OMap<%Const>, fconsts %OMap<f64>, startup %Vec<%Reloc>, relocs %Vec<%Reloc>, pglobals %OMap<%PGlob>, externs %OMap<%Ext>, rodata %Vec<%Blob>, strn s64, namespaces %SMap<s64>, seen %SMap<s64>, decls %Vec<%Decl>, tbind %SMap<s64>, file %Str, incs %Vec<%Str>, root %Str, str_t s64, scopes %Vec<%Scope>, json s64, ivs %Vec<%IV>, bigs %Vec<%Big>, strs %Vec<%Str>, litems %Vec<s64>, lstart %Vec<s64>, llen %Vec<s64>, ins %Vec<%Ins>, slots %Vec<%ISlot>, vfl %Vec<s64>, vvt %Vec<s64>, funcs %Vec<%IFn>, ents %Vec<%Binding>, wide b, entry s64, exit_done b, check b, cur_name %Str, cur_ret s64, cur_sret s64, cur_sret_on b, cur_pars %Vec<%Par>, cur_vbase s64, cur_sbase s64, cur_nlab s64, cur_calls b, cur_i0 s64, cur_scope s64, cur_loops %Vec<%Loop>, cur_taken %SMap<s64>, lowering b, dead b, errmsg %Str, errs %Vec<%Str>, pend %Vec<%Pend>, ninst s64, dl %Vec<s64>, dsc %Vec<s64>, dn s64, osc %OptScr, shader b, binds %OMap<s64>, bfmt %OMap<%Str>, shc %OMap<%ShC>, shcpu b, shwgsl b, shrefs %SMap<s64>, shnot %Str, shfn %SMap<s64>, cur_shf b, os s64 }
 
 ; a constant result: ok is 0 for Python's None; isf: a float (fv), else an integer (v)
 %CV { ok b, isf b, v %Big, fv f64 }
@@ -72,7 +73,7 @@
 
 ; the state, with the primitive types made (Front.__init__)
 @ fe_new (ast *%Ast, incs %Vec<%Str>, root %Str, json s64) %Front {
-  $~ f %Front = %Front{ srcs: smnew<%Str>(), ast: ast, tys: ty_pool(), prims: smnew<s64>(), types: omnew<s64>(), ttypes: omnew<%Decl>(), tfns: omnew<%Decl>(), fns: omnew<s64>(), globals: omnew<%Glob>(), constants: omnew<%Const>(), fconsts: omnew<f64>(), startup: vnew<%Reloc>(), relocs: vnew<%Reloc>(), pglobals: omnew<%PGlob>(), externs: omnew<%Ext>(), rodata: vnew<%Blob>(), strn: 0, namespaces: smnew<s64>(), seen: smnew<s64>(), decls: vnew<%Decl>(), tbind: smnew<s64>(), file: "", incs: incs, root: root, str_t: -1, scopes: vnew<%Scope>(), json: json, ivs: vnew<%IV>(), bigs: vnew<%Big>(), strs: vnew<%Str>(), litems: vnew<s64>(), lstart: vnew<s64>(), llen: vnew<s64>(), ins: vnew<%Ins>(), slots: vnew<%ISlot>(), vfl: vnew<s64>(), vvt: vnew<s64>(), funcs: vnew<%IFn>(), ents: vnew<%Binding>(), wide: 0, entry: -1, check: 0, cur_name: "", cur_ret: -1, cur_sret: -1, cur_sret_on: 0, cur_pars: vnew<%Par>(), cur_vbase: 0, cur_sbase: 0, cur_nlab: 0, cur_calls: 0, cur_i0: 0, cur_scope: -1, cur_loops: vnew<%Loop>(), cur_taken: smnew<s64>(), lowering: 0, dead: 0, errmsg: "", errs: vnew<%Str>(), pend: vnew<%Pend>(), ninst: 0, dl: vnew<s64>(), dsc: vnew<s64>(), dn: 1, osc: optscr_new(), shader: 0, binds: omnew<s64>(), bfmt: omnew<%Str>(), shc: omnew<%ShC>(), shcpu: 0, shwgsl: 0, shrefs: smnew<s64>(), shnot: "", shfn: smnew<s64>(), cur_shf: 0, os: target_os }
+  $~ f %Front = %Front{ srcs: smnew<%Str>(), ast: ast, tys: ty_pool(), prims: smnew<s64>(), types: omnew<s64>(), ttypes: omnew<%Decl>(), tfns: omnew<%Decl>(), fns: omnew<s64>(), globals: omnew<%Glob>(), constants: omnew<%Const>(), fconsts: omnew<f64>(), startup: vnew<%Reloc>(), relocs: vnew<%Reloc>(), pglobals: omnew<%PGlob>(), externs: omnew<%Ext>(), rodata: vnew<%Blob>(), strn: 0, namespaces: smnew<s64>(), seen: smnew<s64>(), decls: vnew<%Decl>(), tbind: smnew<s64>(), file: "", incs: incs, root: root, str_t: -1, scopes: vnew<%Scope>(), json: json, ivs: vnew<%IV>(), bigs: vnew<%Big>(), strs: vnew<%Str>(), litems: vnew<s64>(), lstart: vnew<s64>(), llen: vnew<s64>(), ins: vnew<%Ins>(), slots: vnew<%ISlot>(), vfl: vnew<s64>(), vvt: vnew<s64>(), funcs: vnew<%IFn>(), ents: vnew<%Binding>(), wide: 0, entry: -1, exit_done: 0, check: 0, cur_name: "", cur_ret: -1, cur_sret: -1, cur_sret_on: 0, cur_pars: vnew<%Par>(), cur_vbase: 0, cur_sbase: 0, cur_nlab: 0, cur_calls: 0, cur_i0: 0, cur_scope: -1, cur_loops: vnew<%Loop>(), cur_taken: smnew<s64>(), lowering: 0, dead: 0, errmsg: "", errs: vnew<%Str>(), pend: vnew<%Pend>(), ninst: 0, dl: vnew<s64>(), dsc: vnew<s64>(), dn: 1, osc: optscr_new(), shader: 0, binds: omnew<s64>(), bfmt: omnew<%Str>(), shc: omnew<%ShC>(), shcpu: 0, shwgsl: 0, shrefs: smnew<s64>(), shnot: "", shfn: smnew<s64>(), cur_shf: 0, os: target_os }
   fe_prims(&f)
   fe_builtins(&f)
   ^ f
@@ -149,6 +150,21 @@
       ^ 1
     }
     ? (k == K_INTRINSIC) && word_in(fstr(a, n, "name"), SH_INTR) {
+      ^ 1
+    }
+  }
+  ^ 0
+}
+
+; does the program have anything that only a shader has: an entry, a binding, a shader type or a constructor. One
+; that uses \min or \select and nothing of these is an ordinary program
+@ shader_parts (a *%Ast) b {
+  * n 0 a.nodes.n {
+    $ k s64 = a.nodes.p[n].kind
+    ? (k == K_ENTRY) || (k == K_BINDING) || (k == K_CASTN) || (k == K_INTRT) {
+      ^ 1
+    }
+    ? (k == K_TNAME) && word_in(fstr(a, n, "name"), SH_NAMES) {
       ^ 1
     }
   }
@@ -259,7 +275,7 @@
   ^ bstr(&o)
 }
 
-; more for that line when the library folder, the last one searched, isn't there at all
+; more for a line about a missing file when the library folder, the last one searched, isn't there at all
 @ no_lib_text (f *%Front) %Str {
   ? (f.incs.n == 0) || sc_isdir(f.incs.p[f.incs.n - 1]) {
     ^ ""
@@ -315,7 +331,7 @@
         smset(&f.srcs, path, src_norm(raw))
       }
       |Err(e) {
-        \eprint("vibec: cannot read: {}\n", path)
+        \eprint("vibec: cannot read: {}{}\n", path, no_lib_text(f))
         ex(1)
       }
     }
@@ -332,6 +348,7 @@
 ; namespace this file is loaded under. grp and ingrp: the list to append to when the file is
 ; part of a namespace (the decls are then renamed by the caller), else f.decls.
 @ fe_load (f *%Front, path0 %Str, ns %Str, hasns b, grp *%Vec<%Decl>, ingrp b) v {
+  deep_here()
   $ path %Str = sc_abs(path0)
   $ key %Str = load_key(path, ns, hasns)
   ? smhas(&f.seen, key) {
@@ -341,6 +358,8 @@
   $ text %Str = front_read(f, path)
   $ here %Str = dirname(path)
   $ bname %Str = base(path)
+  $ was %Str = f.file
+  f.file = bname   ; for a "nested too deep" while it is loaded
   $~ seen2 %SMap<s64> = smnew<s64>()
   $~ gen %SMap<s64> = smnew<s64>()
   sc_generics(path, f.incs, &seen2, &gen, &f.srcs)
@@ -393,10 +412,16 @@
         }
         $~ names %SMap<s64> = smnew<s64>()
         nm_declared(a, &only, &names)
-        nm_prefix(a, &only, nsn, &names)
+        ; one by one, so that a "nested too deep" there names the file of the declaration
+        $~ one %Vec<s64> = vnew<s64>()
+        vpush(&one, 0)
         * k 0 g.n {
+          f.file = g.p[k].file
+          one.p[0] = g.p[k].node
+          nm_prefix(a, &one, nsn, &names)
           vpush(&f.decls, g.p[k])
         }
+        f.file = bname
       } : {
         fe_load(f, c, ns, hasns, grp, ingrp)
       }
@@ -406,6 +431,7 @@
       vpush(&f.decls, %Decl{ file: bname, node: n })
     }
   }
+  f.file = was
   ^
 }
 
@@ -522,6 +548,7 @@
 
 ; the type a type node stands for (Front.resolve)
 @ fe_resolve (f *%Front, t s64) s64 {
+  deep_node(f.ast, t)
   $ a *%Ast = f.ast
   $ k s64 = a.nodes.p[t].kind
   ? k == K_TNAME {
@@ -703,6 +730,7 @@
 ; match a parameter's type syntax against an argument's type, recording what each type
 ; parameter must be (Front.unify)
 @ fe_unify (f *%Front, node s64, tast s64, ty s64, tparams *%Vec<%Str>, bind *%SMap<s64>) v {
+  deep_node(f.ast, node)
   $ a *%Ast = f.ast
   $ k s64 = a.nodes.p[tast].kind
   $ tk s64 = f.tys.p[ty].k
@@ -744,6 +772,7 @@
 
 ; can the size of the type node t be taken now (Front.type_ready)
 @ fe_ready (f *%Front, t s64) b {
+  deep_here()
   $ a *%Ast = f.ast
   $ k s64 = a.nodes.p[t].kind
   ? (k == K_TFN) || (k == K_TPTR) {
@@ -791,6 +820,7 @@
 ; does evaluating expression e have an effect: a call, a syscall, an intrinsic or a try, at
 ; any depth through a node or a list of nodes (has_side_effects; tuples are not looked into)
 @ has_side_effects (a *%Ast, n s64) b {
+  deep_node(a, n)
   $ k s64 = a.nodes.p[n].kind
   ? (k == K_CALL) || (k == K_CALLP) || (k == K_SYSCALL) || (k == K_INTRINSIC) || (k == K_INTRT) || (k == K_TRY) {
     ^ 1
@@ -843,6 +873,7 @@
 
 ; the constant float of e, or none (Front.const_float)
 @ fe_cfloat (f *%Front, e s64) %FV {
+  deep_node(f.ast, e)
   $ a *%Ast = f.ast
   $ k s64 = a.nodes.p[e].kind
   $~ none %FV = %FV{ ok: 0, v: 0.0 }
@@ -924,6 +955,7 @@
 
 ; the integer value of e, or none (Front.const_eval)
 @ fe_ceval (f *%Front, e s64) %CV {
+  deep_node(f.ast, e)
   $ a *%Ast = f.ast
   $ k s64 = a.nodes.p[e].kind
   $~ none %CV = %CV{ ok: 0, isf: 0, v: bg_zero(), fv: 0.0 }
@@ -1106,6 +1138,49 @@
   ^ ""
 }
 
+; can a constant of the integer, bool or pointer type ty have the value v: a bool 0 or 1, any other from
+; -(2**(bits-1)) to the largest value of the type. A negative number for an unsigned type stands for its
+; bits (fe_wrap): -1 is the largest value.
+@ fe_fits (f *%Front, v *%Big, ty s64) b {
+  $ bits s64 = 8 * f.tys.p[ty].size
+  $~ lo %Big = bg_pow2(bits - 1)
+  lo = bg_neg(&lo)
+  $~ hi %Big = bg_pow2(bits)
+  ? f.tys.p[ty].k == TY_BOOL {
+    lo = bg_zero()
+    hi = bg_s64(2)
+  } : ? (f.tys.p[ty].k == TY_INT) && f.tys.p[ty].signed {
+    hi = bg_pow2(bits - 1)
+  }
+  ^ (bg_cmp(v, &lo) >= 0) && (bg_cmp(v, &hi) < 0)
+}
+
+; the value that a constant of type ty has when it is given as v, which fits
+@ fe_wrap (f *%Front, v *%Big, ty s64) %Big {
+  $ zero %Big = bg_zero()
+  ? (bg_cmp(v, &zero) >= 0) || ((f.tys.p[ty].k == TY_INT) && f.tys.p[ty].signed) {
+    ^ v'
+  }
+  $ top %Big = bg_pow2(8 * f.tys.p[ty].size)
+  ^ bg_add(v, &top)
+}
+
+; two parameters of the function decl d with one name: reports it, and gives 1
+@ fe_pars_twice (f *%Front, d s64) b {
+  $ a *%Ast = f.ast
+  $ ps %Vec<s64> = items_of(a, nd_val(a, d, "params"))
+  * i 0 ps.n {
+    $ nm %Str = a.vals.p[tup_item(a, ps.p[i], 0)].t
+    * j 0 i {
+      ? seq(a.vals.p[tup_item(a, ps.p[j], 0)].t, nm) {
+        front_at(f, d, \fmt("parameter {} declared twice", pyrepr(nm)))
+        ^ 1
+      }
+    }
+  }
+  ^ 0
+}
+
 ; the bytes of a compile-time value of type ty, at offset at (Front.const_bytes). Relocations
 ; for pointers are added to f.relocs. d is the global's decl, for the error place.
 @ fe_const_bytes (f *%Front, d s64, e s64, ty s64, at s64) %Str {
@@ -1165,17 +1240,7 @@
       ^ ""
     }
     $ size s64 = f.tys.p[ty].size
-    $ bits s64 = 8 * size
-    ; -(1 << (bits - 1)) <= v <= hi, hi is 2**(bits-1) - 1 for a signed int, else 2**bits - 1
-    $~ hi %Big = bg_pow2(bits)
-    ? (tk == TY_INT) && f.tys.p[ty].signed {
-      hi = bg_pow2(bits - 1)
-    }
-    $ one %Big = bg_s64(1)
-    hi = bg_sub(&hi, &one)
-    $ p2 %Big = bg_pow2(bits - 1)
-    $ lo %Big = bg_neg(&p2)
-    ? (bg_cmp(&cv.v, &lo) < 0) || (bg_cmp(&cv.v, &hi) > 0) {
+    ? !fe_fits(f, &cv.v, ty) {
       front_at(f, d, \fmt("{} does not fit in {}", bg_dec_text(&cv.v), f.tys.p[ty].s))
       ^ ""
     }
@@ -1332,6 +1397,9 @@
         front_at(f, dc.node, \fmt("{} declared twice", pyrepr(nm)))
         ^
       }
+      ? fe_pars_twice(f, dc.node) {
+        ^
+      }
       omset(&f.tfns, nm, dc)
     } : {
       ? omhas(&f.ttypes, nm) || omhas(&f.types, nm) {
@@ -1438,7 +1506,11 @@
           omset(&f.constants, name, %Const{ ty: ty, isf: 1, iv: bg_zero(), fv: fv.v })
           progress = 1
         } : ? (f.tys.p[ty].k == TY_INT) || (f.tys.p[ty].k == TY_BOOL) || (f.tys.p[ty].k == TY_PTR) {
-          omset(&f.constants, name, %Const{ ty: ty, isf: cv.isf, iv: cv.v, fv: cv.fv })
+          ? !cv.isf && !fe_fits(f, &cv.v, ty) {
+            front_at(f, d, \fmt("{} does not fit in {}", bg_dec_text(&cv.v), f.tys.p[ty].s))
+            ^
+          }
+          omset(&f.constants, name, %Const{ ty: ty, isf: cv.isf, iv: fe_wrap(f, &cv.v, ty), fv: cv.fv })
           progress = 1
         } : {
           front_at(f, d, "a $$ constant must be a scalar")
@@ -1614,6 +1686,9 @@
       }
       ? seq(name, "b") {
         front_at(f, d, "a function cannot be named b: b(...) is the bool cast; `b` is the bool type, pick another name")
+        ^
+      }
+      ? fe_pars_twice(f, d) {
         ^
       }
       $ ps %Vec<s64> = vnew<s64>()

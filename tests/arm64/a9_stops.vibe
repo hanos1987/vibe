@@ -1,17 +1,23 @@
-; what ends a program: a division by zero and the smallest number by -1 end it with signal 8, a bad
-; address and a full stack with signal 11. The program runs itself for each one.
+; what ends a program: a division by zero ends it with signal 8, a bad address and a full stack with
+; signal 11, an illegal instruction with signal 4. The smallest number by -1 (4 and 5) doesn't. The
+; program runs itself for each one, and once more with arguments that are easy to break on the way.
 ; out: 1: exit 0 signal 8
 ; out: 2: exit 0 signal 8
 ; out: 3: exit 0 signal 8
-; out: 4: exit 0 signal 8
-; out: 5: exit 0 signal 8
+; out: 4: exit 0 signal 0
+; out: 5: exit 0 signal 0
 ; out: 6: exit 0 signal 8
 ; out: 7: exit 7 signal 0
 ; out: 8: exit 0 signal 11
 ; out: 9: exit 0 signal 11
+; out: 10: exit 0 signal 4
+; out: arguments: 13 of 13 came whole
 <<"std.vibe"
 <<"heap.vibe"
 <<"proc.vibe"
+
+; those of tests/windows/w4_child
+$ ODD [13]%Str = ["plain", "", "two words", "a \"quote\"", "\"", "back\\slash", "end\\", "two words\\", "\\\\\"x\\\\\"", "tab\there", "%PATH% & | < > ^ !", "ěšč 日本 😀", "a\\\\b c\\\\\\"]
 
 $~ zero s64 = 0
 $~ less s64 = -1
@@ -21,6 +27,23 @@ $~ low s64 = -9223372036854775807
   $~ room [4000]u8
   room[n % 4000] = 1
   ^ endless(n + 1) + s64(room[n % 3999])
+}
+
+%Code { f @() v }
+
+; run the bytes 0f 0b 00 00, which are no instruction on an Apple chip (udf) and none on an Intel one
+; (ud2). \\[...] can't hold them for both, so they go into memory that may be run: 16 KB, one
+; whole page of an Apple chip.
+@ illegal () v {
+  $ p *u8 = mm(16384)
+  p[0] = 0x0f
+  p[1] = 0x0b
+  ? \10(p, 16384, 5) != 0 {
+    ex(90)
+  }
+  $~ c %Code
+  \store(*s64(&c), s64(p))
+  c.f()
 }
 
 @ stop (k s64) s64 {
@@ -41,6 +64,9 @@ $~ low s64 = -9223372036854775807
     p' = 1
   } : ? k == 9 {
     ^ endless(zero)
+  } : ? k == 10 {
+    illegal()
+    ^ 0
   }
   ^ low / less
 }
@@ -53,16 +79,45 @@ $~ low s64 = -9223372036854775807
   ^ %Res|Ok(0)
 }
 
+; how many of the odd arguments came as they were sent
+@ whole () s64 {
+  $~ n s64 = 0
+  * i 0 13 {
+    n += s64(arg(i + 1) == ODD[i])
+  }
+  ^ n
+}
+
+@ odd () %Res<s64, s64> {
+  $~ argv [14]%Str
+  argv[0] = arg(0)
+  * i 0 13 {
+    argv[i + 1] = ODD[i]
+  }
+  $ r %Run = run(&argv[0], 14, 0)!
+  \print("arguments: {} of 13 came whole\n", r.code)
+  ^ %Res|Ok(0)
+}
+
 @! () s64 {
+  ? argc() == 14 {
+    ^ whole()
+  }
   ? argc() > 1 {
     ^ stop(s64(arg(1).p[0]) - 48) & 7
   }
-  * k 1 10 {
+  * k 1 11 {
     ?? trial(k) {
       |Ok(r) { }
       |Err(e) {
         ^ 1
       }
+    }
+  }
+  ?? odd() {
+    |Ok(r) { }
+    |Err(e) {
+      ^ 1
     }
   }
   ^ 0

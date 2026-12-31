@@ -11,6 +11,7 @@
 ; Both recursion passes leave a function with stack slots alone: a slot's address could be held by
 ; the outer call while the inner one runs.
 
+<<"deep.vibe"
 <<"heap.vibe"
 <<"coll.vibe"
 <<"opt_util.vibe"
@@ -497,6 +498,7 @@ $$ OPT_REC_SERIAL s64 = 1000000000
 
 ; block b of c, after the blocks that move in front of it (their jump to b is then not needed)
 @ opt_put_block (c *%Cfg, L *%Vec<%Ins>, sink *%Vec<s64>, b s64, out *%Vec<%Ins>) v {
+  deep_here()
   $ e s64 = c.be.p[b]
   $~ from s64 = sink.p[b]
   ? from != -1 {

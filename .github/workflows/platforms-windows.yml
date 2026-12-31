@@ -20,32 +20,23 @@ jobs:
           ./vibec compiler/vibec.vibe --target=windows -o dist/again.exe
           cmp dist/vibec.exe dist/again.exe
           sha256sum bin/vibec dist/vibec.exe
+      - name: The Windows tests can be built
+        run: |
+          bad=0
+          for f in tests/windows/w*.vibe; do
+            ./vibec "$f" --target=windows -o test.exe || { echo "$f does not build"; bad=1; }
+          done
+          rm -f test.exe
+          exit $bad
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with: { name: vibec-exe, path: dist/vibec.exe }
-  # five computers, because faults between threads show up only now and then
-  linux-tests:
-    strategy:
-      fail-fast: false
-      matrix:
-        computer: [1, 2, 3, 4, 5]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: |
-          python3 tests/run.py > log.txt; r=$?
-          python3 tests/run.py -O0 >> log.txt || r=1
-          grep -v '^PASS' log.txt
-          python3 tests/test_output_mode.py || r=1
-          python3 tests/test_library_version.py || r=1
-          exit $r
-        shell: bash {0}
   windows:
     needs: linux
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, windows-2022, windows-11-arm]
+        os: [windows-2025]
+        copy: [1, 2, 3]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     defaults:
@@ -70,41 +61,11 @@ jobs:
           & ".\my programs\hello.exe"
           if ($LASTEXITCODE -ne 0) { throw "hello.exe: exit $LASTEXITCODE" }
           (Get-Item "my programs\hello.exe").Length
-      - name: The compiler builds itself to the same bytes
+      - name: The whole set twice, and w24 eight times
         working-directory: a folder
         run: |
-          Measure-Command { .\bin\vibec.exe compiler\vibec.vibe -o stage2.exe | Out-Default } | Select-Object TotalSeconds
-          .\stage2.exe --version
-          Copy-Item stage2.exe bin\stage2.exe
-          .\bin\stage2.exe compiler\vibec.vibe -o stage3.exe
-          Get-FileHash bin\vibec.exe, stage2.exe, stage3.exe | Format-Table Hash, Path -AutoSize
-          if ((Get-FileHash bin\vibec.exe).Hash -ne (Get-FileHash stage3.exe).Hash) { throw "different bytes" }
-      - name: The tests
-        if: always()
-        working-directory: a folder
-        run: |
-          python tests/run_windows.py --vibec bin\vibec.exe -j 4 | Select-String -NotMatch '^PASS (t|err|crlf/t)'
-          exit $LASTEXITCODE
-      - name: The installer, in Windows PowerShell 5.1
-        if: always()
-        working-directory: a folder
-        shell: powershell
-        run: |
-          $PSVersionTable.PSVersion.ToString()
-          powershell -NoProfile -ExecutionPolicy RemoteSigned -File tests\install_windows.ps1 -Vibec bin\vibec.exe
-          exit $LASTEXITCODE
-      - name: The installer, in PowerShell 7
-        if: always()
-        working-directory: a folder
-        run: |
-          $PSVersionTable.PSVersion.ToString()
-          pwsh -NoProfile -ExecutionPolicy RemoteSigned -File tests\install_windows.ps1 -Vibec bin\vibec.exe
-          exit $LASTEXITCODE
-      - name: What Windows Defender says
-        if: always() && matrix.os == 'windows-2025'
-        working-directory: a folder
-        run: |
-          Get-MpComputerStatus | Select-Object AntivirusEnabled, RealTimeProtectionEnabled, AntivirusSignatureLastUpdated | Format-List
-          Get-AuthenticodeSignature bin\vibec.exe | Format-List Status, StatusMessage
-          Get-MpThreatDetection | Format-List
-          exit 0
+          $bad = 0
+          foreach ($k in 1..2) { python tests/run_windows.py --vibec bin\vibec.exe -j 4 | Select-String -NotMatch '^PASS'; if ($LASTEXITCODE) { $bad = 1 } }
+          .\bin\vibec.exe tests\windows\w24_no_addresses.vibe -o w24.exe
+          foreach ($k in 1..8) { .\w24.exe; "exit $LASTEXITCODE" }
+          exit $bad

@@ -10,18 +10,37 @@
 ; rule). Its strings are valid until cb returns. A missing event type is "message".
 ; The last event id is kept from one event to the next, as the spec says. Lines
 ; beginning with ":" are comments, and an unfinished event at the end is dropped.
+; A line or the data of one event may have 1 GiB, or s.max bytes if the program sets it. s.bad is -75 (EOVERFLOW)
+; after a longer one and -12 when there was no memory: nothing more is parsed then, and sse_stream returns that error.
+; sse_free(&s) gives the memory back.
 ;
 ; Writing (server): sse_start, sse_event, sse_comment, sse_end. They make a chunked
-; response, so each call is sent to the client at once.
+; response, so each call is sent to the client at once. An event name or id with a line end in it is
+; Err(-22): it would add fields of its own to the event.
 
 <<"http.vibe"
 
 %SseEv { event %Str, data %Str, id %Str }
 
-%Sse { line %Gb, data %Gb, event %Gb, id %Gb, has_data b, skip_lf b }
+%Sse { line %Gb, data %Gb, event %Gb, id %Gb, has_data b, skip_lf b, begun b, max s64, bad s64 }
+
+@ sse_free (s *%Sse) v {
+  gb_free(&s.line)
+  gb_free(&s.data)
+  gb_free(&s.event)
+  gb_free(&s.id)
+}
 
 ; one line of the stream, without its end: a field, a comment, or the blank line
 @ sse_line (s *%Sse, cb @(*u8, *%SseEv) v, ctx *u8) v {
+  ; one byte order mark may stand before the first line
+  ? !s.begun {
+    s.begun = 1
+    ? sstarts(%Str{ p: s.line.p, n: s.line.n }, "\xEF\xBB\xBF") {
+      s.line.n -= 3
+      cp(s.line.p, s.line.p + 3, s.line.n)
+    }
+  }
   ? s.line.n == 0 {
     ? s.has_data {
       $~ ev %SseEv = %SseEv{ event: %Str{ p: s.event.p, n: s.event.n }, data: %Str{ p: s.data.p, n: (s.data.n - 1) }, id: %Str{ p: s.id.p, n: s.id.n } }
@@ -57,30 +76,56 @@
   } : ? name == "event" {
     s.event.n = 0
     gb_str(&s.event, value)
-  } : ? name == "id" {
+  } : ? (name == "id") && (sidx(value, 0) < 0) {
     s.id.n = 0
     gb_str(&s.id, value)
+  }
+  ? gb_full(&s.data) || gb_full(&s.event) || gb_full(&s.id) {
+    s.bad = NET_ENOMEM
+  } : ? s.data.n > sse_max(s) {
+    s.bad = NET_EOVER
   }
   s.line.n = 0
   ^
 }
 
+@ sse_max (s *%Sse) s64 {
+  ? s.max > 0 {
+    ^ s.max
+  }
+  ^ HTTP_BODY_MAX
+}
+
 ; the next bytes of the stream: p, n bytes. cb runs for each event that ends in them.
 @ sse_feed (s *%Sse, p *u8, n s64, cb @(*u8, *%SseEv) v, ctx *u8) v {
-  * i 0 n {
-    $ c u8 = p[i]
+  $~ i s64 = 0
+  * (i < n) && (s.bad == 0) {
     ? s.skip_lf {
       s.skip_lf = 0
-      ? c == `\n {
+      ? p[i] == `\n {
+        i += 1
         *>
       }
     }
-    ? (c == `\r) || (c == `\n) {
-      sse_line(s, cb, ctx)
-      s.skip_lf = (c == `\r)
-    } : {
-      gb_add(&s.line, &p[i], 1)
+    ; the bytes up to the end of the line go in at once
+    $~ e s64 = i
+    * (e < n) && (p[e] != `\n) && (p[e] != `\r) {
+      e += 1
     }
+    gb_add(&s.line, &p[i], e - i)
+    ? gb_full(&s.line) {
+      s.bad = NET_ENOMEM
+      ^
+    }
+    ? s.line.n > sse_max(s) {
+      s.bad = NET_EOVER
+      ^
+    }
+    ? e < n {
+      s.skip_lf = (p[e] == `\r)
+      sse_line(s, cb, ctx)
+    }
+    i = e + 1
   }
   ^
 }
@@ -96,6 +141,9 @@
       *<
     }
     sse_feed(s, &part[0], k, cb, ctx)
+    ? s.bad != 0 {
+      ^ %Res|Err(s.bad)
+    }
     total += k
   }
   ^ %Res|Ok(total)
@@ -108,40 +156,58 @@
   ^ http_chunk_head(c, 200, "OK", "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n")
 }
 
+; text as lines of the stream, each with name before it. A reader ends a line at CR, LF or CR LF, so each of them
+; starts a new one here
+@ sse_lines (g *%Gb, name %Str, text %Str) v {
+  $~ start s64 = 0
+  * i 0 (text.n + 1) {
+    ? (i < text.n) && (text.p[i] != `\n) && (text.p[i] != `\r) {
+      *>
+    }
+    ? (i > 0) && (i < text.n) && (text.p[i] == `\n) && (text.p[i - 1] == `\r) {
+      start = i + 1
+      *>
+    }
+    gb_str(g, name)
+    gb_add(g, text.p + start, i - start)
+    gb_str(g, "\n")
+    start = i + 1
+  }
+}
+
+; g as one chunk
+@ sse_put (c *%Conn, g *%Gb) %Res<s64, s64> {
+  ~ gb_free(g)
+  ? gb_full(g) {
+    ^ %Res|Err(NET_ENOMEM)
+  }
+  ^ http_chunk(c, g.p, g.n)
+}
+
 ; one event. event and id may be empty (no line is written for them). data is split
-; at each LF into data lines, so it may hold several lines.
+; at each line end into data lines, so it may hold several lines.
 @ sse_event (c *%Conn, event %Str, id %Str, data %Str) %Res<s64, s64> {
-  $~ g %Gb = %Gb{ p: *u8(0), n: 0, cap: 0 }
+  ? (!http_plain(event)) || (!http_plain(id)) {
+    ^ %Res|Err(FS_EINVAL)
+  }
+  $~ g %Gb = gb_new()
   ? event.n > 0 {
-    gb_str(&g, "event: ")
-    gb_str(&g, event)
-    gb_str(&g, "\n")
+    sse_lines(&g, "event: ", event)
   }
   ? id.n > 0 {
-    gb_str(&g, "id: ")
-    gb_str(&g, id)
-    gb_str(&g, "\n")
+    sse_lines(&g, "id: ", id)
   }
-  $~ start s64 = 0
-  * i 0 (data.n + 1) {
-    ? (i == data.n) || (data.p[i] == `\n) {
-      gb_str(&g, "data: ")
-      gb_add(&g, &data.p[start], (i - start))
-      gb_str(&g, "\n")
-      start = (i + 1)
-    }
-  }
+  sse_lines(&g, "data: ", data)
   gb_str(&g, "\n")
-  ^ http_chunk(c, g.p, g.n)
+  ^ sse_put(c, &g)
 }
 
 ; a comment line, which a client ignores (it keeps the connection busy)
 @ sse_comment (c *%Conn, text %Str) %Res<s64, s64> {
-  $~ g %Gb = %Gb{ p: *u8(0), n: 0, cap: 0 }
-  gb_str(&g, ": ")
-  gb_str(&g, text)
-  gb_str(&g, "\n\n")
-  ^ http_chunk(c, g.p, g.n)
+  $~ g %Gb = gb_new()
+  sse_lines(&g, ": ", text)
+  gb_str(&g, "\n")
+  ^ sse_put(c, &g)
 }
 
 @ sse_end (c *%Conn) %Res<s64, s64> {

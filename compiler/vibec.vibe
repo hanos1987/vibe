@@ -16,6 +16,7 @@
 <<"ast.vibe"
 <<"scan.vibe"
 <<"parser.vibe"
+<<"deep.vibe"
 <<"dump_ast.vibe"
 <<"dump_decls.vibe"
 <<"dump_ir.vibe"
@@ -107,16 +108,20 @@
   $~ ast %Ast = ast_new()
   $ root %Str = sc_abs(c.src)
   $~ f %Front = fe_new(&ast, sc_search_for(c.incs, c.target), root, c.json)
+  deep_from(&f.file)
   f.check = c.check
   ; a native build runs shader code on the CPU, through the C backend too;
   ; wasm does not (its shader target is WGSL)
   f.shcpu = seq(c.target, "native") && (!c.check)
   $~ grp %Vec<%Decl> = vnew<%Decl>()
   fe_load(&f, root, "", 0, &grp, 0)
+  ? c.check && seq(c.target, "native") {
+    f.shcpu = !shader_parts(&ast)
+  }
   fe_shader_lib(&f, &grp)
   fe_collect(&f)
   lower_all(&f)
-  ? f.shader && (!f.shcpu) {
+  ? f.shader && (!f.shcpu || (c.check && ((f.shnot.n > 0) || !omhas(&f.fns, "@!")))) {
     ; a shader program checked with --check: the front end alone (lower_all stopped it otherwise)
     ^ 0
   }
@@ -268,6 +273,7 @@
 }
 
 @! () s64 {
+  deep_init()
   $~ c %Cli = %Cli{ json: 0, check: 0, strip: 0, o0: 0, be: 0, mode: 0, has_out: 0, out: "", target: "native", single: 0, src: "", has_src: 0, incs: vnew<%Str>() }
   $~ has_dump b = 0
   $~ dump %Str = ""
@@ -412,6 +418,7 @@
     \eprint("vibec: --single-file needs --target=web\n")
     ex(2)
   }
+  deep_at(c.src, c.json)
   ? has_dump {
     ^ cli_dump(dump, c.src, sc_search_for(c.incs, c.target), c.json, c.check, c.o0)
   }

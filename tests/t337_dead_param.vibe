@@ -1,0 +1,34 @@
+; b and c are read only to make numbers that nothing needs, so both parameters go: what read them has to go too, or it
+; reads whatever lies in the register then. 0.5.1 and 0.6.1 end here with a segmentation fault, 0.5.0 does not
+; out: 0 1 2
+<<"std.vibe"
+
+$~ one [256]u8
+$~ two [256]u8
+
+@ g (a *u8, b *u8, c *f64, n s64) v {
+  * i 0 n {
+    $~ t = s64(a[i + 8])
+    $~ x f64 = 1.0
+    ? s64(a[i + 8]) > 3 {
+      t = t & s64(a[i + 9])
+      x = x * f64(t)
+    }
+    x = x + c[i]
+    t = t & s64(b[i + 8])
+    a[i] = u8(i)
+  }
+  ^
+}
+
+@! () s64 {
+  * q 0 3 {
+    g(&one[q], &two[q], *f64(&two[q]), 20 + q)
+  }
+  pn(s64(one[2]))
+  ps(" ")
+  pn(s64(one[3]))
+  ps(" ")
+  pnl(s64(one[4]))
+  ^ 0
+}
