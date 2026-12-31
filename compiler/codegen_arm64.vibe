@@ -615,8 +615,8 @@ $~ ag_divides b = 0
 
 ; ---- arithmetic --------------------------------------------------------------------
 
-; r = x / y, or the rest of it for "%". Where x86-64 stops the program, for y = 0 and for the
-; smallest number by -1, ARM has an answer, so both are looked for first.
+; r = x / y, or the rest of it for "%". For y = 0 ARM has an answer where the program must stop, so
+; that is looked for first. The smallest number by -1 is itself, with rest 0, as the language wants it.
 @ ag_divide (cg *%CG, op %Str, r s64, x s64, y s64, signed b) v {
   $ a *%Asm = &cg.asm
   $ bad %Str = ag_div_label(cg)
@@ -626,12 +626,6 @@ $~ ag_divides b = 0
     ag_jump_if(cg, AC_EQ, bad)
   } : {
     ar_cbz(a, y, bad)
-  }
-  ? signed {
-    ; when y is -1, compare x with 1: that overflows for the smallest number only
-    ar_cmpi(a, y, -1)
-    ar_ccmp(a, x, 1, 0, AC_EQ)
-    ag_jump_if(cg, AC_VS, bad)
   }
   ? seq(op, "/") {
     ar_div(a, r, x, y, signed)

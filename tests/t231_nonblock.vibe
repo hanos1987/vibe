@@ -1,0 +1,209 @@
+; write_all and read_all on a pipe or a socket set not to wait: they wait for room or data and go
+; on, so that everything arrives. Before, they stopped with Err(-11): how much was written was not
+; said, and what was read was dropped. An error in the middle still ends them, and so does the time
+; limit of a socket that does wait: it gives the same -11.
+; out: write_all to a pipe gave 300000
+; out: arrived 300000 whole
+; out: write_all to a socket gave 2000003
+; out: arrived 2000003 whole
+; out: read_all from a pipe 60000 whole
+; out: read_all under signals 60000 whole
+; out: write_all under signals gave 300000
+; out: arrived 300000 whole
+; out: the reader goes away while it waits -32
+; out: it slept while it waited 1
+; out: read_all at the socket's own limit -11, after that time 1
+; out: write_all at the socket's own limit -11, after that time 1
+; out: read_all, a limit and set not to wait 4, after that time 1
+; exit: 0
+<<"lib/os_no.vibe"
+<<"net.vibe"
+
+@ num (r %Res<s64, s64>) s64 {
+  ?? r {
+    |Ok(n) {
+      ^ n
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+  ^ 0
+}
+
+; set fd not to wait
+@ hurry (fd s64) v {
+  \72(fd, 4, \72(fd, 3, 0) | OS_NONBLOCK)
+  ^
+}
+
+; a child sends the first n bytes of d to fd with write_all; the parent reads far slowly
+@ send (label %Str, fd s64, far s64, d *u8, n s64, us s64) v {
+  $ k s64 = os_kid()
+  ? k == 0 {
+    os_shut(far)
+    hurry(fd)
+    ? us > 0 {
+      os_tick(us)
+    }
+    ps(label)
+    ps(" gave ")
+    pnl(num(write_all(fd, d, n)))
+    ex(0)
+  }
+  os_shut(fd)
+  \72(far, 4, 0)
+  $~ s %OsSum = os_new()
+  os_take(far, &s, 60001, 300)
+  os_shut(far)
+  os_end(k)
+  os_tell("arrived", &s, n)
+  ^
+}
+
+; a child trickles n bytes; the parent takes them with read_all
+@ fetch (label %Str, d *u8, n s64, us s64) v {
+  $~ p [2]s32
+  os_pipe(&p[0], 4096)
+  $ k s64 = os_kid()
+  ? k == 0 {
+    $~ at s64 = 0
+    * at < n {
+      at += \1(s64(p[1]), &d[at], min(1999, n - at))
+      os_rest(1000)
+    }
+    ex(0)
+  }
+  os_shut(s64(p[1]))
+  hurry(s64(p[0]))
+  $~ t s64 = -1
+  ? us > 0 {
+    t = os_tick(us)
+  }
+  $~ s %OsSum = os_new()
+  ?? read_all(s64(p[0])) {
+    |Ok(got) {
+      os_feed(&s, got.p, got.n)
+    }
+    |Err(e) {
+    }
+  }
+  ? t >= 0 {
+    os_tock(t)
+  }
+  os_shut(s64(p[0]))
+  os_end(k)
+  os_tell(label, &s, n)
+  ^
+}
+
+; the time this process has been running on the CPU, in microseconds
+@ cpu_us () s64 {
+  $~ t %TSpec
+  \228(2, &t)
+  ^ (t.sec * 1000000) + (t.nsec / 1000)
+}
+
+; a socket pair whose first end has a time limit of 50 ms for reading and writing
+@ limited (sv *s32) v {
+  \53(1, 1, 0, sv)
+  $~ t [2]s64
+  t[1] = 50000
+  \54(s64(sv[0]), 1, 20, &t[0], 16)
+  \54(s64(sv[0]), 1, 21, &t[0], 16)
+  ^
+}
+
+; what a child says that reads (n 0) or writes n bytes at fd: the count or the error, and if at least
+; ms had passed. It is stopped when it still waits after 10 s
+@ at_limit (label %Str, fd s64, d *u8, n s64, ms s64) v {
+  $ k s64 = os_kid()
+  ? k == 0 {
+    $~ r s64 = 0
+    $ t0 s64 = now_ns()
+    ? n > 0 {
+      r = num(write_all(fd, d, n))
+    } : {
+      ?? read_all(fd) {
+        |Ok(got) {
+          r = got.n
+        }
+        |Err(e) {
+          r = e
+        }
+      }
+    }
+    $ took s64 = (now_ns() - t0) / 1000000
+    ps(label)
+    ps(" ")
+    pn(r)
+    ps(", after that time ")
+    pnl(s64(took >= ms))
+    ex(0)
+  }
+  ? os_end_ms(k, 10000) == -110 {
+    ps(label)
+    ps(" still waits\n")
+  }
+  ^
+}
+
+@! () s64 {
+  os_dog(OS_DOG)
+  $ d *u8 = os_fill(2000003)
+  $~ p [2]s32
+  os_pipe(&p[0], 4096)
+  send("write_all to a pipe", s64(p[1]), s64(p[0]), d, 300000, 0)
+
+  $ l s64 = num(tcp_listen("127.0.0.1", 0))
+  $~ small s32 = 4096
+  \54(l, 1, 8, &small, 4)
+  $ out s64 = num(tcp_dial("127.0.0.1", sock_port(l), OS_LONG))
+  $ in s64 = num(tcp_accept(l, OS_LONG))
+  send("write_all to a socket", out, in, d, 2000003, 0)
+
+  fetch("read_all from a pipe", d, 60000, 0)
+  os_tick_on()
+  fetch("read_all under signals", d, 60000, 300)
+  os_pipe(&p[0], 4096)
+  send("write_all under signals", s64(p[1]), s64(p[0]), d, 300000, 300)
+
+  ; nobody reads, and after 400 ms the only reader ends. Asking again and again meanwhile would take
+  ; far more than 20 ms of the processor, on a busy PC too; sleeping takes next to nothing.
+  os_pipe(&p[0], 4096)
+  $ k s64 = os_kid()
+  ? k == 0 {
+    os_shut(s64(p[1]))
+    os_rest(400000)
+    ex(0)
+  }
+  os_shut(s64(p[0]))
+  hurry(s64(p[1]))
+  os_plain(13, 1)
+  $ before s64 = cpu_us()
+  ps("the reader goes away while it waits ")
+  pnl(num(write_all(s64(p[1]), d, 300000)))
+  ps("it slept while it waited ")
+  pnl(s64((cpu_us() - before) < 20000))
+  os_end(k)
+
+  $~ sv [2]s32
+  limited(&sv[0])
+  \1(s64(sv[1]), "abc".p, 3)
+  at_limit("read_all at the socket's own limit", s64(sv[0]), d, 0, 45)
+  at_limit("write_all at the socket's own limit", s64(sv[0]), d, 2000003, 45)
+  ; the other end sends a last byte after 200 ms
+  limited(&sv[0])
+  hurry(s64(sv[0]))
+  \1(s64(sv[1]), "abc".p, 3)
+  $ late s64 = os_kid()
+  ? late == 0 {
+    os_rest(200000)
+    \1(s64(sv[1]), "d".p, 1)
+    ex(0)
+  }
+  os_shut(s64(sv[1]))
+  at_limit("read_all, a limit and set not to wait", s64(sv[0]), d, 0, 100)
+  os_end(late)
+  ^ 0
+}

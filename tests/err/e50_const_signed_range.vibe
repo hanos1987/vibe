@@ -1,0 +1,5 @@
+; err: 200 does not fit in s8
+$$ A s8 = 200
+@! () s64 {
+  ^ 0
+}

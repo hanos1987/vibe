@@ -1,0 +1,46 @@
+; for the tests in this folder that have no Linux twin: what this program holds of the system, and how
+; to leave it without memory. err and net_pair come from ../lib/netpair.vibe
+<<"std.vibe"
+<<"../lib/netpair.vibe"
+<<"os_layer.vibe"
+
+@< "kernel32" GetProcessHandleCount (s64, *u32) s32
+
+; Wine, which the runner uses away from Windows
+@ on_wine () b {
+  ^ env("VIBE_TEST_WINE").n > 0
+}
+
+; this program's file
+$~ me_buf [4096]u8
+@ me () %Str {
+  $ n s64 = \89("/proc/self/exe".p, &me_buf[0], 4095)
+  me_buf[n] = 0
+  ^ %Str{ p: &me_buf[0], n: n }
+}
+
+; the memory this program has asked for, in KB: everything from mm, and what the system layer took for itself
+@ mem_kb () s64 {
+  $~ m [9]s64
+  ? K32GetProcessMemoryInfo(-1, &m[0], 72) == 0 {
+    ^ -1
+  }
+  ^ m[7] / 1024
+}
+
+; does the runner want to know where the time and the memory go (--times)? It shows what a test writes on stderr then
+@ timing () b {
+  ^ env("VIBE_TEST_TIMES").n > 0
+}
+
+; how many files, sockets, threads and programs of the system this program holds
+@ handles () s64 {
+  $~ n u32 = 0
+  GetProcessHandleCount(-1, &n)
+  ^ s64(n)
+}
+
+; the word of alloc(), which moves with every block that can't be given back
+@ kept () s64 {
+  ^ \load(&arena)
+}

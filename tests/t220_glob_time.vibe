@@ -1,0 +1,228 @@
+; glob.vibe: the time a match takes, and the same answers as the old matcher, which is below under slow_ names. A pattern with
+; several **/ took exponential time (seven of them 0.4 s on a path of 31 parts), and one with many [ that nothing closes
+; looked for the ] again at every byte
+; out: twenty **/ and 60 parts 0 1
+; out: 2000 open brackets 0 1
+; out: strings: 0 differences, both answers often 1
+; out: paths: 0 differences, both answers often 1
+<<"glob.vibe"
+<<"heap.vibe"
+
+; does the pattern element at pi (a byte, ?, or a [set]) match the byte c? Returns the index
+; after the element, or -1.
+@ slow_gone (p %Str, pi s64, c u8) s64 {
+  ? p.p[pi] == `? {
+    ^ pi + 1
+  }
+  ? p.p[pi] == `[ {
+    $ close = slow_gclose(p, pi)
+    ? close > 0 {
+      $~ k = pi + 1
+      $~ neg b = 0
+      ? (k < close) && ((p.p[k] == `!) || (p.p[k] == `^)) {
+        neg = 1
+        k += 1
+      }
+      $~ hit b = 0
+      * k < close {
+        ? ((k + 2) < close) && (p.p[k + 1] == `-) {
+          ? (c >= p.p[k]) && (c <= p.p[k + 2]) {
+            hit = 1
+          }
+          k += 3
+        } : {
+          ? p.p[k] == c {
+            hit = 1
+          }
+          k += 1
+        }
+      }
+      ? hit != neg {
+        ^ close + 1
+      }
+      ^ -1
+    }
+  }
+  ? p.p[pi] == c {
+    ^ pi + 1
+  }
+  ^ -1
+}
+
+; the index of the ] that closes the [ at pi, or -1 when there is none. A ] right after the [
+; (or after [! or [^) is a literal byte, so it does not close the set.
+@ slow_gclose (p %Str, pi s64) s64 {
+  $~ k = pi + 1
+  ? (k < p.n) && ((p.p[k] == `!) || (p.p[k] == `^)) {
+    k += 1
+  }
+  ? (k < p.n) && (p.p[k] == `]) {
+    k += 1
+  }
+  * (k < p.n) && (p.p[k] != `]) {
+    k += 1
+  }
+  ? k < p.n {
+    ^ k
+  }
+  ^ -1
+}
+
+; the whole of s against the pattern p, with * ? and [..]. Used for one segment of a path,
+; and for a whole string (where * matches a slash too).
+@ slow_gmatch (p %Str, s %Str) b {
+  $~ pi s64 = 0
+  $~ si s64 = 0
+  $~ star s64 = -1
+  $~ mark s64 = 0
+  * si < s.n {
+    ? (pi < p.n) && (p.p[pi] == `*) {
+      star = pi
+      pi += 1
+      mark = si
+    } : ? pi < p.n {
+      $ nx = slow_gone(p, pi, s.p[si])
+      ? nx >= 0 {
+        pi = nx
+        si += 1
+      } : ? star >= 0 {
+        pi = star + 1
+        mark += 1
+        si = mark
+      } : {
+        ^ 0
+      }
+    } : ? star >= 0 {
+      pi = star + 1
+      mark += 1
+      si = mark
+    } : {
+      ^ 0
+    }
+  }
+  * (pi < p.n) && (p.p[pi] == `*) {
+    pi += 1
+  }
+  ^ pi == p.n
+}
+
+; the path pattern p against the path s, segment by segment
+@ slow_gpath (p %Str, s %Str) b {
+  ; a leading ** segment: it takes zero or more whole segments of s
+  ? (p.n == 2) && (p.p[0] == `*) && (p.p[1] == `*) {
+    ^ 1
+  }
+  ? (p.n > 2) && (p.p[0] == `*) && (p.p[1] == `*) && (p.p[2] == `/) {
+    $ rest = ssub(p, 3, p.n)
+    $~ st s64 = 0
+    $~ go b = 1
+    * go {
+      ? slow_gpath(rest, ssub(s, st, s.n)) {
+        ^ 1
+      }
+      $ slash = sidx(ssub(s, st, s.n), `/)
+      ? slash < 0 {
+        go = 0
+      } : {
+        st = (st + slash) + 1
+      }
+    }
+    ^ 0
+  }
+  $ ps = sidx(p, `/)
+  $ ss = sidx(s, `/)
+  ? ps < 0 {
+    ? ss >= 0 {
+      ^ 0
+    }
+    ^ slow_gmatch(p, s)
+  }
+  ? ss < 0 {
+    ^ 0
+  }
+  ? !slow_gmatch(ssub(p, 0, ps), ssub(s, 0, ss)) {
+    ^ 0
+  }
+  ^ slow_gpath(ssub(p, ps + 1, p.n), ssub(s, ss + 1, s.n))
+}
+
+
+$~ seed u64 = 99
+
+@ rnd (n s64) s64 {
+  seed = (seed * 6364136223846793005) + 1442695040888963407
+  ^ s64((seed >> 33) % u64(n))
+}
+
+; up to n pieces of from
+@ draw (b *%Buf, from *%Str, kinds s64, n s64) %Str {
+  b.n = 0
+  * i 0 rnd(n + 1) {
+    bps(b, from[rnd(kinds)])
+  }
+  ^ bstr(b)
+}
+
+@ times (b *%Buf, s %Str, n s64) v {
+  * i 0 n {
+    bps(b, s)
+  }
+}
+
+@! () s64 {
+  \37(10)
+  $~ p %Buf = bnew()
+  $~ s %Buf = bnew()
+  times(&p, "**/", 20)
+  bpc(&p, `x)
+  times(&s, "a/", 59)
+  bpc(&s, `y)
+  $ no b = glob_match(bstr(&p), bstr(&s))
+  s.p[s.n - 1] = `x
+  \print("twenty **/ and 60 parts {} {}\n", no, glob_match(bstr(&p), bstr(&s)))
+  p.n = 0
+  s.n = 0
+  bpc(&p, `*)
+  times(&p, "[", 2000)
+  bpc(&p, `x)
+  times(&s, "[", 4000)
+  $ no2 b = gmatch(bstr(&p), bstr(&s))
+  bpc(&s, `x)
+  \print("2000 open brackets {} {}\n", no2, gmatch(bstr(&p), bstr(&s)))
+
+  $ pp [14]%Str = ["a", "b", "a", "b", "*", "*", "?", "[", "]", "[ab]", "[!a]", "-", "!", "[a-]"]
+  $ sp [6]%Str = ["a", "b", "a", "b", "[", "]"]
+  $~ bad = 0
+  $~ yes = 0
+  * i 0 150000 {
+    $ x %Str = draw(&p, &pp[0], 14, 6)
+    $ y %Str = draw(&s, &sp[0], 6, 7)
+    $ m b = gmatch(x, y)
+    yes += s64(m)
+    ? m != slow_gmatch(x, y) {
+      bad += 1
+      ? bad < 5 {
+        \print("pattern {} text {}\n", x, y)
+      }
+    }
+  }
+  \print("strings: {} differences, both answers often {}\n", bad, (yes > 5000) && (yes < 145000))
+  $ pq [10]%Str = ["a", "b", "*", "?", "/", "/", "**/", "/**", "**", "/a/"]
+  $ sq [6]%Str = ["a", "b", "/", "/", "a/", "b/"]
+  bad = 0
+  yes = 0
+  * i 0 150000 {
+    $ x %Str = draw(&p, &pq[0], 10, 7)
+    $ y %Str = draw(&s, &sq[0], 6, 8)
+    $ m b = glob_match(x, y)
+    yes += s64(m)
+    ? m != slow_gpath(x, y) {
+      bad += 1
+      ? bad < 5 {
+        \print("pattern {} path {}\n", x, y)
+      }
+    }
+  }
+  \print("paths: {} differences, both answers often {}\n", bad, (yes > 5000) && (yes < 145000))
+  ^ 0
+}
