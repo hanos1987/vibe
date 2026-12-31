@@ -44,6 +44,14 @@ SHARE="$PREFIX/share/vibe"
 BIN="$PREFIX/bin"
 [ -x "$SRC/bin/vibec" ] || "$SRC/vibec" --version >/dev/null
 mkdir -p "$SHARE" "$BIN"
+# A link there is replaced, and what it points to stays as it is. What is neither a file nor a link stays, too.
+for f in "$SHARE/vibec" "$SHARE/bin/vibec" "$BIN/vibec"; do
+    if [ -L "$f" ]; then
+        rm "$f"
+    elif [ -e "$f" ] && [ ! -f "$f" ]; then
+        echo "install.sh: $f is not a file; nothing installed there" >&2; exit 1
+    fi
+done
 
 rm -rf "$SHARE/vibelang"
 cp -R "$SRC/vibelang" "$SHARE/vibelang"

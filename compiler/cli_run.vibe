@@ -55,8 +55,8 @@ $$ O_EXCL s64 = 128
       cli_fail(e, path)
     }
   }
+  \91(fd, 448)                       ; on the open file, not by name; the umask can have taken a bit
   fc(fd)
-  \90(fs_cstr(path), 493)
   ^ path
 }
 

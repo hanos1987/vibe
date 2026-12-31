@@ -179,15 +179,7 @@
   ? os_folder(HOST_OS) == "macos" {
     cli_make_way(out)
   }
-  $ wr %Res<s64, s64> = write_file(out, bs)
-  ?? wr {
-    |Ok(n) {
-    }
-    |Err(e) {
-      cli_fail(e, out)
-    }
-  }
-  \90(fs_cstr(out), 493)
+  cli_put_prog(out, bs)
   ^ 0
 }
 

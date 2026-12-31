@@ -109,7 +109,32 @@
 
 ; open(path, "wb").write(data): create or replace the file, mode 0666 less the umask
 @ cli_put (path %Str, data %Str) v {
-  $ fd s64 = \2(fs_cstr(path), ((O_WRONLY | O_CREAT) | O_TRUNC) | O_CLOEXEC, 438)
+  fc(cli_put_open(path, data, 438))
+}
+
+; as cli_put, for a program: it can be run by everybody the umask allows, as after cc. A new file is made that
+; way. One that was there gets the missing bits, on the open file and only if it is a regular one: a device,
+; a pipe or a socket keeps its mode (-o /dev/null, as root, once took /dev/null away from everybody else)
+@ cli_put_prog (path %Str, data %Str) v {
+  $ fd = cli_put_open(path, data, 511)
+  $~ raw %RawStat
+  ? (\5(fd, &raw) == 0) && ((s64(raw.mode) & S_IFMT) == S_IFREG) {
+    $ mask = \95(63)
+    ? mask >= 0 {
+      \95(mask)
+      $ have = s64(raw.mode) & 4095
+      $ want = (have & 511) | (73 & ~mask)
+      ? want != have {
+        \91(fd, want)
+      }
+    }
+  }
+  fc(fd)
+}
+
+; opens path, made with mode if it isn't there, and writes data; the open file
+@ cli_put_open (path %Str, data %Str, mode s64) s64 {
+  $ fd s64 = \2(fs_cstr(path), ((O_WRONLY | O_CREAT) | O_TRUNC) | O_CLOEXEC, mode)
   ? fd < 0 {
     cli_fail(fd, path)
   }
@@ -121,7 +146,7 @@
       cli_fail(e, path)
     }
   }
-  fc(fd)
+  ^ fd
 }
 
 ; open(path, "rb").read(), as a whole file; an OSError ends the build

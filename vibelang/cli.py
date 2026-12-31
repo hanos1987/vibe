@@ -26,6 +26,7 @@ import base64
 import errno
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -410,8 +411,8 @@ def main(argv=None):
     if mode == "run":
         fd, path = tempfile.mkstemp(prefix="vibe-")
         os.write(fd, blob)
+        os.fchmod(fd, 0o700)
         os.close(fd)
-        os.chmod(path, 0o755)
         try:
             r = subprocess.run([path])
         finally:
@@ -423,9 +424,16 @@ def main(argv=None):
         base = os.path.basename(src)
         out = base[:-5] if base.endswith(".vibe") else base + ".out"
     try:
-        with open(out, "wb") as fh:
+        # as compiler/cli_io.vibe, cli_put_prog: only a regular file gets the bits to run it, on the open file
+        with open(os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o777), "wb") as fh:
             fh.write(blob)
-        os.chmod(out, 0o755)
+            mode = os.fstat(fh.fileno()).st_mode
+            if stat.S_ISREG(mode):
+                mask = os.umask(0o77)
+                os.umask(mask)
+                want = mode & 0o777 | 0o111 & ~mask
+                if want != mode & 0o7777:
+                    os.fchmod(fh.fileno(), want)
     except OSError as e:
         sys.stderr.write("vibec: %s\n" % e)
         return 1
