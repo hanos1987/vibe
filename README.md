@@ -96,6 +96,14 @@ bin\vibec.exe hello.vibe
 hello.exe
 ```
 
+On Windows a script can set it up for you. Open PowerShell and type:
+
+```powershell
+irm https://raw.githubusercontent.com/hanos1987/vibe/master/install.ps1 | iex
+```
+
+It gets the compiler from the release, checks it, and puts VIBE in `%LOCALAPPDATA%\Programs\vibe`. It doesn't need administrator rights. You can read [install.ps1](install.ps1) first.
+
 If Windows says that Smart App Control blocked it, use VIBE inside Ubuntu on Windows (WSL):
 
 1. Open the Start menu, type `PowerShell`, right-click it and choose **Run as administrator**. Type `wsl --install -d Ubuntu`, and restart the computer when it asks.

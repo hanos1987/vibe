@@ -176,7 +176,7 @@ def write_web(blob, base, out, single_file, gpu=False):
 def stdlib_dir():
     """Where the .vibe standard library lives.
 
-    Checked in order so a checkout, a pip install and a system package all
+    Checked in order so a checkout, an installed copy and a system package all
     work without configuration.
     """
     env = os.environ.get("VIBE_LIB")

@@ -83,6 +83,21 @@ jobs:
         run: |
           python tests/run_windows.py --vibec bin\vibec.exe -j 4 | Select-String -NotMatch '^PASS (t|err|crlf/t)'
           exit $LASTEXITCODE
+      - name: The installer, in Windows PowerShell 5.1
+        if: always()
+        working-directory: a folder
+        shell: powershell
+        run: |
+          $PSVersionTable.PSVersion.ToString()
+          powershell -NoProfile -ExecutionPolicy RemoteSigned -File tests\install_windows.ps1 -Vibec bin\vibec.exe
+          exit $LASTEXITCODE
+      - name: The installer, in PowerShell 7
+        if: always()
+        working-directory: a folder
+        run: |
+          $PSVersionTable.PSVersion.ToString()
+          pwsh -NoProfile -ExecutionPolicy RemoteSigned -File tests\install_windows.ps1 -Vibec bin\vibec.exe
+          exit $LASTEXITCODE
       - name: What Windows Defender says
         if: always() && matrix.os == 'windows-2025'
         working-directory: a folder

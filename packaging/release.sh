@@ -6,7 +6,6 @@
 # Produces, in packaging/out/:
 #   vibe-<version>.tar.gz        source tarball (contains install.sh)
 #   vibe_<version>_amd64.deb     Debian/Ubuntu package (x86-64)
-#   vibe-<version>-py3-none-any.whl  and .tar.gz sdist, when `build` is present
 #   SHA256SUMS                   checksums for all of the above
 
 set -eu
@@ -24,7 +23,7 @@ STAGE="$(mktemp -d)"
 DIR="$STAGE/vibe-$VERSION"
 mkdir -p "$DIR"
 for item in vibelang vibec bootstrap examples tests bench tools packaging \
-            README.md SPEC.md LICENSE install.sh install.ps1 pyproject.toml; do
+            README.md SPEC.md LICENSE install.sh install.ps1; do
     [ -e "$ROOT/$item" ] && cp -R "$ROOT/$item" "$DIR/"
 done
 rm -rf "$DIR/packaging/out" "$DIR/packaging/apt"
@@ -40,23 +39,13 @@ echo "  source tarball"
 sh "$HERE/mkdeb.sh" >/dev/null
 echo "  debian package"
 
-# --- python wheel and sdist -------------------------------------------------
-if python3 -c "import build" 2>/dev/null; then
-    (cd "$ROOT" && python3 -m build --outdir "$OUT" >/dev/null 2>&1) \
-        && echo "  wheel and sdist" \
-        || echo "  wheel skipped (build failed)"
-else
-    echo "  wheel skipped (pip install build)"
-fi
-
 # --- checksums --------------------------------------------------------------
 cd "$OUT"
 rm -f SHA256SUMS
 # shellcheck disable=SC2035
-sha256sum *.tar.gz *.deb *.whl 2>/dev/null | grep -v 'SHA256SUMS' > SHA256SUMS \
-    || sha256sum *.tar.gz *.deb > SHA256SUMS
+sha256sum *.tar.gz *.deb > SHA256SUMS
 echo
 echo "artifacts in $OUT:"
-ls -1sh *.tar.gz *.deb *.whl 2>/dev/null | sed 's/^/  /'
+ls -1sh *.tar.gz *.deb 2>/dev/null | sed 's/^/  /'
 echo
 cat SHA256SUMS
