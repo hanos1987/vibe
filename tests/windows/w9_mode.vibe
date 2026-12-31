@@ -1,5 +1,6 @@
 ; the rights of an open file: fchmod and umask, which the compiler uses for the programs it makes
 ; out: made ok
+; out: a program ok
 ; out: read only ok
 ; out: written again ok
 ; out: with umask ok
@@ -35,6 +36,10 @@
   $ fd s64 = open_fd(p, O_RDWR | O_CREAT, 438)!
   $ all s64 = mode(fd)
   say("made", ((all & 0xF000) == 0x8000) && ((all & 128) != 0) && ((all & 18) == 0))
+  ; a new file with every right, less the umask; Windows has no right to run a file
+  $ g s64 = open_fd(pjoin(top, "program"), O_WRONLY | O_CREAT, 511)!
+  say("a program", ((mode(g) & 511) == 493) || (HOST_OS == 1))
+  fc(g)
   $ r1 s64 = \91(fd, 292)
   say("read only", (r1 == 0) && ((mode(fd) & 128) == 0))
   $ r2 s64 = \91(fd, 420)
