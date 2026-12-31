@@ -4,6 +4,7 @@
 ; accept4 and no flags in socket: they are set after the call.
 
 @< "System" __m_c_socket = socket (s32, s32, s32) s32
+@< "System" __m_c_socketpair = socketpair (s32, s32, s32, *s32) s32
 @< "System" __m_c_connect = connect (s32, *u8, u32) s32
 @< "System" __m_c_accept = accept (s32, *u8, *u32) s32
 @< "System" __m_c_sendto = sendto (s32, *u8, u64, s32, *u8, u32) s64
@@ -74,13 +75,30 @@ $$ MAC_ADDR s64 = 128              ; room for any address, as 16 words: an addre
   } : ? (fam != 1) && (fam != 2) {
     ^ -97
   }
-  __m_lock(&__m_fork_lock)
+  $ mine b = __m_take(&__m_fork_lock)
   $ fd s64 = __m_ret(s64(__m_c_socket(s32(fam), s32(kind & 15), s32(proto))))
   ? fd >= 0 {
     __m_sock_flags(fd, kind)
   }
-  __m_unlock(&__m_fork_lock)
+  __m_give(&__m_fork_lock, mine)
   ^ fd
+}
+
+; socketpair. AF_UNIX has SOCK_STREAM and SOCK_DGRAM here; Linux's SOCK_SEQPACKET is an error, and a
+; datagram has 2048 bytes at most until SO_SNDBUF is set higher.
+@ __sys53 (family s64, kind s64, proto s64, fds s64, a4 s64, a5 s64) s64 {
+  ? family != 1 {
+    ^ -97
+  }
+  $ p *s32 = *s32(fds)
+  $ mine b = __m_take(&__m_fork_lock)
+  $ r s64 = __m_ret(s64(__m_c_socketpair(1, s32(kind & 15), s32(proto), p)))
+  ? r == 0 {
+    __m_sock_flags(s64(p[0]), kind)
+    __m_sock_flags(s64(p[1]), kind)
+  }
+  __m_give(&__m_fork_lock, mine)
+  ^ r
 }
 
 @ __sys42 (fd s64, addr s64, n s64, a3 s64, a4 s64, a5 s64) s64 {
@@ -97,6 +115,13 @@ $$ MAC_ADDR s64 = 128              ; room for any address, as 16 words: an addre
 ; not: __m_sock_flags sets it either way. A program started by another thread between the two
 ; calls gets this socket too: the wait inside accept is too long to hold a lock for.
 @ __sys288 (fd s64, addr s64, len s64, flags s64, a4 s64, a5 s64) s64 {
+  ; without a free file number macOS takes the connection out of the line and drops it, where Linux
+  ; leaves it for later (bsd/kern/uipc_syscalls.c): so look for one first. 1030 is F_DUPFD_CLOEXEC
+  $ free s64 = __sys72(fd, 1030, 0, 0, 0, 0)
+  ? free < 0 {
+    ^ free
+  }
+  __m_c_close(s32(free))
   $~ words [16]s64
   $ a *u8 = *u8(&words[0])
   $~ n u32 = u32(MAC_ADDR)

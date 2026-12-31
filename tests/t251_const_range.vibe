@@ -1,0 +1,37 @@
+; A constant has a value of its type. A negative number for an unsigned type stands for its bits, in a $$
+; constant as in a global or a local; the ends of every type fit.
+; out: 255 255 255
+; out: 65535 128 4294967291
+; out: 2147483645 2147483645
+; out: 9223372036854775807 1 256
+; out: -128 127 -2147483648 9223372036854775807 -9223372036854775808
+; out: 1 0
+; exit: 0
+<<"heap.vibe"
+
+$$ CA u8 = -1
+$~ ga u8 = -1
+$$ CB u16 = -1
+$$ CC u8 = -128
+$$ CD u32 = -5
+$~ gd u32 = -5
+$$ CE u64 = -1
+$$ CF s64 = CA + 1
+$$ LOW8 s8 = -128
+$$ TOP8 s8 = 127
+$$ LOW32 s32 = -2147483648
+$$ TOP64 s64 = 9223372036854775807
+$$ LOW64 s64 = -9223372036854775808
+$$ YES b = 1
+$$ NO b = 0
+
+@! () s64 {
+  $ la u8 = -1
+  \print("{} {} {}\n", s64(CA), s64(ga), s64(la))
+  \print("{} {} {}\n", s64(CB), s64(CC), s64(CD))
+  \print("{} {}\n", s64(CD / 2), s64(gd / 2))
+  \print("{} {} {}\n", s64(CE / 2), s64(CE > 5), CF)
+  \print("{} {} {} {} {}\n", s64(LOW8), s64(TOP8), s64(LOW32), TOP64, LOW64)
+  \print("{} {}\n", s64(YES), s64(NO))
+  ^ 0
+}

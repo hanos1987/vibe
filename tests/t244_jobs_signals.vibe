@@ -1,0 +1,64 @@
+; jobs_run gives up when poll can't watch so many files: it kills the running jobs and reaps them.
+; Here a signal comes every 0.1 ms meanwhile. Every killed job must be reported as killed, and
+; none may stay behind. Before, a signal between the kill and the job's end gave Err(-4) and left
+; a zombie.
+; out: of 20 calls, ended by poll's error 20
+; out: jobs reported as killed: all
+; out: jobs with the error of a signal 0
+; out: zombies 0
+; exit: 0
+<<"lib/os_no.vibe"
+<<"jobs.vibe"
+
+$$ MANY s64 = 16
+
+@! () s64 {
+  os_dog(OS_DOG)
+  os_tick_on()
+  $~ a [2]%Str = ["/bin/sleep", "30"]
+  $~ c [16]%Cmd
+  * i 0 MANY {
+    c[i] = %Cmd{ argv: &a[0], nargv: 2, envs: *%Str(0), nenvs: 0, cwd: "", timeout_ms: 0 }
+  }
+  ; poll refuses more files than the process may have: 16 jobs need 48. Each running job holds three
+  os_limit(7, 40)
+  $~ ended s64 = 0
+  $~ started s64 = 0
+  $~ killed s64 = 0
+  $~ hit s64 = 0
+  $~ zombies s64 = 0
+  $~ res [16]%JobRes
+  * i 0 20 {
+    $ t s64 = os_tick(100)
+    ?? jobs_run(&c[0], MANY, MANY, &res[0]) {
+      |Ok(z) {
+      }
+      |Err(e) {
+        ended += s64(e == -22)
+      }
+    }
+    os_tock(t)
+    * j 0 MANY {
+      ; -24: this one could not start
+      started += s64(res[j].spawn_err != -24)
+      killed += s64((res[j].spawn_err == 0) && (res[j].sig == 9))
+      hit += s64(res[j].spawn_err == EINTR)
+    }
+    * os_end(-1) != -10 {
+      zombies += 1
+    }
+  }
+  ps("of 20 calls, ended by poll's error ")
+  pnl(ended)
+  ps("jobs reported as killed: ")
+  ? (started > 0) && (killed == started) {
+    ps("all\n")
+  } : {
+    ps("not all\n")
+  }
+  ps("jobs with the error of a signal ")
+  pnl(hit)
+  ps("zombies ")
+  pnl(zombies)
+  ^ 0
+}

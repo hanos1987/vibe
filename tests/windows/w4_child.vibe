@@ -16,6 +16,7 @@
 ; out: shared says hello
 ; out: shared 0
 ; out: jobs 12 ok
+; out: jobs side by side 12, never more than 4 ok
 ; out: job timeout 1 9
 ; out: job missing -2
 ; out: usage ok
@@ -49,6 +50,52 @@ $~ zero s64 = 0
   $~ room [4000]u8
   room[n % 4000] = 1
   ^ endless(n + 1) + s64(room[n % 3999])
+}
+
+; job i of 12: it ends only when the four jobs of its group, 0 to 3, 4 to 7 or 8 to 11, have all started. So they
+; run side by side, however slow the computer is. The result is how many are running, or 99 when they don't meet
+@ meet (dir %Str, i s64) s64 {
+  $ on %Str = pjoin(dir, "on")
+  $ mine %Str = pjoin(on, \fmt("{}", i))
+  ?? write_file(mine, "") {
+    |Ok(n) { }
+    |Err(e) {
+      ^ 98
+    }
+  }
+  $ first s64 = i - (i % 4)
+  $ until s64 = now_ns() + 20000000000
+  $~ here s64 = 0
+  * here < 4 {
+    here = 0
+    * k first (first + 4) {
+      here += s64(exists(pjoin(dir, \fmt("{}", k))) || exists(pjoin(on, \fmt("{}", k))))
+    }
+    ; when one gives up, all do
+    ? (now_ns() > until) || exists(pjoin(dir, "no")) {
+      ?? write_file(pjoin(dir, "no"), "") {
+        |Ok(n) { }
+        |Err(e) { }
+      }
+      ^ 99
+    }
+    nap(5)
+  }
+  $~ n s64 = 97
+  ?? ls(on) {
+    |Ok(e) {
+      n = e.n
+    }
+    |Err(e) { }
+  }
+  ; it was here, and isn't running any more
+  ?? rename(mine, pjoin(dir, \fmt("{}", i))) {
+    |Ok(r) { }
+    |Err(e) {
+      ^ 96
+    }
+  }
+  ^ n
 }
 
 ; what this program does as a child
@@ -113,6 +160,8 @@ $~ zero s64 = 0
     \print("job {}", arg(2))
     \eprint("err {}", arg(2))
     ^ nat(arg(2))
+  } : ? what == "meet" {
+    ^ meet(dirname(arg(2)), nat(base(arg(2))))
   } : ? what == "use" {
     $ p *u8 = mm(33554432)
     * i 0 8192 {
@@ -232,6 +281,20 @@ $~ me %Str = ""
     }
   }
   say(\fmt("jobs {}", good), good == 12)
+  $ together %Str = pjoin(dir, "together")
+  mkdirp(pjoin(together, "on"))!
+  * i 0 12 {
+    ja[(i * 3) + 1] = "meet"
+    ja[(i * 3) + 2] = pjoin(together, \fmt("{}", i))
+  }
+  $ j4 s64 = jobs_run(&jobs[0], 12, 4, &res[0])!
+  good = 0
+  $~ most s64 = 0
+  * i 0 12 {
+    good += s64((res[i].spawn_err == 0) && (res[i].sig == 0) && (res[i].code > 0) && (res[i].code < 90))
+    most = max(most, res[i].code)
+  }
+  say(\fmt("jobs side by side {}, never more than 4", good), (good == 12) && (most <= 4))
   ja[1] = "sleep"
   jobs[0].timeout_ms = 200
   ja[3] = "no-such-program-of-vibe"

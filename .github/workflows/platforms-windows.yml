@@ -100,6 +100,24 @@ jobs:
           $PSVersionTable.PSVersion.ToString()
           pwsh -NoProfile -ExecutionPolicy RemoteSigned -File tests\install_windows.ps1 -Vibec bin\vibec.exe
           exit $LASTEXITCODE
+      - name: The install line of the README, with the newest published version
+        if: always()
+        working-directory: a folder
+        shell: powershell
+        run: |
+          $line = (Get-Content README.md | Select-String -Pattern '^irm .*install\.ps1 \| iex$').Line
+          if (-not $line) { throw "the README has no install line" }
+          $line
+          powershell -NoProfile -Command $line
+          if ($LASTEXITCODE -ne 0) { throw "the install line: exit $LASTEXITCODE" }
+          $vibec = "$env:LOCALAPPDATA\Programs\vibe\bin\vibec.exe"
+          & $vibec --version
+          if ($LASTEXITCODE -ne 0) { throw "vibec.exe: exit $LASTEXITCODE" }
+          cd $env:TEMP
+          Set-Content installed.vibe "<<`"std.vibe`"`r`n<<`"heap.vibe`"`r`n`r`n@! () s64 {`r`n  \print(`"hello, world\n`")`r`n  ^ 0`r`n}"
+          & $vibec installed.vibe -o installed.exe
+          if ((.\installed.exe) -ne "hello, world") { throw "the installed compiler made a wrong program" }
+          "installed, and it says hello"
       - name: What Windows Defender says
         if: always() && matrix.os == 'windows-2025'
         working-directory: a folder

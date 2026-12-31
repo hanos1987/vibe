@@ -31,6 +31,8 @@
 ;     an error. An empty text has no values.
 ;
 ; Errors name the first byte that cannot continue the value, so at is where to look.
+; jparse and jlines return the error "out of memory" when there is none, with everything they had
+; made given back. jser and jstr end the program then, as every append to a %Buf does.
 
 <<"heap.vibe"
 <<"fparse.vibe"
@@ -54,15 +56,51 @@ $$ JMAXDEPTH s64 = 512
 
 ; ---- building and freeing trees -----------------------------------------------
 
+; a node holding x, or 0
 @ jnew (x %JV) *%JV {
   $ n *%JV = *%JV(new(#%JV))
-  n' = x
+  ? n != *%JV(0) {
+    n' = x
+  }
   ^ n
 }
 
-; a heap copy of s from byte a up to but not including byte b
+; the node for x, or the error with what x holds given back
+@ jmake (p *%JP, x %JV) %Res<*%JV, %JErr> {
+  $ n *%JV = jnew(x)
+  ? n == *%JV(0) {
+    $~ held %JV = x
+    jdrop(&held)
+    ^ %Res|Err(jnomem(p))
+  }
+  ^ %Res|Ok(n)
+}
+
+@ jnomem (p *%JP) %JErr {
+  ^ %JErr{ msg: "out of memory", at: p.i }
+}
+
+; room for one more item in w; 0 when there is no memory (vpush would end the program)
+@ jroom<T> (w *%Vec<T>) b {
+  ? w.n < w.cap {
+    ^ 1
+  }
+  $ cap = max(w.cap * 2, 8)
+  $ q *u8 = renew(*u8(w.p), cap * #T)
+  ? q == *u8(0) {
+    ^ 0
+  }
+  w.p = *T(q)
+  w.cap = cap
+  ^ 1
+}
+
+; a heap copy of s from byte a up to but not including byte b; its p is 0 when there is no memory
 @ jdup (s %Str, a s64, b s64) %Str {
   $ d *u8 = new((b - a) + 1)
+  ? d == *u8(0) {
+    ^ %Str{ p: d, n: 0 }
+  }
   cp(d, s.p + a, b - a)
   d[b - a] = 0
   ^ %Str{ p: d, n: b - a }
@@ -84,6 +122,12 @@ $$ JMAXDEPTH s64 = 512
 }
 
 @ jfree (v *%JV) v {
+  jdrop(v)
+  del(*u8(v))
+}
+
+; what a value holds, without the node itself
+@ jdrop (v *%JV) v {
   $ x %JV = v'
   ?? x {
     |Num(t) {
@@ -101,7 +145,6 @@ $$ JMAXDEPTH s64 = 512
     |_ {
     }
   }
-  del(*u8(v))
 }
 
 ; ---- parsing ----------------------------------------------------------------
@@ -110,20 +153,27 @@ $$ JMAXDEPTH s64 = 512
   ^ (p.i < p.lim) && (p.s.p[p.i] == c)
 }
 
-@ jdigit (p *%JP) b {
-  ^ (p.i < p.lim) && (p.s.p[p.i] >= `0) && (p.s.p[p.i] <= `9)
+; the first byte from i on that is no digit
+@ jdigits (p *%JP, i s64) s64 {
+  $ s *u8 = p.s.p
+  $ lim s64 = p.lim
+  $~ e s64 = i
+  * (e < lim) && (s[e] >= `0) && (s[e] <= `9) {
+    e += 1
+  }
+  ^ e
 }
 
 @ jws (p *%JP) v {
-  * p.i < p.lim {
-    $ c = p.s.p[p.i]
-    ? (c == ` ) || (c == `\t) || (c == `\n) || (c == `\r) {
-      p.i += 1
-    } : {
-      ^
+  $~ i s64 = p.i
+  * i < p.lim {
+    $ c = p.s.p[i]
+    ? (c != ` ) && (c != `\n) && (c != `\t) && (c != `\r) {
+      *<
     }
+    i += 1
   }
-  ^
+  p.i = i
 }
 
 ; the literal w at the cursor, consumed when it matches
@@ -138,39 +188,31 @@ $$ JMAXDEPTH s64 = 512
   ^ 0
 }
 
-; the value of one hex digit, or -1
-@ jhexv (c u8) s64 {
-  ? (c >= `0) && (c <= `9) {
-    ^ s64(c - `0)
-  }
-  ? (c >= `a) && (c <= `f) {
-    ^ s64(c - `a) + 10
-  }
-  ? (c >= `A) && (c <= `F) {
-    ^ s64(c - `A) + 10
-  }
-  ^ -1
-}
-
 ; the four hex digits at byte at, as a number, or -1
 @ jhex4 (p *%JP, at s64) s64 {
   ? (at + 4) > p.lim {
     ^ -1
   }
+  $ s *u8 = p.s.p + at
   $~ v = 0
   * k 0 4 {
-    $ d = jhexv(p.s.p[at + k])
-    ? d < 0 {
-      ^ -1
+    $ c = s64(s[k])
+    $~ d s64 = c - `0
+    ? (d < 0) || (d > 9) {
+      ; bit 5 makes a letter lower case
+      d = (c | 32) - 87
+      ? (d < 10) || (d > 15) {
+        ^ -1
+      }
     }
-    v = (v * 16) + d
+    v = (v << 4) | d
   }
   ^ v
 }
 
 ; the length of the UTF-8 sequence that starts at byte i, or 0 when it is not valid
-@ jutf8 (p *%JP) s64 {
-  $ c = p.s.p[p.i]
+@ jutf8 (p *%JP, i s64) s64 {
+  $ c = p.s.p[i]
   ? c < 128 {
     ^ 1
   }
@@ -184,7 +226,7 @@ $$ JMAXDEPTH s64 = 512
   } : {
     ^ 0
   }
-  ? (p.i + n) > p.lim {
+  ? (i + n) > p.lim {
     ^ 0
   }
   $~ lo u8 = 0x80
@@ -201,12 +243,12 @@ $$ JMAXDEPTH s64 = 512
   ? c == 0xF4 {
     hi = 0x8F
   }
-  $ c1 = p.s.p[p.i + 1]
+  $ c1 = p.s.p[i + 1]
   ? (c1 < lo) || (c1 > hi) {
     ^ 0
   }
   * k 2 n {
-    $ ck = p.s.p[p.i + k]
+    $ ck = p.s.p[i + k]
     ? (ck < 0x80) || (ck > 0xBF) {
       ^ 0
     }
@@ -214,112 +256,189 @@ $$ JMAXDEPTH s64 = 512
   ^ n
 }
 
-; append code point cp to b as UTF-8
-@ jputcp (b *%Buf, cp s64) v {
+; write code point cp to d as UTF-8; the number of bytes
+@ jputcp (d *u8, cp s64) s64 {
   ? cp < 0x80 {
-    bpc(b, u8(cp))
-  } : ? cp < 0x800 {
-    bpc(b, u8(0xC0 + (cp >> 6)))
-    bpc(b, u8(0x80 + (cp & 63)))
-  } : ? cp < 0x10000 {
-    bpc(b, u8(0xE0 + (cp >> 12)))
-    bpc(b, u8(0x80 + ((cp >> 6) & 63)))
-    bpc(b, u8(0x80 + (cp & 63)))
-  } : {
-    bpc(b, u8(0xF0 + (cp >> 18)))
-    bpc(b, u8(0x80 + ((cp >> 12) & 63)))
-    bpc(b, u8(0x80 + ((cp >> 6) & 63)))
-    bpc(b, u8(0x80 + (cp & 63)))
+    d[0] = u8(cp)
+    ^ 1
   }
+  ? cp < 0x800 {
+    d[0] = u8(0xC0 + (cp >> 6))
+    d[1] = u8(0x80 + (cp & 63))
+    ^ 2
+  }
+  ? cp < 0x10000 {
+    d[0] = u8(0xE0 + (cp >> 12))
+    d[1] = u8(0x80 + ((cp >> 6) & 63))
+    d[2] = u8(0x80 + (cp & 63))
+    ^ 3
+  }
+  d[0] = u8(0xF0 + (cp >> 18))
+  d[1] = u8(0x80 + ((cp >> 12) & 63))
+  d[2] = u8(0x80 + ((cp >> 6) & 63))
+  d[3] = u8(0x80 + (cp & 63))
+  ^ 4
+}
+
+; the first byte of s from i on, below lim, that can't simply be copied: a quote, a backslash, a control character or a
+; byte from 0x80 up. lim when there is none
+@ jplain (s *u8, i s64, lim s64) s64 {
+  $~ e s64 = i
+  $~ stop s64 = min(lim, i + 8)
+  * 1 {
+    * e < stop {
+      $ c = s[e]
+      ? (c < 32) || (c == `") || (c == `\\) || (c >= 128) {
+        ^ e
+      }
+      e += 1
+    }
+    ? e == lim {
+      ^ e
+    }
+    ; past the first 8, whole words: bit 7 of a byte in bad is set when that byte is one of those, or lies above one
+    * (e + 8) <= lim {
+      $ w u64 = (*u64(s + e))'
+      $ q u64 = w ^ 0x2222222222222222
+      $ k u64 = w ^ 0x5C5C5C5C5C5C5C5C
+      $ bad u64 = w | (w - 0x2020202020202020) | (q - 0x0101010101010101) | (k - 0x0101010101010101)
+      ? (bad & 0x8080808080808080) != 0 {
+        *<
+      }
+      e += 8
+    }
+    stop = lim
+  }
+  ^ e
 }
 
 ; a string at the cursor (which is on its opening quote), decoded into a heap %Str
 @ jstring (p *%JP) %Res<%Str, %JErr> {
-  $~ b = bnew()
   p.i += 1
-  * p.i < p.lim {
-    $ c = p.s.p[p.i]
-    ? c == `" {
-      p.i += 1
-      ^ %Res|Ok(bstr(&b))
+  $ e s64 = jplain(p.s.p, p.i, p.lim)
+  ? (e == p.lim) || (p.s.p[e] != `") {
+    ^ jcare(p, e)
+  }
+  $ t %Str = jdup(p.s, p.i, e)
+  ? t.p == *u8(0) {
+    ^ %Res|Err(jnomem(p))
+  }
+  p.i = e + 1
+  ^ %Res|Ok(t)
+}
+
+; the same for a string with something in it that can't simply be copied, the first at byte from; the cursor is behind the
+; opening quote
+@ jcare (p *%JP, from s64) %Res<%Str, %JErr> {
+  $ s *u8 = p.s.p
+  $ lim s64 = p.lim
+  ; every escape is longer than what it stands for, so the text up to the closing quote is room enough. With no
+  ; closing quote the text is an error, and the room is for what comes before that
+  $~ e s64 = from
+  * (e < lim) && (s[e] != `") {
+    ? s[e] == `\\ {
+      e += 1
     }
-    ? c == `\\ {
-      ? (p.i + 1) >= p.lim {
-        bfree(&b)
-        ^ %Res|Err(%JErr{ msg: "unterminated string", at: p.i })
+    e += 1
+  }
+  $ d *u8 = new((min(e, lim) - p.i) + 1)
+  ? d == *u8(0) {
+    ^ %Res|Err(jnomem(p))
+  }
+  $~ n s64 = from - p.i
+  cp(d, s + p.i, n)
+  $~ i s64 = from
+  $~ msg %Str = "unterminated string"
+  * i < lim {
+    $~ c u8 = s[i]
+    * (c >= 32) && (c < 128) && (c != `") && (c != `\\) {
+      d[n] = c
+      n += 1
+      i += 1
+      ? i == lim {
+        *<
       }
-      $ e = p.s.p[p.i + 1]
-      ? e == `u {
-        $~ cp = jhex4(p, p.i + 2)
+      c = s[i]
+    }
+    ; c is plain only when that loop came to the end
+    ? c == `" {
+      p.i = i + 1
+      d[n] = 0
+      ^ %Res|Ok(%Str{ p: d, n: n })
+    } : ? c == `\\ {
+      ? (i + 1) >= lim {
+        *<
+      }
+      $ x = s[i + 1]
+      ? x == `u {
+        $~ cp = jhex4(p, i + 2)
         ? cp < 0 {
-          bfree(&b)
-          ^ %Res|Err(%JErr{ msg: "bad \\u escape", at: p.i })
+          msg = "bad \\u escape"
+          *<
         }
-        p.i += 6
+        i += 6
         ? (cp >= 0xD800) && (cp <= 0xDBFF) {
-          ? ((p.i + 6) > p.lim) || (p.s.p[p.i] != `\\) || (p.s.p[p.i + 1] != `u) {
-            bfree(&b)
-            ^ %Res|Err(%JErr{ msg: "lone surrogate in \\u escape", at: p.i })
+          $~ lo s64 = -1
+          ? ((i + 6) <= lim) && (s[i] == `\\) && (s[i + 1] == `u) {
+            lo = jhex4(p, i + 2)
           }
-          $ lo = jhex4(p, p.i + 2)
           ? (lo < 0xDC00) || (lo > 0xDFFF) {
-            bfree(&b)
-            ^ %Res|Err(%JErr{ msg: "lone surrogate in \\u escape", at: p.i })
+            msg = "lone surrogate in \\u escape"
+            *<
           }
           cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
-          p.i += 6
+          i += 6
         }
         ? (cp >= 0xDC00) && (cp <= 0xDFFF) {
-          bfree(&b)
-          ^ %Res|Err(%JErr{ msg: "lone surrogate in \\u escape", at: p.i })
+          msg = "lone surrogate in \\u escape"
+          *<
         }
-        jputcp(&b, cp)
-      } : ? e == `" {
-        bpc(&b, `")
-        p.i += 2
-      } : ? e == `\\ {
-        bpc(&b, `\\)
-        p.i += 2
-      } : ? e == `/ {
-        bpc(&b, `/)
-        p.i += 2
-      } : ? e == `b {
-        bpc(&b, 8)
-        p.i += 2
-      } : ? e == `f {
-        bpc(&b, 12)
-        p.i += 2
-      } : ? e == `n {
-        bpc(&b, 10)
-        p.i += 2
-      } : ? e == `r {
-        bpc(&b, 13)
-        p.i += 2
-      } : ? e == `t {
-        bpc(&b, 9)
-        p.i += 2
+        n += jputcp(d + n, cp)
       } : {
-        bfree(&b)
-        ^ %Res|Err(%JErr{ msg: "bad escape in string", at: p.i })
+        $~ out u8 = x
+        ? (x != `") && (x != `\\) && (x != `/) {
+          ? x == `n {
+            out = 10
+          } : ? x == `t {
+            out = 9
+          } : ? x == `r {
+            out = 13
+          } : ? x == `b {
+            out = 8
+          } : ? x == `f {
+            out = 12
+          } : {
+            msg = "bad escape in string"
+            *<
+          }
+        }
+        d[n] = out
+        n += 1
+        i += 2
       }
     } : ? c < 32 {
-      bfree(&b)
-      ^ %Res|Err(%JErr{ msg: "control character in string", at: p.i })
-    } : ? c < 128 {
-      bpc(&b, c)
-      p.i += 1
-    } : {
-      $ n = jutf8(p)
-      ? n == 0 {
-        bfree(&b)
-        ^ %Res|Err(%JErr{ msg: "invalid UTF-8 in string", at: p.i })
+      msg = "control character in string"
+      *<
+    } : ? c >= 128 {
+      $ k s64 = jutf8(p, i)
+      ? k == 0 {
+        msg = "invalid UTF-8 in string"
+        *<
       }
-      bpb(&b, p.s.p + p.i, n)
-      p.i += n
+      d[n] = c
+      d[n + 1] = s[i + 1]
+      ? k > 2 {
+        d[n + 2] = s[i + 2]
+        ? k > 3 {
+          d[n + 3] = s[i + 3]
+        }
+      }
+      n += k
+      i += k
     }
   }
-  bfree(&b)
-  ^ %Res|Err(%JErr{ msg: "unterminated string", at: p.i })
+  del(d)
+  ^ %Res|Err(%JErr{ msg: msg, at: i })
 }
 
 ; a number at the cursor, its text copied to a heap %Str
@@ -328,69 +447,75 @@ $$ JMAXDEPTH s64 = 512
   ? jat(p, `-) {
     p.i += 1
   }
-  ? !jdigit(p) {
-    ^ %Res|Err(%JErr{ msg: "bad number", at: p.i })
+  $~ e s64 = jdigits(p, p.i)
+  ? e == p.i {
+    ^ %Res|Err(%JErr{ msg: "bad number", at: e })
   }
-  ? jat(p, `0) {
-    p.i += 1
-  } : {
-    * jdigit(p) {
-      p.i += 1
-    }
+  ; nothing comes after a leading 0
+  ? p.s.p[p.i] == `0 {
+    e = p.i + 1
   }
+  p.i = e
   ? jat(p, `.) {
-    p.i += 1
-    ? !jdigit(p) {
-      ^ %Res|Err(%JErr{ msg: "bad number: digit after the point", at: p.i })
+    e = jdigits(p, p.i + 1)
+    ? e == (p.i + 1) {
+      ^ %Res|Err(%JErr{ msg: "bad number: digit after the point", at: e })
     }
-    * jdigit(p) {
-      p.i += 1
-    }
+    p.i = e
   }
   ? jat(p, `e) || jat(p, `E) {
     p.i += 1
     ? jat(p, `+) || jat(p, `-) {
       p.i += 1
     }
-    ? !jdigit(p) {
-      ^ %Res|Err(%JErr{ msg: "bad number: digit in the exponent", at: p.i })
+    e = jdigits(p, p.i)
+    ? e == p.i {
+      ^ %Res|Err(%JErr{ msg: "bad number: digit in the exponent", at: e })
     }
-    * jdigit(p) {
-      p.i += 1
-    }
+    p.i = e
   }
-  ^ %Res|Ok(jdup(p.s, st, p.i))
+  $ t %Str = jdup(p.s, st, p.i)
+  ? t.p == *u8(0) {
+    ^ %Res|Err(jnomem(p))
+  }
+  ^ %Res|Ok(t)
 }
 
-; one value at the cursor
+; one value at the cursor. This, jarray, jmember and jobject call each other for every level of nesting, up to JMAXDEPTH
+; deep, so what they need on the stack is kept small: a thread and a wasm module have 1 MB
 @ jvalue (p *%JP) %Res<*%JV, %JErr> {
   jws(p)
+  ? jat(p, `[) {
+    ^ jarray(p)
+  }
+  ? jat(p, `{) {
+    ^ jobject(p)
+  }
+  ^ jleaf(p)
+}
+
+; a value that holds no others
+@ jleaf (p *%JP) %Res<*%JV, %JErr> {
   ? p.i >= p.lim {
     ^ %Res|Err(%JErr{ msg: "expected a value", at: p.i })
   }
   $ c = p.s.p[p.i]
   ? c == `" {
     $ s = jstring(p)!
-    ^ %Res|Ok(jnew(%JV|Str(s)))
-  }
-  ? c == `[ {
-    ^ jarray(p)
-  }
-  ? c == `{ {
-    ^ jobject(p)
+    ^ jmake(p, %JV|Str(s))
   }
   ? (c == `-) || ((c >= `0) && (c <= `9)) {
     $ t = jnumber(p)!
-    ^ %Res|Ok(jnew(%JV|Num(t)))
+    ^ jmake(p, %JV|Num(t))
   }
   ? jlit(p, "true") {
-    ^ %Res|Ok(jnew(%JV|Bool(b(1))))
+    ^ jmake(p, %JV|Bool(b(1)))
   }
   ? jlit(p, "false") {
-    ^ %Res|Ok(jnew(%JV|Bool(b(0))))
+    ^ jmake(p, %JV|Bool(b(0)))
   }
   ? jlit(p, "null") {
-    ^ %Res|Ok(jnew(%JV|Null))
+    ^ jmake(p, %JV|Null)
   }
   ^ %Res|Err(%JErr{ msg: "expected a value", at: p.i })
 }
@@ -415,7 +540,13 @@ $$ JMAXDEPTH s64 = 512
           ^ %Res|Err(e)
         }
         |Ok(x) {
-          vpush(&xs, x)
+          ? !jroom(&xs) {
+            jfree(x)
+            jfreelist(&xs)
+            ^ %Res|Err(jnomem(p))
+          }
+          xs.p[xs.n] = x
+          xs.n += 1
         }
       }
       jws(p)
@@ -431,7 +562,7 @@ $$ JMAXDEPTH s64 = 512
     }
   }
   p.depth -= 1
-  ^ %Res|Ok(jnew(%JV|Arr(xs)))
+  ^ jmake(p, %JV|Arr(xs))
 }
 
 ; one object member at the cursor: "key" : value
@@ -479,7 +610,14 @@ $$ JMAXDEPTH s64 = 512
           ^ %Res|Err(e)
         }
         |Ok(x) {
-          vpush(&kv, x)
+          ? !jroom(&kv) {
+            del(x.k.p)
+            jfree(x.v)
+            jfreekv(&kv)
+            ^ %Res|Err(jnomem(p))
+          }
+          kv.p[kv.n] = x
+          kv.n += 1
         }
       }
       jws(p)
@@ -495,7 +633,7 @@ $$ JMAXDEPTH s64 = 512
     }
   }
   p.depth -= 1
-  ^ %Res|Ok(jnew(%JV|Obj(kv)))
+  ^ jmake(p, %JV|Obj(kv))
 }
 
 ; one value that must fill the bytes from a up to b
@@ -529,7 +667,13 @@ $$ JMAXDEPTH s64 = 512
         ^ %Res|Err(e)
       }
       |Ok(v) {
-        vpush(&out, v)
+        ? !jroom(&out) {
+          jfree(v)
+          jfreelist(&out)
+          ^ %Res|Err(%JErr{ msg: "out of memory", at: a })
+        }
+        out.p[out.n] = v
+        out.n += 1
       }
     }
     a = b + 1

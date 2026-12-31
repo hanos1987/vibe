@@ -1,0 +1,175 @@
+; writes that fail: a full disk (/dev/full), a closed file number, a file size limit and a pipe
+; whose reader is gone, through write_all, write_file, wr and the print functions. Every limit
+; and every deadly signal is in a child of its own; the files are in memory.
+; out: write_file full -28
+; out: write_all full -28
+; out: wr full -28
+; out: write_all nothing to a full disk 0
+; out: write_all closed -9
+; out: write_all read only -9
+; out: read_all closed -9
+; out: read_all write only -9
+; out: write_file a folder -21
+; out: write_file no such folder -2
+; out: read_file a folder -21
+; out: size limit, signal ignored: -27
+; out: in the file 65536 whole
+; out: size limit, signal as it is: 1025
+; out: in the file 65536 whole
+; out: broken pipe, signal ignored: -32
+; out: broken pipe, signal as it is: 1013
+; out: ps 1013
+; out: pn 1013
+; out: print 1013
+; out: eprint 1013
+; out: ps, signal ignored: 0
+; out: eprint to a full disk: 0
+; out: own exit code 5
+; out: file numbers left as they were 1
+; exit: 0
+<<"lib/os_no.vibe"
+<<"fs.vibe"
+<<"heap.vibe"
+
+@ num (r %Res<s64, s64>) s64 {
+  ?? r {
+    |Ok(n) {
+      ^ n
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+  ^ 0
+}
+
+@ snum (r %Res<%Str, s64>) s64 {
+  ?? r {
+    |Ok(s) {
+      ^ s.n
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+  ^ 0
+}
+
+@ say (what %Str, x s64) v {
+  ps(what)
+  ps(" ")
+  pnl(x)
+  ^
+}
+
+; write 100000 bytes to a file in memory that may only grow to 65536
+@ size_limit (d *u8, how s64) v {
+  $ fd s64 = os_memfile()
+  $ k s64 = os_kid()
+  ? k == 0 {
+    os_plain(25, how)
+    ; a core limit of 1 byte: no core file, and no crash report either
+    os_limit(4, 1)
+    os_limit(1, 65536)
+    $ r s64 = num(write_file(os_path(fd), %Str{ p: d, n: 100000 }))
+    ex(-r)
+  }
+  $ e s64 = os_end(k)
+  ? how == 1 {
+    say("size limit, signal ignored:", -e)
+  } : {
+    say("size limit, signal as it is:", e)
+  }
+  $~ s %OsSum = os_new()
+  \8(fd, 0, 0)
+  os_take(fd, &s, 65536, 0)
+  os_tell("in the file", &s, 65536)
+  os_shut(fd)
+  ^
+}
+
+; a pipe nobody reads, as file number to in a child that runs one kind of write
+@ no_reader (kind s64, to s64, how s64) s64 {
+  $~ p [2]s32
+  os_pipe(&p[0], 0)
+  os_shut(s64(p[0]))
+  $ k s64 = os_kid()
+  ? k == 0 {
+    os_plain(13, how)
+    \33(s64(p[1]), to)
+    ? kind == 0 {
+      ex(-num(write_all(to, "text".p, 4)))
+    } : ? kind == 1 {
+      ps("text")
+    } : ? kind == 2 {
+      pn(12345)
+    } : ? kind == 3 {
+      \print("text {}\n", 1)
+    } : {
+      \eprint("text {}\n", 1)
+    }
+    ex(0)
+  }
+  os_shut(s64(p[1]))
+  ^ os_end(k)
+}
+
+; print to a full disk on standard error, or on both when all is set; then end with code
+@ full_end (all b, code s64) s64 {
+  $ k s64 = os_kid()
+  ? k == 0 {
+    $ full s64 = \2("/dev/full".p, 1, 0)
+    \33(full, 2)
+    ? all {
+      \33(full, 1)
+    }
+    ps("")
+    \eprint("lost {}\n", 1)
+    pe("lost")
+    ? all {
+      ps("lost")
+    }
+    ex(code)
+  }
+  ^ os_end(k)
+}
+
+@! () s64 {
+  os_dog(OS_DOG)
+  $ free s64 = os_free_fd()
+  say("write_file full", num(write_file("/dev/full", "hello\n")))
+  $ full s64 = \2("/dev/full".p, 1, 0)
+  say("write_all full", num(write_all(full, "hello".p, 5)))
+  say("wr full", wr(full, "hello".p, 5))
+  say("write_all nothing to a full disk", num(write_all(full, "".p, 0)))
+  os_shut(full)
+  say("write_all closed", num(write_all(full, "hello".p, 5)))
+  $ rof s64 = \2("/dev/null".p, 0, 0)
+  say("write_all read only", num(write_all(rof, "hello".p, 5)))
+  os_shut(rof)
+  say("read_all closed", snum(read_all(rof)))
+  $ wof s64 = \2("/dev/null".p, 1, 0)
+  say("read_all write only", snum(read_all(wof)))
+  os_shut(wof)
+  say("write_file a folder", num(write_file("/proc", "x")))
+  say("write_file no such folder", num(write_file("/proc/no_such_folder/x", "x")))
+  say("read_file a folder", snum(read_file("/proc")))
+
+  $ d *u8 = os_fill(100000)
+  size_limit(d, 1)
+  size_limit(d, 0)
+
+  say("broken pipe, signal ignored:", -no_reader(0, 5, 1))
+  say("broken pipe, signal as it is:", no_reader(0, 5, 0))
+  say("ps", no_reader(1, 1, 0))
+  say("pn", no_reader(2, 1, 0))
+  say("print", no_reader(3, 1, 0))
+  say("eprint", no_reader(4, 2, 0))
+  ; with the signal ignored the text is dropped and the program goes on to its own end
+  say("ps, signal ignored:", no_reader(1, 1, 1))
+
+  say("eprint to a full disk:", full_end(0, 0))
+  say("own exit code", full_end(1, 5))
+  say("file numbers left as they were", s64(os_free_fd() == free))
+  ^ 0
+}

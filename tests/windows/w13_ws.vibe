@@ -1,0 +1,468 @@
+; ws.vibe with servers on threads: handshakes that are not what RFC 6455 asks for are refused, and ms holds for the connect
+; and the handshake together; a message that comes in pieces, pings all the time, all the frames of t221_ws, good and bad, and
+; what the client sends
+; out: sha1 of 0: 2jmj7l5rSw0yVb/vlWAYkK/YBwk=
+; out: sha1 of 3: qZk+NkcGgWq6PiVxeFDCbJzQ2J0=
+; out: sha1 of 56: hJg+RBw70m66rkqh+VEp5eVGcPE=
+; out: sha1 of 60: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+; out: sha1 of 1000000: NKqXPNTE2qT2Husr260nMWU0AW8=
+; out: whole: 1:hello 1: 2:2 bytes -104; close 1000
+; out: 256 bytes: 2:256 bytes -104; close 1000
+; out: 65536 bytes: 2:65536 bytes -104; close 1000
+; out: fragments: 1:hello 1:x -104; 138:hi close 1000
+; out: empty fragments: 1: 1:x -104; close 1000
+; out: ping: 1:x -104; 138: close 1000
+; out: ping of 125: -104; 138:125 bytes close 1000
+; out: close: 1:x 8:5 bytes -104; close 1000
+; out: close, no code: 8:0 bytes -104; close 1000
+; out: close, code 3000: 8:2 bytes -104; close 1000
+; out: close between fragments: 8:2 bytes -104; close 1000
+; out: masked: -71; close 1002
+; out: reserved bit 1: -71; close 1002
+; out: reserved bit 2: -71; close 1002
+; out: reserved bit 3: -71; close 1002
+; out: operation 3: -71; close 1002
+; out: operation 11: -71; close 1002
+; out: ping of 126: -71; close 1002
+; out: ping, not the last: -71; close 1002
+; out: nothing to go on with: -71; close 1002
+; out: text between fragments: -71; close 1002
+; out: length 5 in two bytes: -71; close 1002
+; out: length 5 in eight bytes: -71; close 1002
+; out: length below 0: -71; close 1002
+; out: 256 MB and 1: -75; close 1009
+; out: 256 MB in fragments: -75; close 1009
+; out: more than comes: -104; close 1000
+; out: cut in the head: -104; close 1000
+; out: cut in the length: -104; close 1000
+; out: cut in the data: -104; close 1000
+; out: cut between fragments: -104; close 1000
+; out: nothing: -104; close 1000
+; out: UTF-8: 1:ࠀ퟿𐀀ü! -104; close 1000
+; out: UTF-8, the last: 1:􏿿 -104; close 1000
+; out: UTF-8 in fragments: 1:€ -104; close 1000
+; out: not UTF-8: from the middle: -71; close 1007
+; out: not UTF-8: overlong: -71; close 1007
+; out: not UTF-8: overlong, three: -71; close 1007
+; out: not UTF-8: surrogate: -71; close 1007
+; out: not UTF-8: too large: -71; close 1007
+; out: not UTF-8: cut: -71; close 1007
+; out: not UTF-8: cut in fragments: -71; close 1007
+; out: not UTF-8, binary: 2:2 bytes -104; close 1000
+; out: close of one byte: -71; close 1002
+; out: close, code 999: -71; close 1002
+; out: close, code 1005: -71; close 1002
+; out: close, code 1016: -71; close 1002
+; out: close, code 5000: -71; close 1002
+; out: close, reason not UTF-8: -71; close 1007
+; out: in pieces: -110 -110 -110 -110 -110 -110 1:132 bytes -110
+; out: pings all the time: -110 1
+; out: sends: 0 0 0 0 -22; 129:hello 1:abc 0:def 128:g 130: 130:300 bytes close 1000; after the close -104 -104 -104
+; out: request: GET /a/b?c=d HTTP/1.1
+; out: request: Upgrade: websocket
+; out: request: Connection: Upgrade
+; out: request: Sec-WebSocket-Key: 24 characters
+; out: request: Sec-WebSocket-Version: 13
+; out: handshake: open 1:hello -104 in time 1
+; out: other case, a list: open -104 in time 1
+; out: wrong key: -71 in time 1
+; out: right key and more: -71 in time 1
+; out: no key: -71 in time 1
+; out: no upgrade: -71 in time 1
+; out: no connection: -71 in time 1
+; out: another upgrade: -71 in time 1
+; out: status 200: -71 in time 1
+; out: status 1010: -71 in time 1
+; out: an extension: -71 in time 1
+; out: a protocol: -71 in time 1
+; out: cut off: -104 in time 1
+; out: nothing: -104 in time 1
+; out: a head without end: -110 in time 1
+; out: no such address: -22 -22 -22 -22 -22 -22 -22 -22 -22
+; out: in the path: -22 -22
+; exit: 0
+<<"ws.vibe"
+<<"heap.vibe"
+<<"thread.vibe"
+<<"help.vibe"
+
+; the frames in s, which a client sent: masked, each shown as its first byte and its data (a code if it is a close frame)
+@ sent (s %Str) v {
+  $~ i s64 = 0
+  * (i + 6) <= s.n {
+    $ op s64 = s64(s.p[i])
+    $~ n s64 = s64(s.p[i + 1]) - 128
+    i += 2
+    ? n < 0 {
+      ps(" not masked")
+      ^
+    }
+    ? n == 126 {
+      n = (s64(s.p[i]) << 8) | s64(s.p[i + 1])
+      i += 2
+    }
+    $ key *u8 = s.p + i
+    i += 4
+    ? (i + n) > s.n {
+      ps(" cut off")
+      ^
+    }
+    * k 0 n {
+      s.p[i + k] = s.p[i + k] ^ key[k % 4]
+    }
+    $ d %Str = ssub(s, i, i + n)
+    ? op == 0x88 {
+      \print(" close {}", (s64(d.p[0]) << 8) | s64(d.p[1]))
+    } : ? n > 20 {
+      \print(" {}:{} bytes", op, n)
+    } : {
+      \print(" {}:{}", op, d)
+    }
+    i += n
+  }
+}
+
+; the messages that ws_recv gives, up to its first error or the tenth
+@ take (w *%Ws, ms s64) v {
+  * i 0 10 {
+    ?? ws_recv(w, ms) {
+      |Ok(m) {
+        ? (m.op != WS_TEXT) || (m.data.n > 20) {
+          \print(" {}:{} bytes", m.op, m.data.n)
+        } : {
+          \print(" {}:{}", m.op, m.data)
+        }
+        del(m.data.p)
+      }
+      |Err(e) {
+        \print(" {}", e)
+        ^
+      }
+    }
+  }
+}
+
+; head, then n letters a
+@ filled (head %Str, n s64) %Str {
+  $ p *u8 = new(head.n + n)
+  cp(p, head.p, head.n)
+  set(p + head.n, `a, n)
+  ^ %Str{ p: p, n: head.n + n }
+}
+
+; what the client makes of the bytes s and then the end of the stream
+@ given (name %Str, s %Str) v {
+  $~ a %Conn
+  $~ far %Conn
+  net_pair(&a, &far, 20000)
+  $~ w %Ws
+  w.cn = a
+  err(conn_send(&far, s.p, s.n))
+  ; no more to come, but the client can still send
+  \48(far.fd, 1)
+  \print("{}:", name)
+  take(&w, 20000)
+  ws_close(&w)
+  $~ t [2000]u8
+  $~ n s64 = 0
+  * n < 2000 {
+    ?? conn_read(&far, &t[n], 2000 - n) {
+      |Ok(k) {
+        ? k == 0 {
+          *<
+        }
+        n += k
+      }
+      |Err(e) {
+        *<
+      }
+    }
+  }
+  pc(`;)
+  sent(%Str{ p: &t[0], n: n })
+  nl()
+  conn_close(&far)
+}
+
+; a socket that listens on a port of 127.0.0.1 which the system picks
+@ listener (port *s64) s64 {
+  ?? tcp_listen("127.0.0.1", 0) {
+    |Ok(fd) {
+      ?? tcp_port(fd) {
+        |Ok(x) {
+          port' = x
+        }
+        |Err(e) {
+        }
+      }
+      ^ fd
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+}
+
+@ frames () v {
+  given("whole", "\x81\x05hello\x81\x00\x82\x02ab")
+  given("256 bytes", filled("\x82\x7E\x01\x00", 256))
+  given("65536 bytes", filled("\x82\x7F\0\0\0\0\0\x01\0\0", 65536))
+  given("fragments", "\x01\x03hel\x89\x02hi\x00\x00\x8A\x00\x80\x02lo\x81\x01x")
+  given("empty fragments", "\x01\x00\x80\x00\x81\x01x")
+  given("ping", "\x89\x00\x81\x01x")
+  given("ping of 125", filled("\x89\x7D", 125))
+  given("close", "\x81\x01x\x88\x05\x03\xE9bye\x81\x01y")
+  given("close, no code", "\x88\x00")
+  given("close, code 3000", "\x88\x02\x0B\xB8")
+  given("close between fragments", "\x01\x01x\x88\x02\x03\xE8")
+
+  given("masked", "\x81\x81abcd\x19")
+  given("reserved bit 1", "\xC1\x01x")
+  given("reserved bit 2", "\xA1\x01x")
+  given("reserved bit 3", "\x91\x01x")
+  given("operation 3", "\x83\x01x")
+  given("operation 11", "\x8B\x01x")
+  given("ping of 126", filled("\x89\x7E\x00\x7E", 126))
+  given("ping, not the last", "\x09\x01x\x80\x00")
+  given("nothing to go on with", "\x80\x01x")
+  given("text between fragments", "\x01\x01x\x81\x01y")
+
+  given("length 5 in two bytes", "\x81\x7E\x00\x05hello")
+  given("length 5 in eight bytes", "\x81\x7F\0\0\0\0\0\0\0\x05hello")
+  given("length below 0", "\x81\x7F\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFFhello")
+  given("256 MB and 1", "\x82\x7F\0\0\0\0\x10\0\0\x01hello")
+  given("256 MB in fragments", "\x02\x05hello\x80\x7F\0\0\0\0\x0F\xFF\xFF\xFFhello")
+  given("more than comes", "\x82\x7F\0\0\0\0\x0F\xFF\xFF\xFFhello")
+  given("cut in the head", "\x81")
+  given("cut in the length", "\x81\x7E\x01")
+  given("cut in the data", "\x81\x05hell")
+  given("cut between fragments", "\x01\x05hello")
+  given("nothing", "")
+
+  given("UTF-8", "\x81\x0F\xC2\x80\xE0\xA0\x80\xED\x9F\xBF\xF0\x90\x80\x80\xC3\xBC!")
+  given("UTF-8, the last", "\x81\x04\xF4\x8F\xBF\xBF")
+  given("UTF-8 in fragments", "\x01\x01\xE2\x00\x01\x82\x80\x01\xAC")
+  given("not UTF-8: from the middle", "\x81\x01\x80")
+  given("not UTF-8: overlong", "\x81\x02\xC0\x80")
+  given("not UTF-8: overlong, three", "\x81\x03\xE0\x9F\xBF")
+  given("not UTF-8: surrogate", "\x81\x03\xED\xA0\x80")
+  given("not UTF-8: too large", "\x81\x04\xF4\x90\x80\x80")
+  given("not UTF-8: cut", "\x81\x02\xE2\x82")
+  given("not UTF-8: cut in fragments", "\x01\x02\xE2\x82\x80\x00")
+  given("not UTF-8, binary", "\x82\x02\xC0\x80")
+
+  given("close of one byte", "\x88\x01\x03")
+  given("close, code 999", "\x88\x02\x03\xE7")
+  given("close, code 1005", "\x88\x02\x03\xED")
+  given("close, code 1016", "\x88\x02\x03\xF8")
+  given("close, code 5000", "\x88\x02\x13\x88")
+  given("close, reason not UTF-8", "\x88\x04\x03\xE8\xC0\x80")
+}
+
+; pings, and what the client answers is read and forgotten
+$~ ping_fd s64 = 0
+$~ ping_on s64 = 1
+@ pings (arg s64) v {
+  $ t0 s64 = now_ns()
+  * (\load(&ping_on) == 1) && ((now_ns() - t0) < 4000000000) {
+    \44(ping_fd, "\x89\x00\x8A\x00".p, 4, MSG_NOSIGNAL, 0, 0)
+    $~ t [4096]u8
+    \0(ping_fd, &t[0], 4096)
+  }
+}
+
+; a message that comes in pieces: the time limit keeps what has come, and one that sends pings all the time can't hold the caller
+@ slowly () v {
+  $~ a %Conn
+  $~ far %Conn
+  net_pair(&a, &far, 1000)
+  $~ w %Ws
+  w.cn = a
+  ps("in pieces:")
+  $ parts [6]%Str = ["\x01", "\x04ab", "c", "d\x89", "\x00\x80\x7E\x00", "\x80"]
+  * i 0 6 {
+    err(conn_send(&far, parts[i].p, parts[i].n))
+    take(&w, 20)
+  }
+  $ rest %Str = filled("", 128)
+  err(conn_send(&far, rest.p, rest.n))
+  take(&w, 20)
+  nl()
+
+  ping_fd = far.fd
+  $ t *%Thread = spawn(@pings, 0)
+  $ t1 s64 = now_ns()
+  ps("pings all the time:")
+  take(&w, 200)
+  $ took s64 = (now_ns() - t1) / 1000000
+  \print(" {}\n", (took >= 190) && (took < 2500))
+  \store(&ping_on, 0)
+  join(t)
+  ws_close(&w)
+  conn_close(&far)
+}
+
+; what the client sends
+@ outgoing () v {
+  $~ a %Conn
+  $~ far %Conn
+  net_pair(&a, &far, 20000)
+  $~ w %Ws
+  w.cn = a
+  $ long %Str = filled("", 300)
+  \print("sends: {} {} {} {} {}", err(ws_send(&w, WS_TEXT, "hello".p, 5)), err(ws_send_msg(&w, WS_TEXT, "abcdefg".p, 7, 3)), err(ws_send_msg(&w, WS_BIN, "".p, 0, 3)), err(ws_send(&w, WS_BIN, long.p, 300)), err(ws_send(&w, WS_PING, long.p, 126)))
+  ws_close(&w)
+  ws_close(&w)
+  pc(`;)
+  $~ t [2000]u8
+  $~ n s64 = 0
+  * 1 {
+    ?? conn_read(&far, &t[n], 2000 - n) {
+      |Ok(k) {
+        ? k == 0 {
+          *<
+        }
+        n += k
+      }
+      |Err(e) {
+        *<
+      }
+    }
+  }
+  sent(%Str{ p: &t[0], n: n })
+  \print("; after the close {} {} {}\n", err(ws_send(&w, WS_TEXT, "x".p, 1)), err(ws_recv(&w, 10)), ws_wait(&w, 10))
+  conn_close(&far)
+}
+
+; answer the one that dials lfd with s, where KEY stands for the right accept key, and show its request if show
+@ answer (lfd s64, s %Str, show b) %Res<s64, s64> {
+  $~ c %Conn = conn_accept(lfd, 20000)!
+  ~ conn_close(&c)
+  $~ key %Str = ""
+  * 1 {
+    $ l %Str = conn_line(&c)!
+    ? l.n == 0 {
+      *<
+    }
+    ? sstarts(l, "Sec-WebSocket-Key: ") {
+      $~ b [100]u8
+      cp(&b[0], l.p + 19, l.n - 19)
+      cp(&b[l.n - 19], WS_GUID.p, 36)
+      $ d [20]u8 = sha1(&b[0], l.n + 17)
+      key = b64_enc(%Str{ p: &d[0], n: 20 })
+      ? show {
+        \print("request: Sec-WebSocket-Key: {} characters\n", l.n - 19)
+      }
+    } : ? show && (!sstarts(l, "Host: 127.0.0.1:")) {
+      \print("request: {}\n", l)
+    }
+  }
+  $ at s64 = sfind(s, "KEY")
+  ? at < 0 {
+    conn_send(&c, s.p, s.n)!
+  } : {
+    conn_send(&c, s.p, at)!
+    conn_send(&c, key.p, key.n)!
+    conn_send(&c, s.p + at + 3, s.n - (at + 3))!
+  }
+  ? sends(s, "...") {
+    ; a header line now and then, for ever
+    * i 0 120 {
+      conn_send(&c, "x: y\r\n".p, 6)!
+      nap(25)
+    }
+  }
+  ^ %Res|Ok(0)
+}
+
+%Dialled { lfd s64, s %Str, show b }
+
+@ answer_on (arg s64) v {
+  $ d *%Dialled = *%Dialled(arg)
+  err(answer(d.lfd, d.s, d.show))
+}
+
+; dial a server on a thread that answers with s
+@ shake (name %Str, s %Str, show b) v {
+  $~ port s64 = 0
+  $~ d %Dialled
+  d.lfd = listener(&port)
+  d.s = s
+  d.show = show
+  $ t *%Thread = spawn(@answer_on, s64(&d))
+  $ url %Str = \fmt("ws://127.0.0.1:{}/a/b?c=d", port)
+  ; only the head that never ends needs a short limit
+  $~ ms s64 = 20000
+  ? sends(s, "...") {
+    ms = 400
+  }
+  $ t0 s64 = now_ns()
+  $ r %Res<%Ws, s64> = ws_dial(url, ms)
+  $ took s64 = (now_ns() - t0) / 1000000
+  \print("{}:", name)
+  ?? r {
+    |Ok(w0) {
+      $~ w %Ws = w0
+      ps(" open")
+      take(&w, 20000)
+      ws_close(&w)
+    }
+    |Err(e) {
+      \print(" {}", e)
+    }
+  }
+  join(t)
+  fc(d.lfd)
+  \print(" in time {}\n", took < 2500)
+}
+
+@ handshakes () v {
+  $ line %Str = "HTTP/1.1 101 Switching Protocols\r\n"
+  $ up %Str = "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+  $ key %Str = "Sec-WebSocket-Accept: KEY\r\n"
+  shake("handshake", \fmt("{}{}{}\r\n\x81\x05hello", line, up, key), 1)
+  shake("other case, a list", \fmt("{}upgrade: WebSocket\r\nCONNECTION: keep-alive, upgrade\r\nsec-websocket-accept:   KEY  \r\n\r\n", line), 0)
+  shake("wrong key", \fmt("{}{}Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", line, up), 0)
+  shake("right key and more", \fmt("{}{}Sec-WebSocket-Accept: KEYx\r\n\r\n", line, up), 0)
+  shake("no key", \fmt("{}{}\r\n", line, up), 0)
+  shake("no upgrade", \fmt("{}Connection: Upgrade\r\n{}\r\n", line, key), 0)
+  shake("no connection", \fmt("{}Upgrade: websocket\r\n{}\r\n", line, key), 0)
+  shake("another upgrade", \fmt("{}Upgrade: h2c\r\nConnection: Upgrade\r\n{}\r\n", line, key), 0)
+  shake("status 200", \fmt("HTTP/1.1 200 OK\r\n{}{}\r\n", up, key), 0)
+  shake("status 1010", \fmt("HTTP/1.1 1010 Odd\r\n{}{}\r\n", up, key), 0)
+  shake("an extension", \fmt("{}{}{}Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n", line, up, key), 0)
+  shake("a protocol", \fmt("{}{}{}Sec-WebSocket-Protocol: chat\r\n\r\n", line, up, key), 0)
+  shake("cut off", \fmt("{}{}{}", line, up, key), 0)
+  shake("nothing", "", 0)
+  shake("a head without end", \fmt("{}{}{}a: ...", line, up, key), 0)
+  $ urls [9]%Str = ["http://127.0.0.1:1/", "ws://127.0.0.1/", "ws://127.0.0.1:/", "ws://127.0.0.1:x/", "ws://127.0.0.1:0/", "ws://127.0.0.1:65537/", "ws://127.0.0.1:1x/", "ws://:1/", "ws://localhost.x:1/"]
+  ps("no such address:")
+  * i 0 9 {
+    \print(" {}", err(ws_dial(urls[i], 1000)))
+  }
+  nl()
+  ; a line end or a space in the path would put another line into the request
+  $~ port s64 = 0
+  $ lfd s64 = listener(&port)
+  \print("in the path: {} {}\n", err(ws_dial(\fmt("ws://127.0.0.1:{}/a\r\nx: y", port), 100)), err(ws_dial(\fmt("ws://127.0.0.1:{}/a b", port), 100)))
+  fc(lfd)
+}
+
+@ digest (s %Str) v {
+  $ d [20]u8 = sha1(s.p, s.n)
+  $ t %Str = b64_enc(%Str{ p: &d[0], n: 20 })
+  \print("sha1 of {}: {}\n", s.n, t)
+}
+
+@! () s64 {
+  digest("")
+  digest("abc")
+  digest("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+  digest("dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+  digest(filled("", 1000000))
+  frames()
+  slowly()
+  outgoing()
+  handshakes()
+  ^ 0
+}

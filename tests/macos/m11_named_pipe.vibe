@@ -1,0 +1,372 @@
+; a named pipe in a program with signal handlers. A Mac's own open can lose the other side when a signal ends it,
+; so the layer opens a pipe for reading in a thread (os_files.vibe). Each round and each part runs in processes of
+; its own and is ended after some seconds, so that one that waits for ever shows. Details of what is wrong go to
+; stderr.
+; out: text, no signals, the reader first: 60 of 60
+; out: text, no signals, the writer first: 60 of 60
+; out: text, signals, the reader first: 60 of 60
+; out: text, signals, the writer first: 60 of 60
+; out: nothing to say, no signals, the reader first: 60 of 60
+; out: nothing to say, no signals, the writer first: 60 of 60
+; out: nothing to say, signals, the reader first: 60 of 60
+; out: nothing to say, signals, the writer first: 60 of 60
+; out: a signal, then a writer that is gone again: -4, "text", -4, ""
+; out: a signal whose handler wants the open to go on: "text"
+; out: signals for another thread: "text"
+; out: a handler that opens another pipe: "inner", -4, "text"
+; out: a handler that opens the same pipe: "inner", the other one ends
+; out: ten pipes: 10 times -4, 10 times "text"
+; out: a child of fork: its own "text", the number is free, the parent's "text"
+; out: closed when a program starts: 0 1 0
+; out: the end of the program while it waits: it ended with 7
+; exit: 0
+<<"room.vibe"
+<<"thread.vibe"
+
+@< "System" c_mkfifo = mkfifo (*u8, u32) s32
+
+$~ dir %Str = ""
+
+@ fifo (name %Str) %Str {
+  $ f %Str = fs_cat(dir, name)
+  c_mkfifo(f.p, 384)
+  ^ f
+}
+
+; ---- both sides ---------------------------------------------------------------------------------------------
+
+; open f for reading, again after each -4
+@ opened (f %Str) s64 {
+  $~ fd s64 = -4
+  * fd == -4 {
+    fd = \2(f.p, 0, 0)
+  }
+  ^ fd
+}
+
+$~ got [64]u8
+
+; what comes through fd until all writers are gone, or the error; fd is closed then
+@ rest (fd s64) %Str {
+  ? fd < 0 {
+    ^ "no pipe"
+  }
+  $~ n s64 = 0
+  * n < 64 {
+    $ r s64 = \0(fd, &got[n], 64 - n)
+    ? r == -4 {
+      *>
+    }
+    ? r < 0 {
+      n = 0
+      *<
+    }
+    ? r == 0 {
+      *<
+    }
+    n += r
+  }
+  \3(fd)
+  ^ %Str{ p: &got[0], n: n }
+}
+
+; write text to f. plain: open as a Mac does it, as a program without the layer. 0, or the error
+@ tell (f %Str, text %Str, plain b) s64 {
+  $~ fd s64 = -4
+  * fd == -4 {
+    ? plain {
+      fd = __m_open(-100, s64(f.p), 1, 0)
+    } : {
+      fd = \2(f.p, 1, 0)
+    }
+  }
+  ? fd < 0 {
+    ^ fd
+  }
+  $~ r s64 = 0
+  ? text.n > 0 {
+    r = -4
+    * r == -4 {
+      r = \1(fd, text.p, text.n)
+    }
+  }
+  \3(fd)
+  ^ r - text.n
+}
+
+; a child that says text to f after ms
+@ writer (f %Str, text %Str, ms s64) s64 {
+  $ k s64 = os_kid()
+  ? k == 0 {
+    os_plain(13, 1)
+    os_rest(ms * 1000)
+    ex(s64(tell(f, text, 0) != 0))
+  }
+  ^ k
+}
+
+; run f in a child with a group of its own, which ends after ms at the latest: how it ended
+@ apart (f @(s64) v, arg s64, ms s64) s64 {
+  $ k s64 = os_kid()
+  ? k == 0 {
+    \109(0, 0)
+    f(arg)
+    ex(0)
+  }
+  \109(k, k)
+  $ e s64 = os_end_ms(k, ms)
+  \62(-k, 9)
+  ^ e
+}
+
+; ---- many rounds -------------------------------------------------------------------------------------------
+
+$~ pipe %Str = ""
+$~ text %Str = ""
+$~ signals b = 0
+$~ writer_first b = 0
+
+; one text over the pipe; the second side comes 3 ms later, in every third round at once. Every other round has a
+; plain writer. 1: the text is wrong, 2: the writer lost its reader
+@ round (i s64) v {
+  $ plain b = (i & 1) == 1
+  os_plain(13, 1)
+  $ k s64 = os_kid()
+  $ writes b = (k == 0) != writer_first
+  ? (k == 0) && ((i % 3) != 2) {
+    os_rest(3000)
+  }
+  ; a plain open for writing is not whole while signals come
+  ? signals && !(writes && plain) {
+    os_tick(300)
+  }
+  $~ mine s64 = 0
+  ? writes {
+    mine = 2 * s64(tell(pipe, text, plain) != 0)
+  } : {
+    mine = s64(!seq(rest(opened(pipe)), text))
+  }
+  ? k == 0 {
+    ex(mine)
+  }
+  ex(max(mine, os_end(k)))
+}
+
+@ series (what %Str) v {
+  $~ good s64 = 0
+  $~ slow s64 = 0
+  * i 0 60 {
+    ? slow > 1 {
+      *<
+    }
+    $ e s64 = apart(@round, i, 5000)
+    good += s64(e == 0)
+    slow += s64(e == -110)
+    ? e != 0 {
+      \eprint("{}, round {}: {}\n", what, i, e)
+    }
+  }
+  \print("{}: {} of 60\n", what, good)
+}
+
+; ---- one by one ----------------------------------------------------------------------------------------------
+
+@ quoted (s %Str) v {
+  \print("\"{}\"", s)
+}
+
+; open f, where nobody writes, until a signal comes: the result
+@ cut (f %Str) s64 {
+  $ t s64 = os_tick(20000)
+  $ r s64 = \2(f.p, 0, 0)
+  os_tock(t)
+  ^ r
+}
+
+@ gone (x s64) v {
+  $ f %Str = fifo("/gone")
+  * i 0 2 {
+    \print("{}, ", cut(f))
+    os_end(writer(f, \select("text", "", i == 1), 0))
+    quoted(rest(\2(f.p, 0, 0)))
+    ? i == 0 {
+      ps(", ")
+    }
+  }
+}
+
+; the fifth signal starts the writer
+@ on_fifth (sig s64) v {
+  os_hits += 1
+  ? os_hits == 5 {
+    writer(pipe, "text", 5)
+  }
+}
+
+@ goes_on (x s64) v {
+  ; SA_RESTART
+  $~ a %OsAct = %OsAct{ h: @on_fifth, flags: 0x14000000, back: os_back(), mask: 0 }
+  \13(OS_SIGTICK, &a, 0, 8)
+  pipe = fifo("/goes_on")
+  os_tick(5000)
+  quoted(rest(\2(pipe.p, 0, 0)))
+}
+
+$~ first s64 = 0
+
+@ reads (x s64) v {
+  first = \2(pipe.p, 0, 0)
+}
+
+@ other_thread (x s64) v {
+  pipe = fifo("/other")
+  $ t = spawn(@reads, 0)
+  $ id s64 = os_tick(1000)
+  * \load(&os_hits) < 50 {
+    os_rest(1000)
+  }
+  os_tock(id)
+  writer(pipe, "text", 0)
+  join(t)
+  quoted(rest(first))
+}
+
+$~ inner %Str = ""
+$~ done b = 0
+
+@ on_open (sig s64) v {
+  ? !done {
+    done = 1
+    writer(inner, "inner", 100)
+    quoted(rest(opened(inner)))
+    ps(", ")
+  }
+}
+
+@ handler (x s64) v {
+  os_on(OS_SIGTICK, @on_open)
+  inner = fifo("/inner")
+  $ f %Str = fifo("/outer")
+  \print("{}, ", cut(f))
+  writer(f, "text", 0)
+  quoted(rest(opened(f)))
+}
+
+@ same (x s64) v {
+  os_on(OS_SIGTICK, @on_open)
+  inner = fifo("/same")
+  $ r s64 = cut(inner)
+  ; the writer let both in, or this one was over before
+  ? (r == -4) || ((r >= 0) && (rest(r).n == 0)) {
+    ps("the other one ends")
+  } : {
+    pn(r)
+  }
+}
+
+@ ten (x s64) v {
+  $~ f [10]%Str
+  $~ n s64 = 0
+  * i 0 10 {
+    $~ name [3]u8 = [`/, `0 + u8(i), 0]
+    f[i] = fifo(%Str{ p: &name[0], n: 2 })
+    n += s64(cut(f[i]) == -4)
+  }
+  \print("{} times -4", n)
+  n = 0
+  * i 0 10 {
+    writer(f[i], "text", 0)
+    n += s64(seq(rest(opened(f[i])), "text"))
+  }
+  \print(", {} times \"text\"", n)
+}
+
+@ child (x s64) v {
+  $ f %Str = fifo("/child")
+  $ g %Str = fifo("/own")
+  $ low s64 = os_free_fd()
+  $ r s64 = cut(f)
+  os_end(writer(f, "text", 0))
+  ; until the thread has the pipe, which a child must not have
+  * os_free_fd() == low {
+    os_rest(1000)
+  }
+  os_rest(20000)
+  $ k s64 = os_kid()
+  ? k == 0 {
+    $ mine s64 = os_free_fd()
+    writer(g, "text", 0)
+    ps("its own ")
+    quoted(rest(opened(g)))
+    ps(\select(", the number is taken, ", ", the number is free, ", mine == low))
+    ex(0)
+  }
+  os_end(k)
+  ps("the parent's ")
+  quoted(rest(opened(f)))
+  ? r != -4 {
+    \print(", but no signal came: {}", r)
+  }
+}
+
+@ on_exec (x s64) v {
+  $ f %Str = fifo("/exec")
+  * i 0 3 {
+    ? i == 2 {
+      cut(f)
+    }
+    writer(f, "text", 5)
+    ; O_CLOEXEC, and F_GETFD
+    $ fd s64 = \2(f.p, \select(0, 0x80000, i == 1), 0)
+    ? i > 0 {
+      ps(" ")
+    }
+    pn(\72(fd, 1, 0))
+    rest(fd)
+  }
+}
+
+@ ends (x s64) v {
+  cut(fifo("/ends"))
+  \60(7)
+}
+
+@ part (name %Str, f @(s64) v) v {
+  ps(name)
+  ps(": ")
+  $ e s64 = apart(f, 0, 20000)
+  ? e != 0 {
+    \print("it ended with {}", e)
+  }
+  nl()
+}
+
+@! () s64 {
+  os_dog(115)
+  dir = folder()
+  os_tick_on()
+  pipe = fifo("/pipe")
+  $ names [8]%Str = [
+    "text, no signals, the reader first", "text, no signals, the writer first",
+    "text, signals, the reader first", "text, signals, the writer first",
+    "nothing to say, no signals, the reader first", "nothing to say, no signals, the writer first",
+    "nothing to say, signals, the reader first", "nothing to say, signals, the writer first"
+  ]
+  * i 0 8 {
+    text = \select("text", "", (i & 4) != 0)
+    signals = (i & 2) != 0
+    writer_first = (i & 1) != 0
+    series(names[i])
+  }
+  part("a signal, then a writer that is gone again", @gone)
+  part("a signal whose handler wants the open to go on", @goes_on)
+  part("signals for another thread", @other_thread)
+  part("a handler that opens another pipe", @handler)
+  part("a handler that opens the same pipe", @same)
+  part("ten pipes", @ten)
+  part("a child of fork", @child)
+  part("closed when a program starts", @on_exec)
+  part("the end of the program while it waits", @ends)
+  num(rmtree(dir))
+  ^ 0
+}

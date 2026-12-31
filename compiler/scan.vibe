@@ -346,7 +346,7 @@ $~ os_lib %Str = ""
 
 ; the version of this compiler; vibelang/stdlib/VERSION has the same text
 @ vibec_version () %Str {
-  ^ "0.6.0"
+  ^ "0.6.1"
 }
 
 ; what to do without the right library: the end of both error lines about it

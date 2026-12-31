@@ -5,11 +5,18 @@
 ;                                            %Str (del(r.p) when done), or an error message
 ;   zlib_inflate (s %Str) %Res<%Str, %Str>   a zlib stream: header, DEFLATE data, and the
 ;                                            Adler-32 trailer, which is checked
+;   inflate_max (s %Str, max s64) %Res<%Str, %Str>        the same two with a limit of their own:
+;   zlib_inflate_max (s %Str, max s64) %Res<%Str, %Str>   an error when max bytes are not enough
 ;   adler32 (s %Str) u32                     the Adler-32 checksum of the bytes of s
 ;
+; A small input can stand for a very large output (1 KB for 1 MB), so inflate and zlib_inflate stop
+; with an error at 1 GiB. The limit is checked before each write: the output never has more
+; than max bytes and a NUL, though while it grows there is the old block of it beside the new one.
+; No memory is an error too.
+;
 ; All three block types are handled: stored, fixed Huffman and dynamic Huffman. An
-; over-subscribed code is an error. An incomplete code is accepted, as zlib accepts one for a
-; lone distance code. Length codes 286 and 287 and distance codes 30 and 31 are errors. A
+; over-subscribed code is an error, and so is an incomplete one, as in zlib: only a literal or distance code with a
+; single symbol, of one bit, may leave the other bit unused, and a block that never goes back may have no distance code. Length codes 286 and 287 and distance codes 30 and 31 are errors. A
 ; preset dictionary in the zlib header is an error. Bytes after the zlib trailer are ignored.
 ; The decoder reads one bit at a time, which is slow but small; it is the reference for the
 ; PNG reader in tools/pngread.vibe.
@@ -22,12 +29,33 @@ $ INF_DBASE [30]s64 = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193
 $ INF_DEXT [30]s64 = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
 $ INF_CLORDER [19]s64 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
 
+$$ INF_MAX s64 = 1073741824      ; the most output unless the caller gives a limit: 1 GiB
+
 ; the decoder state: the input, the read position, the bits not yet used (nbits of them,
-; least significant first), and the output so far
-%Inf { src %Str, pos s64, bits s64, nbits s64, out %Buf }
+; least significant first), the output so far, how many bytes of it there is room for, and its limit
+%Inf { src %Str, pos s64, bits s64, nbits s64, out %Buf, room s64, max s64 }
 
 ; a canonical Huffman code: how many codes have each length, and the symbols in code order
 %Huff { count [16]s64, sym [288]s64 }
+
+; room for k more bytes of output, and a NUL, or the error
+@ infroom (st *%Inf, k s64) %Res<s64, %Str> {
+  $ want = st.out.n + k
+  ? want > st.max {
+    ^ %Res|Err("inflate: output is over the limit")
+  }
+  ? (want >= st.out.cap) {
+    $ cap = min(max(max(want, st.out.cap * 2), 63), st.max) + 1
+    $ p *u8 = renew(st.out.p, cap)
+    ? p == *u8(0) {
+      ^ %Res|Err("inflate: out of memory")
+    }
+    st.out.p = p
+    st.out.cap = cap
+    st.room = cap - 1
+  }
+  ^ %Res|Ok(0)
+}
 
 ; the next n bits of the input, least significant first
 @ infbits (st *%Inf, n s64) %Res<s64, %Str> {
@@ -68,8 +96,9 @@ $ INF_CLORDER [19]s64 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 
 }
 
 ; build h from the code lengths lens[0..n). Returns 0 when the code is fine and -1 when it is
-; over-subscribed.
-@ infbuild (h *%Huff, lens *s64, n s64) s64 {
+; over-subscribed or incomplete. No code at all is fine here (a symbol that is read from it is the error), and
+; so is one symbol of one bit if lone is set.
+@ infbuild (h *%Huff, lens *s64, n s64, lone b) s64 {
   * len 0 16 {
     h.count[len] = 0
   }
@@ -83,6 +112,9 @@ $ INF_CLORDER [19]s64 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 
     ? left < 0 {
       ^ -1
     }
+  }
+  ? (left > 0) && (h.count[0] != n) && ((!lone) || ((h.count[0] + h.count[1]) != n)) {
+    ^ -1
   }
   $~ offs [16]s64
   offs[1] = 0
@@ -104,7 +136,11 @@ $ INF_CLORDER [19]s64 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 
   * go {
     $ sym = infdecode(st, lit)!
     ? sym < 256 {
-      bpc(&st.out, u8(sym))
+      ? st.out.n >= st.room {
+        infroom(st, 1)!
+      }
+      st.out.p[st.out.n] = u8(sym)
+      st.out.n += 1
     } : ? sym == 256 {
       go = 0
     } : {
@@ -123,11 +159,16 @@ $ INF_CLORDER [19]s64 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 
       ? dist > st.out.n {
         ^ %Res|Err("inflate: distance is further back than the output")
       }
-      bneed(&st.out, len)
-      * k 0 len {
-        st.out.p[st.out.n] = st.out.p[st.out.n - dist]
-        st.out.n += 1
+      ? (st.out.n + len) > st.room {
+        infroom(st, len)!
       }
+      ; byte by byte: the copy may run into what it has just written
+      $ to *u8 = st.out.p + st.out.n
+      $ from *u8 = to - dist
+      * k 0 len {
+        to[k] = from[k]
+      }
+      st.out.n += len
     }
   }
   ^ %Res|Ok(0)
@@ -151,7 +192,7 @@ $ INF_CLORDER [19]s64 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 
   ? (st.pos + len) > st.src.n {
     ^ %Res|Err("inflate: input ends early")
   }
-  bneed(&st.out, len)
+  infroom(st, len)!
   cp(st.out.p + st.out.n, st.src.p + st.pos, len)
   st.out.n += len
   st.pos += len
@@ -172,8 +213,8 @@ $ INF_CLORDER [19]s64 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 
     lens[INF_CLORDER[i]] = cl
   }
   $~ lc %Huff
-  ? infbuild(&lc, &lens[0], 19) < 0 {
-    ^ %Res|Err("inflate: over-subscribed code length code")
+  ? infbuild(&lc, &lens[0], 19, 0) < 0 {
+    ^ %Res|Err("inflate: bad code length code")
   }
   $~ idx = 0
   $ total = nlen + ndist
@@ -209,12 +250,12 @@ $ INF_CLORDER [19]s64 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 
     }
   }
   $~ lit %Huff
-  ? (lens[256] == 0) || (infbuild(&lit, &lens[0], nlen) < 0) {
+  ? (lens[256] == 0) || (infbuild(&lit, &lens[0], nlen, 1) < 0) {
     ^ %Res|Err("inflate: bad literal and length code")
   }
   $~ dst %Huff
-  ? infbuild(&dst, &lens[nlen], ndist) < 0 {
-    ^ %Res|Err("inflate: over-subscribed distance code")
+  ? infbuild(&dst, &lens[nlen], ndist, 1) < 0 {
+    ^ %Res|Err("inflate: bad distance code lengths")
   }
   ^ infcodes(st, &lit, &dst)
 }
@@ -235,13 +276,13 @@ $ INF_CLORDER [19]s64 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 
     lens[i] = 8
   }
   $~ lit %Huff
-  infbuild(&lit, &lens[0], 288)
+  infbuild(&lit, &lens[0], 288, 1)
   $~ dl [32]s64
   * i 0 32 {
     dl[i] = 5
   }
   $~ dst %Huff
-  infbuild(&dst, &dl[0], 32)
+  infbuild(&dst, &dl[0], 32, 1)
   ^ infcodes(st, &lit, &dst)
 }
 
@@ -275,23 +316,45 @@ $ INF_CLORDER [19]s64 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 
   ^ u32((b << 16) | a)
 }
 
-; raw DEFLATE data, decoded
-@ inflate (s %Str) %Res<%Str, %Str> {
-  $~ st %Inf = %Inf{ src: s, pos: 0, bits: 0, nbits: 0, out: bnew() }
-  $ r = infrun(&st)
+; decode all of st: 0, or the error with the output given back
+@ infall (st *%Inf) %Res<s64, %Str> {
+  $~ r = infrun(st)
   ?? r {
-    |Err(e) {
-      bfree(&st.out)
-      ^ %Res|Err(e)
-    }
     |Ok(x) {
+      ; the NUL needs a block even when there is no output
+      r = infroom(st, 0)
+    }
+    |Err(e) {
     }
   }
-  ^ %Res|Ok(bstr(&st.out))
+  ?? r {
+    |Ok(x) {
+      st.out.p[st.out.n] = 0
+    }
+    |Err(e) {
+      bfree(&st.out)
+    }
+  }
+  ^ r
 }
 
-; a zlib stream, decoded and checked
-@ zlib_inflate (s %Str) %Res<%Str, %Str> {
+@ infnew (s %Str, max s64) %Inf {
+  ^ %Inf{ src: s, pos: 0, bits: 0, nbits: 0, out: bnew(), room: 0, max: max }
+}
+
+; raw DEFLATE data, decoded, up to max bytes
+@ inflate_max (s %Str, max s64) %Res<%Str, %Str> {
+  $~ st %Inf = infnew(s, max)
+  infall(&st)!
+  ^ %Res|Ok(%Str{ p: st.out.p, n: st.out.n })
+}
+
+@ inflate (s %Str) %Res<%Str, %Str> {
+  ^ inflate_max(s, INF_MAX)
+}
+
+; a zlib stream, decoded and checked, up to max bytes
+@ zlib_inflate_max (s %Str, max s64) %Res<%Str, %Str> {
   ? s.n < 2 {
     ^ %Res|Err("zlib: stream is too short")
   }
@@ -309,16 +372,8 @@ $ INF_CLORDER [19]s64 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 
   ? (flg & 32) != 0 {
     ^ %Res|Err("zlib: preset dictionary is not supported")
   }
-  $~ st %Inf = %Inf{ src: %Str{ p: s.p + 2, n: s.n - 2 }, pos: 0, bits: 0, nbits: 0, out: bnew() }
-  $ r = infrun(&st)
-  ?? r {
-    |Err(e) {
-      bfree(&st.out)
-      ^ %Res|Err(e)
-    }
-    |Ok(x) {
-    }
-  }
+  $~ st %Inf = infnew(%Str{ p: s.p + 2, n: s.n - 2 }, max)
+  infall(&st)!
   ; the stream ends on a byte boundary, so st.pos is the first byte of the trailer
   $ t = st.pos
   ? (t + 4) > st.src.n {
@@ -331,5 +386,9 @@ $ INF_CLORDER [19]s64 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 
     bfree(&st.out)
     ^ %Res|Err("zlib: adler32 mismatch")
   }
-  ^ %Res|Ok(bstr(&st.out))
+  ^ %Res|Ok(%Str{ p: st.out.p, n: st.out.n })
+}
+
+@ zlib_inflate (s %Str) %Res<%Str, %Str> {
+  ^ zlib_inflate_max(s, INF_MAX)
 }

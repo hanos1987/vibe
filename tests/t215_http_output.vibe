@@ -1,0 +1,149 @@
+; http.vibe and sse.vibe: text that would add a header, a request or an event of its own is refused with -22, and nothing is sent. The
+; method, host and path of a request went out unchecked, and so did the header text; hdr_add refuses a line end in a name or a value,
+; which no check of the whole text can see afterwards
+; out: ordinary 0 [GET /a?b=%20 HTTP/1.1|Host: h:80|Connection: close|X: 1||]
+; out: no headers, a body 0 [POST / HTTP/1.1|Host: h|Connection: close|Content-Length: 2||hi]
+; out: GET with a body 0 [GET / HTTP/1.1|Host: h|Connection: close|Content-Length: 2||hi]
+; out: GET with a body and its length 0 [GET / HTTP/1.1|Host: h|Connection: close|Content-Length: 2||hi]
+; out: space in the path -22 []
+; out: request in the path -22 []
+; out: LF in the path -22 []
+; out: NUL in the path -22 []
+; out: no path -22 []
+; out: CR LF in the host -22 []
+; out: space in the host -22 []
+; out: space in the method -22 []
+; out: no method -22 []
+; out: header without its end -22 []
+; out: header with LF -22 []
+; out: header with no colon -22 []
+; out: empty line in the headers -22 []
+; out: space in a header's name -22 []
+; out: CR in a header's value -22 []
+; out: NUL in a header's value -22 []
+; out: hdr_add 0 0 0 [A: 1|X-Empty: |Cookie: a=b; c=d|]
+; out: hdr_add refuses -22 -22 -22 -22 -22 -22 -22, length unchanged 1
+; out: reply 0 [HTTP/1.1 200 OK|Connection: close|Content-Length: 4|X: 1||body]
+; out: reply, reason -22 []
+; out: reply, headers -22 []
+; out: reply, status -22 []
+; out: chunked head -22 []
+; out: event 0 [37|event: e|id: 7|data: a|data: b|data: |data: c|data: d|||]
+; out: event name -22 []
+; out: event id -22 []
+; out: comment 0 [f|: a|: data: b|||]
+<<"sse.vibe"
+<<"heap.vibe"
+<<"lib/netpair.vibe"
+
+; what came out at the far end of c, CR LF and LF shown as |
+@ far (what %Str, e s64, a *%Conn, b *%Conn) v {
+  conn_close(a)
+  \print("{} {} [", what, e)
+  * 1 {
+    ?? conn_line(b) {
+      |Ok(l) {
+        ps(l)
+        ? (b.pos == b.end) && (b.pos > 0) && (b.buf[b.pos - 1] != `\n) {
+          *<
+        }
+        ps("|")
+      }
+      |Err(x) {
+        *<
+      }
+    }
+  }
+  ps("]\n")
+  conn_close(b)
+}
+
+@ send (what %Str, method %Str, host %Str, path %Str, hdrs %Str, body %Str) v {
+  $~ a %Conn
+  $~ b %Conn
+  net_pair(&a, &b, 1000)
+  $ e s64 = err(http_send(&a, method, host, path, hdrs, body))
+  far(what, e, &a, &b)
+}
+
+@ reply (what %Str, st s64, reason %Str, hdrs %Str) v {
+  $~ a %Conn
+  $~ b %Conn
+  net_pair(&a, &b, 1000)
+  $ e s64 = err(http_reply(&a, st, reason, hdrs, "body"))
+  far(what, e, &a, &b)
+}
+
+@ event (what %Str, name %Str, id %Str, data %Str) v {
+  $~ a %Conn
+  $~ b %Conn
+  net_pair(&a, &b, 1000)
+  $ e s64 = err(sse_event(&a, name, id, data))
+  far(what, e, &a, &b)
+}
+
+@! () s64 {
+  send("ordinary", "GET", "h:80", "/a?b=%20", "X: 1\r\n", "")
+  send("no headers, a body", "POST", "h", "/", "", "hi")
+  send("GET with a body", "GET", "h", "/", "", "hi")
+  send("GET with a body and its length", "GET", "h", "/", "Content-Length: 2\r\n", "hi")
+  send("space in the path", "GET", "h", "/a b", "", "")
+  send("request in the path", "GET", "h", "/ HTTP/1.1\r\nHost: h\r\n\r\nGET /two", "", "")
+  send("LF in the path", "GET", "h", "/a\nX:", "", "")
+  send("NUL in the path", "GET", "h", "/a\0b", "", "")
+  send("no path", "GET", "h", "", "", "")
+  send("CR LF in the host", "GET", "h\r\nX: 1", "/", "", "")
+  send("space in the host", "GET", "h x", "/", "", "")
+  send("space in the method", "GET /x HTTP/1.1", "h", "/", "", "")
+  send("no method", "", "h", "/", "", "")
+  send("header without its end", "GET", "h", "/", "X: 1", "")
+  send("header with LF", "GET", "h", "/", "X: 1\n", "")
+  send("header with no colon", "GET", "h", "/", "X 1\r\n", "")
+  send("empty line in the headers", "GET", "h", "/", "X: 1\r\n\r\nGET /two HTTP/1.1\r\n", "")
+  send("space in a header's name", "GET", "h", "/", "X : 1\r\n", "")
+  send("CR in a header's value", "GET", "h", "/", "X: 1\rY: 2\r\n", "")
+  send("NUL in a header's value", "GET", "h", "/", "X: 1\0\r\n", "")
+
+  $~ h %Buf = bnew()
+  $ e1 s64 = err(hdr_add(&h, "A", "1"))
+  $ e2 s64 = err(hdr_add(&h, "X-Empty", ""))
+  $ e3 s64 = err(hdr_add(&h, "Cookie", "a=b; c=d"))
+  \print("hdr_add {} {} {} [", e1, e2, e3)
+  * i 0 h.n {
+    ? h.p[i] == `\n {
+      ps("|")
+    } : ? h.p[i] != `\r {
+      pc(h.p[i])
+    }
+  }
+  ps("]\n")
+  $ n s64 = h.n
+  ps("hdr_add refuses ")
+  $ bad [7]%Str = ["a\r\nSet-Cookie: b", "a\n", "a\r", "a\0", "x", "x", "x"]
+  $ names [7]%Str = ["N", "N", "N", "N", "", "N M", "N:"]
+  * i 0 7 {
+    ? i > 0 {
+      ps(" ")
+    }
+    pn(err(hdr_add(&h, names[i], bad[i])))
+  }
+  \print(", length unchanged {}\n", h.n == n)
+
+  reply("reply", 200, "OK", "X: 1\r\n")
+  reply("reply, reason", 200, "OK\r\nX: 1", "")
+  reply("reply, headers", 200, "OK", "X: 1\r\n\r\n")
+  reply("reply, status", 20, "OK", "")
+  $~ a %Conn
+  $~ b %Conn
+  net_pair(&a, &b, 1000)
+  $ e s64 = err(http_chunk_head(&a, 200, "OK", "\r\n"))
+  far("chunked head", e, &a, &b)
+
+  event("event", "e", "7", "a\nb\n\rc\r\nd")
+  event("event name", "e\ndata: x", "", "y")
+  event("event id", "e", "1\r2", "y")
+  net_pair(&a, &b, 1000)
+  $ ec s64 = err(sse_comment(&a, "a\ndata: b"))
+  far("comment", ec, &a, &b)
+  ^ 0
+}
