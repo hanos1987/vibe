@@ -1,0 +1,91 @@
+; math.vibe: log10 of a power of ten is that whole number, and lg just below 1 has all its digits. log10(1000.0) was a hair
+; below 3, so floor made 2 of it, and lg(0.9999999999999999) was three times too large
+; out: powers 616 of 616
+; out: digits 36 of 36
+; out: beside 1 1 1 1 1 1
+; out: near one 1 1 1 1 1
+; out: as before 1 1
+<<"std.vibe"
+<<"heap.vibe"
+<<"math.vibe"
+
+; right but for at most n last digits
+@ near (x f64, y f64, n s64) v {
+  \print(" {}", s64(abs(s64(\bits(x)) - s64(\bits(y))) <= n))
+}
+
+$~ sum u64 = 14695981039346656037
+$~ seed s64 = 777
+@ rnd (lo f64, hi f64) f64 {
+  seed = ((seed * 6364136223846793005) + 1442695040888963407)
+  ^ lo + ((f64((seed >> 9) & 0xffffffffffff) / 281474976710656.0) * (hi - lo))
+}
+@ add (x f64) v {
+  sum = (sum ^ \bits(x)) * 1099511628211
+}
+@ total (right u64) v {
+  \print(" {}", s64(sum == right))
+  sum = 14695981039346656037
+}
+
+@! () s64 {
+  $~ all s64 = 0
+  $~ good s64 = 0
+  * n -307 309 {
+    all += 1
+    ? log10(pow(10.0, f64(n))) == f64(n) {
+      good += 1
+    }
+  }
+  \print("powers {} of {}\n", good, all)
+
+  ; the digits of 9, 10, 11, 99, 100, 101 and so on
+  all = 0
+  good = 0
+  $~ p s64 = 1
+  * n 1 13 {
+    p *= 10
+    * d -1 2 {
+      all += 1
+      $~ digits s64 = n + 1
+      ? d < 0 {
+        digits = n
+      }
+      ? (s64(floor(log10(f64(p + d)))) + 1) == digits {
+        good += 1
+      }
+    }
+  }
+  \print("digits {} of {}\n", good, all)
+
+  ps("beside")
+  near(log10(1000.0000000000001), 3.0, 0)
+  near(log10(99999.0), 4.999995657033466, 2)
+  near(log10(0.001), -3.0, 0)
+  near(log10(0.009999999999999995), -2.0, 0)
+  near(log10(1.0), 0.0, 0)
+  near(log10(1e-309), -309.0, 0)
+  ps("\nnear one")
+  near(lg(0.9999999999999999), -1.1102230246251565e-16, 1)
+  near(lg(0.999999), -1.000000500029089e-06, 3)
+  near(lg(0.75), -0.2876820724517809, 3)
+  near(lg(1.0), 0.0, 0)
+  near(lg(1.0000000000000002), 2.220446049250313e-16, 1)
+
+  ; everywhere else the answers are the ones of 0.5.0, bit for bit
+  ps("\nas before")
+  * i 0 20000 {
+    add(lg(exp(rnd(0.0, 700.0))))
+    add(lg(exp(rnd(-700.0, -0.3))))
+    add(lg(rnd(1.0, 3.0)))
+  }
+  total(12733900685787610732)
+  * i 0 20000 {
+    add(log10(rnd(1.01, 9.9)))
+    add(log10(rnd(101.0, 990.0)))
+    add(log10(rnd(0.0011, 0.0099)))
+  }
+  total(801853558800008107)
+  pc(10)
+  ^ 0
+}

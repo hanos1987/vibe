@@ -1,0 +1,331 @@
+; http.vibe and net.vibe: ms is the limit for a whole call, however slowly the bytes come. A server (a forked child, on 127.0.0.1)
+; that sends one byte every 30 ms used to hold the caller to the end of what it had to say, because each byte
+; started the clock again. A large body, and an SSE stream, may still take longer than ms in all
+; out: conn_line -110 in time
+; out: conn_read of one byte 0 in time
+; out: http_get, slow head -110 in time
+; out: http_get, slow body -110 in time
+; out: http_get, no answer -110 in time
+; out: body_read, slow chunk size -110 in time
+; out: and goes on afterwards 2 5 0 0
+; out: http_req, slow request -110 in time
+; out: a slow large body 0 bytes 327680, longer than ms 1
+; out: sse 0 events 8, longer than ms 1
+; exit: 0
+<<"http.vibe"
+<<"sse.vibe"
+<<"heap.vibe"
+<<"lib/netpair.vibe"
+
+$$ MS s64 = 150
+
+$ HEAD %Str = "HTTP/1.1 200 OK\r\nX-Some-Header: with a value\r\nContent-Length: 20\r\n\r\n"
+
+; s one byte every 30 ms
+@ drip (c *%Conn, s %Str) v {
+  * i 0 s.n {
+    ? err(conn_send(c, s.p + i, 1)) != 0 {
+      ^
+    }
+    nap(30)
+  }
+}
+
+$~ lfd s64 = 0
+$~ port s64 = 0
+$~ kid s64 = 0
+$~ since s64 = 0
+
+; a server for one connection, in a child
+@ serve (f @(*%Conn) v) v {
+  kid = fork()
+  ? kid == 0 {
+    ?? conn_accept(lfd, 3000) {
+      |Ok(x) {
+        $~ c %Conn = x
+        f(&c)
+        conn_close(&c)
+      }
+      |Err(e) {
+      }
+    }
+    ex(0)
+  }
+  since = now_ns()
+}
+
+@ call () %Conn {
+  ?? conn_dial("127.0.0.1", port, MS) {
+    |Ok(c) {
+      ^ c
+    }
+    |Err(e) {
+      ex(91)
+    }
+  }
+  $~ none %Conn
+  ^ none
+}
+
+@ over () v {
+  \62(kid, 9)
+  waitpid(kid)
+}
+
+@ show (what %Str, e s64) v {
+  $ took s64 = (now_ns() - since) / 1000000
+  over()
+  ps(what)
+  ps(" ")
+  pn(e)
+  ? took < 450 {
+    ps(" in time\n")
+  } : {
+    ps(" after ")
+    pnl(took)
+  }
+}
+
+@ s_line (c *%Conn) v {
+  drip(c, "a line that takes nearly two seconds, one byte at a time\n")
+}
+
+@ ask (c *%Conn) v {
+  $~ got b = 1
+  * got {
+    ?? conn_line(c) {
+      |Ok(l) {
+        got = l.n > 0
+      }
+      |Err(e) {
+        got = 0
+      }
+    }
+  }
+}
+
+@ s_head (c *%Conn) v {
+  ask(c)
+  drip(c, HEAD)
+}
+
+@ s_body (c *%Conn) v {
+  ask(c)
+  err(conn_send(c, HEAD.p, HEAD.n))
+  drip(c, "a twenty byte body..")
+}
+
+@ s_silent (c *%Conn) v {
+  nap(1500)
+}
+
+@ s_chunk (c *%Conn) v {
+  ask(c)
+  $ h %Str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n"
+  err(conn_send(c, h.p, h.n))
+  drip(c, "0000005\r\n")
+  $ r %Str = "cdefg\r\n0\r\n\r\n"
+  err(conn_send(c, r.p, r.n))
+}
+
+@ s_large (c *%Conn) v {
+  ask(c)
+  $ h %Str = "HTTP/1.1 200 OK\r\nContent-Length: 327680\r\n\r\n"
+  err(conn_send(c, h.p, h.n))
+  $ part *u8 = new(65536)
+  * i 0 5 {
+    nap(60)
+    err(conn_send(c, part, 65536))
+  }
+}
+
+@ s_sse (c *%Conn) v {
+  ask(c)
+  err(sse_start(c))
+  * i 0 8 {
+    nap(50)
+    err(sse_event(c, "tick", "", "x"))
+  }
+  err(sse_end(c))
+}
+
+$~ events s64 = 0
+
+@ count (ctx *u8, e *%SseEv) v {
+  events += 1
+}
+
+@ get_err () s64 {
+  ^ err(http_get("127.0.0.1", port, "/", MS))
+}
+
+@ chunks () v {
+  serve(@s_chunk)
+  $~ c %Conn = call()
+  err(http_send(&c, "GET", "h", "/", "", ""))
+  ?? http_head(&c) {
+    |Err(e) {
+      ex(92)
+    }
+    |Ok(x) {
+      $~ r %Resp = x
+      r.body.c = &c
+      $~ t [9]u8
+      $~ n [4]s64
+      $ first %Res<s64, s64> = resp_read(&r, &t[0], 9)
+      ?? first {
+        |Ok(k) {
+          n[0] = k
+        }
+        |Err(e) {
+        }
+      }
+      since = now_ns()
+      $ e s64 = err(resp_read(&r, &t[0], 9))
+      $ took s64 = (now_ns() - since) / 1000000
+      ; a timeout is not the end: wait for the rest
+      $~ last s64 = e
+      $~ tries s64 = 0
+      * (last == NET_ETIME) && (tries < 20) {
+        tries += 1
+        ?? resp_read(&r, &t[0], 9) {
+          |Ok(k) {
+            n[1] = k
+            last = 0
+          }
+          |Err(x) {
+            last = x
+          }
+        }
+      }
+      ?? resp_read(&r, &t[0], 9) {
+        |Ok(k) {
+          n[2] = k
+        }
+        |Err(x) {
+          n[2] = x
+        }
+      }
+      ps("body_read, slow chunk size ")
+      pn(e)
+      ? took < 450 {
+        ps(" in time\n")
+      } : {
+        ps(" after ")
+        pnl(took)
+      }
+      ps("and goes on afterwards ")
+      pn(n[0])
+      ps(" ")
+      pn(n[1])
+      ps(" ")
+      pn(n[2])
+      ps(" ")
+      pnl(last)
+    }
+  }
+  conn_close(&c)
+  over()
+}
+
+; body_all by itself: ms is for each wait, so a large body may take longer in all
+@ large () v {
+  serve(@s_large)
+  $~ c %Conn = call()
+  err(http_send(&c, "GET", "h", "/", "", ""))
+  ?? http_head(&c) {
+    |Err(e) {
+      ex(94)
+    }
+    |Ok(x) {
+      $~ r %Resp = x
+      ?? body_all(&r.body) {
+        |Ok(b) {
+          ps("a slow large body 0 bytes ")
+          pn(b.n)
+        }
+        |Err(e) {
+          ps("a slow large body ")
+          pn(e)
+        }
+      }
+    }
+  }
+  ps(", longer than ms ")
+  pnl(s64((now_ns() - since) > (MS * 1000000)))
+  conn_close(&c)
+  over()
+}
+
+@ stream () v {
+  serve(@s_sse)
+  $~ c %Conn = call()
+  err(http_send(&c, "GET", "h", "/", "", ""))
+  ?? http_head(&c) {
+    |Err(e) {
+      ex(93)
+    }
+    |Ok(x) {
+      $~ r %Resp = x
+      $~ s %Sse
+      $ e s64 = err(sse_stream(&r, &s, @count, *u8(0)))
+      ps("sse ")
+      pn(e)
+      ps(" events ")
+      pn(events)
+      ps(", longer than ms ")
+      pnl(s64((now_ns() - since) > (MS * 1000000)))
+    }
+  }
+  conn_close(&c)
+  over()
+}
+
+; the other way round: a client that sends its request slowly
+@ request () v {
+  $~ a %Conn
+  $~ b %Conn
+  net_pair(&a, &b, MS)
+  kid = fork()
+  ? kid == 0 {
+    drip(&a, "GET / HTTP/1.1\r\nHost: a.example\r\nAccept: everything\r\n\r\n")
+    ex(0)
+  }
+  since = now_ns()
+  show("http_req, slow request", err(http_req(&b)))
+  conn_close(&a)
+  conn_close(&b)
+}
+
+@! () s64 {
+  \37(30)
+  ?? tcp_listen("127.0.0.1", 0) {
+    |Ok(l) {
+      lfd = l
+    }
+    |Err(e) {
+      ^ 1
+    }
+  }
+  port = sock_port(lfd)
+  serve(@s_line)
+  $~ c %Conn = call()
+  show("conn_line", err(conn_line(&c)))
+  conn_close(&c)
+  serve(@s_line)
+  c = call()
+  $~ one [100]u8
+  show("conn_read of one byte", err(conn_read(&c, &one[0], 100)))
+  conn_close(&c)
+  serve(@s_head)
+  show("http_get, slow head", get_err())
+  serve(@s_body)
+  show("http_get, slow body", get_err())
+  serve(@s_silent)
+  show("http_get, no answer", get_err())
+  chunks()
+  request()
+  large()
+  stream()
+  ^ 0
+}

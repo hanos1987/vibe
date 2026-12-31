@@ -1,0 +1,38 @@
+; Turn 6 stores to p[42] and reads it back through the other index. gcc 13.3 wrote the address of that read as a distance
+; from the array fa, took it for a place in fa and lost the store (gcc bug 113255)
+; out: -1 -1 -1
+<<"std.vibe"
+
+$~ fa [128]f64
+$~ fm [128]f64
+$ NS [3]s64 = [14, 9, 7]
+$ PS [3]s64 = [24, 19, 16]
+
+@ nest (n s64, x f64, p *f64) f64 {
+  $~ v2 f64 = p[22 - 3]
+  * i 0 n {
+    $~ v4 f64 = 0.0
+    $~ v8 f64 = 0.0
+    v4 += (-fa[((i * 5) + 16) - 1]) + (v4 * fa[((i * 5) + 16) - 3])
+    v8 += (\sqrt(fa[((i * 5) + 16) + 1]) + (v2 / v4)) * ((v4 + x) * (-7.75))
+    p[((i * 4) + 16) + 2] = v8
+    p[((i * 4) + 16) + 2] = -(p[((i * 5) + 16) - 4] + v2)
+  }
+  ^ v2
+}
+
+@! () s64 {
+  * c 0 3 {
+    * j 0 128 {
+      fa[j] = 1.0
+      fm[j] = 1.0
+    }
+    nest(NS[c], -0.5, &fm[PS[c]])
+    ? c > 0 {
+      ps(" ")
+    }
+    pn(s64(fm[PS[c] + 42]))
+  }
+  nl()
+  ^ 0
+}

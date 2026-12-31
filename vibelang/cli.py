@@ -1,3 +1,5 @@
+# This is a test tool and not Vibe: the old Python compiler. It has known faults that the real compiler, ./vibec,
+# doesn't have, and it can build a program that gives wrong answers. The fuzzers and the reference tests use its parts.
 """vibec - the VIBE compiler command line.
 
   vibec prog.vibe -o prog      compile to a static x86-64 Linux executable
@@ -37,9 +39,11 @@ from .parser import ParseError
 from .lexer import LexError
 from .codegen import compile_program
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 
 USAGE = __doc__
+
+NOT_VIBE = "note: this is the old Python compiler, a test tool and not Vibe; use ./vibec from the Vibe folder\n"
 
 TARGETS = ("native", "wasm", "web")
 
@@ -217,6 +221,9 @@ def report_error(e, as_json):
 
 def main(argv=None):
     argv = list(sys.argv if argv is None else argv)
+    # the tests that compare its output with the real compiler's switch the line off
+    if not os.environ.get("VIBE_OLD_COMPILER_TEST"):
+        sys.stderr.write(NOT_VIBE)
     # a long integer constant is valid, and its error text prints it in full
     # (Python 3.11 and later stop int <-> str at 4300 digits by default)
     if hasattr(sys, "set_int_max_str_digits"):

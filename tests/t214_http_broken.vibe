@@ -1,0 +1,223 @@
+; http.vibe with broken and hostile input: an error, and never a wrong or an empty body. The replies go to http_head and
+; body_all, the requests to http_req and body_all; -71 is a malformed message, 0 a head that ends early, -5 a body that
+; ends early. What is right is in RFC 9110 (8.6, 15.2) and RFC 9112 (2.2, 4, 5, 6, 7)
+; out: whole: 200 [abc]
+; out: to the close: 200 [abc]
+; out: chunked: 200 [abc]
+; out: the same length twice: 200 [abc]
+; out: no reason: 200 [abc]
+; out: interim first: 200 [abc]
+; out: 204 with a length: 204 []
+; out: 304 with a length: 304 []
+; out: a folded header: 200 [abc]
+; out: length is no number: error -71
+; out: length with rubbish after it: error -71
+; out: length is negative: error -71
+; out: length with a plus: error -71
+; out: length is empty: error -71
+; out: length is hex: error -71
+; out: length too large for s64: error -71
+; out: length 2^64 + 3: error -71
+; out: two lengths: error -71
+; out: two lengths in one line: error -71
+; out: length and chunked: error -71
+; out: chunked and length: error -71
+; out: gzip, chunked: error -71
+; out: unknown coding: error -71
+; out: chunked twice: error -71
+; out: chunked in HTTP/1.0: error -71
+; out: space before the colon: error -71
+; out: a header with no colon: error -71
+; out: a header with no name: error -71
+; out: NUL in a header: error -71
+; out: CR in a header: error -71
+; out: a space before the first header: error -71
+; out: chunk size overflows: error -71
+; out: chunk size is empty: error -71
+; out: chunk size is only an extension: error -71
+; out: chunk size with rubbish: error -71
+; out: chunk size is negative: error -71
+; out: chunk size is 0x3: error -71
+; out: chunk longer than its size: error -71
+; out: LF after a chunk size: error -71
+; out: LF after a chunk: error -71
+; out: LF after a header: error -71
+; out: LF for the empty line: error -71
+; out: status is no number: error -71
+; out: status of four digits: error -71
+; out: status is signed: error -71
+; out: not HTTP: error -71
+; out: nothing: error 0
+; out: head ends in a name: error 0
+; out: head ends after the status line: error 0
+; out: head ends before the empty line: error 0
+; out: head ends in the empty line: error 0
+; out: status line ends early: error 0
+; out: body ends early: error -5
+; out: chunk ends early: error -5
+; out: no last chunk: error -5
+; out: last chunk with no end: error -5
+; out: ends in a chunk size: error -5
+; out: request, whole: POST /a?b=c [abc]
+; out: request, no body: GET / []
+; out: request, chunked: PUT /x [abc]
+; out: request, length and chunked: error -71
+; out: request, two lengths: error -71
+; out: request, length is no number: error -71
+; out: request, a coding we don't know: error -71
+; out: request, a coding with a tab in it: error -71
+; out: request, space before the colon: error -71
+; out: request, a folded header: error -71
+; out: request, LF ends a header: error -71
+; out: request, chunked in HTTP/1.0: error -71
+; out: request, two spaces: error -71
+; out: request, a space in the path: error -71
+; out: request, no version: error -71
+; out: request, version 2: error -71
+; out: request, method is no token: error -71
+; out: request, ends early: error 0
+; out: request, body ends early: error -5
+; out: body_of [hello]
+; out: body_of error -71
+; out: body_of error -71
+<<"http.vibe"
+<<"heap.vibe"
+<<"lib/netpair.vibe"
+
+%Case { name %Str, text %Str }
+
+$ REPLIES [57]%Case = [
+  %Case{ name: "whole", text: "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc" },
+  %Case{ name: "to the close", text: "HTTP/1.1 200 OK\r\n\r\nabc" },
+  %Case{ name: "chunked", text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n2;name=x\r\nab\r\n1 ; y\r\nc\r\n00\r\nTrailer: t\r\n\r\n" },
+  %Case{ name: "the same length twice", text: "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 3, 3\r\n\r\nabc" },
+  %Case{ name: "no reason", text: "HTTP/1.1 200\r\ncontent-length:3\r\n\r\nabc" },
+  %Case{ name: "interim first", text: "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc" },
+  %Case{ name: "204 with a length", text: "HTTP/1.1 204 No Content\r\nContent-Length: 3\r\n\r\n" },
+  %Case{ name: "304 with a length", text: "HTTP/1.1 304 Not Modified\r\nContent-Length: 3\r\n\r\n" },
+  %Case{ name: "a folded header", text: "HTTP/1.1 200 OK\r\nX-Long: one\r\n  two\r\nContent-Length: 3\r\n\r\nabc" },
+  %Case{ name: "length is no number", text: "HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\nabc" },
+  %Case{ name: "length with rubbish after it", text: "HTTP/1.1 200 OK\r\nContent-Length: 3x\r\n\r\nabc" },
+  %Case{ name: "length is negative", text: "HTTP/1.1 200 OK\r\nContent-Length: -5\r\n\r\nabc" },
+  %Case{ name: "length with a plus", text: "HTTP/1.1 200 OK\r\nContent-Length: +3\r\n\r\nabc" },
+  %Case{ name: "length is empty", text: "HTTP/1.1 200 OK\r\nContent-Length:\r\n\r\nabc" },
+  %Case{ name: "length is hex", text: "HTTP/1.1 200 OK\r\nContent-Length: 0x3\r\n\r\nabc" },
+  %Case{ name: "length too large for s64", text: "HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999\r\n\r\nabc" },
+  %Case{ name: "length 2^64 + 3", text: "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551619\r\n\r\nabc" },
+  %Case{ name: "two lengths", text: "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 3\r\n\r\nabc" },
+  %Case{ name: "two lengths in one line", text: "HTTP/1.1 200 OK\r\nContent-Length: 3, 1\r\n\r\nabc" },
+  %Case{ name: "length and chunked", text: "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n" },
+  %Case{ name: "chunked and length", text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n3\r\nabc\r\n0\r\n\r\n" },
+  %Case{ name: "gzip, chunked", text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n" },
+  %Case{ name: "unknown coding", text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nabc" },
+  %Case{ name: "chunked twice", text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n" },
+  %Case{ name: "chunked in HTTP/1.0", text: "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n" },
+  %Case{ name: "space before the colon", text: "HTTP/1.1 200 OK\r\nContent-Length : 1\r\n\r\nabc" },
+  %Case{ name: "a header with no colon", text: "HTTP/1.1 200 OK\r\nContent-Length 1\r\n\r\nabc" },
+  %Case{ name: "a header with no name", text: "HTTP/1.1 200 OK\r\n: 1\r\n\r\nabc" },
+  %Case{ name: "NUL in a header", text: "HTTP/1.1 200 OK\r\nX: a\0b\r\n\r\nabc" },
+  %Case{ name: "CR in a header", text: "HTTP/1.1 200 OK\r\nX: a\rContent-Length: 1\r\n\r\nabc" },
+  %Case{ name: "a space before the first header", text: "HTTP/1.1 200 OK\r\n X: a\r\n\r\nabc" },
+  %Case{ name: "chunk size overflows", text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000003\r\nabc\r\n0\r\n\r\n" },
+  %Case{ name: "chunk size is empty", text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\r\nabc\r\n0\r\n\r\n" },
+  %Case{ name: "chunk size is only an extension", text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n;x\r\nabc\r\n0\r\n\r\n" },
+  %Case{ name: "chunk size with rubbish", text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3 7\r\nabc\r\n0\r\n\r\n" },
+  %Case{ name: "chunk size is negative", text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n-3\r\nabc\r\n0\r\n\r\n" },
+  %Case{ name: "chunk size is 0x3", text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0x3\r\nabc\r\n0\r\n\r\n" },
+  %Case{ name: "chunk longer than its size", text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabc\r\n0\r\n\r\n" },
+  %Case{ name: "LF after a chunk size", text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\nabc\r\n0\r\n\r\n" },
+  %Case{ name: "LF after a chunk", text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\n0\r\n\r\n" },
+  %Case{ name: "LF after a header", text: "HTTP/1.1 200 OK\r\nContent-Length: 3\n\r\nabc" },
+  %Case{ name: "LF for the empty line", text: "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\nabc" },
+  %Case{ name: "status is no number", text: "HTTP/1.1 2x0 OK\r\n\r\nabc" },
+  %Case{ name: "status of four digits", text: "HTTP/1.1 2000 OK\r\n\r\nabc" },
+  %Case{ name: "status is signed", text: "HTTP/1.1 +20 OK\r\n\r\nabc" },
+  %Case{ name: "not HTTP", text: "SSH-2.0-OpenSSH_9.6\r\n\r\n" },
+  %Case{ name: "nothing", text: "" },
+  %Case{ name: "head ends in a name", text: "HTTP/1.1 200 OK\r\nContent-Le" },
+  %Case{ name: "head ends after the status line", text: "HTTP/1.1 200 OK\r\n" },
+  %Case{ name: "head ends before the empty line", text: "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n" },
+  %Case{ name: "head ends in the empty line", text: "HTTP/1.1 200 OK\r\nX: a\r\n\r" },
+  %Case{ name: "status line ends early", text: "HTTP/1.1 200" },
+  %Case{ name: "body ends early", text: "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc" },
+  %Case{ name: "chunk ends early", text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc" },
+  %Case{ name: "no last chunk", text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n" },
+  %Case{ name: "last chunk with no end", text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n" },
+  %Case{ name: "ends in a chunk size", text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0" }
+]
+
+$ REQUESTS [19]%Case = [
+  %Case{ name: "whole", text: "POST /a?b=c HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\nabc" },
+  %Case{ name: "no body", text: "GET / HTTP/1.1\r\nHost: h\r\n\r\nGET /two HTTP/1.1\r\n\r\n" },
+  %Case{ name: "chunked", text: "PUT /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n" },
+  %Case{ name: "length and chunked", text: "POST / HTTP/1.1\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /two HTTP/1.1\r\n\r\n" },
+  %Case{ name: "two lengths", text: "POST / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 23\r\n\r\nGET /two HTTP/1.1\r\n\r\n" },
+  %Case{ name: "length is no number", text: "POST / HTTP/1.1\r\nContent-Length: zero\r\n\r\nGET /two HTTP/1.1\r\n\r\n" },
+  %Case{ name: "a coding we don't know", text: "POST / HTTP/1.1\r\nTransfer-Encoding: xchunked\r\n\r\n0\r\n\r\n" },
+  %Case{ name: "a coding with a tab in it", text: "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\tx\r\n\r\n0\r\n\r\n" },
+  %Case{ name: "space before the colon", text: "POST / HTTP/1.1\r\nTransfer-Encoding : chunked\r\n\r\n0\r\n\r\n" },
+  %Case{ name: "a folded header", text: "POST / HTTP/1.1\r\nX: a\r\n Content-Length: 5\r\n\r\nabcde" },
+  %Case{ name: "LF ends a header", text: "POST / HTTP/1.1\r\nX: a\nContent-Length: 5\r\n\r\nabcde" },
+  %Case{ name: "chunked in HTTP/1.0", text: "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n" },
+  %Case{ name: "two spaces", text: "GET  / HTTP/1.1\r\n\r\n" },
+  %Case{ name: "a space in the path", text: "GET /a b HTTP/1.1\r\n\r\n" },
+  %Case{ name: "no version", text: "GET /\r\n\r\n" },
+  %Case{ name: "version 2", text: "GET / HTTP/2.0\r\n\r\n" },
+  %Case{ name: "method is no token", text: "GE(T / HTTP/1.1\r\n\r\n" },
+  %Case{ name: "ends early", text: "GET / HTTP/1.1\r\nHost: h\r\n" },
+  %Case{ name: "body ends early", text: "POST / HTTP/1.1\r\nContent-Length: 9\r\n\r\nabc" }
+]
+
+; the reply in c: its status and body, or the error
+@ reply (c *%Conn) %Res<s64, s64> {
+  $~ r %Resp = http_head(c)!
+  $ body %Str = body_all(&r.body)!
+  \print("{} [{}]\n", r.status, body)
+  ^ %Res|Ok(0)
+}
+
+@ request (c *%Conn) %Res<s64, s64> {
+  $~ q %Req = http_req(c)!
+  $ body %Str = body_all(&q.body)!
+  \print("{} {} [{}]\n", q.method, q.path, body)
+  ^ %Res|Ok(0)
+}
+
+@ run (before %Str, x %Case, f @(*%Conn) %Res<s64, s64>) v {
+  $~ c %Conn = net_given(x.text, 1000)
+  \print("{}{}: ", before, x.name)
+  ?? f(&c) {
+    |Ok(v) {
+    }
+    |Err(e) {
+      \print("error {}\n", e)
+    }
+  }
+  conn_close(&c)
+}
+
+@! () s64 {
+  \37(30)
+  * i 0 57 {
+    run("", REPLIES[i], @reply)
+  }
+  * i 0 19 {
+    run("request, ", REQUESTS[i], @request)
+  }
+  ; the reader for a head that the caller has read himself
+  $ heads [3]%Str = ["Content-Length: 5\n", "Content-Length: 5x\n", "Transfer-Encoding: gzip, chunked\n"]
+  * i 0 3 {
+    $~ c %Conn = net_given("hello and more", 1000)
+    $~ b %Body = body_of(&c, heads[i], 200)
+    ?? body_all(&b) {
+      |Ok(s) {
+        \print("body_of [{}]\n", s)
+      }
+      |Err(e) {
+        \print("body_of error {}\n", e)
+      }
+    }
+    conn_close(&c)
+  }
+  ^ 0
+}

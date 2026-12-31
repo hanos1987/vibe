@@ -1,0 +1,61 @@
+; run_shared on a Mac: what a program ends with, and a negative errno when it could not be started. t263 checks
+; it on Linux, and there once with no memory left. A Mac's own parts, Rosetta above all, need memory to go on,
+; so this checks in place of that that run_shared asks for none.
+; out: exit 5: 5
+; out: ended by signal 9: 137
+; out: missing: -2
+; out: a folder: -13
+; out: an empty path: -2
+; out: a path of 5000 bytes: -36
+; out: a path with a NUL: -22
+; out: no file number: -24
+; out: file numbers left open: 0
+; out: memory it asked for: 0
+; exit: 0
+<<"room.vibe"
+<<"proc.vibe"
+
+@ told (label %Str, path %Str) v {
+  ps(label)
+  ps(": ")
+  pnl(run_shared(path))
+}
+
+@ script (d %Str, name %Str, text %Str) %Str {
+  $ f %Str = fs_cat(d, name)
+  num(write_file(f, text))
+  \90(f.p, 448)
+  ^ f
+}
+
+@! () s64 {
+  os_dog(OS_DOG)
+  $ d %Str = folder()
+  $ five %Str = script(d, "/five", "#!/bin/sh\nexit 5\n")
+  $ nine %Str = script(d, "/nine", "#!/bin/sh\nkill -9 $$\n")
+  $ none %Str = fs_cat(d, "/none")
+  $ free s64 = os_free_fd()
+  ; what the library has from the system, and what it has handed out of that
+  $ mapped s64 = \load(&__m_mapped)
+  $ handed s64 = \load(&arena)
+  told("exit 5", five)
+  told("ended by signal 9", nine)
+  told("missing", none)
+  told("a folder", d)
+  told("an empty path", "")
+  $~ long [5000]u8
+  set(&long[0], `/, 5000)
+  told("a path of 5000 bytes", %Str{ p: &long[0], n: 5000 })
+  cp(&long[0], five.p, five.n)
+  long[five.n] = 0
+  told("a path with a NUL", %Str{ p: &long[0], n: five.n + 2 })
+  os_limit(7, free)                 ; RLIMIT_NOFILE
+  told("no file number", five)
+  os_limit(7, 256)
+  ps("file numbers left open: ")
+  pnl(os_free_fd() - free)
+  ps("memory it asked for: ")
+  pnl((\load(&__m_mapped) - mapped) + s64(\load(&arena) != handed))
+  num(rmtree(d))
+  ^ 0
+}

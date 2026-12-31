@@ -235,6 +235,9 @@ $~ __m_page_size s64 = 0
   ^ ((x + step) - 1) & -step
 }
 
+; the bytes that this program has mapped and not given back, in whole pages: for RLIMIT_AS
+$~ __m_mapped s64 = 0
+
 ; the flags of mmap (bsd/sys/mman.h): MAP_SHARED 1, MAP_PRIVATE 2 and MAP_FIXED 16 are the same;
 ; MAP_ANONYMOUS is 32 on Linux and 0x1000 here, MAP_NORESERVE 0x4000 and 0x40. The other Linux
 ; ones are advice.
@@ -264,6 +267,7 @@ $~ __m_page_size s64 = 0
   ? p == -1 {
     ^ __m_err()
   }
+  \xadd(&__m_mapped, __m_up(n, __m_page()))
   $ end s64 = p + __m_up(n, 4096)
   ? ((flags & 32) != 0) && ((prot & 2) != 0) && ((end & (__m_page() - 1)) != 0) {
     $ mark *s64 = *s64(end)
@@ -322,7 +326,11 @@ $~ __m_page_size s64 = 0
   ? to <= from {
     ^ 0
   }
-  ^ __m_ret(s64(__m_c_munmap(*u8(from), u64(to - from))))
+  $ r s64 = __m_ret(s64(__m_c_munmap(*u8(from), u64(to - from))))
+  ? r == 0 {
+    \xadd(&__m_mapped, from - to)
+  }
+  ^ r
 }
 
 ; ---- time ----------------------------------------------------------------------------------------
@@ -379,6 +387,39 @@ $~ __m_page_size s64 = 0
 ; nanosleep
 @ __sys35 (req s64, rem s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
   ^ __m_ret(s64(__m_c_nanosleep(*%MacTime(req), *%MacTime(rem))))
+}
+
+; clock_nanosleep. macOS has none: with flags 1 (TIMER_ABSTIME) req is a point on the clock, and what
+; is left until then is slept, in pieces of three years at most. -4 when a signal came.
+@ __sys230 (clock s64, flags s64, req s64, rem s64, a4 s64, a5 s64) s64 {
+  ? __m_clock(clock) < 0 {
+    ^ -22
+  }
+  ? (flags & 1) == 0 {
+    ^ __sys35(req, rem, 0, 0, 0, 0)
+  }
+  $ to *%MacTime = *%MacTime(req)
+  ? (to.sec < 0) || (to.nsec < 0) || (to.nsec > 999999999) {
+    ^ -22
+  }
+  * 1 {
+    $~ left %MacTime
+    __sys228(clock, s64(&left), 0, 0, 0, 0)
+    left.sec = to.sec - left.sec
+    left.nsec = to.nsec - left.nsec
+    ? left.nsec < 0 {
+      left.nsec += 1000000000
+      left.sec -= 1
+    }
+    ? (left.sec < 0) || ((left.sec == 0) && (left.nsec == 0)) {
+      ^ 0
+    }
+    left.sec = __m_min(left.sec, 100000000)
+    $ r s64 = __sys35(s64(&left), 0, 0, 0, 0, 0)
+    ? r < 0 {
+      ^ r
+    }
+  }
 }
 
 ; getrandom

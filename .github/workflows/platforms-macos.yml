@@ -31,7 +31,7 @@ jobs:
       matrix:
         os: [macos-15-intel, macos-15, macos-26]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: a folder
@@ -68,6 +68,21 @@ jobs:
         run: |
           bin/macos_layer > layer.txt 2>&1; r=$?
           grep -v '^ok' layer.txt | head -60; grep -c '^ok' layer.txt; echo "exit $r"; exit $r
+        shell: bash {0}
+      - name: How this Mac behaves
+        if: always()
+        run: |
+          sw_vers; uname -m; ulimit -a; sysctl kern.maxprocperuid kern.maxproc kern.ipc.maxsockbuf net.local.stream.sendspace
+          export VIBE_LIB="$PWD/vibelang/stdlib"
+          bin/vibec tests/macos/probe.vibe --target=macos-x64 -o probe && for i in 1 2; do echo "== $i"; ./probe 2>&1; echo "exit $?"; done
+        shell: bash {0}
+      - name: The open tests, three times
+        if: always()
+        run: |
+          for i in 1 2 3; do
+            echo "== $i"
+            python3 tests/run_macos.py --target macos-x64 --vibec bin/vibec -j 1 t221_ws t240_peer_dies t262_fork_heap macos_layer m3_limits m5_signals m8_box_and_pipes m9_run_shared 2>&1
+          done
         shell: bash {0}
       - name: The tests
         if: always() && hashFiles('a folder/tests/run_macos.py') != ''
