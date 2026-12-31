@@ -57,6 +57,10 @@ jobs:
           time bin/stage2 compiler/vibec.vibe -o bin/stage3
           shasum -a 256 bin/vibec bin/stage2 bin/stage3
           cmp bin/vibec bin/stage3
+      - name: Very deep nesting ends with a message
+        if: always()
+        timeout-minutes: 5
+        run: python3 tests/deep_halving.py bin/vibec
       - name: The mode of what -o makes
         if: always()
         run: sh tests/macos_output_mode.sh bin/vibec

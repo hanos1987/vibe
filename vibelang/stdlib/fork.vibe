@@ -1,0 +1,19 @@
+; fork.vibe: fork() for Linux. Part of sys.vibe, which includes it; macos/fork.vibe is the one for Macs.
+
+; the child starts with no error of printing; the parent keeps its own (print_err). A bare \57 copies it.
+; It has only the thread that forked. When the heap's lock is held at that moment, nobody would give it back in the
+; child, so the child starts with empty lists: it asks for new memory in place of what was free. The parent doesn't
+; wait, so a signal handler may fork too.
+@ fork () s64 {
+  $ r = \57()
+  ? r == 0 {
+    print_err = 0
+    ? \load(&hlock) != 0 {
+      * i 0 HCLASSES {
+        hfree[i] = *u8(0)
+      }
+      \store(&hlock, 0)
+    }
+  }
+  ^ r
+}

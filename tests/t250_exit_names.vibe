@@ -1,0 +1,90 @@
+; The end of a program whose printing failed, in one that has functions of its own under the library's
+; names, that ends through a pointer to the library's function, from several returns, and with codes of
+; which the kernel keeps only the low 8 bits.
+; out: exit(0): 1
+; out: exit(256): 1
+; out: exit(7): 7
+; out: exit(n), n = 0: 1
+; out: by pointer: 1
+; out: the first return: 1
+; out: the second return: 9
+; out: the third return: 1
+; out: own functions: 41 42 43 44 45
+; exit: 0
+<<"heap.vibe"
+
+$~ print_err s64 = 41
+$~ zero s64 = 0
+
+@ print_end (c s64) s64 {
+  ^ c + 42
+}
+
+@ ex_end (c s64) s64 {
+  ^ c + 43
+}
+
+@ put_rest (c s64) s64 {
+  ^ c + 44
+}
+
+@ put (c s64) s64 {
+  ^ c + 45
+}
+
+; standard output takes nothing from here on, and the line on stderr is not wanted
+@ full () v {
+  dup2(fo("/dev/full".p, O_WRONLY, 0), 1)
+  dup2(fo("/dev/null".p, O_WRONLY, 0), 2)
+  println("text")
+}
+
+; how the child ended
+@ ended (name %Str, kid s64) v {
+  $~ st s32 = 0
+  \61(kid, &st, 0, 0)
+  \print("{}: {}\n", name, (s64(st) >> 8) & 255)
+}
+
+@ by_code (name %Str, code s64) v {
+  $ kid = fork()
+  ? kid == 0 {
+    full()
+    exit(code)
+  }
+  ended(name, kid)
+}
+
+@! () s64 {
+  by_code("exit(0)", 0)
+  by_code("exit(256)", 256)
+  by_code("exit(7)", 7)
+  by_code("exit(n), n = 0", zero)
+  $ kid = fork()
+  ? kid == 0 {
+    full()
+    $~ end @(s64) v = @exit
+    end(zero)
+  }
+  ended("by pointer", kid)
+  $ one = fork()
+  ? one == 0 {
+    full()
+    ^ 0
+  }
+  ended("the first return", one)
+  $ two = fork()
+  ? two == 0 {
+    full()
+    ^ 9
+  }
+  ended("the second return", two)
+  $ three = fork()
+  ? three == 0 {
+    full()
+    ^ zero
+  }
+  ended("the third return", three)
+  \print("own functions: {} {} {} {} {}\n", print_err, print_end(0), ex_end(0), put_rest(0), put(0))
+  ^ 0
+}
