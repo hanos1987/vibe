@@ -1,0 +1,120 @@
+; The end of a program that prints: with an error if its printing failed (std.vibe, print_err).
+; Included by opt.vibe; prune_all calls exit_hook once, before any pass, for every backend.
+;
+; The library's put_rest is the only place that keeps the error of a print. A program that cannot
+; reach it is left as it is. In any other, the code that the program ends with goes through the
+; library's print_end, which turns a 0 into a 1 when a print failed:
+;
+;   ret x     in @!   becomes   y = print_end(x), ret y
+;   ex(x)             becomes   ex_end(x), which is ex with print_end inside
+;
+; A code known to say failure already, as in ex(1), stays as it is.
+<<"ir.vibe"
+<<"heap.vibe"
+<<"coll.vibe"
+<<"opt_util.vibe"
+
+; the library's name for its function: std.NAME when the program has its own NAME
+@ exit_name (byname *%SMap<s64>, name %Str) %Str {
+  $ own %Str = \fmt("std.{}", name)
+  ? smhas(byname, own) {
+    ^ own
+  }
+  ^ name
+}
+
+; is vreg v set to a failing code by the instruction before i (i0 is the function's first). The kernel
+; keeps the low 8 bits of a code.
+@ exit_fails (f *%Front, i0 s64, i s64, v s64) b {
+  ? i <= i0 {
+    ^ 0
+  }
+  $ p %Ins = f.ins.p[i - 1]
+  ^ (p.k == OP_CONST) && (ivn(f, p.o1) == v) && ((ivn(f, p.o2) & 255) != 0)
+}
+
+; the calls of from in function k, and the pointers to it, go to the function to. With code set, the first
+; argument is an exit code, and a call with a failing one stays.
+@ exit_calls (f *%Front, k s64, from %Str, to %Str, code b) v {
+  $ i0 s64 = f.funcs.p[k].i0
+  * i i0 f.funcs.p[k].i1 {
+    $ ins *%Ins = &f.ins.p[i]
+    ? (ins.k == OP_CALL) || (ins.k == OP_LEAF) {
+      ? seq(ivt(f, ins.o2), from) {
+        ? !code || (ins.k == OP_LEAF) || !exit_fails(f, i0, i, ivn(f, ivitem(f, ins.o3, 0))) {
+          ins.o2 = kstr(f, to)
+        }
+      }
+    }
+  }
+  ^
+}
+
+; every return of the entry function k through the function named to: its code is written again at the
+; end of f.ins, its vregs at the end of theirs
+@ exit_rets (f *%Front, k s64, to %Str) v {
+  reloc_fn(f, k)
+  $ i0 s64 = f.funcs.p[k].i0
+  $ i1 s64 = f.funcs.p[k].i1
+  $ n0 s64 = f.ins.n
+  * i i0 i1 {
+    $~ ins %Ins = f.ins.p[i]
+    ? (ins.k == OP_RET) && (ins.o1 != 0) && !exit_fails(f, i0, i, ivn(f, ins.o1)) {
+      $ y s64 = ov_new(f, k, 0)
+      $~ wa %Vec<s64> = vnew<s64>()
+      vpush(&wa, ins.o1)
+      $~ wf %Vec<s64> = vnew<s64>()
+      vpush(&wf, kbool(f, 0))
+      vpush(&f.ins, ins_new("call", kint(f, y), kstr(f, to), klist(f, wa), klist(f, wf), kbool(f, 0)))
+      vfree(&wa)
+      vfree(&wf)
+      ins.o1 = kint(f, y)
+      f.funcs.p[k].calls = 1
+    }
+    vpush(&f.ins, ins)
+  }
+  f.funcs.p[k].i0 = n0
+  f.funcs.p[k].i1 = f.ins.n
+  ^
+}
+
+; seen: the functions the program can reach; byname: every function's index. 1 if the program was
+; changed, so that the reach has to be found again.
+@ exit_hook (f *%Front, seen *%SMap<s64>, byname *%SMap<s64>) b {
+  ? f.exit_done || (f.entry < 0) {
+    ^ 0
+  }
+  f.exit_done = 1
+  $ done %Str = exit_name(byname, "print_end")
+  ? !smhas(seen, exit_name(byname, "put_rest")) || !smhas(byname, done) {
+    ^ 0
+  }
+  $ from %Str = exit_name(byname, "ex")
+  $ to %Str = exit_name(byname, "ex_end")
+  * k 0 f.funcs.n {
+    ? smhas(seen, f.funcs.p[k].name) {
+      exit_calls(f, k, from, to, 1)
+    }
+  }
+  exit_rets(f, f.entry, done)
+  ^ 1
+}
+
+; for a host whose write takes all the text it is given, as the web host does (web/vibe.js): every call
+; of put goes to put_all, which writes once. Then nothing reaches put_rest, and no exit is checked. Call
+; it before prune_all.
+@ exit_whole (f *%Front) v {
+  $~ byname %SMap<s64> = smnew<s64>()
+  * k 0 f.funcs.n {
+    smset(&byname, f.funcs.p[k].name, k)
+  }
+  $ to %Str = exit_name(&byname, "put_all")
+  ? smhas(&byname, to) && smhas(&byname, exit_name(&byname, "put_rest")) {
+    $ from %Str = exit_name(&byname, "put")
+    * k 0 f.funcs.n {
+      exit_calls(f, k, from, to, 0)
+    }
+  }
+  smfree(&byname)
+  ^
+}

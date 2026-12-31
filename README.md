@@ -104,6 +104,8 @@ irm https://raw.githubusercontent.com/hanos1987/vibe/master/install.ps1 | iex
 
 It gets the compiler from the release, checks it, and puts VIBE in `%LOCALAPPDATA%\Programs\vibe`. It doesn't need administrator rights. You can read [install.ps1](install.ps1) first.
 
+To get a new version, type the same line again. The new `vibelang` folder takes the place of the old one, so keep files of your own somewhere else. If you set VIBE up by hand, on Windows or on a Mac, rename the old `vibe` folder first, for example to `vibe-old`, and set up the new one beside it. Don't unpack it over the old one. To go back, use the old folder again.
+
 If Windows says that Smart App Control blocked it, use VIBE inside Ubuntu on Windows (WSL):
 
 1. Open the Start menu, type `PowerShell`, right-click it and choose **Run as administrator**. Type `wsl --install -d Ubuntu`, and restart the computer when it asks.

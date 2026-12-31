@@ -176,6 +176,7 @@ def run_one(vibec, prog, flags, env_over, mode, seed, timeout, aliases=()):
     mflags, outname = MODES[mode]
     env = dict(os.environ)
     env.pop("VIBE_PATH", None)
+    env["VIBE_OLD_COMPILER_TEST"] = "1"
     env.update(env_over)
     env["PYTHONHASHSEED"] = str(seed)
     tmp = tempfile.mkdtemp(prefix="corpus-")

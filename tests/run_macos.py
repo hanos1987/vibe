@@ -8,8 +8,8 @@
   python3 tests/run_macos.py --keep <folder>         put the built programs in <folder>
   python3 tests/run_macos.py --with <program>        start every built program through <program>
 
-It builds every tests/t*.vibe, tests/macos_layer.vibe, tests/arm64/*.vibe and tests/windows/*.vibe
-for the target, macos-x64 when none is named, runs the program, and compares its text and exit
+It builds every tests/t*.vibe, tests/macos_layer.vibe, tests/macos/m*.vibe, tests/arm64/*.vibe and
+tests/windows/w*.vibe for the target, macos-x64 when none is named, runs the program, and compares its text and exit
 status with the comments at the top of the test, as tests/run.py does. Each tests/err/*.vibe must
 fail to compile with the message it names.
 
@@ -155,7 +155,7 @@ def main():
         return [os.path.join(full, f) for f in sorted(os.listdir(full))
                 if f.endswith(".vibe") and f.startswith(start)]
 
-    for src in files("", "t") + files("", "macos_") + files("arm64") + files("windows", "w"):
+    for src in files("", "t") + files("", "macos_") + files("macos", "m") + files("arm64") + files("windows", "w"):
         add(os.path.basename(src), run_ok, src)
     for src in files("err"):
         add("err/" + os.path.basename(src), run_err, src)

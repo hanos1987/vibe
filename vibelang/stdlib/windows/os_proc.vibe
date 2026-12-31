@@ -146,6 +146,7 @@ $~ __w_threads s64 = 0         ; how many threads made here still run
 ; child together with everything it starts, and is 0 when Windows would not make one.
 
 $$ WIN_KIDS s64 = 1024
+$$ WIN_FAILED u32 = 0xFFFFFFFF     ; a wait that failed says this
 %WinKid { pid s64, h s64, job s64 }
 $~ __w_kids [WIN_KIDS]%WinKid
 $~ __w_kids_lock s64 = 0
@@ -188,15 +189,63 @@ $~ __w_kids_lock s64 = 0
   ^ k
 }
 
-; the pid of a child that has ended, 0 when none has, -10 when there are no children
-@ __w_kid_done () s64 {
+; a handle of the caller's own for the child pid, into h: it stays good when another thread waits for
+; the child and forgets it. 0, or a negative errno: -10 when the child is not one of ours any more
+@ __w_kid_hold (pid s64, h *s64) s64 {
+  __w_lock(&__w_kids_lock)
+  $~ r s64 = -10
+  * i 0 WIN_KIDS {
+    ? (pid > 0) && (__w_kids[i].pid == pid) {
+      r = 0
+      ? DuplicateHandle(-1, __w_kids[i].h, -1, h, 0, 0, 2) == 0 {
+        r = __w_err()
+      }
+      *<
+    }
+  }
+  __w_unlock(&__w_kids_lock)
+  ^ r
+}
+
+; stop the child pid, and with all also what it started. 0 when it is not one of ours. The lock is held
+; until it is done: after that another thread may close these handles, and Windows gives their numbers
+; to something else.
+@ __w_kid_stop (pid s64, all b, sig s64) b {
+  __w_lock(&__w_kids_lock)
+  $~ ours b = 0
+  * i 0 WIN_KIDS {
+    ? (pid > 0) && (__w_kids[i].pid == pid) {
+      ours = 1
+      ? sig != 0 {
+        __w_stop(&__w_kids[i], all, sig)
+      }
+      *<
+    }
+  }
+  __w_unlock(&__w_kids_lock)
+  ^ ours
+}
+
+@ __w_stop (k *%WinKid, all b, sig s64) v {
+  ? all && (k.job != 0) {
+    TerminateJobObject(k.job, u32(WIN_KILLED + sig))
+  } : {
+    TerminateProcess(k.h, u32(WIN_KILLED + sig))
+  }
+}
+
+; take a child that has ended, into k, and forget it here, in one step, so that no other thread can take
+; it as well. Its pid, 0 when none has ended, -10 when there are no children
+@ __w_kid_ended (k *%WinKid) s64 {
   __w_lock(&__w_kids_lock)
   $~ r s64 = -10
   * i 0 WIN_KIDS {
     ? __w_kids[i].pid != 0 {
       r = 0
       ? WaitForSingleObject(__w_kids[i].h, 0) == 0 {
-        r = __w_kids[i].pid
+        k' = __w_kids[i]
+        r = k.pid
+        __w_kids[i].pid = 0
         *<
       }
     }
@@ -237,39 +286,52 @@ $~ __w_kids_lock s64 = 0
 ; wait for the child pid (-1: any child) unless now is set, and forget it. The result is its
 ; pid, 0 when now is set and it still runs, or a negative errno.
 @ __w_reap (pid s64, now b, end *%WinEnd) s64 {
-  $~ who s64 = pid
-  * who < 0 {
-    $ d s64 = __w_kid_done()
-    ? (d < 0) || (now && (d == 0)) {
-      ^ d
+  $~ k %WinKid
+  * (pid < 0) && (k.pid == 0) {
+    $ r s64 = __w_kid_ended(&k)
+    ? (r < 0) || (now && (r == 0)) {
+      ^ r
     }
-    ? d == 0 {
+    ? r == 0 {
       Sleep(2)
-    } : {
-      who = d
     }
   }
-  $~ k %WinKid = __w_kid(who, 0)
-  ? k.pid == 0 {
-    ^ -10
-  }
-  $~ ms u32 = WIN_FOREVER
-  ? now {
-    ms = 0
-  }
-  ? WaitForSingleObject(k.h, ms) != 0 {
-    ^ 0
-  }
-  k = __w_kid(who, 1)
-  ? k.pid == 0 {
-    ^ -10
+  ? pid >= 0 {
+    $~ h s64 = 0
+    $ e s64 = __w_kid_hold(pid, &h)
+    ? e < 0 {
+      ^ e
+    }
+    ; while it is held, no other child can get its pid
+    ~ CloseHandle(h)
+    $~ ms u32 = WIN_FOREVER
+    ? now {
+      ms = 0
+    }
+    $ got u32 = WaitForSingleObject(h, ms)
+    ? got == WIN_FAILED {
+      ^ __w_err()
+    }
+    ? got != 0 {
+      ^ 0
+    }
+    k = __w_kid(pid, 1)
+    ? k.pid == 0 {
+      ^ -10
+    }
   }
   __w_facts(&k, end)
-  CloseHandle(k.h)
+  __w_kid_close(&k)
+  ^ k.pid
+}
+
+@ __w_kid_close (k *%WinKid) v {
+  ? k.h != 0 {
+    CloseHandle(k.h)
+  }
   ? k.job != 0 {
     CloseHandle(k.job)
   }
-  ^ who
 }
 
 ; how the child k, which has ended, ended and what it used
@@ -354,15 +416,7 @@ $~ __w_kids_lock s64 = 0
   ? pid < 0 {
     who = -pid
   }
-  $ k %WinKid = __w_kid(who, 0)
-  ? k.pid != 0 {
-    ? sig != 0 {
-      ? (pid < 0) && (k.job != 0) {
-        TerminateJobObject(k.job, u32(WIN_KILLED + sig))
-      } : {
-        TerminateProcess(k.h, u32(WIN_KILLED + sig))
-      }
-    }
+  ? __w_kid_stop(who, pid < 0, sig) {
     ^ 0
   }
   ? pid <= 0 {

@@ -289,6 +289,7 @@ def run_one(compiler, c, work, tag, aliases=()):
         env = dict(os.environ)
         env.pop("VIBE_PATH", None)
         env["VIBE_LIB"] = STDLIB
+        env["VIBE_OLD_COMPILER_TEST"] = "1"
         env.update(c["env"])
         env["TMPDIR"] = tmpd
         env["PYTHONHASHSEED"] = "0"
