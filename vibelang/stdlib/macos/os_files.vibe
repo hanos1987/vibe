@@ -8,6 +8,8 @@
 @< "System" __m_c_openat = openat (s32, *u8, s32, ...) s32
 @< "System" __m_c_fcntl = fcntl (s32, s32, ...) s32
 @< "System" __m_c_lseek = lseek (s32, s64, s32) s64
+@< "System" __m_c_pread = pread (s32, *u8, u64, s64) s64
+@< "System" __m_c_pwrite = pwrite (s32, *u8, u64, s64) s64
 @< "System" __m_c_fsync = fsync (s32) s32
 @< "System" __m_c_ftruncate = ftruncate (s32, s64) s32
 ; the plain names: for Intel the compiler asks for fstat$INODE64 and fstatat$INODE64, whose struct
@@ -31,6 +33,7 @@
 @< "System" __m_c_dup = dup (s32) s32
 @< "System" __m_c_dup2 = dup2 (s32, s32) s32
 @< "System" __m_c_pipe = pipe (*s32) s32
+@< "System" __m_c_tablesize = getdtablesize () s32
 @< "System" __m_c_exe = _NSGetExecutablePath (*u8, *u32) s32
 @< "System" __m_c_realpath = realpath (*u8, *u8) *u8
 
@@ -97,18 +100,128 @@
   ^ s32(dir)
 }
 
+; open and openat
 @ __sys2 (path s64, flags s64, mode s64, a3 s64, a4 s64, a5 s64) s64 {
-  ? (flags & 0x400000) != 0 {
-    ^ -95                          ; O_TMPFILE: macOS has no files without a name
-  }
-  ^ __m_ret(s64(__m_c_open(*u8(path), s32(__m_open_flags(flags)), mode & 0xFFF)))
+  ^ __sys257(-100, path, flags, mode, 0, 0)
 }
 
 @ __sys257 (dir s64, path s64, flags s64, mode s64, a4 s64, a5 s64) s64 {
   ? (flags & 0x400000) != 0 {
-    ^ -95
+    ^ -95                          ; O_TMPFILE: macOS has no files without a name
   }
-  ^ __m_ret(s64(__m_c_openat(__m_at(dir), *u8(path), s32(__m_open_flags(flags)), mode & 0xFFF)))
+  $ f s64 = __m_open_flags(flags)
+  ; only a program with a handler for some signal needs more than one call here: the kind of the file
+  ; first. It doesn't matter for O_NONBLOCK, for O_CREAT with O_EXCL, and for read and write at once
+  ? (__m_handled != 0) && ((f & 4) == 0) && ((f & 0xA00) != 0xA00) && ((f & 3) < 2) {
+    $~ st %MacStat
+    ? (__m_c_fstatat(__m_at(dir), *u8(path), &st, 0) == 0) && ((s64(st.mode) & 0xF000) == 0x1000) {
+      ? (f & 3) == 1 {
+        ^ __m_fifo_write(dir, path, f)
+      }
+      ^ __m_fifo_read(dir, path, f, &st)
+    }
+  }
+  ^ __m_open(dir, path, f, mode)
+}
+
+; openat with macOS flags
+@ __m_open (dir s64, path s64, f s64, mode s64) s64 {
+  ^ __m_ret(s64(__m_c_openat(__m_at(dir), *u8(path), s32(f), mode & 0xFFF)))
+}
+
+; ---- a named pipe while signals come ----------------------------------------------------------------
+;
+; open waits here until the other side comes. On a Mac a signal can end that wait after the other side has
+; seen this one and gone on: it then writes to nobody, or reads an empty text, and the next open waits for
+; somebody who is gone (fifo_open of bsd/miscfs/fifofs/fifo_vnops.c). On Linux such an open succeeds. So a
+; program with signal handlers opens a named pipe in another way.
+
+$~ __m_handled s64 = 0           ; 1 from the first handler on
+$~ __m_fifo_kept s64 = 0         ; a reading end that an interrupted open left open, plus 1
+
+; for writing: ask again and again, without waiting. That says ENXIO (6 on both) while nobody reads, and
+; this side doesn't count as there in between, so a signal can end it at any time
+@ __m_fifo_write (dir s64, path s64, f s64) s64 {
+  $~ r s64 = __m_open(dir, path, f | 4, 0)
+  * r == -6 {
+    $ n s64 = __sys35(s64(&__m_ms), 0, 0, 0, 0, 0)
+    ? n < 0 {
+      ^ n
+    }
+    r = __m_open(dir, path, f | 4, 0)
+  }
+  ? r >= 0 {
+    __m_nonblock(r, 0)
+  }
+  ^ r
+}
+
+; for reading: a first reading end, open without waiting, stays open while a second open waits for a
+; writer. So a writer that comes just when a signal ends that wait still finds a reader. The first one stays
+; open after the -4 too, for the next try: that one succeeds at once when the writer is still there. A
+; writer that is gone again has left its bytes, and then the first one is the result.
+@ __m_fifo_read (dir s64, path s64, f s64, st *%MacStat) s64 {
+  $~ first s64 = \load(&__m_fifo_kept)
+  ? (first != 0) && !\cas(&__m_fifo_kept, first, 0) {
+    first = 0
+  }
+  first -= 1
+  ? first >= 0 {
+    $~ was %MacStat
+    ? (__m_c_fstat(s32(first), &was) != 0) || (was.ino != st.ino) || (was.dev != st.dev) {
+      __m_c_close(s32(first))      ; that of another pipe
+      first = -1
+    }
+  }
+  ? first < 0 {
+    first = __m_open(dir, path, f | 0x1000004, 0)    ; O_CLOEXEC, O_NONBLOCK
+    ? first < 0 {
+      ^ first
+    }
+    ; a writer that waited for this goes on now. It could write its text and be gone before the second open,
+    ; which would then wait for nobody: so for 20 ms this only looks for bytes
+    $~ turn s64 = 0
+    * (turn < 20) && !__m_fifo_bytes(first) {
+      ? __sys35(s64(&__m_ms), 0, 0, 0, 0, 0) < 0 {
+        ^ __m_fifo_keep(first)
+      }
+      turn += 1
+    }
+  }
+  ? !__m_fifo_bytes(first) {
+    $ r s64 = __m_open(dir, path, f, 0)
+    ? (r == -24) || (r == -23) {
+      ; no number for a second one: the first makes room, and this waits as any program does
+      __m_c_close(s32(first))
+      ^ __m_open(dir, path, f, 0)
+    }
+    ? r != -4 {
+      __m_c_close(s32(first))
+      ^ r
+    }
+    ? !__m_fifo_bytes(first) {
+      ^ __m_fifo_keep(first)
+    }
+  }
+  __m_nonblock(first, 0)
+  ? (f & 0x1000000) == 0 {
+    __m_c_fcntl(s32(first), 2, 0)
+  }
+  ^ first
+}
+
+; a signal came: the reading end stays open for the next try
+@ __m_fifo_keep (first s64) s64 {
+  ? !\cas(&__m_fifo_kept, 0, first + 1) {
+    __m_c_close(s32(first))
+  }
+  ^ -4
+}
+
+; are there bytes to read? FIONREAD (bsd/sys/filio.h). select and poll can't tell whether a writer is there
+@ __m_fifo_bytes (fd s64) b {
+  $~ left s32 = 0
+  ^ (__m_c_ioctl(s32(fd), u64(0x4004667F), &left) == 0) && (left > 0)
 }
 
 ; lseek. From the start, from here and from the end are 0, 1 and 2 on both; the next data (3)
@@ -119,6 +232,15 @@
     w = 7 - w
   }
   ^ __m_ret(__m_c_lseek(s32(fd), off, s32(w)))
+}
+
+; pread and pwrite: from a place in the file, which lseek's place does not follow
+@ __sys17 (fd s64, p s64, n s64, off s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(__m_c_pread(s32(fd), *u8(p), __m_io_len(n), off))
+}
+
+@ __sys18 (fd s64, p s64, n s64, off s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(__m_c_pwrite(s32(fd), *u8(p), __m_io_len(n), off))
 }
 
 ; fsync and fdatasync. The disk itself may still hold the bytes in its own memory for a while.
@@ -162,6 +284,77 @@
   }
 }
 
+; fcntl. F_DUPFD, F_GETFD, F_SETFD, F_GETFL and F_SETFL are 0 to 4 on both, F_DUPFD_CLOEXEC is 1030
+; on Linux and 67 here (bsd/sys/fcntl.h). Linux's 1031, the room of a pipe, and the locks answer
+; -22: a pipe here has 16384 bytes and grows by itself to 65536.
+@ __sys72 (fd s64, cmd s64, x s64, a3 s64, a4 s64, a5 s64) s64 {
+  ? (cmd == 0) || (cmd == 1030) {
+    $~ how s32 = 0
+    ? cmd == 1030 {
+      how = 67
+    }
+    ^ __m_ret(s64(__m_c_fcntl(s32(fd), how, s64(s32(x)))))
+  }
+  ? cmd == 1 {
+    ^ __m_ret(s64(__m_c_fcntl(s32(fd), 1, 0)))
+  }
+  ? cmd == 2 {
+    ^ __m_ret(s64(__m_c_fcntl(s32(fd), 2, x & 1)))
+  }
+  ? (cmd != 3) && (cmd != 4) {
+    ^ -22
+  }
+  $ now s64 = __m_ret(s64(__m_c_fcntl(s32(fd), 3, 0)))
+  ? now < 0 {
+    ^ now
+  }
+  ? cmd == 3 {
+    ^ __m_flags_back(now)
+  }
+  ; as on Linux only these change: O_APPEND 8, O_NONBLOCK 4 and O_ASYNC 0x40
+  $~ want s64 = (now & ~0x4C) | (__m_open_flags(x) & 12)
+  ? (x & 0x2000) != 0 {
+    want = want | 0x40
+  }
+  ^ __m_ret(s64(__m_c_fcntl(s32(fd), 4, want)))
+}
+
+; what F_GETFL says, macOS to Linux: the way back of __m_open_flags, for the flags an open file keeps
+@ __m_flags_back (m s64) s64 {
+  $~ f s64 = m & 3
+  ? (m & 4) != 0 {
+    f = f | 0x800                  ; O_NONBLOCK
+  }
+  ? (m & 8) != 0 {
+    f = f | 0x400                  ; O_APPEND
+  }
+  ? (m & 0x40) != 0 {
+    f = f | 0x2000                 ; O_ASYNC
+  }
+  ? (m & 0x80) != 0 {
+    f = f | 0x101000               ; O_SYNC
+  } : ? (m & 0x400000) != 0 {
+    f = f | 0x1000                 ; O_DSYNC
+  }
+  ^ f
+}
+
+; close_range: every file number from first to last. With flags 4 they stay open here, but not in a
+; program that this one starts
+@ __sys436 (first s64, last s64, flags s64, a3 s64, a4 s64, a5 s64) s64 {
+  ? (first < 0) || (last < first) || ((flags & ~4) != 0) {
+    ^ -22
+  }
+  * fd first (__m_min(last, s64(__m_c_tablesize()) - 1) + 1) {
+    ? flags == 4 {
+      __m_cloexec(fd)
+    } : {
+      __m_c_close(s32(fd))
+    }
+  }
+  ^ 0
+}
+
 @ __sys22 (fds s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
   ^ __m_ret(s64(__m_c_pipe(*s32(fds))))
 }
@@ -170,7 +363,7 @@
 ; starting a program in between, which would then hold the pipe open.
 @ __sys293 (fds s64, flags s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
   $ p *s32 = *s32(fds)
-  __m_lock(&__m_fork_lock)
+  $ mine b = __m_take(&__m_fork_lock)
   $ r s64 = __sys22(fds, 0, 0, 0, 0, 0)
   ? r == 0 {
     * i 0 2 {
@@ -182,7 +375,7 @@
       }
     }
   }
-  __m_unlock(&__m_fork_lock)
+  __m_give(&__m_fork_lock, mine)
   ^ r
 }
 

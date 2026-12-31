@@ -22,6 +22,8 @@ jobs:
           ./vibec compiler/vibec.vibe --target=macos-x64 -o dist/vibec-intel
           python3 tools/mac_universal.py dist/vibec-intel dist/vibec -o dist/vibec-both
           ./vibec tests/macos_layer.vibe --target=macos-arm64 -o dist/macos_layer
+          for t in tests/macos/probe tests/macos/m10_fork tests/macos/m8_box_and_pipes tests/t213_http_time tests/t01_arith; do ./vibec $t.vibe --target=macos-arm64 -o dist/try; done
+          python3 tests/run.py t213_http_time t221_ws t240_peer_dies t262_fork_heap
           sha256sum bin/vibec dist/*
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with: { name: vibec-apple-chip, path: dist }
@@ -32,7 +34,7 @@ jobs:
       matrix:
         os: [macos-15, macos-26]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: a folder
@@ -70,6 +72,24 @@ jobs:
         run: |
           bin/macos_layer > layer.txt 2>&1; r=$?
           grep -v '^ok' layer.txt | head -60; grep -c '^ok' layer.txt; echo "exit $r"; exit $r
+        shell: bash {0}
+      - name: How this Mac behaves
+        if: always()
+        run: |
+          export VIBE_LIB="$PWD/vibelang/stdlib"
+          bin/vibec tests/macos/probe.vibe --target=macos-arm64 -o probe && for i in 1 2; do echo "== $i"; ./probe 2>&1; echo "exit $?"; done
+          bin/vibec tests/macos/m10_fork.vibe --target=macos-arm64 -o m10 && for i in 1 2; do echo "== m10, times $i"; ./m10 times 2>&1; echo "exit $?"; done
+          bin/vibec tests/t213_http_time.vibe --target=macos-arm64 -o t213 && for i in 1 2 3 4 5; do echo "== t213 alone $i"; ./t213 times 2>&1 | tail -4; done
+        shell: bash {0}
+      - name: The open tests, three times
+        if: always()
+        run: |
+          for i in 1 2 3; do
+            echo "== $i"
+            python3 tests/run_macos.py --target macos-arm64 --vibec bin/vibec -j 3 t213_http_time macos_layer m5_signals m8_box_and_pipes m9_run_shared m10_fork t22_threads 2>&1 &
+            for k in 1 2 3; do ./t213 times 2>&1 | tail -4; done
+            wait
+          done
         shell: bash {0}
       - name: The tests
         if: always()

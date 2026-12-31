@@ -1,0 +1,293 @@
+; Every print function hands its text to the system in one piece, and it is the right text, as in t228_print_once.
+; Standard output is a pipe for messages here, which keeps every write apart: one read gives back what one write put in.
+; Two programs that print to one file are in w16
+; Each line of the output ends with the number of wrong answers.
+; out: whole numbers 0
+; out: lines 0
+; out: floats 0
+; out: large and small floats 0
+; out: words 0
+; out: more decimals than there are 0
+; exit: 0
+<<"heap.vibe"
+<<"help.vibe"
+
+@< "kernel32" CreateNamedPipeW (*u16, u32, u32, u32, u32, u32, u32, s64) s64
+@< "kernel32" CreateFileW (*u16, u32, u32, s64, u32, u32, s64) s64
+
+
+$~ dice_at u64 = 88172645463325252
+
+@ dice () u64 {
+  dice_at ^= dice_at << 13
+  dice_at ^= dice_at >> 7
+  dice_at ^= dice_at << 17
+  ^ dice_at * 0x9E3779B97F4A7C15
+}
+
+; 0 up to but not including n
+@ roll (n s64) s64 {
+  ^ s64(dice() >> 33) % n
+}
+
+$~ ends [2]s32                      ; the pipe: [1] is written to, [0] is read
+$~ screen s64 = 0                   ; the real standard output
+$~ bad s64 = 0
+$~ shown s64 = 0
+$~ page [8192]u8
+
+@ say (what %Str) v {
+  dup2(screen, 1)
+  ps(what)
+  pc(` )
+  pnl(bad)
+  bad = 0
+  dup2(s64(ends[1]), 1)
+}
+
+; the last write was exactly this text; a piece too many comes up at the next one
+@ got (want %Str) v {
+  $ n = rd(s64(ends[0]), &page[0], 8192)
+  $ s = %Str{ p: &page[0], n: max(n, 0) }
+  ? !(s == want) {
+    bad += 1
+    shown += 1
+    ? shown < 10 {
+      \eprint("wrong: \"{}\", not \"{}\"\n", s, want)
+    }
+  }
+}
+
+; the text of an integer, one digit after the other from the front
+@ slow_int (o *%Buf, u u64) v {
+  ? u >= 10 {
+    slow_int(o, u / 10)
+  }
+  bpc(o, u8(u % 10) + `0)
+}
+
+@ slow_signed (o *%Buf, x s64) v {
+  ? x < 0 {
+    bpc(o, `-)
+    slow_int(o, ~u64(x) + 1)
+  } : {
+    slow_int(o, u64(x))
+  }
+}
+
+@ whole_numbers () v {
+  $~ o = bnew()
+  $ ends_of [6]s64 = [0, 9, 10, 9223372036854775807, -9223372036854775807, -1]
+  * i 0 3000 {
+    $~ x = s64(dice() >> u64(roll(64)))
+    ? roll(2) == 0 {
+      x = 0 - x
+    }
+    ? i < 6 {
+      x = ends_of[i]
+    } : ? i == 6 {
+      x = ends_of[4] - 1
+    }
+    o.n = 0
+    slow_signed(&o, x)
+    pn(x)
+    got(bstr(&o))
+    bpc(&o, `\n)
+    pnl(x)
+    got(bstr(&o))
+  }
+}
+
+; println up to 4096 bytes in one piece, above that the text and then the newline
+@ lines () v {
+  $~ text [5000]u8
+  * i 0 5000 {
+    text[i] = u8(33 + (i % 90))
+  }
+  $~ o = bnew()
+  * k 0 330 {
+    $~ n = k
+    ? k >= 300 {
+      n = 4080 + (k - 300)
+    }
+    $ s = %Str{ p: &text[0], n: n }
+    o.n = 0
+    bps(&o, s)
+    println(s)
+    ? n <= 4096 {
+      bpc(&o, `\n)
+      got(bstr(&o))
+    } : {
+      got(s)
+      got("\n")
+    }
+  }
+}
+
+; against bpf, which t229_float_exact checks; below 1e18, where both write all the digits
+@ floats () v {
+  $~ o = bnew()
+  $ some [8]f64 = [0.0, 0.5, 9.5, 99.995, 0.049, 1.0, 999999.9999995, 0.05]
+  * i 0 6000 {
+    $~ x = f64(s64(dice() >> u64(5 + roll(40)))) / f64(1 + roll(100000000))
+    ? i < 400 {
+      x = some[i % 8]
+    }
+    ? roll(3) == 0 {
+      x = -x
+    }
+    $~ dp = roll(10)
+    ? roll(4) == 0 {
+      dp = 15 + roll(10)
+    }
+    o.n = 0
+    bpf(&o, x, dp)
+    pf(x, dp)
+    got(bstr(&o))
+    bpc(&o, `\n)
+    pfl(x, dp)
+    got(bstr(&o))
+  }
+}
+
+@ line (x f64, dp s64, want %Str) v {
+  pfl(x, dp)
+  got(want)
+  pf(x, dp)
+  got(ssub(want, 0, want.n - 1))
+  ; the same below 0
+  pfl(-x, dp)
+  got(\fmt("-{}", want))
+}
+
+@ large_and_small () v {
+  line(1000000000000000019884624838656.0, 2, "1000000000000000019884624838656.00\n")
+  line(9200000000000000000.0, 0, "9200000000000000000\n")
+  line(9223372036854775808.0, -5, "9223372036854775808\n")
+  line(9199999999999998976.0, 0, "9199999999999998976\n")
+  line(92.0, 17, "92.00000000000000000\n")
+  line(91.5, 17, "91.50000000000000000\n")
+  line(0.1, 19, "0.1000000000000000056\n")
+  line(0.0009765625, 9, "0.000976563\n")
+  ; rounding up past nines at the end, with more digits than an s64 holds
+  line(\fbits(0x40EEC1D7A6EB8C9E), 22, "62990.7391259905270999297500\n")
+  line(\fbits(0x401D14124D25DEB3), 19, "7.2696010641445125700\n")
+  line(\fbits(0x40A00DDB960D5A8F), 22, "2054.9288791821522863756400\n")
+  line(\fbits(0x3FB4692B57079670), 22, "0.0797297561144547639600\n")
+  ; rounding up through every digit, and into a new one
+  line(99.99999999999998578915, 13, "100.0000000000000\n")
+  line(9999999999999998.0, 19, "9999999999999998.0000000000000000000\n")
+  line(0.99999999999999988898, 3, "1.000\n")
+  line(999999999.9999998807907104, 6, "1000000000.000000\n")
+  line(9.99999999999999822364, 14, "10.00000000000000\n")
+  line(\fbits(0x4023FFFFFFFFFFFF), 1, "10.0\n")
+  ; the largest ones, with as many decimals as a small one has room for; t229_float_exact checks f64_text
+  $~ d [F64_TEXT]u8
+  * i 0 40 {
+    $ x = \fbits(0x7FEFFFFFFFFFFFFF - (dice() >> 6))
+    $ n = f64_text(&d[0], x, 18)
+    d[n] = `\n
+    line(x, 18, %Str{ p: &d[0], n: n + 1 })
+  }
+}
+
+@ words () v {
+  pfl(1.0 / 0.0, 3)
+  got("inf\n")
+  pf(1.0 / 0.0, 0)
+  got("inf")
+  pfl(-1.0 / 0.0, 3)
+  got("-inf\n")
+  pf(-1.0 / 0.0, 30)
+  got("-inf")
+  pfl(0.0 / 0.0, 3)
+  got("nan\n")
+  pf(\fbits(0xFFF8000000000000), 3)
+  got("nan")
+  pfl(-0.0, 1)
+  got("0.0\n")
+  pfl(-0.01, 1)
+  got("-0.0\n")
+  px(0)
+  got("0")
+  px(0xFEDCBA9876543210)
+  got("fedcba9876543210")
+  nl()
+  got("\n")
+  pc(`x)
+  got("x")
+  ps("text")
+  got("text")
+}
+
+; the smallest f64 has 1074 decimals; what is asked for beyond them comes as zeros after the first piece
+; pieces of 4096 bytes, and the newline with the last one
+@ many_decimals () v {
+  $~ o = bnew()
+  $ places [8]s64 = [1073, 1074, 1075, 3000, 4093, 4094, 4095, 9000]
+  * i 0 32 {
+    $~ x = \fbits(1)
+    ? (i & 8) != 0 {
+      x = 2.5
+    }
+    ? (i & 16) != 0 {
+      x = -x
+    }
+    o.n = 0
+    bpf(&o, x, places[i & 7])
+    $ s = bstr(&o)
+    pf(x, places[i & 7])
+    $~ at = 0
+    * at < s.n {
+      $ n = min(s.n - at, 4096)
+      got(ssub(s, at, at + n))
+      at += n
+    }
+    bpc(&o, `\n)
+    $ l = bstr(&o)
+    pfl(x, places[i & 7])
+    at = 0
+    * (l.n - at) > 4097 {
+      got(ssub(l, at, at + 4096))
+      at += 4096
+    }
+    got(ssub(l, at, l.n))
+  }
+}
+
+; a pipe that keeps every write apart
+@ apart () v {
+  $ name %Str = \fmt("\\\\.\\pipe\\vibe-w21-{}", pid())
+  $~ w [100]u16
+  * i 0 name.n {
+    w[i] = u16(name.p[i])
+  }
+  ; 1: it is read here; 6: messages, written and read
+  $ h s64 = CreateNamedPipeW(&w[0], 1, 6, 1, 65536, 65536, 0, 0)
+  $ far s64 = CreateFileW(&w[0], 0x40000000, 0, 0, 3, 0, 0)
+  ? (h == -1) || (far == -1) {
+    pe("no pipe\n")
+    ex(1)
+  }
+  ends[0] = s32(__w_fd_new(WF_PIPE, h))
+  ends[1] = s32(__w_fd_new(WF_PIPE, far))
+}
+
+@! () s64 {
+  screen = \32(1)
+  apart()
+  dup2(s64(ends[1]), 1)
+  whole_numbers()
+  say("whole numbers")
+  lines()
+  say("lines")
+  floats()
+  say("floats")
+  large_and_small()
+  say("large and small floats")
+  words()
+  say("words")
+  many_decimals()
+  say("more decimals than there are")
+  ^ 0
+}

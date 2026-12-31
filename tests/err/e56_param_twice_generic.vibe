@@ -1,0 +1,7 @@
+; err: parameter 'x' declared twice
+@ f<T> (x T, x s64) s64 {
+  ^ s64(x)
+}
+@! () s64 {
+  ^ 0
+}

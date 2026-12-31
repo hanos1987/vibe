@@ -1,0 +1,441 @@
+; printing that fails: the program ends with 1 and one line on stderr if it would have reported success,
+; print_failed tells the first error, and what fails can't be hidden by what works. Standard output is
+; closed, or a file opened only for reading. When nobody reads a pipe any more, the program ends as by signal
+; 13 on Linux (13000 here).
+; Two programs can print to one file
+; Each case is this program again, started with the name of the case
+; out: nothing: 0, 0 lines
+; out: well: 0, 0 lines
+; out: read only, by return: 1, 1 lines
+; out: read only, by ex(0): 1, 1 lines
+; out: read only, by exit(0): 1, 1 lines
+; out: read only, by exit(256): 1, 1 lines
+; out: read only, by exit(n): 1, 1 lines
+; out: read only, exit through a pointer: 1, 1 lines
+; out: read only, own code by return: 3, 0 lines
+; out: read only, own code by ex: 4, 0 lines
+; out: the first return: 1, 1 lines
+; out: the second return: 9, 0 lines
+; out: the third return: 1, 1 lines
+; out: closed: 1, 1 lines
+; out: asked, by return: 0, 0 lines
+; out: asked, by ex(0): 0, 0 lines
+; out: asked, then failed again: 1, 1 lines
+; out: only the last print: 1, 1 lines
+; out: only the first print: 1, 1 lines
+; out: \print: 1, 1 lines
+; out: \eprint: 0, 0 lines
+; out: only stderr: 0, 0 lines
+; out: both: 1, 0 lines
+; out: in a thread: 1, 1 lines
+; out: nobody reads: 13000, 0 lines
+; out: nobody reads, pn: 13000, 0 lines
+; out: nobody reads, \print: 13000, 0 lines
+; out: nobody reads, \eprint: 13000, 0 lines
+; out: every print function says so 0 wrong
+; out: asked twice, no text, wr is no print 0 wrong
+; out: threads 0 wrong
+; out: what Windows says on a full disk is -28 -28, and with no room left for this user -122
+; out: write_all nothing 0, closed -9, read only -9
+; out: read_all closed -9, write only -9
+; out: write_file a folder -21, no such folder -2; read_file a folder -21
+; out: two programs, one file: 9000 lines, 0 wrong
+; out: own functions 41 42 43 44 45
+; exit: 0
+<<"proc.vibe"
+<<"heap.vibe"
+<<"thread.vibe"
+<<"help.vibe"
+
+$~ zero s64 = 0
+$~ screen s64 = 0                   ; the real standard output
+$~ bad s64 = 0
+
+; a program may have these names for itself
+$~ print_err s64 = 41
+
+@ print_end (c s64) s64 {
+  ^ c + 42
+}
+
+@ ex_end (c s64) s64 {
+  ^ c + 43
+}
+
+@ put_rest (c s64) s64 {
+  ^ c + 44
+}
+
+@ put (c s64) s64 {
+  ^ c + 45
+}
+
+; the number to refuses to be written to from now on: it is this program's own file, open for reading
+@ broken (to s64) v {
+  $ fd s64 = fo(me().p, O_RDONLY, 0)
+  dup2(fd, to)
+  fc(fd)
+}
+
+@ fine () v {
+  $ fd s64 = fo("/dev/null".p, O_WRONLY, 0)
+  dup2(fd, 1)
+  fc(fd)
+}
+
+@ fail () v {
+  broken(1)
+  println("text")
+}
+
+@ worker (arg s64) v {
+  println("text")
+}
+
+@ worker_rests (arg s64) v {
+}
+
+@ lines_of (dir %Str) v {
+  $ fd s64 = fo(dir.p, O_WRONLY | O_CREAT | 1024, 420)
+  dup2(fd, 1)
+  fc(fd)
+  $ long *u8 = new(4096)
+  set(long, `x, 4096)
+  * i 0 1000 {
+    pnl(12345)
+    pfl(-123.25, 2)
+    println(%Str{ p: long, n: 200 })
+    \print("{} and {}\n", 1, "two")
+    ? (i % 2) == 0 {
+      println(%Str{ p: long, n: 4096 })
+    }
+  }
+}
+
+@ child (what %Str) s64 {
+  ? what == "well" {
+    fine()
+    println("text")
+  }
+  ? what == "read only, by return" {
+    fail()
+  }
+  ? what == "read only, by ex(0)" {
+    fail()
+    ex(0)
+  }
+  ? what == "read only, by exit(0)" {
+    fail()
+    exit(0)
+  }
+  ? what == "read only, by exit(256)" {
+    fail()
+    exit(256)                       ; the system keeps the low 8 bits
+  }
+  ? what == "read only, by exit(n)" {
+    fail()
+    exit(zero)
+  }
+  ? what == "read only, exit through a pointer" {
+    fail()
+    $~ end @(s64) v = @exit
+    end(zero)
+  }
+  ? what == "read only, own code by return" {
+    fail()
+    ^ 3
+  }
+  ? what == "read only, own code by ex" {
+    fail()
+    ex(4)
+  }
+  ? what == "closed" {
+    fc(1)
+    println("text")
+  }
+  ? what == "asked, by return" {
+    fail()
+    print_failed()
+  }
+  ? what == "asked, by ex(0)" {
+    fail()
+    print_failed()
+    ex(0)
+  }
+  ? what == "asked, then failed again" {
+    fail()
+    print_failed()
+    nl()
+  }
+  ? what == "only the last print" {
+    fine()
+    println("text")
+    fail()
+  }
+  ? what == "only the first print" {
+    fail()
+    fine()
+    println("text")
+  }
+  ? what == "\\print" {
+    broken(1)
+    \print("{}\n", 5)
+  }
+  ? what == "\\eprint" {
+    $ keep_fd s64 = \32(2)
+    broken(2)
+    \eprint("{}\n", 5)
+    dup2(keep_fd, 2)
+  }
+  ? what == "only stderr" {
+    broken(2)
+    pe("text")
+  }
+  ? what == "both" {
+    broken(2)
+    fail()
+  }
+  ? what == "in a thread" {
+    broken(1)
+    join(spawn(@worker, 0))
+  }
+  ? sstarts(what, "nobody reads") {
+    $~ p [2]s32
+    \22(&p)
+    fc(s64(p[0]))
+    ? what == "nobody reads, \\eprint" {
+      dup2(s64(p[1]), 2)
+      \eprint("text {}\n", 1)
+      ^ 0
+    }
+    dup2(s64(p[1]), 1)
+    fc(s64(p[1]))
+    ? what == "nobody reads, pn" {
+      pn(12345)
+    } : ? what == "nobody reads, \\print" {
+      \print("text {}\n", 1)
+    } : {
+      println("text")
+      println("text")
+    }
+  }
+  ? what == "lines" {
+    lines_of(arg(2))
+  }
+  ^ 0
+}
+
+$ CASES s64 = 28
+$ NAMES [28]%Str = ["nothing", "well", "read only, by return", "read only, by ex(0)", "read only, by exit(0)", "read only, by exit(256)", "read only, by exit(n)",
+  "read only, exit through a pointer", "read only, own code by return", "read only, own code by ex", "the first return", "the second return", "the third return", "closed", "asked, by return",
+  "asked, by ex(0)", "asked, then failed again", "only the last print", "only the first print", "\\print", "\\eprint", "only stderr", "both",
+  "in a thread", "nobody reads", "nobody reads, pn", "nobody reads, \\print", "nobody reads, \\eprint"]
+
+@ try (name %Str) v {
+  $~ a [2]%Str = [me(), name]
+  ?? run(&a[0], 2, 60000) {
+    |Ok(r) {
+      $~ lines s64 = 0
+      * i 0 r.err.n {
+        lines += s64(r.err.p[i] == `\n)
+      }
+      ; text without a newline at its end is a line too many
+      ? (r.err.n > 0) && (r.err.p[r.err.n - 1] != `\n) {
+        lines += 100
+      }
+      \print("{}: {}, {} lines\n", name, r.code + (r.sig * 1000), lines)
+    }
+    |Err(e) {
+      \print("{}: {}\n", name, e)
+    }
+  }
+}
+
+; ---- print_failed ------------------------------------------------------------------------------
+
+@ say (what %Str) v {
+  dup2(screen, 1)
+  \print("{} {} wrong\n", what, bad)
+  bad = 0
+}
+
+@ want (e s64) v {
+  $ got s64 = print_failed()
+  ? got != e {
+    bad += 1
+    \eprint("print_failed gave {}, not {}\n", got, e)
+  }
+}
+
+@ every_function () v {
+  $~ long [500]u8
+  set(&long[0], `x, 500)
+  broken(1)
+  * i 0 13 {
+    ? i == 0 { ps("text") }
+    ? i == 1 { pc(`x) }
+    ? i == 2 { nl() }
+    ? i == 3 { pn(-5) }
+    ? i == 4 { pnl(5) }
+    ? i == 5 { px(255) }
+    ? i == 6 { println("a line") }
+    ? i == 7 { println(%Str{ p: &long[0], n: 500 }) }
+    ? i == 8 { pf(1.5, 2) }
+    ? i == 9 { pfl(1.5, 2) }
+    ? i == 10 { pfl(\fbits(0x7E37E43C8800759C), 2) }
+    ? i == 11 { pfl(\fbits(1), 1200) }
+    ? i == 12 { pfl(1.0 / 0.0, 2) }
+    want(9)
+  }
+  say("every print function says so")
+}
+
+@ asked_twice () v {
+  broken(1)
+  ps("text")
+  want(9)
+  want(0)
+  ps("")
+  want(0)
+  bad += s64(wr(1, "text".p, 4) != -9)
+  want(0)
+  say("asked twice, no text, wr is no print")
+}
+
+; ---- writes that fail ---------------------------------------------------------------------------------
+
+@ prints (arg s64) v {
+  * i 0 200 {
+    pnl(arg)
+  }
+}
+
+@ in_threads () v {
+  broken(1)
+  * round 0 20 {
+    $~ t [4]*%Thread
+    * i 0 4 {
+      t[i] = spawn(@prints, i)
+    }
+    * i 0 4 {
+      join(t[i])
+    }
+    want(9)
+    want(0)
+  }
+  say("threads")
+}
+
+@ num (r %Res<s64, s64>) s64 {
+  ?? r {
+    |Ok(n) {
+      ^ n
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+}
+
+@ writes () v {
+  ; there is no disk to fill up here, so this asks for the meaning of the errors themselves: 112 and 39 are a full
+  ; disk, 1295 is a limit for one user. Every write passes on what this says
+  \print("what Windows says on a full disk is {} {}, and with no room left for this user {}\n", __w_errno(112), __w_errno(39), __w_errno(1295))
+  $ dir %Str = tmp_root()
+  $ path %Str = pjoin(dir, \fmt("vibe-w16-{}", pid()))
+  $ out s64 = fo(path.p, O_WRONLY | O_CREAT, 420)
+  $ in s64 = fo(me().p, O_RDONLY, 0)
+  $ e1 s64 = num(write_all(in, "".p, 0))
+  $ e2 s64 = num(write_all(in, "hello".p, 5))
+  $ e3 s64 = err(read_all(out))
+  fc(out)
+  $ e4 s64 = num(write_all(out, "hello".p, 5))
+  \print("write_all nothing {}, closed {}, read only {}\n", e1, e4, e2)
+  \print("read_all closed {}, write only {}\n", err(read_all(out)), e3)
+  fc(in)
+  err(unlink(path))
+  $ none %Str = pjoin(dir, "no such folder of w16/x")
+  \print("write_file a folder {}, no such folder {}; read_file a folder {}\n", err(write_file(dir, "x")), err(write_file(none, "x")), err(read_file(dir)))
+}
+
+%Kid { path %Str, r %Res<%Run, s64> }
+
+@ prints_lines (arg s64) v {
+  $ k *%Kid = *%Kid(arg)
+  $~ a [3]%Str = [me(), "lines", k.path]
+  k.r = run(&a[0], 3, 0)
+}
+
+@ one_file () %Res<s64, s64> {
+  $ dir %Str = tmpdir("vibe-w16")!
+  ~ rmtree(dir)
+  $~ k [2]%Kid
+  $~ t [2]*%Thread
+  * i 0 2 {
+    k[i].path = pjoin(dir, "lines")
+    t[i] = spawn(@prints_lines, s64(&k[i]))
+    ; Wine looks for the end of the file and then writes there, so another write can come in between and
+    ; one of them is lost. Windows does both in one step
+    ? on_wine() {
+      join(t[i])
+      t[i] = spawn(@worker_rests, 0)
+    }
+  }
+  * i 0 2 {
+    join(t[i])
+  }
+  $ all %Str = read_file(k[0].path)!
+  $~ count s64 = 0
+  $~ at s64 = 0
+  * i 0 all.n {
+    ? all.p[i] == `\n {
+      $ s %Str = ssub(all, at, i)
+      $~ ok b = (s == "12345") || (s == "-123.25") || (s == "1 and two")
+      ? (s.n == 200) || (s.n == 4096) {
+        ok = 1
+        * j 0 s.n {
+          ok = ok && (s.p[j] == `x)
+        }
+      }
+      bad += s64(!ok)
+      count += 1
+      at = i + 1
+    }
+  }
+  ^ %Res|Ok(count)
+}
+
+@! () s64 {
+  ? argc() > 1 {
+    ; each return of the program has its own check
+    ? sends(arg(1), " return") && sstarts(arg(1), "the ") {
+      fail()
+      ? arg(1) == "the first return" {
+        ^ 0
+      }
+      ? arg(1) == "the second return" {
+        ^ 9
+      }
+      ^ zero
+    }
+    ^ child(arg(1))
+  }
+  * i 0 CASES {
+    try(NAMES[i])
+  }
+  screen = \32(1)
+  every_function()
+  asked_twice()
+  in_threads()
+  writes()
+  ?? one_file() {
+    |Ok(n) {
+      \print("two programs, one file: {} lines, {} wrong\n", n, bad)
+    }
+    |Err(e) {
+      \print("two programs, one file {}\n", e)
+    }
+  }
+  \print("own functions {} {} {} {} {}\n", print_err, print_end(0), ex_end(0), put_rest(0), put(0))
+  ^ 0
+}

@@ -80,6 +80,19 @@ class OutputMode(unittest.TestCase):
                     self.assertTrue(os.path.islink(self.at("link")))
                     os.chmod(self.at("null"), 0o666)
 
+    def test_full_device_is_an_error(self):
+        try:
+            os.mknod(self.at("full"), stat.S_IFCHR | 0o666, os.makedev(1, 7))
+            os.chmod(self.at("full"), 0o666)
+            os.close(os.open(self.at("full"), os.O_WRONLY))
+        except OSError as e:
+            self.skipTest("no device of our own: %s" % e)
+        for compiler, way in self.each():
+            with self.subTest(compiler=compiler[-1], way=way):
+                self.assertEqual(self.build(compiler, *way, "-o", "full")[:2], (1, ""))
+                self.assertIn("No space left on device", self.build(compiler, *way, "-o", "full")[2])
+                self.assertEqual(self.mode("full"), "0o666")
+
     def test_program_follows_the_umask(self):
         # umask, the mode of a file that was there (None: none), the mode after
         for umask, before, after in ((0o22, None, "0o755"), (0o77, None, "0o700"), (0o27, None, "0o750"), (0, None, "0o777"),
