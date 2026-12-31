@@ -1,0 +1,154 @@
+; How this Mac behaves, where the tests are not sure. It only prints; nothing here can fail.
+<<"room.vibe"
+<<"heap.vibe"
+<<"net.vibe"
+
+@< "System" p_mkfifo = mkfifo (*u8, u32) s32
+
+$~ dir %Str = ""
+
+@ label (what %Str) v {
+  ps("  ")
+  ps(what)
+}
+
+; ---- 1: a named pipe, below the layer ------------------------------------------------------------
+
+@ state (what %Str, fd s64) v {
+  label(what)
+  $~ left s32 = -1
+  $ r s64 = __m_ret(s64(__m_c_ioctl(s32(fd), u64(0x4004667F), &left)))
+  $~ f %MacPoll = %MacPoll{ fd: s32(fd), ev: s16(1), rev: s16(0) }
+  $ n s64 = __m_ret(s64(__m_c_poll(*u8(&f), 1, 0)))
+  \print(": FIONREAD {} says {}, poll {} says {}\n", r, s64(left), n, s64(f.rev))
+}
+
+@ names (f %Str) v {
+  $~ b [8]u8
+  $ r s64 = __m_open(-100, s64(f.p), 4, 0)
+  state("fresh, no writer", r)
+  \print("  read there gives {}, into a bad place {}\n", \0(r, &b[0], 8), \0(r, 8, 1))
+  $ w s64 = __m_open(-100, s64(f.p), 5, 0)
+  state("a writer, no bytes", r)
+  \print("  read there gives {}, into a bad place {}\n", \0(r, &b[0], 8), \0(r, 8, 1))
+  \1(w, "abc".p, 3)
+  state("three bytes", r)
+  \print("  read into a bad place gives {}\n", \0(r, 8, 1))
+  state("after that", r)
+  \3(w)
+  state("the writer is gone", r)
+  \print("  read there gives {}", \0(r, &b[0], 8))
+  \print(", then {}", \0(r, &b[0], 8))
+  \print(", then {}\n", \0(r, &b[0], 8))
+  state("at the end", r)
+  \print("  read into a bad place gives {}\n", \0(r, 8, 1))
+  \3(r)
+  \print("  open to write without waiting, no reader: {}\n", __m_open(-100, s64(f.p), 5, 0))
+}
+
+; one text over the pipe f while signals come. The reader and the writer open it with the layer, or as a
+; Mac does it (raw). 0: it came whole, 1: empty, 2: the writer lost its reader
+@ one (f %Str, raw b, late_reader b) s64 {
+  $ k s64 = os_kid()
+  $ writes b = (k == 0) != late_reader
+  os_plain(13, 1)
+  ? k == 0 {
+    os_rest(5000)
+  } : {
+    os_tick(300)
+  }
+  $~ fd s64 = -4
+  * fd == -4 {
+    ? raw {
+      fd = __m_open(-100, s64(f.p), s64(writes), 0)
+    } : {
+      fd = \2(f.p, s64(writes), 0)
+    }
+  }
+  $~ b [8]u8
+  $~ n s64 = -4
+  * n == -4 {
+    ? writes {
+      n = \1(fd, "text".p, 4)
+    } : {
+      n = \0(fd, &b[0], 8)
+    }
+  }
+  \3(fd)
+  $~ mine s64 = 0
+  ? n != 4 {
+    mine = 1 + s64(writes)
+  }
+  ? k == 0 {
+    ex(mine)
+  }
+  ^ max(mine, os_end(k))
+}
+
+@ many (what %Str, f %Str, raw b, late_reader b) v {
+  $~ ends [4]s64 = [0, 0, 0, 0]
+  * i 0 60 {
+    ? ends[3] < 4 {
+      $ k s64 = os_kid()
+      ? k == 0 {
+        \109(0, 0)
+        ex(one(f, raw, late_reader))
+      }
+      \109(k, k)
+      $ e s64 = os_end_ms(k, 1000)
+      \62(-k, 9)
+      ? (e >= 0) && (e < 3) {
+        ends[e] += 1
+      } : {
+        ends[3] += 1
+      }
+    }
+  }
+  label(what)
+  \print(": whole {}, empty {}, no reader {}, hung or ended otherwise {}\n", ends[0], ends[1], ends[2], ends[3])
+}
+
+@ fifo () v {
+  ps("1 named pipe\n")
+  $ f %Str = fs_cat(dir, "/fifo")
+  p_mkfifo(f.p, 384)
+  names(f)
+  os_tick_on()
+  * i 0 5 {
+    many("layer, the reader waits", f, 0, 0)
+    many("layer, the writer waits", f, 0, 1)
+  }
+}
+
+; ---- time ------------------------------------------------------------------------------------------------
+
+; how much longer than asked nanosleep and poll take, at most, in 20 turns of 60 ms
+@ times () v {
+  ps("2 waiting\n")
+  $~ p [2]s32
+  os_pipe(&p[0], 0)
+  * how 0 2 {
+    $~ most s64 = 0
+    * i 0 20 {
+      $ t s64 = now_ns()
+      ? how == 0 {
+        nap(60)
+      } : {
+        net_wait(s64(p[0]), NET_POLLIN, 60)
+      }
+      most = max(most, now_ns() - t)
+    }
+    label(\select("nanosleep", "poll", how == 1))
+    \print(": {} us more than 60 ms at most\n", (most / 1000) - 60000)
+  }
+}
+
+@! () s64 {
+  os_dog(110)
+  dir = folder()
+  times()
+  fifo()
+  num(rmtree(dir))
+  ps("done\n")
+  ^ 0
+}

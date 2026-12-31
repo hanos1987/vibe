@@ -1,0 +1,7 @@
+; err: parameter 'x' declared twice
+@ f (x s64, y s64, x s64) s64 {
+  ^ x + y
+}
+@! () s64 {
+  ^ 0
+}

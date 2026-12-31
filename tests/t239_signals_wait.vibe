@@ -1,0 +1,454 @@
+; one thread sits in a library call while another sends it a signal (tgkill, SIGURG) every 2
+; milliseconds, once with a handler installed with SA_RESTART and once without. What the call
+; waits for comes after 60 milliseconds. Every call listed here must end with the right result.
+; Calls that hand an interruption to their caller (rd, wr, acc, wait4) are called again by the
+; program.
+; out: restart: rd again and again 100
+; out: restart: read_all 60000
+; out: restart: write_all 120000, whole at the reader 0
+; out: restart: acc again and again 1
+; out: restart: tcp_accept 1
+; out: restart: tcp_read 100
+; out: restart: conn_line 150
+; out: restart: tcp_send 3000000, whole at the reader 0
+; out: restart: net_wait, then rd 100
+; out: restart: lock 1
+; out: restart: acquire 1
+; out: restart: join 1
+; out: restart: wait4 again and again 7
+; out: restart: run 7
+; out: restart: run, killed at its limit 109000
+; out: restart: jobs_run 7
+; out: no restart: rd again and again 100
+; out: no restart: read_all 60000
+; out: no restart: write_all 120000, whole at the reader 0
+; out: no restart: acc again and again 1
+; out: no restart: tcp_accept 1
+; out: no restart: tcp_read 100
+; out: no restart: conn_line 150
+; out: no restart: tcp_send 3000000, whole at the reader 0
+; out: no restart: net_wait, then rd 100
+; out: no restart: lock 1
+; out: no restart: acquire 1
+; out: no restart: join 1
+; out: no restart: wait4 again and again 7
+; out: no restart: run 7
+; out: no restart: run, killed at its limit 109000
+; out: no restart: jobs_run 7
+; out: counted under %Lock by 4 threads 20000
+; out: counted under lock by 4 threads 20000
+; out: signals came meanwhile 1
+; exit: 0
+<<"lib/os_no.vibe"
+<<"jobs.vibe"
+<<"net.vibe"
+<<"thread.vibe"
+
+$$ RD s64 = 0
+$$ READ_ALL s64 = 1
+$$ WRITE_ALL s64 = 2
+$$ ACC s64 = 3
+$$ TCP_ACCEPT s64 = 4
+$$ TCP_READ s64 = 5
+$$ CONN_LINE s64 = 6
+$$ TCP_SEND s64 = 7
+$$ NET_WAIT s64 = 8
+$$ LOCK s64 = 9
+$$ ACQUIRE s64 = 10
+$$ JOIN s64 = 11
+$$ WAIT4 s64 = 12
+$$ RUN s64 = 13
+$$ RUN_LIMIT s64 = 14
+$$ JOBS s64 = 15
+$$ CALLS s64 = 16
+
+$ names [16]%Str = ["rd again and again", "read_all", "write_all", "acc again and again", "tcp_accept", "tcp_read", "conn_line", "tcp_send", "net_wait, then rd", "lock", "acquire", "join", "wait4 again and again", "run", "run, killed at its limit", "jobs_run"]
+
+; what the thread in the call works with, and what it says when it is done
+$~ in_fd s64 = -1
+$~ out_fd s64 = -1
+$~ kid s64 = 0
+$~ data *u8
+$~ spin s64 = 0
+$~ slept %Lock
+$~ freed s64 = 0
+$~ other *%Thread
+$~ tid s64 = 0
+$~ done s64 = 0
+$~ result s64 = 0
+
+@ num (r %Res<s64, s64>) s64 {
+  ?? r {
+    |Ok(n) {
+      ^ n
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+  ^ 0
+}
+
+; the setup itself must work: its value, or the end of this child
+@ must (r %Res<s64, s64>) s64 {
+  $ n s64 = num(r)
+  ? n < 0 {
+    ex(90)
+  }
+  ^ n
+}
+
+; how a program ended, as one number: 100000 at its time limit, 1000 for each signal number, code
+@ ended (code s64, sig s64, timed b) s64 {
+  ^ (s64(timed) * 100000) + (sig * 1000) + code
+}
+
+; n when the n bytes at p are the pattern, else -1000
+@ checked (p *u8, n s64) s64 {
+  $~ s %OsSum = os_new()
+  os_feed(&s, p, n)
+  ? s.bad >= 0 {
+    ^ -1000
+  }
+  ^ n
+}
+
+@ call_file (k s64) s64 {
+  ? k == RD {
+    $~ buf [200]u8
+    * 1 {
+      $ n s64 = rd(in_fd, &buf[0], 200)
+      ? n != EINTR {
+        ? n < 0 {
+          ^ n
+        }
+        ^ checked(&buf[0], n)
+      }
+    }
+  }
+  ? k == READ_ALL {
+    ?? read_all(in_fd) {
+      |Ok(t) {
+        ^ checked(t.p, t.n)
+      }
+      |Err(e) {
+        ^ e
+      }
+    }
+  }
+  ^ num(write_all(out_fd, data, 120000))
+}
+
+@ call_net (k s64) s64 {
+  $~ buf [200]u8
+  ? k == ACC {
+    * 1 {
+      $ n s64 = acc(in_fd)
+      ? n != EINTR {
+        ^ min(n, 1)
+      }
+    }
+  }
+  ? k == TCP_ACCEPT {
+    ^ min(num(tcp_accept(in_fd, OS_LONG)), 1)
+  }
+  ? k == TCP_READ {
+    $ n s64 = num(tcp_read(in_fd, &buf[0], 200, OS_LONG))
+    ? n < 0 {
+      ^ n
+    }
+    ^ checked(&buf[0], n)
+  }
+  ? k == TCP_SEND {
+    ^ num(tcp_send(out_fd, data, 3000000, OS_LONG))
+  }
+  ? k == NET_WAIT {
+    ; ready must mean ready: rd would give -11 (nothing there yet) otherwise
+    $ w s64 = net_wait(in_fd, NET_POLLIN, OS_LONG)
+    ? w != 1 {
+      ^ w
+    }
+    ^ checked(&buf[0], rd(in_fd, &buf[0], 200))
+  }
+  ?? conn_open(in_fd, OS_LONG) {
+    |Ok(c0) {
+      $~ c %Conn = c0
+      ?? conn_line(&c) {
+        |Ok(t) {
+          ^ t.n
+        }
+        |Err(e) {
+          ^ e
+        }
+      }
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+  ^ 0
+}
+
+@ call_wait (k s64) s64 {
+  ? k == LOCK {
+    lock(&spin)
+    ^ \load(&freed)
+  }
+  ? k == ACQUIRE {
+    acquire(&slept)
+    ^ \load(&freed)
+  }
+  ? k == JOIN {
+    join(other)
+    ^ \load(&freed)
+  }
+  ? k == WAIT4 {
+    * 1 {
+      ?? wait4(kid, 0) {
+        |Ok(w) {
+          ^ ended(w.code, w.sig, 0)
+        }
+        |Err(e) {
+          ? e != EINTR {
+            ^ e
+          }
+        }
+      }
+    }
+  }
+  $~ sh [3]%Str = ["/bin/sh", "-c", "sleep 0.06; exit 7"]
+  $~ long [2]%Str = ["sleep", "30"]
+  $~ c %Cmd = %Cmd{ argv: &sh[0], nargv: 3, envs: *%Str(0), nenvs: 0, cwd: "", timeout_ms: 0 }
+  ? k == JOBS {
+    $~ r %JobRes
+    $ e s64 = num(jobs_run(&c, 1, 1, &r))
+    ? (e < 0) || (r.spawn_err < 0) {
+      ^ min(e, r.spawn_err)
+    }
+    ^ ended(r.code, r.sig, r.timed_out)
+  }
+  ? k == RUN_LIMIT {
+    c.argv = &long[0]
+    c.nargv = 2
+    c.timeout_ms = 60
+  }
+  ?? pspawn(c) {
+    |Ok(r) {
+      ^ ended(r.code, r.sig, r.timed_out)
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+  ^ 0
+}
+
+; the thread that gets the signals
+@ caller (k s64) v {
+  \store(&tid, \186())
+  ? k <= WRITE_ALL {
+    result = call_file(k)
+  } : ? k <= NET_WAIT {
+    result = call_net(k)
+  } : {
+    result = call_wait(k)
+  }
+  \store(&done, 1)
+  ^
+}
+
+@ late (us s64) v {
+  os_rest(us)
+  \store(&freed, 1)
+  ^
+}
+
+; read in_fd to its end, slowly; the child ends with 0 when the first n bytes of the pattern came
+@ check_reader (n s64, piece s64, us s64) v {
+  $~ s %OsSum = os_new()
+  $ e s64 = os_take(in_fd, &s, piece, us)
+  ex(s64((e != 0) || (s.n != n) || (s.bad >= 0)))
+  ^
+}
+
+; the other side of call k, in a child: it brings what the call waits for, 60 ms late
+@ helper (k s64, port s64) s64 {
+  $ h s64 = os_kid()
+  ? h != 0 {
+    ^ h
+  }
+  ? (k == WRITE_ALL) || (k == TCP_SEND) {
+    os_shut(out_fd)
+    ? k == TCP_SEND {
+      ; reading waits here, as on a pipe
+      \72(in_fd, 4, 2)
+      check_reader(3000000, 60000, 500)
+    }
+    check_reader(120000, 3001, 3000)
+  }
+  os_rest(60000)
+  ? (k == ACC) || (k == TCP_ACCEPT) {
+    $ fd s64 = must(tcp_dial("127.0.0.1", port, OS_LONG))
+    os_rest(100000)
+  } : ? k == READ_ALL {
+    os_shut(in_fd)
+    * i 0 20 {
+      \1(out_fd, &data[i * 3000], 3000)
+      os_rest(1000)
+    }
+  } : ? k == CONN_LINE {
+    * i 0 50 {
+      \1(out_fd, "abc".p, 3)
+      os_rest(500)
+    }
+    \1(out_fd, "\r\n".p, 2)
+    os_rest(100000)
+  } : ? k == WAIT4 {
+    ex(7)
+  } : {
+    \1(out_fd, data, 100)
+    os_rest(100000)
+  }
+  ex(0)
+  ^ 0
+}
+
+; one call in a process of its own
+@ one (k s64, restart b) v {
+  $~ a %OsAct = %OsAct{ h: @os_count, flags: 0x04000000 | (s64(restart) << 28), back: os_back(), mask: 0 }
+  \13(23, &a, 0, 8)
+  $~ port s64 = 0
+  $~ h s64 = 0
+  ? k <= WRITE_ALL {
+    $~ p [2]s32
+    os_pipe(&p[0], 4096)
+    in_fd = s64(p[0])
+    out_fd = s64(p[1])
+  } : ? k <= NET_WAIT {
+    $ l s64 = must(tcp_listen("127.0.0.1", 0))
+    ? k == ACC {
+      \72(l, 4, 0)          ; a listener doesn't block by itself; here acc must wait
+    }
+    port = must(tcp_port(l))
+    in_fd = l
+    ? k > TCP_ACCEPT {
+      $~ small s32 = 4096
+      \54(l, 1, 8, &small, 4)
+      out_fd = must(tcp_dial("127.0.0.1", port, OS_LONG))
+      in_fd = must(tcp_accept(l, OS_LONG))
+    }
+  }
+  $ sends b = (k == WRITE_ALL) || (k == TCP_SEND)
+  ? (k <= NET_WAIT) || (k == WAIT4) {
+    h = helper(k, port)
+    kid = h
+    ; this side keeps only the end it uses
+    ? sends {
+      os_shut(in_fd)
+    } : ? (k != ACC) && (k != TCP_ACCEPT) && (k != WAIT4) {
+      os_shut(out_fd)
+    }
+  }
+  lock(&spin)
+  acquire(&slept)
+  ? k == JOIN {
+    other = spawn(@late, 60000)
+  }
+  $ t *%Thread = spawn(@caller, k)
+  * \load(&tid) == 0 {
+    os_rest(100)
+  }
+  $ start s64 = now_ns()
+  $~ open b = 0
+  * \load(&done) == 0 {
+    \234(\39(), tid, 23)
+    os_rest(2000)
+    ? (k != JOIN) && !open && ((now_ns() - start) > 60000000) {
+      open = 1
+      \store(&freed, 1)
+      unlock(&spin)
+      release(&slept)
+    }
+  }
+  join(t)
+  ? restart {
+    ps("restart: ")
+  } : {
+    ps("no restart: ")
+  }
+  ps(names[k])
+  ps(" ")
+  pn(result)
+  ? sends {
+    os_shut(out_fd)
+    ps(", whole at the reader ")
+    pn(os_end(h))
+  }
+  nl()
+  ex(0)
+  ^
+}
+
+; ---- four threads that count, each with its own timer signal ---------------------
+
+$~ tally s64 = 0
+$~ tally2 s64 = 0
+
+@ counter (n s64) v {
+  $ t s64 = os_tick(500)
+  * i 0 n {
+    acquire(&slept)
+    tally += 1
+    ? (i % 100) == 0 {
+      ; long enough that the others go to sleep in acquire
+      os_rest(100)
+    }
+    release(&slept)
+    lock(&spin)
+    tally2 += 1
+    unlock(&spin)
+  }
+  os_tock(t)
+  ^
+}
+
+@ counting () v {
+  os_tick_on()
+  $ mine s64 = os_tick(500)
+  $~ ts [4]*%Thread
+  * i 0 4 {
+    ts[i] = spawn(@counter, 5000)
+  }
+  * i 0 4 {
+    join(ts[i])
+  }
+  os_tock(mine)
+  ps("counted under %Lock by 4 threads ")
+  pnl(tally)
+  ps("counted under lock by 4 threads ")
+  pnl(tally2)
+  ps("signals came meanwhile ")
+  pnl(s64(\load(&os_hits) > 4))
+  ^
+}
+
+@! () s64 {
+  os_dog(OS_DOG)
+  data = os_fill(3000000)
+  * mode 0 2 {
+    * k 0 CALLS {
+      $ c s64 = os_kid()
+      ? c == 0 {
+        one(k, mode == 0)
+      }
+      $ e s64 = os_end(c)
+      ? e != 0 {
+        ps(names[k])
+        ps(": its process ended with ")
+        pnl(e)
+      }
+    }
+  }
+  counting()
+  ^ 0
+}

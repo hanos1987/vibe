@@ -1,0 +1,168 @@
+; fs.vibe: calls that give the program nothing to keep leave no memory behind. Each used to keep a copy of its path from
+; alloc(), which has no free: a million calls of exists() held 61 MB. Paths Linux can't open are errors: one of 4096 bytes,
+; and one with a NUL in it, which used to open the file named by the part before it
+; out: exists 0
+; out: stat 0
+; out: stat of nothing 0
+; out: open_fd 0
+; out: mkdirp 0
+; out: write_file 0
+; out: rename 0
+; out: rmdir and unlink of nothing 0
+; out: read_file of a folder 0
+; out: read_file of 1 byte 0
+; out: folder and file made and removed 0
+; out: longest path -2 0
+; out: too long -36 -36 -36 -36 -36 0
+; out: with a NUL -22 -22 -22 -22 -22 0
+<<"fs.vibe"
+
+$~ top %Str = %Str{ p: 0, n: 0 }
+$~ file %Str = %Str{ p: 0, n: 0 }
+
+@ err<T> (r %Res<T, s64>) s64 {
+  ?? r {
+    |Ok(v) {
+      ^ 0
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+}
+
+; resident memory in KB
+@ rss () s64 {
+  $~ t [200]u8
+  $ fd s64 = fo("/proc/self/statm".p, O_RDONLY, 0)
+  $ n s64 = rd(fd, &t[0], 200)
+  fc(fd)
+  $ s %Str = %Str{ p: &t[0], n: n }
+  ^ nat(ssub(s, sidx(s, ` ) + 1, n)) * 4
+}
+
+@ do_exists () v {
+  exists(file)
+}
+
+@ do_stat () v {
+  err(stat(file))
+}
+
+@ do_lstat () v {
+  err(lstat("/no/such/file/at/all"))
+}
+
+@ do_open () v {
+  ?? open_fd(file, O_RDONLY, 0) {
+    |Ok(fd) {
+      fc(fd)
+    }
+    |Err(e) {
+    }
+  }
+}
+
+@ do_mkdirp () v {
+  err(mkdirp(top))
+}
+
+@ do_write () v {
+  err(write_file(file, "x"))
+}
+
+@ do_rename () v {
+  err(rename(file, file))
+}
+
+@ do_nothing () v {
+  err(rmdir("/no/such/folder/at/all"))
+  err(unlink("/no/such/file/at/all"))
+}
+
+@ do_folder () v {
+  err(read_file(top))
+}
+
+@ do_read () v {
+  err(read_file(file))
+}
+
+; how many MB n calls of f leave behind
+@ grow (what %Str, n s64, f @() v) v {
+  f()
+  $ a s64 = rss()
+  * i 0 n {
+    f()
+  }
+  ps(what)
+  ps(" ")
+  pnl((rss() - a) / 1024)
+}
+
+@ all (what %Str, p %Str) v {
+  ps(what)
+  ps(" ")
+  pn(err(stat(p)))
+  ps(" ")
+  pn(err(open_fd(p, O_RDONLY, 0)))
+  ps(" ")
+  pn(err(mkdirp(p)))
+  ps(" ")
+  pn(err(unlink(p)))
+  ps(" ")
+  pn(err(rename(top, p)))
+  ps(" ")
+  pnl(s64(exists(p)))
+}
+
+$~ long [4096]u8
+
+@! () s64 {
+  ?? tmpdir("vibe-t211") {
+    |Ok(d) {
+      top = d
+    }
+    |Err(e) {
+      ^ 1
+    }
+  }
+  file = pjoin(top, "a file with a name that is long enough to fill 1 MB in 20,000 calls")
+  write_file(file, "x")
+  grow("exists", 40000, @do_exists)
+  grow("stat", 40000, @do_stat)
+  grow("stat of nothing", 40000, @do_lstat)
+  grow("open_fd", 40000, @do_open)
+  grow("mkdirp", 40000, @do_mkdirp)
+  grow("write_file", 20000, @do_write)
+  grow("rename", 20000, @do_rename)
+  grow("rmdir and unlink of nothing", 40000, @do_nothing)
+  grow("read_file of a folder", 2000, @do_folder)
+  grow("read_file of 1 byte", 40000, @do_read)
+  $ a s64 = rss()
+  $ sub %Str = fs_cat(top, "/one/two/three")
+  $ one %Str = fs_cat(top, "/one")
+  * i 0 5000 {
+    mkdirp(sub)
+    rmtree(one)
+  }
+  ps("folder and file made and removed ")
+  pnl((rss() - a) / 1024)
+
+  ; "/" and names of 100 bytes: 4095 bytes are a path that isn't there, 4096 are none
+  * i 0 4096 {
+    long[i] = `x
+    ? (i % 101) == 0 {
+      long[i] = `/
+    }
+  }
+  ps("longest path ")
+  pn(err(stat(%Str{ p: &long[0], n: 4095 })))
+  ps(" ")
+  pnl(s64(exists(%Str{ p: &long[0], n: 4095 })))
+  all("too long", %Str{ p: &long[0], n: 4096 })
+  $ cut %Str = fs_cat(file, "\0.txt")
+  all("with a NUL", cut)
+  err(rmtree(top))
+  ^ 0
+}

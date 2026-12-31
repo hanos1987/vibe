@@ -4,6 +4,8 @@
 ; out: y: 23 of 23 parse, and their canonical text parses to the same text
 ; out: n: 47 of 47 rejected
 ; out: i: 6 of 6 as documented
+; out: 512 objects deep: 1, 513: 0
+; out: something special at each place of a string: 0 wrong
 <<"json.vibe"
 
 %Case { n %Str, b %Str }
@@ -132,6 +134,71 @@ $ IW [6]s64 = [1, 0, 1, 0, 0, 0]
   ^ 0
 }
 
+; n objects inside each other: the deepest nesting has to fit into the 1 MB of stack that wasm gives a program
+@ nested (n s64) s64 {
+  $~ b %Buf = bnew()
+  * i 0 n {
+    bps(&b, "{\"k\":")
+  }
+  bps(&b, "0")
+  * i 0 n {
+    bps(&b, "}")
+  }
+  $ r s64 = accepts(%Str{ p: b.p, n: b.n })
+  bfree(&b)
+  ^ r
+}
+
+; strings of n letters with one of these at place k: the value, or the place of the error, for every n and k up to 40. Long
+; plain parts are read in words, so each place in a word has its turn
+$ SPECIAL [6]%Str = ["\\n", "\x01", "\x80", "\xc3\xa9", "\\q", "\x1f"]
+$ BECOMES [6]%Str = ["\n", "", "", "\xc3\xa9", "", ""]
+
+@ places () s64 {
+  $~ wrong = 0
+  * n 0 41 {
+    * k 0 (n + 1) {
+      * w 0 6 {
+        $~ b %Buf = bnew()
+        $~ want %Buf = bnew()
+        bpc(&b, `")
+        * i 0 n {
+          ? i == k {
+            bps(&b, SPECIAL[w])
+            bps(&want, BECOMES[w])
+          }
+          bpc(&b, u8(`a + (i % 26)))
+          bpc(&want, u8(`a + (i % 26)))
+        }
+        ? k == n {
+          bps(&b, SPECIAL[w])
+          bps(&want, BECOMES[w])
+        }
+        bpc(&b, `")
+        ?? jparse(%Str{ p: b.p, n: b.n }) {
+          |Ok(v) {
+            ?? v' {
+              |Str(t) {
+                wrong += s64((BECOMES[w].n == 0) || (!seq(t, bstr(&want))))
+              }
+              |_ {
+                wrong += 1
+              }
+            }
+            jfree(v)
+          }
+          |Err(e) {
+            wrong += s64((BECOMES[w].n > 0) || (e.at != (k + 1)))
+          }
+        }
+        bfree(&b)
+        bfree(&want)
+      }
+    }
+  }
+  ^ wrong
+}
+
 @! () s64 {
   $~ good = 0
   * i 0 23 {
@@ -172,5 +239,13 @@ $ IW [6]s64 = [1, 0, 1, 0, 0, 0]
   ps("i: ")
   printi(good)
   ps(" of 6 as documented\n")
+  ps("512 objects deep: ")
+  printi(nested(512))
+  ps(", 513: ")
+  printi(nested(513))
+  nl()
+  ps("something special at each place of a string: ")
+  printi(places())
+  ps(" wrong\n")
   ^ 0
 }

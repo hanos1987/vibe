@@ -198,6 +198,14 @@ $ FLAG [3]%Str = ["1", "0 < 1", "0"]
   ^
 }
 
+; e as a divisor that is never 0: a small number, or any odd one, -1 and the ends of the type among them
+@ divisor (g *%G, e %Str) %Str {
+  ? rnd(g.r, 2) == 0 {
+    ^ \fmt("(({} & 7) + 1)", e)
+  }
+  ^ \fmt("({} | 1)", e)
+}
+
 ; an expression of type t, nested at depth d
 @ expr (g *%G, t %Str, d s64) %Str {
   $~ cands %Vec<%Str> = vnew<%Str>()
@@ -350,7 +358,7 @@ $ FLAG [3]%Str = ["1", "0 < 1", "0"]
   $ ea %Str = expr(g, t, d + 1)
   $~ eb %Str = expr(g, t, d + 1)
   ? seq(op, "/") || seq(op, "%") {
-    eb = \fmt("(({} & 7) + 1)", eb)
+    eb = divisor(g, eb)
   }
   ? seq(op, "<<") || seq(op, ">>") {
     eb = \fmt("({} & {})", eb, bits_of(t) - 1)
@@ -462,7 +470,7 @@ $ FLAG [3]%Str = ["1", "0 < 1", "0"]
       $ io %Str = IOPS[rnd(g.r, 9)]
       $~ ie %Str = expr(g, vt, 0)
       ? seq(io, "/") {
-        ie = \fmt("(({} & 7) + 1)", ie)
+        ie = divisor(g, ie)
       }
       ? seq(io, "<<") || seq(io, ">>") {
         ie = \fmt("({} & {})", ie, bits_of(vt) - 1)

@@ -1,0 +1,107 @@
+; net.vibe: a time limit holds however many signals come while it runs. Each call has 150 ms and a signal every 5 ms; the limits
+; used to start again after every signal, so the calls never came back. No limit stays no limit, and net_wait with 0 only looks
+; out: tcp_accept -110 in time 1
+; out: tcp_read -110 in time 1
+; out: conn_line -110 in time 1
+; out: tcp_send -110 in time 1
+; out: net_wait 0 in time 1
+; out: net_wait, just a look 0 in time 1
+; out: tcp_read without a limit 5 after the bytes came 1
+; out: signals 1
+; out: accept with nobody there -11
+; exit: 0
+<<"net.vibe"
+<<"heap.vibe"
+<<"lib/netpair.vibe"
+
+$~ hits s64 = 0
+
+@ tick (sig s64) v {
+  hits += 1
+}
+
+; what the kernel wants to know about a handler; back is where it goes on afterwards
+%Act { f @(s64) v, flags s64, back *u8, mask s64 }
+
+; SIGALRM every ms milliseconds (0: no more)
+@ ticks (ms s64) v {
+  ; mov eax, 15 and syscall: rt_sigreturn
+  $ code *u8 = mm(4096)
+  $ ins [7]u8 = [0xB8, 15, 0, 0, 0, 0x0F, 0x05]
+  cp(code, &ins[0], 7)
+  \10(code, 4096, 5)
+  $~ a %Act = %Act{ f: @tick, flags: 0x04000000, back: code, mask: 0 }
+  \13(14, &a, 0, 8)
+  ; the time between two, then the time to the first: seconds and microseconds
+  $~ t [4]s64 = [0, ms * 1000, 0, ms * 1000]
+  \38(0, &t[0], 0)
+}
+
+@ num (r %Res<s64, s64>) s64 {
+  ?? r {
+    |Ok(n) {
+      ^ n
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+}
+
+@ said (what %Str, r s64, least s64, most s64, t0 s64) v {
+  $ took s64 = (now_ns() - t0) / 1000000
+  \print("{} {} in time {}\n", what, r, (took >= least) && (took < most))
+}
+
+@! () s64 {
+  ; a call that never comes back ends here
+  $ kid s64 = \57()
+  ? kid != 0 {
+    $~ st s32 = 0
+    * i 0 300 {
+      ? \61(kid, &st, 1, 0) == kid {
+        ^ s64(st) >> 8
+      }
+      nap(10)
+    }
+    \62(kid, 9)
+    ps("a call did not come back\n")
+    ^ 1
+  }
+  $~ a %Conn
+  $~ far %Conn
+  net_pair(&a, &far, 150)
+  $ l s64 = num(tcp_listen("127.0.0.1", 0))
+  $~ t [100]u8
+  $ big *u8 = mm(8000000)
+  ticks(5)
+
+  $~ t0 s64 = now_ns()
+  said("tcp_accept", num(tcp_accept(l, 150)), 149, 1000, t0)
+  t0 = now_ns()
+  said("tcp_read", num(tcp_read(a.fd, &t[0], 100, 150)), 149, 1000, t0)
+  t0 = now_ns()
+  said("conn_line", err(conn_line(&a)), 149, 1000, t0)
+  t0 = now_ns()
+  said("tcp_send", num(tcp_send(a.fd, big, 8000000, 150)), 149, 1000, t0)
+  t0 = now_ns()
+  said("net_wait", net_wait(a.fd, NET_POLLIN, 150), 149, 1000, t0)
+  t0 = now_ns()
+  said("net_wait, just a look", net_wait(a.fd, NET_POLLIN, 0), 0, 100, t0)
+
+  $ late s64 = \57()
+  ? late == 0 {
+    ticks(0)
+    nap(200)
+    \1(far.fd, "hello".p, 5)
+    ex(0)
+  }
+  t0 = now_ns()
+  $ n s64 = num(tcp_read(a.fd, &t[0], 100, 0))
+  \print("tcp_read without a limit {} after the bytes came {}\n", n, (now_ns() - t0) >= 190000000)
+  ticks(0)
+  \print("signals {}\n", hits > 100)
+  ; what is left for tcp_accept when another process was faster: the listener must not block (it did, and the limit was gone)
+  \print("accept with nobody there {}\n", \288(l, 0, 0, (SOCK_NONBLOCK | SOCK_CLOEXEC)))
+  ex(0)
+}

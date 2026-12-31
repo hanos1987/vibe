@@ -8,9 +8,12 @@
 ; res, so res comes back in job order however the jobs finish. Each job's stdout and
 ; stderr are captured in full, stdin is /dev/null, and a job still running after its
 ; timeout_ms is killed (timed_out, sig 9). spawn_err is the negative errno when a job
-; could not start (-2 for a program that is not on PATH), and 0 otherwise. Times are
-; in nanoseconds; maxrss_kb is the peak resident set of the job in kilobytes.
-; jobs_run returns Err only when poll itself fails; running jobs are killed then.
+; could not start (-2 for a program that is not on PATH), -12 when there was no memory for
+; all of its output, and 0 otherwise. Times are in nanoseconds; maxrss_kb is the peak
+; resident set of the job in kilobytes. out and errs are heap strings: del(res[i].out.p)
+; and del(res[i].errs.p) give them back.
+; jobs_run returns Err only when poll itself fails (running jobs are killed then) or when
+; there is no memory to start with.
 
 <<"proc.vibe"
 
@@ -22,20 +25,11 @@
 ; start the job c in slot s: fork and exec, with its output on two pipes
 @ pool_start (c *%Cmd, s *%PSlot) %Res<s64, s64> {
   $ start s64 = now_ns()
-  ? c.nargv < 1 {
-    ^ %Res|Err(-22)
-  }
-  $ exe %Str = pr_find(c.argv[0], pr_path(c'))!
-  $ path *u8 = fs_cstr(exe)
-  $ argv **u8 = **u8(alloc(((c.nargv + 1) * 8)))
-  * i 0 c.nargv {
-    argv[i] = fs_cstr(c.argv[i])
-  }
-  argv[c.nargv] = *u8(0)
-  $ envp **u8 = pr_envp(c')
-  $~ cwd *u8 = *u8(0)
-  ? c.cwd.n > 0 {
-    cwd = fs_cstr(c.cwd)
+  $~ x %PrExec
+  ~ pr_drop(&x)
+  $ bad s64 = pr_prep(c, &x)
+  ? bad < 0 {
+    ^ %Res|Err(bad)
   }
   $ nul s64 = \2("/dev/null".p, O_RDONLY | O_CLOEXEC, 0)
   ? nul < 0 {
@@ -56,15 +50,13 @@
 
   $ kid s64 = fork()
   ? kid == 0 {
-    dup2(s64(op[1]), 1)
-    dup2(s64(ep[1]), 2)
-    dup2(nul, 0)
-    ? cwd != *u8(0) {
-      ? \80(cwd) < 0 {
+    pr_ends(nul, s64(op[1]), s64(ep[1]))
+    ? c.cwd.n > 0 {
+      ? \80(&x.cwd[0]) < 0 {
         ex(126)
       }
     }
-    exec(path, argv, envp)
+    exec(&x.path[0], x.argv, x.envp)
     ex(127)
   }
   \3(nul)
@@ -79,7 +71,7 @@
   ? pidfd < 0 {
     \62(kid, SIGKILL)
     $~ dead s32 = 0
-    \61(kid, &dead, 0, 0)
+    pr_reap(kid, &dead, *%Rusage(0))
     \3(s64(op[0]))
     \3(s64(ep[0]))
     ^ %Res|Err(pidfd)
@@ -90,8 +82,8 @@
   s.pidfd = pidfd
   s.ofd = s64(op[0])
   s.efd = s64(ep[0])
-  s.oacc = %Acc{ p: *u8(0), n: 0, cap: 0 }
-  s.eacc = %Acc{ p: *u8(0), n: 0, cap: 0 }
+  s.oacc = %Acc{ p: *u8(0), n: 0, cap: 0, full: 0 }
+  s.eacc = %Acc{ p: *u8(0), n: 0, cap: 0, full: 0 }
   s.start = start
   s.timed = 0
   s.deadline = 0
@@ -104,18 +96,24 @@
 ; reap a job that has exited (or was killed): its status and usage, and whatever is
 ; still in its pipes
 @ pool_finish (s *%PSlot, r *%JobRes) v {
-  ?? wait4(s.pid, 0) {
-    |Ok(w) {
-      r.code = w.code
-      r.sig = w.sig
-      r.user_ns = w.user_ns
-      r.sys_ns = w.sys_ns
-      r.maxrss_kb = w.maxrss_kb
-    }
-    |Err(e) {
-      r.spawn_err = e
+  ; a killed job may take a moment to end, and a signal in it is no reason to stop waiting
+  $~ e s64 = EINTR
+  * e == EINTR {
+    ?? wait4(s.pid, 0) {
+      |Ok(w) {
+        e = 0
+        r.code = w.code
+        r.sig = w.sig
+        r.user_ns = w.user_ns
+        r.sys_ns = w.sys_ns
+        r.maxrss_kb = w.maxrss_kb
+      }
+      |Err(x) {
+        e = x
+      }
     }
   }
+  r.spawn_err = e
   s.ofd = pr_drain(s.ofd, &s.oacc)
   s.efd = pr_drain(s.efd, &s.eacc)
   ? s.ofd >= 0 {
@@ -125,6 +123,9 @@
     \3(s.efd)
   }
   \3(s.pidfd)
+  ? s.oacc.full || s.eacc.full {
+    r.spawn_err = FS_ENOMEM
+  }
   r.out = %Str{ p: s.oacc.p, n: s.oacc.n }
   r.errs = %Str{ p: s.eacc.p, n: s.eacc.n }
   r.timed_out = s.timed
@@ -138,12 +139,16 @@
   * j 0 n {
     res[j] = %JobRes{ spawn_err: 0, code: 0, sig: 0, timed_out: 0, out: %Str{ p: *u8(0), n: 0 }, errs: %Str{ p: *u8(0), n: 0 }, wall_ns: 0, user_ns: 0, sys_ns: 0, maxrss_kb: 0 }
   }
-  $~ width s64 = par
-  ? width < 1 {
-    width = 1
+  ; more places than jobs would stay empty
+  $ width s64 = max(min(par, n), 1)
+  $ slots *%PSlot = *%PSlot(new((width * #%PSlot)))
+  ~ del(*u8(slots))
+  $ pfs *%PollFd = *%PollFd(new(((width * 3) * #%PollFd)))
+  ~ del(*u8(pfs))
+  ? (slots == *%PSlot(0)) || (pfs == *%PollFd(0)) {
+    ^ %Res|Err(FS_ENOMEM)
   }
-  $ slots *%PSlot = *%PSlot(alloc((width * #%PSlot)))
-  $ pfs *%PollFd = *%PollFd(alloc(((width * 3) * #%PollFd)))
+  set(*u8(slots), 0, (width * #%PSlot))
   $~ next s64 = 0
   $~ left s64 = n
   * left > 0 {
