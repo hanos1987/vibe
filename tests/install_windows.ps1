@@ -63,6 +63,12 @@ Check "a library of another version is refused" (($LASTEXITCODE -eq 2) -and (($r
 Remove-Item $version
 $r = & $exe (Join-Path $p "my hello.vibe") -o (Join-Path $p "no.exe") 2>&1 | Out-String
 Check "a library without a version is refused" (($LASTEXITCODE -eq 2) -and (($r -replace "\s", "") -match "withoutaversion")) $r
+# the compiler by itself in an empty folder has no library
+$solo = Join-Path (Join-Path $Work "solo") "bin"
+New-Item -ItemType Directory -Force -Path $solo | Out-Null
+Copy-Item $Vibec (Join-Path $solo "vibec.exe")
+$r = & (Join-Path $solo "vibec.exe") (Join-Path $p "my hello.vibe") -o (Join-Path $solo "no.exe") 2>&1 | Out-String
+Check "alone, without a library, it stops" (($LASTEXITCODE -eq 1) -and (($r -replace "\s", "") -match "hasnolibrary") -and -not (Test-Path (Join-Path $solo "no.exe"))) $r
 $ErrorActionPreference = "Stop"
 Works "and the installer puts it right" $p (Run $script @("-From", $release, "-Prefix", $p))
 
