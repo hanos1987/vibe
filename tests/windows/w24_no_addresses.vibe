@@ -1,0 +1,55 @@
+; no room left in the address space, while there is memory: Windows says error 8 then, and not 1455 as when the
+; memory is at its limit (w18, w23). Taken once, because Windows needs many seconds for it
+; out: no addresses: mm 1, mmap -12, the error -12, new 1, the heap 1, spawn 1
+; out: given back: mm 0, mmap 0, the error 0, new 0, the heap 0, spawn 0
+; exit: 0
+<<"heap.vibe"
+<<"thread.vibe"
+<<"no_memory.vibe"
+
+@ nothing (arg s64) v {
+}
+
+; what was refused, as 1 or an error
+%Refused { no_mm b, raw s64, e s64, no_new b, no_heap b, no_spawn b }
+
+@ asked () %Refused {
+  $~ r %Refused
+  $ p *u8 = mm(65536)
+  r.no_mm = (p == *u8(0))
+  ? !r.no_mm {
+    mu(p, 65536)
+  }
+  r.raw = min(\9(0, 65536, 3, 0x22, -1, 0), 0)
+  $ a s64 = VirtualAlloc(0, 65536, 0x3000, 4)
+  ? a == 0 {
+    r.e = __w_err()
+  }
+  VirtualFree(a, 0, 0x8000)
+  $ q *u8 = new(1000000)
+  r.no_new = (q == *u8(0))
+  del(q)
+  $ h *u8 = __w_new(100000000)
+  r.no_heap = (h == *u8(0))
+  __w_del(h)
+  $ t *%Thread = spawn(@nothing, 0)
+  r.no_spawn = (t == *%Thread(0))
+  ? !r.no_spawn {
+    join(t)
+  }
+  ^ r
+}
+
+@ tell (what %Str, r *%Refused) v {
+  \print("{}: mm {}, mmap {}, the error {}, new {}, the heap {}, spawn {}\n", what, r.no_mm, r.raw, r.e, r.no_new, r.no_heap, r.no_spawn)
+}
+
+@! () s64 {
+  addresses_leave(0)
+  $~ without %Refused = asked()
+  addresses_back()
+  $~ again %Refused = asked()
+  tell("no addresses", &without)
+  tell("given back", &again)
+  ^ 0
+}

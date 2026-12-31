@@ -90,10 +90,11 @@ $~ arena s64 = 0
 
 ; ---- parsing ---------------------------------------------------------------
 
-; decimal to integer; stops at the first character that is not a digit
+; decimal to integer; stops at the first character that is not a digit. A number outside s64 gives the
+; nearest end, as sint does
 @ nat (s %Str) s64 {
   $~ i = 0
-  $~ v = 0
+  $~ v u64 = 0
   $~ neg b = 0
   ? s.n > 0 {
     ? s.p[0] == `- {
@@ -101,29 +102,39 @@ $~ arena s64 = 0
       i = 1
     }
   }
+  $ lim = u64(0x7FFFFFFFFFFFFFFF) + u64(neg)
   * i < s.n {
     $ c u8 = s.p[i]
     ? (c < `0) || (c > `9) {
       *<
     }
-    v = (v * 10) + s64((c - `0))
+    $ d = u64(c - `0)
+    ? v > ((lim - d) / 10) {
+      v = lim
+    } : {
+      v = (v * 10) + d
+    }
     i += 1
   }
   ? neg {
-    ^ -v
+    ^ s64(0 - v)
   }
-  ^ v
+  ^ s64(v)
 }
 
 ; ---- float output ----------------------------------------------------------
 
-$$ PF_LIMIT f64 = 9200000000000000000.0 ; below the largest s64
+$$ F64_TEXT s64 = 1400      ; room for any f64_text: 309 digits, the point and 1074 decimals
+$$ F64_SHORT s64 = 40       ; room for one below 1e18 with 18 decimals at most
 
-; all the digits of v (finite, not negative) with dp decimals, rounded half up,
-; for what does not fit pf's s64 path. v = m * 2**x, held in 32-bit limbs.
-@ pf_exact (v f64, dp s64) v {
+; the digits of v (finite, not below 0) with dp decimals, as text from d[0] on: the decimal nearest to the
+; exact value of v, a half rounded up. Gives the number of bytes. An f64 has no digits past the 1074th
+; decimal, so the text ends there.
+; v = m * 2**x with whole m and x. Up to 18 decimals the fraction times 10**dp fits in 128 bits and is
+; exact there, so the digit it rounds to is always the right one; the rest goes to f64_long.
+@ f64_text (d *u8, v f64, dp s64) s64 {
   $ bits u64 = \bits(v)
-  $~ e s64 = s64(bits >> 52)
+  $~ e s64 = s64((bits >> 52) & 0x7FF)   ; without the sign, for -0.0
   $~ m u64 = bits & 0x000FFFFFFFFFFFFF
   ? e == 0 {
     e = 1
@@ -131,173 +142,218 @@ $$ PF_LIMIT f64 = 9200000000000000000.0 ; below the largest s64
     m = m | 0x0010000000000000
   }
   $ x s64 = e - 1075
-  $~ w [36]u64
-  * i 0 36 {
-    w[i] = 0
+  ? (dp > 18) || (x > 11) {
+    ^ f64_long(d, m, x, dp)
   }
+  ; the whole part, and the fraction f / 2**(j + 1)
+  $~ whole u64 = 0
+  $~ f u64 = m
+  $~ j s64 = 0
   ? x >= 0 {
-    $ at s64 = x / 32
-    $ off u64 = u64(x % 32)
-    w[at] = (m << off) & 0xFFFFFFFF
-    w[at + 1] = (m >> (32 - off)) & 0xFFFFFFFF
-    ? off > 0 {
-      w[at + 2] = m >> (64 - off)
+    whole = m << u64(x)
+    f = 0
+  } : {
+    j = -x - 1
+    ? j < 63 {
+      whole = m >> u64(-x)
+      f = m & ((u64(1) << u64(-x)) - 1)
     }
-  } : ? x > -64 {
-    $ ip u64 = m >> u64(-x)
-    w[0] = ip & 0xFFFFFFFF
-    w[1] = ip >> 32
   }
-  ; the integer part, lowest digit first
-  $~ t [320]u8
-  $~ nt s64 = 0
-  $~ more b = 1
-  * more {
-    $~ r u64 = 0
-    $~ i s64 = 35
-    more = 0
-    * i >= 0 {
-      $ cur u64 = (r << 32) | w[i]
-      w[i] = cur / 10
-      r = cur % 10
-      ? w[i] != 0 {
-        more = 1
-      }
-      i -= 1
+  ; times 10**dp, in 128 bits
+  $~ scale u64 = 1
+  $~ hi u64 = 0
+  $~ lo = f
+  ? dp > 0 {
+    * k 0 dp {
+      scale *= 10
     }
-    t[nt] = u8(r)
-    nt += 1
+    $ f0 u64 = f & 0xFFFFFFFF
+    $ f1 u64 = f >> 32
+    $ s0 u64 = scale & 0xFFFFFFFF
+    $ s1 u64 = scale >> 32
+    $ mid u64 = (f0 * s1) + ((f0 * s0) >> 32)
+    $ mid2 u64 = (f1 * s0) + (mid & 0xFFFFFFFF)
+    hi = (f1 * s1) + (mid >> 32) + (mid2 >> 32)
+    lo = f * scale
   }
-  $~ d [1400]u8
-  $~ n s64 = 0
-  * nt > 0 {
-    nt -= 1
-    d[n] = t[nt]
+  ; shifted right by j, one bit short of the end: that bit rounds
+  ? j >= 64 {
+    lo = hi
+    hi = 0
+    j -= 64
+  }
+  ? j >= 64 {
+    lo = 0
+    j = 0
+  }
+  $~ q u64 = lo >> u64(j)
+  ? j > 0 {
+    q |= hi << u64(64 - j)
+  }
+  q = (q + 1) >> 1
+  ? q == scale {
+    q = 0
+    whole += 1
+  }
+  ; the digits of whole are counted, so that all of them go straight to their places
+  $~ n s64 = 1
+  $~ ten u64 = 10
+  * (n < 20) && (whole >= ten) {
+    ten *= 10
     n += 1
   }
-  $ ni s64 = n
-  ; the fraction is w / 2**k; an f64 has none past 1074 decimals
-  $~ k s64 = 0
-  * i 0 36 {
-    w[i] = 0
+  ? dp > 0 {
+    n += dp + 1
   }
-  ? x < 0 {
-    k = -x
-    $~ f u64 = m
-    ? k < 64 {
-      f = m & ((u64(1) << u64(k)) - 1)
-    }
-    w[0] = f & 0xFFFFFFFF
-    w[1] = f >> 32
+  $~ i = n
+  * k 0 dp {
+    i -= 1
+    d[i] = u8(q % 10) + `0
+    q /= 10
   }
-  $~ nf s64 = dp
-  ? nf < 0 {
-    nf = 0
+  ? dp > 0 {
+    i -= 1
+    d[i] = `.
   }
-  ? nf > 1074 {
-    nf = 1074
+  * i > 0 {
+    i -= 1
+    d[i] = u8(whole % 10) + `0
+    whole /= 10
   }
-  $ at s64 = k / 32
-  $ off u64 = u64(k % 32)
-  * j 0 nf {
-    $~ digit u64 = 0
-    ? k > 0 {
-      $~ carry u64 = 0
-      * i 0 36 {
-        $ cur u64 = (w[i] * 10) + carry
-        w[i] = cur & 0xFFFFFFFF
-        carry = cur >> 32
-      }
-      digit = (w[at] | (w[at + 1] << 32)) >> off
-      w[at] = w[at] & ((u64(1) << off) - 1)
-      w[at + 1] = 0
-    }
-    d[n] = u8(digit)
-    n += 1
-  }
-  ; round up when what is left is a half or more
-  ? k > 0 {
-    ? ((w[(k - 1) / 32] >> u64((k - 1) % 32)) & 1) == 1 {
-      $~ i s64 = n - 1
-      * (i >= 0) && (d[i] == 9) {
-        d[i] = 0
+  ^ n
+}
+
+; f64_text for m * 2**x of any size and any number of decimals. The number is held in 32-bit limbs with
+; the point between w[33] and w[34]. Digits come from dividing the whole part by 10 and from multiplying
+; the fraction by 10 (Knuth, The Art of Computer Programming 4.4, methods 1a and 2a).
+@ f64_long (d *u8, m u64, x s64, dp s64) s64 {
+  $~ w [68]u64
+  $ at s64 = (x + 1088) / 32
+  $ off u64 = u64((x + 1088) % 32)
+  w[at] = (m << off) & 0xFFFFFFFF
+  w[at + 1] = (m >> (32 - off)) & 0xFFFFFFFF
+  w[at + 2] = (m >> 32) >> (32 - off)
+  ; the whole part, lowest digit first, ends just before d[312]; then it moves to the front
+  $~ first s64 = 312
+  $~ top s64 = at + 2
+  * top >= 34 {
+    ? w[top] == 0 {
+      top -= 1
+    } : {
+      $~ r u64 = 0
+      $~ i s64 = top
+      * i >= 34 {
+        $ cur u64 = (r << 32) | w[i]
+        w[i] = cur / 10
+        r = cur % 10
         i -= 1
       }
-      ? i < 0 {
-        pc(`1)
-      } : {
-        d[i] += 1
-      }
+      first -= 1
+      d[first] = u8(r) + `0
     }
   }
-  * i 0 n {
-    ? i == ni {
-      pc(`.)
+  ? first == 312 {
+    first = 311
+    d[311] = `0
+  }
+  $~ n = 312 - first
+  cp(d, &d[first], n)
+  ? dp > 0 {
+    d[n] = `.
+    n += 1
+  }
+  * k 0 min(dp, 1074) {
+    $~ carry u64 = 0
+    * i at 34 {
+      $ cur u64 = (w[i] * 10) + carry
+      w[i] = cur & 0xFFFFFFFF
+      carry = cur >> 32
     }
-    pc((`0 + d[i]))
+    d[n] = u8(carry) + `0
+    n += 1
   }
-  ; decimals past the last an f64 can have
-  * i 0 (dp - 1074) {
-    pc(`0)
+  ; a fraction gets here with 19 decimals or more, and no f64 has so many nines after the point: the
+  ; rounding stays behind the point
+  ? w[33] >= 0x80000000 {
+    round_up(d, n - 1)
   }
-  ^
+  ^ n
+}
+
+; one more in the last place of the digits that end with d[at]
+@ round_up (d *u8, at s64) v {
+  $~ i = at
+  * d[i] == `9 {
+    d[i] = `0
+    i -= 1
+  }
+  d[i] += 1
 }
 
 ; x with dp decimals: "nan", "inf" and "-inf" for those; every digit of a large
 ; value. (No string literals here: they would be kept in every program.)
 @ pf (x f64, dp s64) v {
-  ? x != x {
-    pc(`n)
-    pc(`a)
-    pc(`n)
-    ^
-  }
-  $~ v f64 = x
-  ? v < 0.0 {
-    pc(`-)
-    v = -v
-  }
-  ? v == (1.0 / 0.0) {
-    pc(`i)
-    pc(`n)
-    pc(`f)
-    ^
-  }
-  ? dp <= 0 {
-    ? v < PF_LIMIT {
-      pn(s64((v + 0.5)))
-    } : {
-      pf_exact(v, 0)
-    }
-    ^
-  }
-  $~ scale = 1
-  $~ k = 0
-  * (k < dp) && (k < 18) {
-    scale *= 10
-    k += 1
-  }
-  ? (dp > 18) || (!(((v * f64(scale)) + 0.5) < PF_LIMIT)) {
-    pf_exact(v, dp)
-    ^
-  }
-  ; round at the last digit asked for, so 2.7182818 to 6 places is 2.718282
-  $ scaled s64 = s64(((v * f64(scale)) + 0.5))
-  pn((scaled / scale))
-  pc(`.)
-  $ frac s64 = (scaled % scale)
-  $~ d s64 = (scale / 10)
-  * d > 0 {
-    pc(u8((`0 + ((frac / d) % 10))))
-    d /= 10
-  }
-  ^
+  pf_line(x, dp, 0)
 }
 
 @ pfl (x f64, dp s64) v {
-  pf(x, dp)
-  nl()
-  ^
+  pf_line(x, dp, 1)
+}
+
+; pf, with a newline after it if line is set
+@ pf_line (x f64, dp s64, line b) v {
+  $~ v = x
+  $~ n = 0
+  ? v < 0.0 {
+    v = -v
+    n = 1
+  }
+  $ inf = v == (1.0 / 0.0)
+  ? (x == x) && !inf && ((dp > 18) || (v >= 1.0e18)) {
+    pf_long(v, dp, n, line)
+    ^
+  }
+  $~ d [48]u8                         ; F64_SHORT, a sign and a newline
+  d[0] = `-
+  ? x != x {
+    d[0] = `n
+    d[1] = `a
+    d[2] = `n
+    n = 3
+  } : ? inf {
+    d[n] = `i
+    d[n + 1] = `n
+    d[n + 2] = `f
+    n += 3
+  } : {
+    n += f64_text(&d[n], v, dp)
+  }
+  ? line {
+    d[n] = `\n
+    n += 1
+  }
+  put(1, &d[0], n)
+}
+
+; pf_line for a value or a number of decimals that needs a large buffer; minus is 1 for a sign, else 0
+@ pf_long (v f64, dp s64, minus s64, line b) v {
+  $~ d [PR_LINE]u8
+  d[0] = `-
+  $~ n = minus + f64_text(&d[minus], v, dp)
+  ; zeros past the last decimal an f64 can have
+  * k 1074 dp {
+    ? n == (PR_LINE - 1) {
+      put(1, &d[0], n)
+      n = 0
+    }
+    d[n] = `0
+    n += 1
+  }
+  ? line {
+    d[n] = `\n
+    n += 1
+  }
+  put(1, &d[0], n)
 }
 
 ; ---- files -----------------------------------------------------------------
@@ -324,27 +380,54 @@ $$ O_APPEND s64 = 1024
   ^ end
 }
 
-; read a whole file into freshly allocated, NUL-terminated memory
+; read a whole file into freshly allocated, NUL-terminated memory; the null pointer when that fails.
+; What says no size, a pipe or a file of /proc, is read until its end. A named pipe is waited for, through any signal
 @ fall (path *u8) %Str {
-  $ fd s64 = fo(path, O_RDONLY, 0)
+  $~ fd s64 = -4
+  * fd == -4 {
+    fd = fo(path, O_RDONLY, 0)
+  }
   ? fd < 0 {
     ^ %Str{ p: *u8(0), n: 0 }
   }
   $ n s64 = fsz(fd)
-  $ buf *u8 = alloc((n + 1))
-  ? buf == *u8(0) {
-    fc(fd)
-    ^ %Str{ p: *u8(0), n: 0 }
+  $~ cap s64 = n
+  ? n <= 0 {
+    cap = 4095
   }
+  $~ buf *u8 = alloc((cap + 1))
   $~ got = 0
-  * got < n {
-    $ k s64 = \0(fd, &buf[got], (n - got))
-    ? k <= 0 {
+  * buf != *u8(0) {
+    ? got == cap {
+      ? n > 0 {
+        *<
+      }
+      ; still not at the end: go on in a block twice as big
+      cap = (cap * 2) + 1
+      $ more *u8 = alloc((cap + 1))
+      ? more != *u8(0) {
+        cp(more, buf, got)
+      }
+      buf = more
+      *>
+    }
+    $ k s64 = \0(fd, &buf[got], (cap - got))
+    ? k == -4 {
+      *>
+    }
+    ? k == 0 {
       *<
+    }
+    ? k < 0 {
+      buf = *u8(0)
+      *>
     }
     got += k
   }
   fc(fd)
+  ? buf == *u8(0) {
+    ^ %Str{ p: buf, n: 0 }
+  }
   buf[got] = 0
   ^ %Str{ p: buf, n: got }
 }
@@ -359,10 +442,27 @@ $$ O_APPEND s64 = 1024
   ^ (ts.sec * 1000000000) + ts.nsec
 }
 
+; sleep for ms milliseconds, whatever signals come
 @ nap (ms s64) v {
-  $~ req %TSpec = %TSpec{ sec: (ms / 1000), nsec: ((ms % 1000) * 1000000) }
-  \35(&req, 0)
-  ^
+  $~ t %TSpec = %TSpec{ sec: (ms / 1000), nsec: ((ms % 1000) * 1000000) }
+  ? \35(&t, &t) == -4 {
+    nap_on(&t)
+  }
+}
+
+; nap goes on after a signal, with the time left in t. From here on it sleeps until a point on the
+; clock: sleeping for what is left would add a little with every signal, and many would add up
+@ nap_on (t *%TSpec) v {
+  $~ now %TSpec
+  \228(1, &now)
+  t.sec += now.sec
+  t.nsec += now.nsec
+  ? t.nsec >= 1000000000 {
+    t.nsec -= 1000000000
+    t.sec += 1
+  }
+  * \230(1, 1, t, 0) == -4 {
+  }
 }
 
 ; ---- processes -------------------------------------------------------------
@@ -370,20 +470,46 @@ $$ O_APPEND s64 = 1024
 ; Concurrency is by process: fork returns 0 in the child and the child pid
 ; in the parent, exactly as the kernel reports it.
 
+; the free blocks of new and del (heap.vibe), one list for each size, and their lock
+$$ HCLASSES s64 = 16
+$~ hfree [16]*u8
+$~ hlock = 0
+
+; the child starts with no error of printing; the parent keeps its own (print_err). A bare \57 copies it.
+; It has only the thread that forked. When the heap's lock is held at that moment, nobody would give it back in the
+; child, so the child starts with empty lists: it asks for new memory in place of what was free. The parent doesn't
+; wait, so a signal handler may fork too.
 @ fork () s64 {
-  ^ \57()
+  $ r = \57()
+  ? r == 0 {
+    print_err = 0
+    ? \load(&hlock) != 0 {
+      * i 0 HCLASSES {
+        hfree[i] = *u8(0)
+      }
+      \store(&hlock, 0)
+    }
+  }
+  ^ r
 }
 
 @ pid () s64 {
   ^ \39()
 }
 
-; wait for one child; returns its exit status
+; wait for the child p to end, through any signal. Returns its exit status, or 128 + the signal
+; that ended it, as shells report it (137: killed, 139: a wild pointer); -1 when there is no such child
 @ waitpid (p s64) s64 {
   $~ st s32 = 0
-  $ r s64 = \61(p, &st, 0, 0)
+  $~ r s64 = -4
+  * r == -4 {
+    r = \61(p, &st, 0, 0)
+  }
   ? r < 0 {
     ^ -1
+  }
+  ? (st & 127) != 0 {
+    ^ 128 + s64(st & 127)
   }
   ^ s64(((st >> 8) & 255))
 }

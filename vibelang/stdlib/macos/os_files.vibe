@@ -8,6 +8,8 @@
 @< "System" __m_c_openat = openat (s32, *u8, s32, ...) s32
 @< "System" __m_c_fcntl = fcntl (s32, s32, ...) s32
 @< "System" __m_c_lseek = lseek (s32, s64, s32) s64
+@< "System" __m_c_pread = pread (s32, *u8, u64, s64) s64
+@< "System" __m_c_pwrite = pwrite (s32, *u8, u64, s64) s64
 @< "System" __m_c_fsync = fsync (s32) s32
 @< "System" __m_c_ftruncate = ftruncate (s32, s64) s32
 ; the plain names: for Intel the compiler asks for fstat$INODE64 and fstatat$INODE64, whose struct
@@ -31,6 +33,7 @@
 @< "System" __m_c_dup = dup (s32) s32
 @< "System" __m_c_dup2 = dup2 (s32, s32) s32
 @< "System" __m_c_pipe = pipe (*s32) s32
+@< "System" __m_c_tablesize = getdtablesize () s32
 @< "System" __m_c_exe = _NSGetExecutablePath (*u8, *u32) s32
 @< "System" __m_c_realpath = realpath (*u8, *u8) *u8
 
@@ -121,6 +124,15 @@
   ^ __m_ret(__m_c_lseek(s32(fd), off, s32(w)))
 }
 
+; pread and pwrite: from a place in the file, which lseek's place does not follow
+@ __sys17 (fd s64, p s64, n s64, off s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(__m_c_pread(s32(fd), *u8(p), __m_io_len(n), off))
+}
+
+@ __sys18 (fd s64, p s64, n s64, off s64, a4 s64, a5 s64) s64 {
+  ^ __m_ret(__m_c_pwrite(s32(fd), *u8(p), __m_io_len(n), off))
+}
+
 ; fsync and fdatasync. The disk itself may still hold the bytes in its own memory for a while.
 @ __sys74 (fd s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {
   ^ __m_ret(s64(__m_c_fsync(s32(fd))))
@@ -160,6 +172,77 @@
   ? (now >= 0) && (want != now) {
     __m_c_fcntl(s32(fd), 4, want)
   }
+}
+
+; fcntl. F_DUPFD, F_GETFD, F_SETFD, F_GETFL and F_SETFL are 0 to 4 on both, F_DUPFD_CLOEXEC is 1030
+; on Linux and 67 here (bsd/sys/fcntl.h). Linux's 1031, the room of a pipe, and the locks answer
+; -22: a pipe here has 16384 bytes and grows by itself to 65536.
+@ __sys72 (fd s64, cmd s64, x s64, a3 s64, a4 s64, a5 s64) s64 {
+  ? (cmd == 0) || (cmd == 1030) {
+    $~ how s32 = 0
+    ? cmd == 1030 {
+      how = 67
+    }
+    ^ __m_ret(s64(__m_c_fcntl(s32(fd), how, s64(s32(x)))))
+  }
+  ? cmd == 1 {
+    ^ __m_ret(s64(__m_c_fcntl(s32(fd), 1, 0)))
+  }
+  ? cmd == 2 {
+    ^ __m_ret(s64(__m_c_fcntl(s32(fd), 2, x & 1)))
+  }
+  ? (cmd != 3) && (cmd != 4) {
+    ^ -22
+  }
+  $ now s64 = __m_ret(s64(__m_c_fcntl(s32(fd), 3, 0)))
+  ? now < 0 {
+    ^ now
+  }
+  ? cmd == 3 {
+    ^ __m_flags_back(now)
+  }
+  ; as on Linux only these change: O_APPEND 8, O_NONBLOCK 4 and O_ASYNC 0x40
+  $~ want s64 = (now & ~0x4C) | (__m_open_flags(x) & 12)
+  ? (x & 0x2000) != 0 {
+    want = want | 0x40
+  }
+  ^ __m_ret(s64(__m_c_fcntl(s32(fd), 4, want)))
+}
+
+; what F_GETFL says, macOS to Linux: the way back of __m_open_flags, for the flags an open file keeps
+@ __m_flags_back (m s64) s64 {
+  $~ f s64 = m & 3
+  ? (m & 4) != 0 {
+    f = f | 0x800                  ; O_NONBLOCK
+  }
+  ? (m & 8) != 0 {
+    f = f | 0x400                  ; O_APPEND
+  }
+  ? (m & 0x40) != 0 {
+    f = f | 0x2000                 ; O_ASYNC
+  }
+  ? (m & 0x80) != 0 {
+    f = f | 0x101000               ; O_SYNC
+  } : ? (m & 0x400000) != 0 {
+    f = f | 0x1000                 ; O_DSYNC
+  }
+  ^ f
+}
+
+; close_range: every file number from first to last. With flags 4 they stay open here, but not in a
+; program that this one starts
+@ __sys436 (first s64, last s64, flags s64, a3 s64, a4 s64, a5 s64) s64 {
+  ? (first < 0) || (last < first) || ((flags & ~4) != 0) {
+    ^ -22
+  }
+  * fd first (__m_min(last, s64(__m_c_tablesize()) - 1) + 1) {
+    ? flags == 4 {
+      __m_cloexec(fd)
+    } : {
+      __m_c_close(s32(fd))
+    }
+  }
+  ^ 0
 }
 
 @ __sys22 (fds s64, a1 s64, a2 s64, a3 s64, a4 s64, a5 s64) s64 {

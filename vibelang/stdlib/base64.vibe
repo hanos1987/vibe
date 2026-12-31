@@ -7,7 +7,8 @@
 ;
 ; b64_dec is strict. The length must be a multiple of 4. Every character must be in the
 ; alphabet: no spaces and no line breaks. = may only end the text (one or two of them), and the
-; unused low bits of the last group must be zero. Anything else is an Err.
+; unused low bits of the last group must be zero. Anything else is an Err, and so is no memory; b64_enc
+; ends the program then.
 
 <<"heap.vibe"
 
@@ -15,7 +16,7 @@ $ B64_CHARS %Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567
 
 @ b64_enc (s %Str) %Str {
   $ n = ((s.n + 2) / 3) * 4
-  $ p *u8 = new(n + 1)
+  $ p *u8 = heap_need(n + 1, 1)
   * g 0 ((s.n + 2) / 3) {
     $ i = g * 3
     $~ b1 u32 = 0
@@ -67,7 +68,13 @@ $ B64_CHARS %Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567
   ? (s.n % 4) != 0 {
     ^ %Res|Err("base64: length is not a multiple of 4")
   }
+  ; three bytes for four characters, and a NUL
   $~ out = bnew()
+  out.cap = ((s.n / 4) * 3) + 1
+  out.p = new(out.cap)
+  ? out.p == *u8(0) {
+    ^ %Res|Err("base64: out of memory")
+  }
   $~ i = 0
   * i < s.n {
     $ last = (i + 4) == s.n

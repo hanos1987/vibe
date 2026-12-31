@@ -1,0 +1,383 @@
+; two threads that rename at the same time, 200 times over: one folder, each onto an empty folder of its own; two
+; folders onto one; two folders, each onto the other; and a rename while the empty folder it is to replace is removed,
+; is filled, or has just gone. Every order must end as if one had come after the other, with nothing lost and
+; nothing left over. And two that keep putting a new file in the place of one that a third reads all the time, or removes
+; out: one folder, two who want it: both got it 0, nobody 0, the other got -2: 200, wrong after that 0
+; out: two folders onto one: one got there 200, the other got -39: 200, wrong after that 0
+; out: each onto the other: one did 200, the other did or got -2: 200, wrong after that 0
+; out: onto itself: one did 200, the other did or got -2: 200, wrong after that 0
+; out: onto one that is being removed: did 200, wrong after that 0
+; out: onto one that is being filled: wrong 0
+; out: a file, two who want it: both got it 0, nobody 0, the other got -2: 200
+; out: new files onto one that is read: renames that failed 0, reads that failed 0, not whole 0, left over 0
+; out: the same with read-only files: renames that failed 0, reads that failed 0, not whole 0, left over 0
+; out: new files onto one that is being removed: renames that failed 0, removes that failed 0, left over 0
+; out: the same with read-only files: renames that failed 0, removes that failed 0, left over 0
+; out: one folder with two ways to write its path 0, whole 1, left over 0
+; out: clean 0
+; exit: 0
+<<"fs.vibe"
+<<"heap.vibe"
+<<"thread.vibe"
+<<"help.vibe"
+
+$$ ROUNDS s64 = 200
+
+; what the two threads do: 0 renames, 1 removes the folder to, 2 writes a file into it
+%Job { what s64, from %Str, to %Str }
+$~ job [2]%Job
+$~ got [2]s64
+$~ go s64 = 0
+$~ ready s64 = 0
+$~ top %Str
+
+@ act (i s64) v {
+  $ j *%Job = &job[i]
+  \xadd(&ready, 1)
+  * \load(&go) == 0 {
+    \pause()
+  }
+  ? j.what == 0 {
+    got[i] = err(rename(j.from, j.to))
+  } : ? j.what == 1 {
+    got[i] = err(rmdir(j.to))
+  } : {
+    got[i] = err(write_file(j.from, "new"))
+  }
+}
+
+; both jobs at the same time
+@ both () v {
+  go = 0
+  ready = 0
+  $ a *%Thread = spawn(@act, 0)
+  $ b *%Thread = spawn(@act, 1)
+  * \load(&ready) < 2 {
+    \24()
+  }
+  \store(&go, 1)
+  join(a)
+  join(b)
+}
+
+@ at (name %Str) %Str {
+  ^ fs_cat(top, name)
+}
+
+; a new top with these folders in it; one that ends with f has a file f in it
+@ fresh (names *%Str, n s64) v {
+  err(rmtree(top))
+  * i 0 n {
+    ? ends(names[i], "f") {
+      err(mkdirp(at(ssub(names[i], 0, names[i].n - 2))))
+      err(write_file(at(names[i]), "x"))
+    } : {
+      err(mkdirp(at(names[i])))
+    }
+  }
+}
+
+@ ends (s %Str, with %Str) b {
+  ^ (s.n >= with.n) && (ssub(s, s.n - with.n, s.n) == with)
+}
+
+; how many names there are in the folder, or -1
+@ count (dir %Str) s64 {
+  ?? ls(dir) {
+    |Ok(l) {
+      ^ l.n
+    }
+    |Err(e) {
+      ^ -1
+    }
+  }
+}
+
+; who of the two got it, when it was one of them alone
+@ winner () s64 {
+  ? (got[0] == 0) && (got[1] != 0) {
+    ^ 0
+  }
+  ? (got[1] == 0) && (got[0] != 0) {
+    ^ 1
+  }
+  ^ -1
+}
+
+@ one_for_two (file b) v {
+  $ mine [2]%Str = ["/m0", "/m1"]
+  $~ twice s64 = 0
+  $~ none s64 = 0
+  $~ gone s64 = 0
+  $~ wrong s64 = 0
+  * k 0 ROUNDS {
+    ? file {
+      $ f [1]%Str = ["/job/f"]
+      fresh(&f[0], 1)
+    } : {
+      $ f [3]%Str = ["/job/f", "/m0", "/m1"]
+      fresh(&f[0], 3)
+    }
+    * i 0 2 {
+      job[i] = %Job{ what: 0, from: at("/job"), to: at(mine[i]) }
+      ? file {
+        job[i].from = at("/job/f")
+      }
+    }
+    both()
+    $ w s64 = winner()
+    twice += s64((got[0] == 0) && (got[1] == 0))
+    none += s64((got[0] != 0) && (got[1] != 0))
+    ? w >= 0 {
+      gone += s64(got[1 - w] == -2)
+      wrong += s64((count(at(mine[w])) != 1) || (count(at(mine[1 - w])) != 0) || (count(top) != 2))
+    }
+  }
+  ? file {
+    \print("a file, two who want it: both got it {}, nobody {}, the other got -2: {}\n", twice, none, gone)
+  } : {
+    \print("one folder, two who want it: both got it {}, nobody {}, the other got -2: {}, wrong after that {}\n", twice, none, gone, wrong)
+  }
+}
+
+@ two_for_one () v {
+  $ from [2]%Str = ["/s0", "/s1"]
+  $ names [3]%Str = ["/s0/f", "/s1/f", "/to"]
+  $~ one s64 = 0
+  $~ full s64 = 0
+  $~ wrong s64 = 0
+  * k 0 ROUNDS {
+    fresh(&names[0], 3)
+    * i 0 2 {
+      job[i] = %Job{ what: 0, from: at(from[i]), to: at("/to") }
+    }
+    both()
+    $ w s64 = winner()
+    ? w >= 0 {
+      one += 1
+      full += s64(got[1 - w] == -39)
+      wrong += s64((count(at("/to")) != 1) || (count(at(from[1 - w])) != 1) || (count(top) != 2))
+    }
+  }
+  \print("two folders onto one: one got there {}, the other got -39: {}, wrong after that {}\n", one, full, wrong)
+}
+
+; x to y and y to x, or x to x twice: whoever is second finds a folder that may be replaced, or none. Where a disk
+; can't replace a folder in one step, it is away for a moment, and then the second one doesn't find it: -2
+@ crossed (y %Str) v {
+  $ names [2]%Str = ["/x", y]
+  $~ did s64 = 0
+  $~ other s64 = 0
+  $~ wrong s64 = 0
+  * k 0 ROUNDS {
+    fresh(&names[0], 2)
+    job[0] = %Job{ what: 0, from: at("/x"), to: at(y) }
+    job[1] = %Job{ what: 0, from: at(y), to: at("/x") }
+    both()
+    did += s64((got[0] == 0) || (got[1] == 0))
+    $ less s64 = min(got[0], got[1])
+    other += s64((less == 0) || (less == -2))
+    wrong += s64(count(top) != 1)
+  }
+  \print("one did {}, the other did or got -2: {}, wrong after that {}\n", did, other, wrong)
+}
+
+@ removed () v {
+  $ names [2]%Str = ["/s/f", "/to"]
+  $~ did s64 = 0
+  $~ wrong s64 = 0
+  * k 0 ROUNDS {
+    fresh(&names[0], 2)
+    job[0] = %Job{ what: 0, from: at("/s"), to: at("/to") }
+    job[1] = %Job{ what: 1, from: "", to: at("/to") }
+    both()
+    did += s64(got[0] == 0)
+    wrong += s64((count(at("/to")) != 1) || (count(top) != 1))
+  }
+  \print("onto one that is being removed: did {}, wrong after that {}\n", did, wrong)
+}
+
+; the file that was written must be somewhere under /to, and the folder is refused, or it is there as well
+@ filled () v {
+  $ names [2]%Str = ["/s/f", "/to"]
+  $~ wrong s64 = 0
+  * k 0 ROUNDS {
+    fresh(&names[0], 2)
+    job[0] = %Job{ what: 0, from: at("/s"), to: at("/to") }
+    job[1] = %Job{ what: 2, from: at("/to/new"), to: "" }
+    both()
+    $~ good b = exists(at("/to/new")) == (got[1] == 0)
+    ? got[0] == 0 {
+      good = good && exists(at("/to/f")) && !exists(at("/s")) && (count(top) == 1)
+    } : {
+      good = good && (got[1] == 0) && exists(at("/s/f")) && !exists(at("/to/f")) && (count(top) == 2)
+    }
+    ? !good {
+      ? wrong == 0 {
+        \print("rename {}, write {}, now {} names, {} in the target\n", got[0], got[1], count(top), count(at("/to")))
+      }
+      wrong += 1
+    }
+  }
+  \print("onto one that is being filled: wrong {}\n", wrong)
+}
+
+$$ SIZE s64 = 20000
+$~ guarded b = 0
+$~ bad_renames s64 = 0
+$~ bad_others s64 = 0
+$~ torn s64 = 0
+$~ writing s64 = 0
+
+; put a new file in the place of /one, again and again; each is full of one letter
+@ replaces (i s64) v {
+  $ mine %Str = at(\fmt("/new{}", i))
+  $ one %Str = at("/one")
+  $ text *u8 = new(SIZE)
+  * k 0 (ROUNDS * 2) {
+    set(text, u8(0x61 + ((k + (i * 13)) % 26)), SIZE)
+    $~ e s64 = err(write_file(mine, %Str{ p: text, n: SIZE }))
+    ? (e == 0) && guarded {
+      e = \90(mine.p, 292)
+    }
+    ? e == 0 {
+      e = err(rename(mine, one))
+    }
+    ? e != 0 {
+      ? \xadd(&bad_renames, 1) == 0 {
+        \print("a rename gives {}\n", e)
+      }
+      err(unlink(mine))
+    }
+  }
+  del(text)
+  \xadd(&writing, -1)
+}
+
+; the errno, or whether /one is not whole: 0 or 1
+@ read_one (buf *u8) s64 {
+  $~ fd s64 = 0
+  ?? open_fd(at("/one"), O_RDONLY, 0) {
+    |Ok(n) {
+      fd = n
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+  $ n s64 = rd(fd, buf, SIZE + 1)
+  fc(fd)
+  $~ i s64 = 0
+  * (i < n) && (buf[i] == buf[0]) {
+    i += 1
+  }
+  ^ s64((n != SIZE) || (i != SIZE))
+}
+
+@ reads (arg s64) v {
+  $ buf *u8 = new(SIZE + 1)
+  $~ on b = 1
+  * on {
+    ; once more after the last rename
+    on = \load(&writing) > 0
+    $ e s64 = read_one(buf)
+    ? e > 0 {
+      torn += 1
+    } : ? e < 0 {
+      ? \xadd(&bad_others, 1) == 0 {
+        \print("a read gives {}\n", e)
+      }
+    }
+    ; Wine puts nothing in the place of a file that is open, so there must be a time when it isn't
+    ? on_wine() {
+      nap(1)
+    }
+  }
+  del(buf)
+}
+
+@ removes (arg s64) v {
+  * \load(&writing) > 0 {
+    $ e s64 = err(unlink(at("/one")))
+    ? (e != 0) && (e != -2) {
+      ? \xadd(&bad_others, 1) == 0 {
+        \print("a remove gives {}\n", e)
+      }
+    }
+  }
+}
+
+@ replaced (third @(s64) v, writers s64, read_only b) v {
+  $ none [1]%Str = ["/one"]
+  fresh(&none[0], 0)
+  err(mkdirp(top))
+  guarded = read_only
+  bad_renames = 0
+  bad_others = 0
+  torn = 0
+  writing = 1
+  replaces(9)                      ; the first one
+  writing = writers
+  $ t *%Thread = spawn(third, 0)
+  $ a *%Thread = spawn(@replaces, 0)
+  ? writers > 1 {
+    join(spawn(@replaces, 1))
+  }
+  join(a)
+  join(t)
+}
+
+@ common () v {
+  ps("new files onto one that is read: ")
+  replaced(@reads, 2, 0)
+  \print("renames that failed {}, reads that failed {}, not whole {}, left over {}\n", bad_renames, bad_others, torn, count(top) - 1)
+  ps("the same with read-only files: ")
+  replaced(@reads, 2, 1)
+  \print("renames that failed {}, reads that failed {}, not whole {}, left over {}\n", bad_renames, bad_others, torn, count(top) - 1)
+  * i 0 2 {
+    ? i == 0 {
+      ps("new files onto one that is being removed: ")
+    } : {
+      ps("the same with read-only files: ")
+    }
+    replaced(@removes, 1, i == 1)
+    \print("renames that failed {}, removes that failed {}, left over {}\n", bad_renames, bad_others, count(top) - s64(exists(at("/one"))))
+  }
+}
+
+; a path that Windows doesn't know for the same one: only the hold on it tells
+@ one_folder () v {
+  $ names [1]%Str = ["/x/f"]
+  fresh(&names[0], 1)
+  $ w *u16 = __w_path(at("/x").p)
+  $ h s64 = __w_hold(w, 0)
+  $ r s64 = __w_rename_over(h, w, w)
+  CloseHandle(h)
+  __w_del(*u8(w))
+  \print("one folder with two ways to write its path {}, whole {}, left over {}\n", r, exists(at("/x/f")), count(top) - 1)
+}
+
+@! () s64 {
+  ?? tmpdir("vibe w22") {
+    |Ok(dir) {
+      top = fs_cat(dir, "/top")
+      one_for_two(0)
+      two_for_one()
+      ps("each onto the other: ")
+      crossed("/y")
+      ps("onto itself: ")
+      crossed("/x")
+      removed()
+      filled()
+      one_for_two(1)
+      common()
+      one_folder()
+      \print("clean {}\n", err(rmtree(dir)))
+      ^ 0
+    }
+    |Err(e) {
+      \print("no temporary folder: {}\n", e)
+    }
+  }
+  ^ 1
+}

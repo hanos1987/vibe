@@ -15,31 +15,86 @@
 ;   http_reply(&c, 200, "OK", hdrs, body)!         a whole response
 ;   http_chunk_head(&c, 200, "OK", hdrs)!, http_chunk(&c, p, n)!, http_chunk_end(&c)!
 ;                                                  a chunked response, sent as it is made
+; Extra headers, with a value that comes from somewhere else:
+;   $~ h %Buf = bnew()                             ; bfree(&h) when done
+;   hdr_add(&h, "X-Name", name)!                   refuses a value that would start a new line
+;   http_reply(&c, 200, "OK", bstr(&h), body)!
+; Never put such a value into the text by hand: "X-Name: " and then "a\r\nSet-Cookie: b" makes
+; two headers, and nothing can tell that from two that were meant.
+;
+; Time. ms is the limit for a whole call, however slowly the bytes come and however many signals do: for
+; http_get, http_post and http_call from the connect to the last byte of the body; for http_req and
+; http_head the head; for body_read and resp_read the call. body_all may take as long as it
+; needs, but ends with Err(-110) when ms pass without another 64 KiB or the end. So for a download that may take long
+; use http_send, http_head and body_all: it works at any size, and a server that sends a byte now and then can't
+; hold the caller. ms 0 is no limit.
+;
+; Size. A head is at most HTTP_HEAD_MAX bytes. body_all stops with Err(-75) at 1 GiB, or at
+; r.body.max if the program sets it before it reads. Memory grows with what has arrived, not
+; with what a Content-Length promises.
+;
+; Memory. What a call returns is on the heap: resp_free(&r), http_free(&h) and req_free(&q) give
+; it back, and del(s.p) the string of body_all. When there is no memory it is Err(-12).
 ;
 ; Bodies are read by Content-Length, by chunked transfer coding, or to the end of the
-; connection. Every response is sent with Connection: close. A malformed message is
-; Err(-71), a body cut short is Err(-5), and Err(0) from conn_line means the
-; connection closed before the message was complete.
+; connection. Every response is sent with Connection: close. A message whose length is in doubt is
+; refused, because its receiver and its sender could disagree on where it ends, and a second
+; message could hide in the first (RFC 9112 11.2). So a malformed message is
+; Err(-71), a body cut short is Err(-5), and Err(0) means the connection closed before the
+; head was complete. Text that can't be sent (a space in a path, a header without a colon) is Err(-22).
+; After a HEAD request a response has no body, whatever its head says: http_call knows that;
+; after your own http_send, don't read the body.
 
 <<"net.vibe"
+<<"heap.vibe"
+
+$$ HTTP_HEAD_MAX s64 = 262144       ; the most bytes in the header lines of a message
+$$ HTTP_BODY_MAX s64 = 1073741824   ; the most bytes body_all reads, unless the program says otherwise
+$$ HTTP_STEP     s64 = 65536        ; body_all's clock starts again when this many bytes have come
 
 ; ---- growable bytes ----------------------------------------------------------------
 ;
-; The buffer grows by doubling and copies into alloc()'d memory, which is not
-; freed (as in sys.vibe). A %Gb starts empty: %Gb{ p: *u8(0), n: 0, cap: 0 }.
+; A %Gb starts empty: %Gb{ p: *u8(0), n: 0, cap: 0 }. When there is no memory for more, cap
+; becomes -1 and what is added after that is dropped, so a writer looks once, at the end (gb_full).
 
 %Gb { p *u8, n s64, cap s64 }
 
-@ gb_add (g *%Gb, p *u8, k s64) v {
+@ gb_new () %Gb {
+  ^ %Gb{ p: *u8(0), n: 0, cap: 0 }
+}
+
+@ gb_full (g *%Gb) b {
+  ^ g.cap < 0
+}
+
+@ gb_free (g *%Gb) v {
+  del(g.p)
+  g' = gb_new()
+}
+
+; room for k more bytes; 0 when there is none
+@ gb_room (g *%Gb, k s64) b {
+  ? g.cap < 0 {
+    ^ 0
+  }
   ? (g.n + k) > g.cap {
-    $ ncap s64 = (((g.n + k) * 2) + 256)
-    $ np *u8 = alloc(ncap)
-    cp(np, g.p, g.n)
+    $ ncap s64 = max(g.n + k, max(g.cap * 2, 256))
+    $ np *u8 = renew(g.p, ncap)
+    ? np == *u8(0) {
+      g.cap = -1
+      ^ 0
+    }
     g.p = np
     g.cap = ncap
   }
-  cp(&g.p[g.n], p, k)
-  g.n += k
+  ^ 1
+}
+
+@ gb_add (g *%Gb, p *u8, k s64) v {
+  ? gb_room(g, k) {
+    cp(&g.p[g.n], p, k)
+    g.n += k
+  }
   ^
 }
 
@@ -50,7 +105,9 @@
 
 ; the decimal digits of n
 @ gb_dec (g *%Gb, n s64) v {
-  gb_str(g, fs_dec(n))
+  $~ d [20]u8
+  $ k s64 = fs_digits(&d[0], n)
+  gb_add(g, &d[0], k)
   ^
 }
 
@@ -76,6 +133,25 @@
   ^
 }
 
+; send what is in g by the deadline until (0: c.ms for each piece), and give its memory back
+@ gb_send (c *%Conn, g *%Gb, until s64) %Res<s64, s64> {
+  ~ gb_free(g)
+  ? gb_full(g) {
+    ^ %Res|Err(NET_ENOMEM)
+  }
+  ^ net_send(c.fd, g.p, g.n, c.ms, until)
+}
+
+; a heap copy of s with a NUL after it, or 0
+@ http_dup (s %Str) *u8 {
+  $ p *u8 = new(s.n + 1)
+  ? p != *u8(0) {
+    cp(p, s.p, s.n)
+    p[s.n] = 0
+  }
+  ^ p
+}
+
 ; ---- headers ------------------------------------------------------------------------
 
 ; the value of header name in head (its lines end in LF), trimmed; n is 0 when absent
@@ -96,47 +172,283 @@
   ^ %Str{ p: *u8(0), n: 0 }
 }
 
+; what each byte may be part of: 1 the text of a line (RFC 9110 5.5: no CR, LF or NUL), 2 a token (5.6.2:
+; letters, digits and ! # $ % & ' * + - . ^ _ ` | ~), 4 a word (no space and no control character)
+$$ HTTP_TEXT  u8 = 1
+$$ HTTP_TOKEN u8 = 2
+$$ HTTP_WORD  u8 = 4
+$ HTTP_CLASS [256]u8 = [
+  0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 7, 5, 7, 7, 7, 7, 7, 5, 5, 7, 7, 5, 7, 7, 5, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 5, 5, 5, 5, 5, 5,
+  5, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 5, 5, 5, 7, 7,
+  7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 5, 7, 5, 7, 1,
+  5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+  5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+  5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+  5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5
+]
+
+; how many of the n bytes at p, from the first, are of that class
+@ http_span (p *u8, n s64, class u8) s64 {
+  $~ i s64 = 0
+  * (i < n) && ((HTTP_CLASS[p[i]] & class) != 0) {
+    i += 1
+  }
+  ^ i
+}
+
+; a token, as a method and a header's name must be
+@ http_token (s %Str) b {
+  ^ (s.n > 0) && (http_span(s.p, s.n, HTTP_TOKEN) == s.n)
+}
+
+; no byte that ends a line or, for some receivers, the text
+@ http_plain (s %Str) b {
+  ^ http_span(s.p, s.n, HTTP_TEXT) == s.n
+}
+
+; not empty, and no space or control character
+@ http_word (s %Str) b {
+  ^ (s.n > 0) && (http_span(s.p, s.n, HTTP_WORD) == s.n)
+}
+
+; header text for http_send or a reply: whole fields ("name: value", a colon right after the name), each ending
+; in CR LF, and no empty line, which would end the head
+@ http_hdrs_ok (h %Str) b {
+  $~ i s64 = 0
+  * i < h.n {
+    $ k s64 = http_span(h.p + i, h.n - i, HTTP_TOKEN)
+    i += k
+    ? (k == 0) || (i == h.n) || (h.p[i] != `:) {
+      ^ 0
+    }
+    i += http_span(h.p + i, h.n - i, HTTP_TEXT)
+    ? ((i + 1) >= h.n) || (h.p[i] != `\r) || (h.p[i + 1] != `\n) {
+      ^ 0
+    }
+    i += 2
+  }
+  ^ 1
+}
+
+; append the header "name: value" and its CR LF to b. Err(-22), and b as it was, when name is no token
+; or value has a CR, LF or NUL in it: the way to use a value that the program didn't write itself
+@ hdr_add (b *%Buf, name %Str, value %Str) %Res<s64, s64> {
+  ? (!http_token(name)) || (!http_plain(value)) {
+    ^ %Res|Err(FS_EINVAL)
+  }
+  $ k s64 = (name.n + value.n) + 4
+  $ want s64 = (b.n + k) + 1
+  ? want > b.cap {
+    $ cap s64 = max(want, max(b.cap * 2, 64))
+    $ p *u8 = renew(b.p, cap)
+    ? p == *u8(0) {
+      ^ %Res|Err(NET_ENOMEM)
+    }
+    b.p = p
+    b.cap = cap
+  }
+  bps(b, name)
+  bps(b, ": ")
+  bps(b, value)
+  bps(b, "\r\n")
+  ^ %Res|Ok(k)
+}
+
 ; ---- bodies -------------------------------------------------------------------------
 
-; how the body of a message is read: from c, by its framing (see http_head)
-%Body { c *%Conn, chunked b, clen s64, left s64, crlf b, done b }
+; how the body of a message is read: from c, by its framing (see http_frame). max is the most body_all
+; reads; tail is set in the lines after the last chunk; bad is the error that ended the body, which every later call gives again
+%Body { c *%Conn, chunked b, clen s64, left s64, crlf b, done b, tail b, max s64, bad s64 }
 
-; the header lines of a message, read up to the blank line, each ending in LF
-@ http_fields (c *%Conn) %Res<%Str, s64> {
-  $~ g %Gb = %Gb{ p: *u8(0), n: 0, cap: 0 }
+; a line of a message, without its CR LF. A receiver may take a lone LF for the end of a line (RFC 9112 2.2),
+; but then it and one that doesn't see different messages; so that is an error here, as are a CR
+; or a NUL inside the line, and a stream that ends in the middle of it is Err(CONN_EOF)
+@ http_line (c *%Conn, until *s64) %Res<%Str, s64> {
+  ; most often the whole line is in the buffer already
+  $ p *u8 = c.buf + c.pos
+  $ have s64 = (c.end - c.pos)
+  $ e s64 = http_span(p, have, HTTP_TEXT)
+  ? ((e + 1) < have) && (p[e] == `\r) && (p[e + 1] == `\n) {
+    c.pos += e + 2
+    ^ %Res|Ok(%Str{ p: p, n: e })
+  }
+  $ l %ConnLine = conn_cut(c, until)!
+  ? l.nl == 0 {
+    ^ %Res|Err(CONN_EOF)
+  }
+  ? (l.nl != 2) || (!http_plain(l.s)) {
+    ^ %Res|Err(NET_EPROTO)
+  }
+  ^ %Res|Ok(l.s)
+}
+
+; what the header lines say about the body: the length or -1, whether it comes in chunks, and whether that is in doubt
+%Framing { clen s64, chunked b, bad b }
+
+; the header lines of a message into g, up to the blank line, each ending in LF, and what they say about the
+; body into f: 0 or the error (1 for CONN_EOF). Space before the colon is an error (RFC 9112 5.1). A line that
+; begins with a space goes on with the one before it (5.2): a client joins them, a server refuses it
+@ http_fields (c *%Conn, g *%Gb, client b, f *%Framing, until *s64) s64 {
+  $~ joined b = 0
+  gb_room(g, min(c.end - c.pos, 1024))
   * 1 {
-    $ ln %Str = conn_line(c)!
+    $~ ln %Str
+    ?? http_line(c, until) {
+      |Ok(x) {
+        ln = x
+      }
+      |Err(e) {
+        ? e == CONN_EOF {
+          ^ 1
+        }
+        ^ e
+      }
+    }
     ? ln.n == 0 {
       *<
     }
-    gb_str(&g, ln)
-    gb_str(&g, "\n")
+    ? ((g.n + ln.n) + 1) > HTTP_HEAD_MAX {
+      ^ NET_EOVER
+    }
+    ? (ln.p[0] == ` ) || (ln.p[0] == `\t) {
+      ? (!client) || (g.n == 0) {
+        ^ NET_EPROTO
+      }
+      joined = 1
+      g.p[(g.n - 1)] = 32
+      ln = strim(ln)
+    } : {
+      $ colon s64 = http_span(ln.p, ln.n, HTTP_TOKEN)
+      ? (colon == 0) || (colon == ln.n) || (ln.p[colon] != `:) {
+        ^ NET_EPROTO
+      }
+      ; the two names that http_framing looks for
+      ? (colon == 14) || (colon == 17) {
+        http_framing(f, ln, colon)
+      }
+    }
+    ? !gb_room(g, ln.n + 1) {
+      ^ NET_ENOMEM
+    }
+    cp(g.p + g.n, ln.p, ln.n)
+    g.n += ln.n + 1
+    g.p[(g.n - 1)] = `\n
   }
-  ^ %Res|Ok(%Str{ p: g.p, n: g.n })
+  ? joined {
+    f' = http_framing_of(%Str{ p: g.p, n: g.n })
+  }
+  ^ 0
 }
 
-; the reader for a body with this head: Content-Length, chunked, or to the close.
-; A status that has no body (1xx, 204, 304) reads as empty. st is 0 for a request,
-; which with no framing has no body at all (it does not wait for the close).
-@ body_of (c *%Conn, head %Str, st s64) %Body {
-  $ te %Str = hdr_get(head, "Transfer-Encoding")
-  $ cl %Str = hdr_get(head, "Content-Length")
-  $ chunked b = sieq(te, "chunked")
-  $~ clen s64 = -1
-  ? cl.n > 0 {
-    clen = sint(cl)
+; the value of a Content-Length: digits only, or the same number more than once with commas between
+; (RFC 9110 8.6). have is the length an earlier line gave, or -1. -1 when it is malformed, too large, or not the same
+@ http_length (v %Str, have s64) s64 {
+  ; the usual case: one number that can't be too large
+  ? (have < 0) && (v.n > 0) && (v.n <= 18) {
+    $~ x s64 = 0
+    $~ i s64 = 0
+    * (i < v.n) && (v.p[i] >= `0) && (v.p[i] <= `9) {
+      x = (x * 10) + s64(v.p[i] - `0)
+      i += 1
+    }
+    ? i == v.n {
+      ^ x
+    }
   }
+  $~ n s64 = have
+  $~ rest %Str = v
+  $~ done b = 0
+  * 1 {
+    $ t %Str = strim(stok(&rest, `,, &done))
+    ? done {
+      ^ n
+    }
+    ? (t.n == 0) || (t.p[0] < `0) || (t.p[0] > `9) {
+      ^ -1
+    }
+    ?? sint_chk(t) {
+      |Ok(x) {
+        ? (n >= 0) && (x != n) {
+          ^ -1
+        }
+        n = x
+      }
+      |Err(e) {
+        ^ -1
+      }
+    }
+  }
+  ^ -1
+}
+
+; what one header line says about the body, if it does. In doubt is: a bad Content-Length, and a transfer coding
+; other than chunked (RFC 9112 6.3)
+@ http_framing (f *%Framing, line %Str, colon s64) v {
+  $ name %Str = ssub(line, 0, colon)
+  ? sieq(name, "Content-Length") {
+    f.clen = http_length(strim(ssub(line, colon + 1, line.n)), f.clen)
+    ? f.clen < 0 {
+      f.bad = 1
+    }
+  } : ? sieq(name, "Transfer-Encoding") {
+    ? f.chunked || (!sieq(strim(ssub(line, colon + 1, line.n)), "chunked")) {
+      f.bad = 1
+    }
+    f.chunked = 1
+  }
+}
+
+; what a whole head says
+@ http_framing_of (head %Str) %Framing {
+  $~ f %Framing = %Framing{ clen: -1, chunked: 0, bad: 0 }
+  $~ rest %Str = head
+  * rest.n > 0 {
+    $~ e s64 = sidx(rest, `\n)
+    ? e < 0 {
+      e = rest.n
+    }
+    $ line %Str = ssub(rest, 0, e)
+    http_framing(&f, line, max(sidx(line, `:), 0))
+    rest = ssub(rest, e + 1, rest.n)
+  }
+  ^ f
+}
+
+; the reader for the body of a message, by RFC 9112 6.3. st is the status, or 0 for a request,
+; which with no framing has no body at all (it does not wait for the close). A status that
+; has no body (1xx, 204, 304) reads as empty, whatever its head says. old is an HTTP/1.0 message.
+; Err(NET_EPROTO) when the length is in doubt, also with both framings at once, or a transfer coding in HTTP/1.0 (6.1)
+@ http_frame (c *%Conn, f %Framing, st s64, old b) %Res<%Body, s64> {
+  $~ b %Body = %Body{ c: c, chunked: f.chunked, clen: f.clen, left: 0, crlf: 0, done: 0, tail: 0, max: HTTP_BODY_MAX, bad: 0 }
   ? ((st > 0) && (st < 200)) || (st == 204) || (st == 304) {
-    clen = 0
+    b.chunked = 0
+    b.clen = 0
+    ^ %Res|Ok(b)
   }
-  ? (st == 0) && (cl.n == 0) && (!chunked) {
-    clen = 0
+  ? f.bad || (f.chunked && (old || (f.clen >= 0))) {
+    ^ %Res|Err(NET_EPROTO)
   }
-  $~ left s64 = 0
-  ? !chunked {
-    left = clen
+  ? f.chunked {
+    ^ %Res|Ok(b)
   }
-  ^ %Body{ c: c, chunked: chunked, clen: clen, left: left, crlf: 0, done: 0 }
+  ? (st == 0) && (b.clen < 0) {
+    b.clen = 0
+  }
+  b.left = b.clen
+  ^ %Res|Ok(b)
+}
+
+; http_frame for a head that is known: if its length is in doubt, reading the body gives the error
+@ body_of (c *%Conn, head %Str, st s64) %Body {
+  ?? http_frame(c, http_framing_of(head), st, 0) {
+    |Ok(b) {
+      ^ b
+    }
+    |Err(e) {
+      ^ %Body{ c: c, chunked: 0, clen: -1, left: 0, crlf: 0, done: 0, tail: 0, max: HTTP_BODY_MAX, bad: e }
+    }
+  }
 }
 
 ; the value of one hex digit, or -1
@@ -153,26 +465,29 @@
   ^ -1
 }
 
-; a chunk size line: hex digits, then optionally ; and an extension. -1 if malformed
+; a chunk size line (RFC 9112 7.1): hex digits, then optionally ; and an extension, which is ignored, with spaces
+; around it. -1 if malformed: nothing before the digits and nothing else after them
 @ hex_size (s %Str) s64 {
   $~ v s64 = 0
-  $~ nd s64 = 0
-  * i 0 s.n {
-    $ c u8 = s.p[i]
-    ? (c == `;) || (c == ` ) || (c == `\t) {
+  $~ i s64 = 0
+  * i < s.n {
+    $ d s64 = hexval(s.p[i])
+    ? d < 0 {
       *<
     }
-    $ d s64 = hexval(c)
-    ? d < 0 {
-      ^ -1
-    }
     v = ((v * 16) + d)
-    nd += 1
     ? v > 4294967296 {
       ^ -1
     }
+    i += 1
   }
-  ? nd == 0 {
+  ? i == 0 {
+    ^ -1
+  }
+  * (i < s.n) && ((s.p[i] == ` ) || (s.p[i] == `\t)) {
+    i += 1
+  }
+  ? (i < s.n) && (s.p[i] != `;) {
     ^ -1
   }
   ^ v
@@ -180,12 +495,40 @@
 
 ; the next bytes of the body into p, at most n: the count, or 0 at the end
 @ body_read (b *%Body, p *u8, n s64) %Res<s64, s64> {
+  $~ until s64 = 0
+  ^ body_next(b, p, n, &until)
+}
+
+; the same by the deadline until'. After a timeout a later call goes on where this one stopped; any other error stays
+@ body_next (b *%Body, p *u8, n s64, until *s64) %Res<s64, s64> {
+  ? b.bad != 0 {
+    ^ %Res|Err(b.bad)
+  }
+  $ r %Res<s64, s64> = body_step(b, p, n, until)
+  ?? r {
+    |Err(e) {
+      ; the stream ended, or a line of it did, before the body did
+      ? e == CONN_EOF {
+        b.bad = EIO
+        ^ %Res|Err(EIO)
+      }
+      ? e != NET_ETIME {
+        b.bad = e
+      }
+    }
+    |Ok(k) {
+    }
+  }
+  ^ r
+}
+
+@ body_step (b *%Body, p *u8, n s64, until *s64) %Res<s64, s64> {
   ? (n <= 0) || b.done {
     ^ %Res|Ok(0)
   }
   ? !b.chunked {
     ? b.clen < 0 {
-      $ k s64 = conn_read(b.c, p, n)!
+      $ k s64 = conn_take(b.c, p, n, until)!
       ? k == 0 {
         b.done = 1
       }
@@ -195,7 +538,7 @@
       b.done = 1
       ^ %Res|Ok(0)
     }
-    $ k s64 = conn_read(b.c, p, min(n, b.left))!
+    $ k s64 = conn_take(b.c, p, min(n, b.left), until)!
     ? k == 0 {
       ^ %Res|Err(EIO)
     }
@@ -203,31 +546,36 @@
     ^ %Res|Ok(k)
   }
   ? b.crlf {
-    $ e %Str = conn_line(b.c)!
+    $ e %Str = http_line(b.c, until)!
     ? e.n != 0 {
       ^ %Res|Err(NET_EPROTO)
     }
     b.crlf = 0
   }
-  ? b.left == 0 {
-    $ sz %Str = conn_line(b.c)!
-    $ size s64 = hex_size(sz)
-    ? size < 0 {
+  ? (b.left == 0) && (!b.tail) {
+    $ sz %Str = http_line(b.c, until)!
+    b.left = hex_size(sz)
+    ? b.left < 0 {
       ^ %Res|Err(NET_EPROTO)
     }
-    ? size == 0 {
-      * 1 {
-        $ t %Str = conn_line(b.c)!
-        ? t.n == 0 {
-          *<
-        }
-      }
-      b.done = 1
-      ^ %Res|Ok(0)
-    }
-    b.left = size
+    b.tail = (b.left == 0)
   }
-  $ k s64 = conn_read(b.c, p, min(n, b.left))!
+  ? b.tail {
+    ; the lines after the last chunk are headers too, and are not kept. left counts their bytes down
+    * 1 {
+      $ t %Str = http_line(b.c, until)!
+      ? t.n == 0 {
+        *<
+      }
+      b.left -= t.n + 2
+      ? b.left < (-HTTP_HEAD_MAX) {
+        ^ %Res|Err(NET_EOVER)
+      }
+    }
+    b.done = 1
+    ^ %Res|Ok(0)
+  }
+  $ k s64 = conn_take(b.c, p, min(n, b.left), until)!
   ? k == 0 {
     ^ %Res|Err(EIO)
   }
@@ -238,16 +586,74 @@
   ^ %Res|Ok(k)
 }
 
-; the whole rest of the body, as a %Str
+; the whole rest of the body, as a %Str: at most b.max bytes, else Err(NET_EOVER); Err(NET_ETIME) when the
+; connection's ms pass without another 64 KiB or the end
 @ body_all (b *%Body) %Res<%Str, s64> {
-  $~ g %Gb = %Gb{ p: *u8(0), n: 0, cap: 0 }
-  $~ part [16384]u8
-  * 1 {
-    $ k s64 = body_read(b, &part[0], 16384)!
-    ? k == 0 {
+  ^ body_by(b, 0)
+}
+
+; the same, but with all of it here by the deadline stop (0: none)
+@ body_by (b *%Body, stop s64) %Res<%Str, s64> {
+  ; a length that is over the limit needs no reading
+  ? (b.bad == 0) && (!b.chunked) && (b.left > b.max) {
+    ^ %Res|Err(NET_EOVER)
+  }
+  $~ g %Gb = gb_new()
+  $~ until s64 = stop
+  $~ step s64 = 0
+  $~ bad s64 = 0
+  * bad == 0 {
+    ; read into the result: 16 KB, or what is left of a known length
+    $~ part s64 = 16384
+    ? (!b.chunked) && (b.clen >= 0) && (b.bad == 0) {
+      ? b.left == 0 {
+        b.done = 1
+        *<
+      }
+      part = min(part, b.left)
+    }
+    ? !gb_room(&g, part) {
+      bad = NET_ENOMEM
       *<
     }
-    gb_add(&g, &part[0], k)
+    ?? body_next(b, g.p + g.n, part, &until) {
+      |Ok(k) {
+        ? k == 0 {
+          *<
+        }
+        ? k > (b.max - g.n) {
+          bad = NET_EOVER
+          *<
+        }
+        g.n += k
+        step += k
+        ? step >= HTTP_STEP {
+          step = 0
+          until = stop
+          ; bytes that never let up are never waited for
+          ? (stop != 0) && (now_ns() >= stop) {
+            bad = NET_ETIME
+          }
+        }
+      }
+      |Err(e) {
+        bad = e
+      }
+    }
+  }
+  ? bad != 0 {
+    gb_free(&g)
+    ^ %Res|Err(bad)
+  }
+  ; a small body doesn't keep a large block, and an empty one none
+  ? g.n == 0 {
+    gb_free(&g)
+  } : ? g.n < (g.cap / 4) {
+    $ p *u8 = http_dup(%Str{ p: g.p, n: g.n })
+    ? p != *u8(0) {
+      del(g.p)
+      g.p = p
+    }
   }
   ^ %Res|Ok(%Str{ p: g.p, n: g.n })
 }
@@ -256,17 +662,34 @@
 
 %Resp { status s64, reason %Str, head %Str, body %Body }
 
-; the request: method, path, Host, Connection: close, Content-Length (unless GET),
-; hdrs (extra lines, each ending in CRLF), and the body
+@ resp_free (r *%Resp) v {
+  del(r.reason.p)
+  del(r.head.p)
+  r.reason = ""
+  r.head = ""
+}
+
+; the request: method, path, Host, Connection: close, Content-Length (unless GET without a body),
+; hdrs (extra lines, each ending in CRLF), and the body. Err(FS_EINVAL), and nothing sent, when the method is no
+; token, the path is empty, the path or the host has a space, a control character or a NUL in it, or hdrs is not whole headers
 @ http_send (c *%Conn, method %Str, host %Str, path %Str, hdrs %Str, body %Str) %Res<s64, s64> {
-  $~ g %Gb = %Gb{ p: *u8(0), n: 0, cap: 0 }
+  ^ http_put(c, method, host, path, hdrs, body, 0)
+}
+
+@ http_put (c *%Conn, method %Str, host %Str, path %Str, hdrs %Str, body %Str, until s64) %Res<s64, s64> {
+  ? (!http_token(method)) || (!http_word(path)) || ((host.n > 0) && (!http_word(host))) || (!http_hdrs_ok(hdrs)) {
+    ^ %Res|Err(FS_EINVAL)
+  }
+  $~ g %Gb = gb_new()
+  gb_room(&g, method.n + path.n + host.n + hdrs.n + body.n + 100)
   gb_str(&g, method)
   gb_str(&g, " ")
   gb_str(&g, path)
   gb_str(&g, " HTTP/1.1\r\nHost: ")
   gb_str(&g, host)
   gb_str(&g, "\r\nConnection: close\r\n")
-  ? !sieq(method, "GET") {
+  ; the body of a GET with no length would be read as the next request
+  ? (!sieq(method, "GET")) || ((body.n > 0) && (hdr_get(hdrs, "Content-Length").n == 0)) {
     gb_str(&g, "Content-Length: ")
     gb_dec(&g, body.n)
     gb_str(&g, "\r\n")
@@ -274,27 +697,81 @@
   gb_str(&g, hdrs)
   gb_str(&g, "\r\n")
   gb_str(&g, body)
-  ^ conn_send(c, g.p, g.n)
+  ^ gb_send(c, &g, until)
 }
 
-; the status line and headers of a response; the body is read from c afterwards
+; the status line and headers of a response; the body is read from c afterwards. Interim responses (1xx,
+; but not 101, which ends HTTP on this connection) are skipped, as RFC 9110 15.2 asks
 @ http_head (c *%Conn) %Res<%Resp, s64> {
-  $ sl %Str = conn_line(c)!
-  ? !sstarts(sl, "HTTP/") {
-    ^ %Res|Err(NET_EPROTO)
+  $~ until s64 = 0
+  ^ http_answer(c, 0, &until)
+}
+
+; the same by the deadline until'; none: the response has no body, because the request was HEAD (RFC 9112 6.3)
+@ http_answer (c *%Conn, none b, until *s64) %Res<%Resp, s64> {
+  * i 0 100 {
+    $ sl %Str = http_line(c, until)!
+    ; HTTP/1.x, a space, three digits, and a space and the reason (RFC 9112 4)
+    ? (sl.n < 12) || (!sstarts(sl, "HTTP/1.")) || (sl.p[8] != ` ) {
+      ^ %Res|Err(NET_EPROTO)
+    }
+    ? (sl.n > 12) && (sl.p[12] != ` ) {
+      ^ %Res|Err(NET_EPROTO)
+    }
+    $~ st s64 = 0
+    * k 9 12 {
+      $ d u8 = sl.p[k]
+      ? (d < `0) || (d > `9) {
+        ^ %Res|Err(NET_EPROTO)
+      }
+      st = (st * 10) + s64(d - `0)
+    }
+    ? (st < 100) || (st > 599) {
+      ^ %Res|Err(NET_EPROTO)
+    }
+    $ old b = (sl.p[7] == `0)
+    $~ r %Resp
+    r.status = st
+    $ rv %Str = ssub(sl, 13, sl.n)
+    r.reason = %Str{ p: http_dup(rv), n: rv.n }
+    ? r.reason.p == *u8(0) {
+      ^ %Res|Err(NET_ENOMEM)
+    }
+    $~ g %Gb = gb_new()
+    $~ f %Framing = %Framing{ clen: -1, chunked: 0, bad: 0 }
+    $~ e s64 = http_fields(c, &g, 1, &f, until)
+    r.head = %Str{ p: g.p, n: g.n }
+    ? e == 0 {
+      $~ as s64 = st
+      ? none {
+        as = 204
+      }
+      ?? http_frame(c, f, as, old) {
+        |Ok(b) {
+          r.body = b
+          ? (st >= 200) || (st == 101) {
+            ^ %Res|Ok(r)
+          }
+        }
+        |Err(x) {
+          e = x
+        }
+      }
+    }
+    resp_free(&r)
+    ? e != 0 {
+      ^ http_failed(e)
+    }
   }
-  $ sp s64 = sidx(sl, ` )
-  ? (sp < 0) || ((sl.n - sp) < 4) {
-    ^ %Res|Err(NET_EPROTO)
+  ^ %Res|Err(NET_EPROTO)
+}
+
+; http_fields' error as a %Res
+@ http_failed<T> (e s64) %Res<T, s64> {
+  ? e > 0 {
+    ^ %Res|Err(CONN_EOF)
   }
-  $ st s64 = sint(ssub(sl, (sp + 1), (sp + 4)))
-  ? (st < 100) || (st > 599) {
-    ^ %Res|Err(NET_EPROTO)
-  }
-  $ rv %Str = ssub(sl, (sp + 5), sl.n)
-  $ reason %Str = fs_dupn(rv.p, rv.n)
-  $ head %Str = http_fields(c)!
-  ^ %Res|Ok(%Resp{ status: st, reason: reason, head: head, body: body_of(c, head, st) })
+  ^ %Res|Err(e)
 }
 
 ; the next part of the body into p, at most n bytes; 0 at the end
@@ -304,13 +781,30 @@
 
 %Http { status s64, head %Str, body %Str }
 
+@ http_free (h *%Http) v {
+  del(h.head.p)
+  del(h.body.p)
+  h.head = ""
+  h.body = ""
+}
+
 @ http_call (method %Str, host %Str, port s64, path %Str, hdrs %Str, body %Str, ms s64) %Res<%Http, s64> {
-  $~ c %Conn = conn_dial(host, port, ms)!
+  $~ until s64 = net_until(ms)
+  $ fd s64 = net_dial(host, port, ms, &until)!
+  $~ c %Conn = conn_open(fd, ms)!
   ~ conn_close(&c)
-  $ sent s64 = http_send(&c, method, host, path, hdrs, body)!
-  $~ r %Resp = http_head(&c)!
-  $ all %Str = body_all(&r.body)!
-  ^ %Res|Ok(%Http{ status: r.status, head: r.head, body: all })
+  http_put(&c, method, host, path, hdrs, body, until)!
+  $~ r %Resp = http_answer(&c, method == "HEAD", &until)!
+  ?? body_by(&r.body, until) {
+    |Ok(all) {
+      del(r.reason.p)
+      ^ %Res|Ok(%Http{ status: r.status, head: r.head, body: all })
+    }
+    |Err(e) {
+      resp_free(&r)
+      ^ %Res|Err(e)
+    }
+  }
 }
 
 @ http_get (host %Str, port s64, path %Str, ms s64) %Res<%Http, s64> {
@@ -325,29 +819,71 @@
 
 %Req { method %Str, path %Str, head %Str, body %Body }
 
+@ req_free (q *%Req) v {
+  del(q.method.p)
+  del(q.path.p)
+  del(q.head.p)
+  q.method = ""
+  q.path = ""
+  q.head = ""
+}
+
 ; the request line, the headers and the body reader. The method and path are copied,
-; so they stay valid after the next read.
+; so they stay valid after the next read. The request line is a token, the path and the version with one
+; space between them (RFC 9112 3); anything else is Err(NET_EPROTO), to be answered with 400
 @ http_req (c *%Conn) %Res<%Req, s64> {
-  $ rl %Str = conn_line(c)!
-  $ sp1 s64 = sidx(rl, ` )
-  ? sp1 <= 0 {
+  $~ until s64 = 0
+  $ rl %Str = http_line(c, &until)!
+  $ sp1 s64 = max(sidx(rl, ` ), 0)
+  $ rest %Str = ssub(rl, sp1 + 1, rl.n)
+  $ sp2 s64 = max(sidx(rest, ` ), 0)
+  $ method %Str = ssub(rl, 0, sp1)
+  $ path %Str = ssub(rest, 0, sp2)
+  $ ver %Str = ssub(rest, sp2 + 1, rest.n)
+  ? (!http_token(method)) || (!http_word(path)) || (ver.n != 8) || (!sstarts(ver, "HTTP/1.")) {
     ^ %Res|Err(NET_EPROTO)
   }
-  $ rest %Str = ssub(rl, (sp1 + 1), rl.n)
-  $ sp2 s64 = sidx(rest, ` )
-  ? sp2 <= 0 {
+  ? (ver.p[7] < `0) || (ver.p[7] > `9) {
     ^ %Res|Err(NET_EPROTO)
   }
-  $ method %Str = fs_dupn(rl.p, sp1)
-  $ path %Str = fs_dupn(rest.p, sp2)
-  $ head %Str = http_fields(c)!
-  ^ %Res|Ok(%Req{ method: method, path: path, head: head, body: body_of(c, head, 0) })
+  $ old b = (ver.p[7] == `0)
+  $~ q %Req
+  q.method = %Str{ p: http_dup(method), n: method.n }
+  q.path = %Str{ p: http_dup(path), n: path.n }
+  $~ e s64 = 0
+  ? (q.method.p == *u8(0)) || (q.path.p == *u8(0)) {
+    e = NET_ENOMEM
+  }
+  $~ g %Gb = gb_new()
+  $~ f %Framing = %Framing{ clen: -1, chunked: 0, bad: 0 }
+  ? e == 0 {
+    e = http_fields(c, &g, 0, &f, &until)
+  }
+  q.head = %Str{ p: g.p, n: g.n }
+  ? e == 0 {
+    ?? http_frame(c, f, 0, old) {
+      |Ok(b) {
+        q.body = b
+        ^ %Res|Ok(q)
+      }
+      |Err(x) {
+        e = x
+      }
+    }
+  }
+  req_free(&q)
+  ^ http_failed(e)
 }
 
 ; the status line and headers, with the framing line (Content-Length or
-; Transfer-Encoding) and any extra header lines, each ending in CRLF
+; Transfer-Encoding) and any extra header lines, each ending in CRLF. Err(FS_EINVAL), and nothing sent, when hdrs is not
+; whole headers, the reason has a line end in it, or the status is not three digits
 @ http_head_out (c *%Conn, st s64, reason %Str, framing %Str, hdrs %Str) %Res<s64, s64> {
-  $~ g %Gb = %Gb{ p: *u8(0), n: 0, cap: 0 }
+  ? (st < 100) || (st > 999) || (!http_plain(reason)) || (!http_hdrs_ok(hdrs)) {
+    ^ %Res|Err(FS_EINVAL)
+  }
+  $~ g %Gb = gb_new()
+  gb_room(&g, reason.n + framing.n + hdrs.n + 50)
   gb_str(&g, "HTTP/1.1 ")
   gb_dec(&g, st)
   gb_str(&g, " ")
@@ -356,16 +892,19 @@
   gb_str(&g, framing)
   gb_str(&g, hdrs)
   gb_str(&g, "\r\n")
-  ^ conn_send(c, g.p, g.n)
+  ^ gb_send(c, &g, 0)
 }
 
 ; a whole response with its Content-Length
 @ http_reply (c *%Conn, st s64, reason %Str, hdrs %Str, body %Str) %Res<s64, s64> {
-  $~ g %Gb = %Gb{ p: *u8(0), n: 0, cap: 0 }
-  gb_str(&g, "Content-Length: ")
-  gb_dec(&g, body.n)
-  gb_str(&g, "\r\n")
-  $ sent s64 = http_head_out(c, st, reason, %Str{ p: g.p, n: g.n }, hdrs)!
+  $~ line [48]u8
+  $ name %Str = "Content-Length: "
+  cp(&line[0], name.p, name.n)
+  $~ n s64 = name.n
+  n += fs_digits(&line[n], body.n)
+  line[n] = `\r
+  line[(n + 1)] = `\n
+  http_head_out(c, st, reason, %Str{ p: &line[0], n: n + 2 }, hdrs)!
   ^ conn_send(c, body.p, body.n)
 }
 
@@ -379,12 +918,13 @@
   ? n <= 0 {
     ^ %Res|Ok(0)
   }
-  $~ g %Gb = %Gb{ p: *u8(0), n: 0, cap: 0 }
+  $~ g %Gb = gb_new()
+  gb_room(&g, n + 20)
   gb_hex(&g, n)
   gb_str(&g, "\r\n")
   gb_add(&g, p, n)
   gb_str(&g, "\r\n")
-  ^ conn_send(c, g.p, g.n)
+  ^ gb_send(c, &g, 0)
 }
 
 ; the last chunk, which ends a chunked response

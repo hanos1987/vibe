@@ -97,6 +97,9 @@
 ; out: ok pipe2
 ; out: ok pipe2_nonblock
 ; out: ok dup2
+; out: ok dup2_same
+; out: ok dup2_same_open
+; out: ok dup2_same_closed
 ; out: ok cloexec
 ; out: ok mmap
 ; out: ok mmap_zero
@@ -119,6 +122,7 @@
 ; out: ok mmap_file
 ; out: ok mmap_file_text
 ; out: ok munmap_file
+; out: ok mmap_file_bad_place
 ; out: ok mmap_no_access
 ; out: ok munmap_no_access
 ; out: ok munmap_once
@@ -163,8 +167,111 @@
 ; out: ok limit_files
 ; out: ok limit_memory_taken
 ; out: ok limit_bad
-; out: ok pidfd_open
+; out: ok limit_memory
 ; out: ok no_such_call
+; out: ok getfl
+; out: ok setfl
+; out: ok setfl_changed
+; out: ok getfd
+; out: ok setfd
+; out: ok setfd_changed
+; out: ok dup_from_50
+; out: ok dup_from_50_cloexec
+; out: ok fcntl_closed
+; out: ok fcntl_unknown
+; out: ok pwrite
+; out: ok pread
+; out: ok pread_bytes
+; out: ok pread_same_place
+; out: ok pread_pipe
+; out: ok busy_calls_sum
+; out: ok busy_calls
+; out: ok close_range
+; out: ok close_range_closed
+; out: ok close_range_bad
+; out: ok socketpair
+; out: ok socketpair_empty
+; out: ok socketpair_read
+; out: ok socketpair_cloexec
+; out: ok socketpair_broken
+; out: ok sigaction
+; out: ok signal_came
+; out: ok signal_number
+; out: ok sigaction_old
+; out: ok sigaction_old_same
+; out: ok signal_from
+; out: ok signal_ignored
+; out: ok signal_ignored_no_call
+; out: ok sigaction_kill
+; out: ok plain_handler_came
+; out: ok plain_handler_number
+; out: ok plain_handler_flags
+; out: ok plain_handler_same
+; out: ok info_handler_was
+; out: ok info_handler_flags
+; out: ok plain_again_was
+; out: ok handler_in_child
+; out: ok handler_not_from_child
+; out: ok ignored_flags
+; out: ok default_flags
+; out: ok kill_refused
+; out: ok once_flags
+; out: ok once_then_ends
+; out: ok timer_ends_read
+; out: ok timer_ends_sleep
+; out: ok sleep_left
+; out: ok timer_ends_sleep_until
+; out: ok timer_restarts_read
+; out: ok timer_came
+; out: ok sleep_until
+; out: ok sleep_until_time
+; out: ok alarm
+; out: ok timer_create
+; out: ok timer_settime
+; out: ok timer_ends_sleep_once
+; out: ok timer_only_once
+; out: ok timer_again_and_again
+; out: ok timer_stop
+; out: ok timer_old
+; out: ok timer_stopped
+; out: ok timer_not_for_children
+; out: ok timer_delete
+; out: ok timer_delete_twice
+; out: ok tgkill
+; out: ok tgkill_came
+; out: ok tgkill_nobody
+; out: ok tgkill_ended
+; out: ok getrusage
+; out: ok getrusage_peak
+; out: ok getrusage_micros
+; out: ok prlimit
+; out: ok prlimit_old
+; out: ok prlimit_was
+; out: ok exec_self
+; out: ok pidfd_nobody
+; out: ok pidfd_bad
+; out: ok pidfd_open
+; out: ok pidfd_not_for_children
+; out: ok pidfd_child_runs
+; out: ok pidfd_time_limit
+; out: ok pidfd_time_kept
+; out: ok pidfd_only_pipe
+; out: ok pidfd_ended
+; out: ok pidfd_stays_ready
+; out: ok pidfd_and_pipe
+; out: ok pidfd_code
+; out: ok pidfd_ready_after_wait
+; out: ok pidfd_wakes_poll
+; out: ok pidfd_killed
+; out: ok pidfd_ended_before
+; out: ok pidfd_ended_before_ready
+; out: ok pidfd_ended_before_code
+; out: ok pidfd_waited_for
+; out: ok pidfd_400_children
+; out: ok pidfd_none_left
+; out: ok run_400_children
+; out: ok run_none_left
+; out: ok no_child_left
 ; out: ok run_code
 ; out: ok run_out
 ; out: ok run_err
@@ -516,6 +623,9 @@ $~ low [64]u8
   eq("pipe2", \293(&p[0], O_CLOEXEC | 2048), 0)
   eq("pipe2_nonblock", \0(s64(p[0]), &b[0], 16), -11)
   eq("dup2", \33(s64(p[1]), 60), 60)
+  eq("dup2_same", \33(60, 60), 60)
+  eq("dup2_same_open", \1(60, "x".p, 1), 1)
+  eq("dup2_same_closed", \33(61, 61), -9)
   ; the same program, started as a child, looks which of the three it has (see main)
   $~ av [5]%Str
   av[0] = exe
@@ -607,6 +717,7 @@ $~ low [64]u8
     ck("mmap_file_text", beq(*u8(f), "mapped file".p, 11), 0)
     eq("munmap_file", \11(f, 11), 0)
   }
+  eq("mmap_file_bad_place", \9(0, 11, 1, 2, fd, 1), -22)
   $ closed s64 = \9(0, 4096, 0, 34, -1, 0)
   ck("mmap_no_access", closed > 0, closed)
   eq("munmap_no_access", \11(closed, 4096), 0)
@@ -664,7 +775,7 @@ $~ low [64]u8
   ^ s64(st)
 }
 
-; a child under a limit: 0 writes on and on to a file, 1 counts for ever, 2 opens files
+; a child under a limit: 0 writes on and on to a file, 1 counts for ever, 2 opens files, 3 asks for memory
 @ limited (what s64, most s64, work s64) s64 {
   $ kid s64 = fork()
   ? kid == 0 {
@@ -684,8 +795,13 @@ $~ low [64]u8
       }
     } : ? work == 1 {
       $ t s64 = now_ns()
-      * (now_ns() - t) < 8000000000 {
+      * (now_ns() - t) < 60000000000 {
         n += 1
+      }
+    } : ? work == 3 {
+      ; a tenth of the limit is there, twice the limit is not
+      ? (\9(0, most / 10, 3, 34, -1, 0) > 0) && (\9(0, most * 2, 3, 34, -1, 0) == -12) {
+        ex(42)
       }
     } : {
       * n < 100 {
@@ -786,16 +902,516 @@ $~ low [64]u8
   eq("limit_files", limited(7, 20, 2), 42)
   eq("limit_memory_taken", limited(9, 1 << 40, 2), 0)
   eq("limit_bad", \160(77, &b[0]), -22)
-  eq("pidfd_open", \434(99999999, 0), nopid())
+  eq("limit_memory", limited(9, 1 << 30, 3), 42)
   eq("no_such_call", \9999(0), -38)
 }
 
-; macOS has no pidfd_open at all; Linux looks for the process
-@ nopid () s64 {
-  ? MAC {
-    ^ -38
+; ---- more calls: flags of a file, parts of a file, signals, timers, limits ---------------------------
+
+$~ seen s64 = 0                  ; signals that came, and the number of the last one
+$~ seen_sig s64 = 0
+$~ seen_from s64 = 0             ; who sent it, for a handler with SA_SIGINFO
+
+@ on_seen (sig s64) v {
+  seen += 1
+  seen_sig = sig
+}
+
+@ on_info (sig s64, info *s32, context *u8) v {
+  seen_sig = sig
+  seen_from = s64(info[4])
+}
+
+%Act { h @(s64) v, flags s64, back *u8, mask u64 }
+%ActInfo { h @(s64, *s32, *u8) v, flags s64, back *u8, mask u64 }
+%ActPlain { h s64, flags s64, back *u8, mask u64 }
+
+; where a handler returns to on Linux: mov rax, 15; syscall. A Mac doesn't look at it.
+@ back () *u8 {
+  $ p *u8 = mm(4096)
+  $~ code [9]u8 = [0x48, 0xc7, 0xc0, 0x0f, 0, 0, 0, 0x0f, 0x05]
+  cp(p, &code[0], 9)
+  \10(p, 4096, 5)
+  ^ p
+}
+
+; from now on SIGALRM comes every ms, for the whole process; 0 ends it
+@ ticks (ms s64) v {
+  $~ t [4]s64 = [0, ms * 1000, 0, ms * 1000]
+  \38(0, &t[0], 0)
+}
+
+; what \13 says of a signal now. SA_RESTORER, 0x04000000, is Linux's own and not counted.
+$~ act_now %ActPlain
+
+@ act_flags (sig s64) s64 {
+  \13(sig, 0, &act_now, 8)
+  ^ act_now.flags & ~0x04000000
+}
+
+; the flags of a handler come back as they were given, whatever the layer adds for itself: with and
+; without SA_SIGINFO (4), after a failure, in a child, and after SA_RESETHAND (0x80000000)
+@ t_actions () v {
+  $ rt *u8 = back()
+  $~ a %Act = %Act{ h: @on_seen, flags: 0x54000000, back: rt, mask: 0 }
+  seen = 0
+  seen_sig = 0
+  \13(12, &a, 0, 8)
+  \62(pid(), 12)
+  eq("plain_handler_came", seen, 1)
+  eq("plain_handler_number", seen_sig, 12)
+  eq("plain_handler_flags", act_flags(12), 0x50000000)
+  eq("plain_handler_same", s64(act_now.h == s64(@on_seen)), 1)
+  $~ ai %ActInfo = %ActInfo{ h: @on_info, flags: 0x04000004, back: rt, mask: 0 }
+  $~ was %ActPlain
+  \13(12, &ai, &was, 8)
+  eq("info_handler_was", was.flags & ~0x04000000, 0x50000000)
+  eq("info_handler_flags", act_flags(12), 4)
+  \13(12, &a, &was, 8)
+  eq("plain_again_was", was.flags & ~0x04000000, 4)
+  $ k s64 = fork()
+  ? k == 0 {
+    seen = 0
+    \62(pid(), 12)
+    $ kept s64 = s64(act_flags(12) == 0x50000000)
+    \13(12, &ai, 0, 8)
+    ex(seen + (2 * kept) + (4 * s64(act_flags(12) == 4)))
   }
-  ^ -3
+  eq("handler_in_child", reaped(k), 7)
+  eq("handler_not_from_child", act_flags(12), 0x50000000)
+
+  ; 1 and 0 as handlers have flags too
+  $~ plain %ActPlain = %ActPlain{ h: 1, flags: 0x04000004, back: rt, mask: 0 }
+  \13(12, &plain, 0, 8)
+  eq("ignored_flags", act_flags(12), 4)
+  plain.h = 0
+  plain.flags = 0x04000000
+  \13(12, &plain, 0, 8)
+  eq("default_flags", act_flags(12), 0)
+
+  ; nothing can be set for SIGKILL
+  eq("kill_refused", \13(9, &ai, 0, 8), -22)
+
+  ; once: the handler runs, with its info, and then the signal ends the program
+  ai.flags = 0x84000004
+  seen_from = 0
+  \13(12, &ai, 0, 8)
+  eq("once_flags", act_flags(12), 0x80000004)
+  $ o s64 = fork()
+  ? o == 0 {
+    \62(pid(), 12)
+    ? (seen_from != pid()) || (act_flags(12) != 0x80000004) || (act_now.h != 0) {
+      ex(1)
+    }
+    \62(pid(), 12)
+    ex(2)
+  }
+  eq("once_then_ends", reaped(o), 1012)
+  \13(12, &plain, 0, 8)
+}
+
+@ t_calls () v {
+  $~ b [64]u8
+  $ rt *u8 = back()
+
+  $ fd s64 = \2(at("c.txt"), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 384)
+  eq("getfl", \72(fd, 3, 0) & 0x0C03, 1024 | 2)
+  eq("setfl", \72(fd, 4, 2048), 0)
+  eq("setfl_changed", \72(fd, 3, 0) & 0x0C03, 2048 | 2)
+  \72(fd, 4, 0)
+  eq("getfd", \72(fd, 1, 0), 1)
+  eq("setfd", \72(fd, 2, 0), 0)
+  eq("setfd_changed", \72(fd, 1, 0), 0)
+  $ up s64 = \72(fd, 1030, 50)
+  eq("dup_from_50", up, 50)
+  eq("dup_from_50_cloexec", \72(up, 1, 0), 1)
+  eq("fcntl_closed", \72(63, 3, 0), -9)
+  eq("fcntl_unknown", \72(fd, 9999, 0), -22)
+  eq("pwrite", \18(fd, "abcdef".p, 6, 2), 6)
+  eq("pread", \17(fd, &b[0], 64, 4), 4)
+  ck("pread_bytes", beq(&b[0], "cdef".p, 4), s64(b[0]))
+  eq("pread_same_place", \8(fd, 0, 1), 0)
+  eq("pread_pipe", part_of_pipe(), -29)
+  eq("busy_calls", busy_calls(fd, &b[0], 96), 1203)
+  \32(fd)
+  eq("close_range", \436(50, 60, 0), 0)
+  eq("close_range_closed", \72(50, 1, 0), -9)
+  eq("close_range_bad", \436(60, 50, 0), -22)
+
+  $~ sp [2]s32
+  eq("socketpair", \53(1, 1 | 2048 | O_CLOEXEC, 0, &sp[0]), 0)
+  eq("socketpair_empty", \0(s64(sp[0]), &b[0], 8), -11)
+  \1(s64(sp[1]), "pair".p, 4)
+  eq("socketpair_read", \0(s64(sp[0]), &b[0], 8), 4)
+  eq("socketpair_cloexec", \72(s64(sp[0]), 1, 0), 1)
+  \3(s64(sp[0]))
+  eq("socketpair_broken", \44(s64(sp[1]), "x".p, 1, 0x4000, 0, 0), -32)
+  \3(s64(sp[1]))
+  \3(fd)
+
+  ; SIGUSR1 is 10 on Linux and 30 on a Mac
+  $~ a %Act = %Act{ h: @on_seen, flags: 0x04000000, back: rt, mask: 0 }
+  $~ was %ActPlain
+  eq("sigaction", \13(10, &a, 0, 8), 0)
+  \62(pid(), 10)
+  eq("signal_came", seen, 1)
+  eq("signal_number", seen_sig, 10)
+  $~ ai %ActInfo = %ActInfo{ h: @on_info, flags: 0x04000004, back: rt, mask: 0 }
+  eq("sigaction_old", \13(10, &ai, &was, 8), 0)
+  eq("sigaction_old_same", s64(was.h == s64(@on_seen)), 1)
+  \62(pid(), 10)
+  eq("signal_from", seen_from, pid())
+  $~ plain %ActPlain = %ActPlain{ h: 1, flags: 0x04000000, back: rt, mask: 0 }
+  eq("signal_ignored", \13(10, &plain, 0, 8), 0)
+  \62(pid(), 10)
+  eq("signal_ignored_no_call", seen, 1)
+  plain.h = 0
+  \13(10, &plain, 0, 8)
+  eq("sigaction_kill", \13(9, &a, 0, 8), -22)
+  t_actions()
+
+  ; a timer every 5 ms: a call that waits comes back with EINTR, or goes on with SA_RESTART
+  seen = 0
+  $~ pf [2]s32
+  \13(14, &a, 0, 8)
+  \293(&pf[0], O_CLOEXEC)
+  ticks(5)
+  eq("timer_ends_read", \0(s64(pf[0]), &b[0], 1), -4)
+  $~ t %TSpec = %TSpec{ sec: 5, nsec: 0 }
+  $~ left %TSpec
+  eq("timer_ends_sleep", \35(&t, &left), -4)
+  ; all 5 s are left when the timer came at once, and less than 4 on a busy computer
+  $ unslept s64 = (left.sec * 1000000000) + left.nsec
+  ck("sleep_left", (unslept > 1000000000) && (unslept <= 5000000000), unslept)
+  \228(1, &t)
+  t.sec += 5
+  eq("timer_ends_sleep_until", \230(1, 1, &t, 0), -4)
+  a.flags = 0x14000000
+  \13(14, &a, 0, 8)
+  $ k s64 = fork()
+  ? k == 0 {
+    nap(500)      ; long enough for three ticks on a busy computer, too
+    \1(s64(pf[1]), "z".p, 1)
+    ex(0)
+  }
+  seen = 0
+  eq("timer_restarts_read", \0(s64(pf[0]), &b[0], 1), 1)
+  ck("timer_came", seen > 2, seen)
+  ticks(0)
+  reaped(k)
+  \3(s64(pf[0]))
+  \3(s64(pf[1]))
+  \228(1, &t)
+  t.nsec += 30000000
+  ? t.nsec > 999999999 {
+    t.nsec -= 1000000000
+    t.sec += 1
+  }
+  $ t0 s64 = now_ns()
+  eq("sleep_until", \230(1, 1, &t, 0), 0)
+  $ slept s64 = now_ns() - t0
+  ck("sleep_until_time", (slept > 20000000) && (slept < 2000000000), slept)
+  plain.h = 0
+  \13(14, &plain, 0, 8)
+  $ late s64 = fork()
+  ? late == 0 {
+    \37(1)
+    nap(20000)
+    ex(0)
+  }
+  eq("alarm", reaped(late), 1014)
+
+  ; timers of one thread, and a signal for one thread
+  $~ ev [8]s64
+  $ e *s32 = *s32(&ev[0])
+  e[2] = 10
+  e[3] = 4
+  e[4] = s32(\186())
+  $~ id s64 = 0
+  a.flags = 0x04000000
+  \13(10, &a, 0, 8)
+  eq("timer_create", \222(1, &ev[0], &id), 0)
+  $~ once [4]s64 = [0, 0, 0, 20000000]
+  seen = 0
+  eq("timer_settime", \223(id, 0, &once[0], 0), 0)
+  t.sec = 5
+  t.nsec = 0
+  eq("timer_ends_sleep_once", \35(&t, 0), -4)
+  nap(60)
+  eq("timer_only_once", seen, 1)
+  once[1] = 10000000
+  \223(id, 0, &once[0], 0)
+  \35(&t, 0)
+  \35(&t, 0)
+  eq("timer_again_and_again", s64(seen >= 3), 1)
+  $~ off [4]s64
+  $~ rest [4]s64
+  eq("timer_stop", \223(id, 0, &off[0], &rest[0]), 0)
+  ck("timer_old", (rest[1] == 10000000) && (rest[3] > 0) && (rest[3] <= 10000000), rest[3])
+  nap(20)
+  seen = 0
+  nap(40)
+  eq("timer_stopped", seen, 0)
+  \223(id, 0, &once[0], 0)
+  $ young s64 = fork()
+  ? young == 0 {
+    ; a child has no timers of its parent, and can make its own
+    seen = 0
+    nap(50)
+    $ kept s64 = seen
+    e[4] = s32(\186())
+    \222(1, &ev[0], &id)
+    \223(id, 0, &once[0], 0)
+    \35(&t, 0)
+    ex(1 + (2 * s64(seen > 0)) + kept)
+  }
+  eq("timer_not_for_children", reaped(young), 3)
+  eq("timer_delete", \226(id), 0)
+  eq("timer_delete_twice", \226(id), -22)
+  nap(20)
+  seen = 0
+  $ here s64 = \186()
+  eq("tgkill", \234(pid(), here, 10), 0)
+  eq("tgkill_came", seen, 1)
+  eq("tgkill_nobody", \234(pid(), 99999999, 10), -3)
+  join(spawn(@told_number, 0))
+  nap(20)
+  eq("tgkill_ended", \234(pid(), its_number, 10), -3)
+  \13(10, &plain, 0, 8)
+
+  $~ use [18]s64
+  eq("getrusage", \98(0, &use[0]), 0)
+  ck("getrusage_peak", (use[4] > 100) && (use[4] < 100000000), use[4])
+  ck("getrusage_micros", (use[1] >= 0) && (use[1] < 1000000), use[1])
+  $~ l [2]s64
+  $~ m [2]s64
+  \302(0, 7, 0, &l[0])
+  m[0] = 77
+  m[1] = l[1]
+  eq("prlimit", \302(0, 7, &m[0], 0), 0)
+  eq("prlimit_old", \302(0, 7, &l[0], &m[0]), 0)
+  eq("prlimit_was", m[0], 77)
+  $ again s64 = fork()
+  ? again == 0 {
+    ; it looks which of 90, 1 and 91 are open there: only the second
+    $~ av [6]*u8 = ["x".p, "holds".p, "90".p, "1".p, "91".p, *u8(0)]
+    $~ no_env [1]*u8 = [*u8(0)]
+    exec("/proc/self/exe".p, &av[0], &no_env[0])
+    ex(99)
+  }
+  eq("exec_self", reaped(again), 2)
+}
+
+$~ its_number s64 = 0
+
+@ told_number (x s64) v {
+  its_number = \186()
+}
+
+; more values than registers live across three calls in a loop, and all of them come out right: the
+; loop of t119, with an ordinary file in place of one in memory
+@ busy_calls (fd s64, p *u8, rounds s64) s64 {
+  $~ a s64 = 1
+  $~ b2 s64 = 2
+  $~ c s64 = 3
+  $~ d s64 = 4
+  $~ e s64 = 5
+  $~ f1 s64 = 6
+  $~ g s64 = 7
+  $~ h s64 = 8
+  $~ j s64 = 9
+  $~ k s64 = 10
+  $~ l s64 = 11
+  $~ m s64 = 12
+  $~ sum s64 = 0
+  * i 0 rounds {
+    $ w s64 = \18(fd, p, 3, i)
+    $ r s64 = \17(fd, p, w, i)
+    $ z s64 = \8(fd, i, 0)
+    a += b2 & 1
+    b2 += c & 1
+    c += d & 1
+    d += e & 1
+    e += f1 & 1
+    f1 += g & 1
+    g += h & 1
+    h += j & 1
+    j += k & 1
+    k += l & 1
+    l += m & 1
+    m += a & 1
+    sum += w + r + (z - i)
+  }
+  eq("busy_calls_sum", sum, 6 * rounds)
+  ^ a + b2 + c + d + e + f1 + g + h + j + k + l + m + sum
+}
+
+; reading at a place of a pipe, which has none
+@ part_of_pipe () s64 {
+  $~ p [2]s32
+  $~ b [4]u8
+  \293(&p[0], O_CLOEXEC)
+  $ r s64 = \17(s64(p[0]), &b[0], 1, 0)
+  \3(s64(p[0]))
+  \3(s64(p[1]))
+  ^ r
+}
+
+
+; ---- the end of a child, as a file -----------------------------------------------------------------
+
+; poll on up to two files: which of them are ready, a bit for each, or the errno
+@ ready (a s64, b s64, ms s64) s64 {
+  $~ pf [2]%PollFd
+  pf[0] = %PollFd{ fd: s32(a), ev: s16(POLLIN), rev: s16(0) }
+  pf[1] = %PollFd{ fd: s32(b), ev: s16(POLLIN), rev: s16(0) }
+  $ r s64 = \7(&pf[0], 2, ms)
+  ? r < 0 {
+    ^ r
+  }
+  ^ s64(pf[0].rev != 0) + (2 * s64(pf[1].rev != 0))
+}
+
+; wait for the child, then its exit code, or 1000 and the signal
+@ reaped (kid s64) s64 {
+  $~ st s32 = 0
+  $~ r s64 = EINTR
+  * r == EINTR {
+    r = \61(kid, &st, 0, 0)
+  }
+  ? r != kid {
+    ^ r
+  }
+  ? (s64(st) & 127) != 0 {
+    ^ 1000 + (s64(st) & 127)
+  }
+  ^ (s64(st) >> 8) & 255
+}
+
+; a file number that is free: the same before and after, when nothing was left open
+@ free_fd () s64 {
+  $ fd s64 = \32(0)
+  \3(fd)
+  ^ fd
+}
+
+; pidfd_open on a Mac is a queue of events (kqueue) that goes to poll like any other file. That poll takes one, and that it stays
+; ready, is what the kernel's source says; these checks are what shows it on a real Mac.
+@ t_pidfd () v {
+  $~ b [8]u8
+  $ first s64 = free_fd()
+  eq("pidfd_nobody", \434(99999999, 0), -3)
+  eq("pidfd_bad", \434(-1, 0), -22)
+
+  ; a child that waits for a byte, sends one back, waits for another and ends
+  $~ to [2]s32
+  $~ from [2]s32
+  \293(&to[0], O_CLOEXEC)
+  \293(&from[0], O_CLOEXEC)
+  $ kid s64 = fork()
+  ? kid == 0 {
+    \3(s64(to[1]))
+    \0(s64(to[0]), &b[0], 1)
+    \1(s64(from[1]), "x".p, 1)
+    \0(s64(to[0]), &b[0], 1)
+    ex(7)
+  }
+  \3(s64(to[0]))
+  \3(s64(from[1]))
+  $ pipe s64 = s64(from[0])
+  $ q s64 = \434(kid, 0)
+  ck("pidfd_open", q >= 0, q)
+  eq("pidfd_not_for_children", \72(q, 1, 0), 1)
+  eq("pidfd_child_runs", ready(q, -1, 0), 0)
+  $ t s64 = now_ns()
+  eq("pidfd_time_limit", ready(q, pipe, 60), 0)
+  $ took s64 = now_ns() - t
+  ck("pidfd_time_kept", (took >= 60000000) && (took < 3000000000), took)
+  \1(s64(to[1]), "a".p, 1)
+  eq("pidfd_only_pipe", ready(q, pipe, 20000), 2)
+  \0(pipe, &b[0], 1)
+  \1(s64(to[1]), "b".p, 1)
+  eq("pidfd_ended", ready(q, -1, 20000), 1)
+  eq("pidfd_stays_ready", ready(q, -1, 0), 1)
+  eq("pidfd_and_pipe", ready(q, pipe, 0), 3)
+  eq("pidfd_code", reaped(kid), 7)
+  eq("pidfd_ready_after_wait", ready(q, -1, 0), 1)
+  \3(q)
+  \3(pipe)
+  \3(s64(to[1]))
+
+  ; a child that is killed while poll waits, by another one
+  $ slow s64 = fork()
+  ? slow == 0 {
+    nap(30000)
+    ex(0)
+  }
+  $ killer s64 = fork()
+  ? killer == 0 {
+    nap(60)
+    \62(slow, 9)
+    ex(0)
+  }
+  $ s s64 = \434(slow, 0)
+  eq("pidfd_wakes_poll", ready(s, -1, 20000), 1)
+  eq("pidfd_killed", reaped(slow), 1009)
+  \3(s)
+  reaped(killer)
+
+  ; a child that had ended before the call: its end of the pipe is closed, and then some time goes by
+  \293(&from[0], O_CLOEXEC)
+  $ gone s64 = fork()
+  ? gone == 0 {
+    ex(5)
+  }
+  \3(s64(from[1]))
+  \0(s64(from[0]), &b[0], 1)
+  nap(50)
+  $ g s64 = \434(gone, 0)
+  ck("pidfd_ended_before", g >= 0, g)
+  eq("pidfd_ended_before_ready", ready(g, s64(from[0]), 20000), 3)
+  eq("pidfd_ended_before_code", reaped(gone), 5)
+  eq("pidfd_waited_for", \434(gone, 0), -3)
+  \3(g)
+  \3(s64(from[0]))
+
+  ; children that end at any moment around the call: never an error, never a wait without end
+  $~ wrong s64 = 0
+  * i 0 400 {
+    $ k s64 = fork()
+    ? k == 0 {
+      ex(i & 127)
+    }
+    ? (i & 1) == 1 {
+      $~ rest %TSpec = %TSpec{ sec: 0, nsec: (i % 20) * 50000 }
+      \35(&rest, 0)
+    }
+    $ p s64 = \434(k, 0)
+    ? ready(p, -1, 20000) != 1 {
+      wrong += 1
+      \62(k, 9)
+    }
+    ? reaped(k) != (i & 127) {
+      wrong += 1
+    }
+    \3(p)
+  }
+  eq("pidfd_400_children", wrong, 0)
+  eq("pidfd_none_left", free_fd() - first, 0)
+  $~ av [2]%Str = ["/bin/echo", "x"]
+  $~ fine s64 = 0
+  * i 0 400 {
+    ?? run(&av[0], 2, 20000) {
+      |Ok(r) {
+        fine += s64((r.code == 0) && !r.timed_out && (r.out == "x\n"))
+      }
+      |Err(e) {
+      }
+    }
+  }
+  eq("run_400_children", fine, 400)
+  eq("run_none_left", free_fd() - first, 0)
+  eq("no_child_left", \61(-1, 0, 1, 0), -10)
 }
 
 ; ---- child programs ------------------------------------------------------------------------------------------
@@ -913,7 +1529,8 @@ $~ low [64]u8
 
 ; ---- limited runs --------------------------------------------------------------------------------------------
 
-; as a child: use n pieces of 8 MB, with a point of text for each, then stay a moment
+; as a child: use n pieces of 8 MB, with a point of text for each, then stay: boxrun looks at the
+; memory every 10 ms, and on a busy computer it can take a while until it gets its turn
 @ fill (n s64) s64 {
   * i 0 n {
     $ p *u8 = mm(8388608)
@@ -923,7 +1540,7 @@ $~ low [64]u8
     set(p, 1, 8388608)
     ps(".")
   }
-  nap(300)
+  nap(3000)
   ^ 0
 }
 
@@ -1366,6 +1983,8 @@ $~ ids [8]s64
   t_memory()
   t_time()
   t_process()
+  t_calls()
+  t_pidfd()
   t_run()
   t_jobs()
   t_box()

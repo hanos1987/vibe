@@ -1,0 +1,112 @@
+; The parts of t212 and t219 that ask nothing of the system, for the processors a Mac has: clean paths
+; against parts put together one by one, and the escapes in JSON strings
+; out: norm 0 differences in 20000
+; out: pjoin 0 differences in 20000
+; out: strings {"a":"\"\\/","\u0001é😀":["","é"]} 1
+; exit: 0
+<<"fs.vibe"
+<<"heap.vibe"
+<<"json.vibe"
+
+$~ seed u64 = 12345
+
+@ rnd (n s64) s64 {
+  seed = (seed * 6364136223846793005) + 1442695040888963407
+  ^ s64((seed >> 33) % u64(n))
+}
+
+; what norm is meant to do, with a list of parts
+@ slow_norm (p %Str) %Str {
+  $ rooted b = (p.n > 0) && (p.p[0] == `/)
+  $~ parts %Vec<%Str> = vnew<%Str>()
+  $~ rest %Str = p
+  $~ done b = 0
+  * 1 {
+    $ t %Str = stok(&rest, `/, &done)
+    ? done {
+      *<
+    }
+    ? (t.n == 0) || (t == ".") {
+      *>
+    }
+    ? t == ".." {
+      ? (parts.n > 0) && (parts.p[(parts.n - 1)] != "..") {
+        parts.n -= 1
+        *>
+      }
+      ? rooted {
+        *>
+      }
+    }
+    vpush(&parts, t)
+  }
+  $~ b %Buf = bnew()
+  ? rooted {
+    bpc(&b, `/)
+  }
+  * i 0 parts.n {
+    ? i > 0 {
+      bpc(&b, `/)
+    }
+    bps(&b, parts.p[i])
+  }
+  ? b.n == 0 {
+    bpc(&b, `.)
+  }
+  vfree(&parts)
+  ^ bstr(&b)
+}
+
+; a path of a few parts drawn from the odd ones
+@ any_path (b *%Buf) %Str {
+  $ pick [8]%Str = ["/", "/", "/", ".", "..", "a", "bc", "..."]
+  b.n = 0
+  * i 0 rnd(9) {
+    bps(b, pick[rnd(8)])
+  }
+  ^ bstr(b)
+}
+
+@ paths () v {
+  $~ bad = 0
+  $~ badj = 0
+  $~ x %Buf = bnew()
+  $~ y %Buf = bnew()
+  * i 0 20000 {
+    $ p %Str = any_path(&x)
+    $ q %Str = any_path(&y)
+    $ want %Str = slow_norm(p)
+    $ got %Str = norm(p)
+    ? (got != want) || (got.p[got.n] != 0) {
+      bad += 1
+    }
+    del(want.p)
+    $~ whole %Str = q
+    ? (p.n > 0) && ((q.n == 0) || (q.p[0] != `/)) {
+      whole = \fmt("{}/{}", p, q)
+    }
+    $ wj %Str = slow_norm(whole)
+    $ gj %Str = pjoin(p, q)
+    ? (gj != wj) || (gj.p[gj.n] != 0) {
+      badj += 1
+    }
+    del(wj.p)
+  }
+  \print("norm {} differences in 20000\n", bad)
+  \print("pjoin {} differences in 20000\n", badj)
+}
+
+@! () s64 {
+  paths()
+  ; strings are now measured before they are decoded: escapes, characters of two and four bytes, and none
+  ?? jparse(" { \"a\" : \"\\\"\\\\\\/\" , \"\\u0001\\u00e9\\ud83d\\ude00\" : [ \"\" , \"é\" ] } ") {
+    |Ok(v) {
+      $ s %Str = jstr(v)
+      \print("strings {} {}\n", s, s.p[s.n] == 0)
+    }
+    |Err(e) {
+      \print("strings {} at {}\n", e.msg, e.at)
+    }
+  }
+  ^ 0
+}
