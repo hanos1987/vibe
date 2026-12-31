@@ -1,0 +1,289 @@
+; Shared part of the tests for the operating system saying no (t230 to t241 and tests/os_bugs).
+; Everything here calls the kernel directly, so a fault in the library under test can't hide
+; in the code that checks it.
+;
+; tests/os_bugs holds one small program for each bug these tests found: `; out:` is the wanted
+; result, `; shown:` what came when it was written. They fail until the bug is fixed, so they
+; are not part of the suite: python3 tests/run.py --dir tests/os_bugs runs them. A fixed one
+; moves to tests/ under a t number.
+<<"std.vibe"
+
+; Seconds after which a hanging test is ended, and its children a little earlier. The tests need
+; 1 to 4 s; the rest is for a busy PC. tests/run.vibe gives up after 60.
+$$ OS_DOG     s64 = 40
+$$ OS_KID_DOG s64 = 35
+; milliseconds for calls that must not run into their time limit
+$$ OS_LONG    s64 = 30000
+$$ OS_EINTR   s64 = -4
+$$ OS_EAGAIN  s64 = -11
+$$ OS_SIGTICK s64 = 10       ; SIGUSR1, used by os_tick
+$$ OS_NONBLOCK s64 = 2048
+
+; ---- the watchdog and child processes ------------------------------------------
+
+; end this process with SIGALRM after s seconds, whatever it is doing
+@ os_dog (s s64) v {
+  \37(s)
+  ^
+}
+
+; fork. The child dies with its parent, and by its own alarm after OS_KID_DOG seconds.
+@ os_kid () s64 {
+  $ k s64 = \57()
+  ? k == 0 {
+    \157(1, 9, 0, 0, 0)
+    os_dog(OS_KID_DOG)
+  }
+  ^ k
+}
+
+; how a wait status ended: the exit code, or 1000 + the signal
+@ os_code (st s64) s64 {
+  ? (st & 127) != 0 {
+    ^ 1000 + (st & 127)
+  }
+  ^ (st >> 8) & 255
+}
+
+; wait for the child k, through any signal
+@ os_end (k s64) s64 {
+  $~ st s32 = 0
+  * 1 {
+    $ r s64 = \61(k, &st, 0, 0)
+    ? r != OS_EINTR {
+      ? r < 0 {
+        ^ r
+      }
+      ^ os_code(s64(st))
+    }
+  }
+  ^ 0
+}
+
+; as os_end, but a child still running after ms is killed and gives -110
+@ os_end_ms (k s64, ms s64) s64 {
+  $ stop s64 = now_ns() + (ms * 1000000)
+  $~ st s32 = 0
+  * now_ns() < stop {
+    $ r s64 = \61(k, &st, 1, 0)
+    ? r == k {
+      ^ os_code(s64(st))
+    }
+    os_rest(2000)
+  }
+  \62(k, 9)
+  os_end(k)
+  ^ -110
+}
+
+; sleep for us microseconds in full, through any signal
+@ os_rest (us s64) v {
+  $~ t %TSpec = %TSpec{ sec: us / 1000000, nsec: (us % 1000000) * 1000 }
+  * \35(&t, &t) == OS_EINTR {
+  }
+  ^
+}
+
+; ---- signals -------------------------------------------------------------------
+
+%OsAct { h @(s64) v, flags s64, back *u8, mask u64 }
+%OsActN { h s64, flags s64, back *u8, mask u64 }
+; struct sigevent, 64 bytes
+%OsEvent { value s64, sig s32, how s32, tid s32, pad [11]s32 }
+%OsTimer { every %TSpec, first %TSpec }
+
+$~ os_hits s64 = 0
+
+@ os_count (sig s64) v {
+  \xadd(&os_hits, 1)
+  ^
+}
+
+; mov rax, 15; syscall: what a handler returns to (rt_sigreturn). It must run with the stack
+; pointer untouched, so it can't be a Vibe function.
+@ os_back () *u8 {
+  $ p *u8 = mm(4096)
+  $~ code [9]u8 = [0x48, 0xc7, 0xc0, 0x0f, 0, 0, 0, 0x0f, 0x05]
+  * i 0 9 {
+    p[i] = code[i]
+  }
+  \10(p, 4096, 5)
+  ^ p
+}
+
+; run h on sig, without SA_RESTART: a call that is waiting returns EINTR
+@ os_on (sig s64, h @(s64) v) s64 {
+  $~ a %OsAct = %OsAct{ h: h, flags: 0x04000000, back: os_back(), mask: 0 }
+  ^ \13(sig, &a, 0, 8)
+}
+
+; ignore sig (how 1), or give it its normal meaning again (how 0)
+@ os_plain (sig s64, how s64) s64 {
+  $~ a %OsActN = %OsActN{ h: how, flags: 0, back: *u8(0), mask: 0 }
+  ^ \13(sig, &a, 0, 8)
+}
+
+; from now on a signal hits the calling thread every us microseconds and is counted in os_hits.
+; Returns the timer, for os_tock. Call os_tick_on once in the process first: it installs the
+; handler.
+@ os_tick (us s64) s64 {
+  $~ e %OsEvent
+  e.sig = s32(OS_SIGTICK)
+  e.how = 4
+  e.tid = s32(\186())
+  $~ id s64 = 0
+  $ r s64 = \222(1, &e, &id)
+  ? r < 0 {
+    ^ r
+  }
+  $~ t %OsTimer
+  t.every.nsec = us * 1000
+  t.first.nsec = us * 1000
+  \223(id, 0, &t, 0)
+  ^ id
+}
+
+@ os_tick_on () v {
+  os_on(OS_SIGTICK, @os_count)
+  ^
+}
+
+@ os_tock (id s64) v {
+  \226(id)
+  ^
+}
+
+; ---- bytes that show what was lost, doubled or moved ------------------------------
+
+; byte i of the test pattern
+@ os_pat (i s64) u8 {
+  $ x u64 = u64(i + 1) * 0x1E3779B97F4A7C15
+  ^ u8((x >> 40) & 255)
+}
+
+; n bytes of the pattern, in fresh memory
+@ os_fill (n s64) *u8 {
+  $ p *u8 = mm(n + 1)
+  * i 0 n {
+    p[i] = os_pat(i)
+  }
+  ^ p
+}
+
+; what has arrived: how many bytes, their running checksum, and the first wrong one (-1: none)
+%OsSum { n s64, sum u64, bad s64 }
+
+@ os_new () %OsSum {
+  ^ %OsSum{ n: 0, sum: 14695981039346656, bad: -1 }
+}
+
+@ os_feed (s *%OsSum, p *u8, k s64) v {
+  * i 0 k {
+    ? (p[i] != os_pat(s.n)) && (s.bad < 0) {
+      s.bad = s.n
+    }
+    s.sum = (s.sum ^ u64(p[i])) * 1099511628211
+    s.n += 1
+  }
+  ^
+}
+
+; one line: the label, then "n whole" when exactly the first n bytes of the pattern
+; arrived, or what is wrong
+@ os_tell (label %Str, s *%OsSum, n s64) v {
+  ps(label)
+  ps(" ")
+  $~ w %OsSum = os_new()
+  * i 0 n {
+    $~ c u8 = os_pat(i)
+    os_feed(&w, &c, 1)
+  }
+  ? (s.n == n) && (s.bad < 0) && (s.sum == w.sum) {
+    pn(n)
+    ps(" whole\n")
+    ^
+  }
+  pn(s.n)
+  ps(" of ")
+  pn(n)
+  ps(" bytes, first wrong at ")
+  pnl(s.bad)
+  ^
+}
+
+; read fd to its end in pieces of up to piece bytes, resting us after each. Returns 0, or the
+; error that ended it.
+@ os_take (fd s64, s *%OsSum, piece s64, us s64) s64 {
+  $~ buf [65536]u8
+  * 1 {
+    $ k s64 = \0(fd, &buf[0], piece)
+    ? k == OS_EINTR {
+      *>
+    }
+    ? k <= 0 {
+      ^ k
+    }
+    os_feed(s, &buf[0], k)
+    ? us > 0 {
+      os_rest(us)
+    }
+  }
+  ^ 0
+}
+
+; ---- files and limits ------------------------------------------------------------
+
+; a file in memory; os_path names it, so that the calls that take a path can open it
+@ os_memfile () s64 {
+  ^ \319("os_no".p, 0)
+}
+
+$~ os_path_buf [40]u8
+
+@ os_path (fd s64) %Str {
+  $ head %Str = "/proc/self/fd/"
+  cp(&os_path_buf[0], head.p, head.n)
+  $~ n s64 = head.n
+  $~ d s64 = 1
+  * (fd / d) >= 10 {
+    d *= 10
+  }
+  * d > 0 {
+    os_path_buf[n] = `0 + u8((fd / d) % 10)
+    n += 1
+    d /= 10
+  }
+  os_path_buf[n] = 0
+  ^ %Str{ p: &os_path_buf[0], n: n }
+}
+
+; set the soft limit what to n, for this process only
+@ os_limit (what s64, n s64) s64 {
+  $~ l [2]s64
+  \302(0, what, 0, &l[0])
+  l[0] = n
+  ^ \302(0, what, &l[0], 0)
+}
+
+; the lowest file number that is free: the same before and after, when nothing leaked
+@ os_free_fd () s64 {
+  $ d s64 = \32(0)
+  ? d >= 0 {
+    \3(d)
+  }
+  ^ d
+}
+
+; a pipe. size: its room in bytes (0: as the system gives it)
+@ os_pipe (fds *s32, size s64) v {
+  \293(fds, 0)
+  ? size > 0 {
+    \72(s64(fds[1]), 1031, size)
+  }
+  ^
+}
+
+@ os_shut (fd s64) v {
+  \3(fd)
+  ^
+}

@@ -1,0 +1,125 @@
+; run() in a program that was started without some of the numbers 0, 1 and 2, as some service
+; starters do. The child must get /dev/null to read, and its two outputs must arrive apart and
+; whole. Before, /dev/null or a pipe took the free number and was lost when the child's own
+; numbers were set up, so that `cat` found its input closed.
+; For each set of closed numbers: how the child ended, and what came from it.
+; out: closed: none: 5, input empty, out and err in place, numbers as before
+; out: closed: 0: 5, input empty, out and err in place, numbers as before
+; out: closed: 1: 5, input empty, out and err in place, numbers as before
+; out: closed: 0 1: 5, input empty, out and err in place, numbers as before
+; out: closed: 2: 5, input empty, out and err in place, numbers as before
+; out: closed: 0 2: 5, input empty, out and err in place, numbers as before
+; out: closed: 1 2: 5, input empty, out and err in place, numbers as before
+; out: closed: 0 1 2: 5, input empty, out and err in place, numbers as before
+; out: a limit of 4 to 9 numbers: runs that worked, said -24 or gave 126: 6
+; out: and those that worked: 3
+; exit: 0
+<<"lib/os_no.vibe"
+<<"proc.vibe"
+
+$ script %Str = "cat || echo closed; echo out; echo err >&2; exit 5"
+
+; close the numbers whose bit is set in mask
+@ close_low (mask s64) v {
+  * n 0 3 {
+    ? ((mask >> n) & 1) == 1 {
+      os_shut(n)
+    }
+  }
+  ^
+}
+
+; which of the numbers 0 to 63 are open, one bit for each
+@ open_now () s64 {
+  $~ m s64 = 0
+  * n 0 63 {
+    ? \72(n, 1, 0) >= 0 {
+      m |= (1 << n)
+    }
+  }
+  ^ m
+}
+
+; in a child: one run with the numbers of mask closed. The exit code says what was wrong.
+@ closed_run (mask s64) v {
+  close_low(mask)
+  $ before s64 = open_now()
+  $~ a [3]%Str = ["/bin/sh", "-c", script]
+  ?? run(&a[0], 3, OS_LONG) {
+    |Ok(r) {
+      ? !seq(r.out, "out\n") || !seq(r.err, "err\n") {
+        ex(101)
+      }
+      ? open_now() != before {
+        ex(102)
+      }
+      ex(r.code + r.sig)
+    }
+    |Err(e) {
+      ex(103)
+    }
+  }
+  ^
+}
+
+; the same with 0, 1 and 2 closed and the numbers below room allowed: 1 worked, 2 said that there are
+; none left. Either run says so itself, or the child can't put its files in place and ends with 126.
+; The child needs four numbers from 3 on, so a limit of 7.
+@ tight_run (room s64) v {
+  close_low(7)
+  \436(3, 0x7fffffff, 0)
+  os_limit(7, room)
+  $~ a [3]%Str = ["/bin/sh", "-c", "exit 5"]
+  ?? run(&a[0], 3, OS_LONG) {
+    |Ok(r) {
+      ex(s64(r.code == 5) + (2 * s64(r.code == 126)))
+    }
+    |Err(e) {
+      ex(2 * s64(e == -24))
+    }
+  }
+  ^
+}
+
+@! () s64 {
+  os_dog(OS_DOG)
+  * mask 0 8 {
+    ps("closed:")
+    ? mask == 0 {
+      ps(" none")
+    }
+    * n 0 3 {
+      ? ((mask >> n) & 1) == 1 {
+        ps(" ")
+        pn(n)
+      }
+    }
+    ps(": ")
+    $ k s64 = os_kid()
+    ? k == 0 {
+      closed_run(mask)
+    }
+    $ e s64 = os_end(k)
+    pn(e)
+    ? e == 5 {
+      ps(", input empty, out and err in place, numbers as before")
+    }
+    nl()
+  }
+  $~ good s64 = 0
+  $~ worked s64 = 0
+  * room 4 10 {
+    $ k s64 = os_kid()
+    ? k == 0 {
+      tight_run(room)
+    }
+    $ e s64 = os_end(k)
+    good += s64((e == 1) || (e == 2))
+    worked += s64(e == 1)
+  }
+  ps("a limit of 4 to 9 numbers: runs that worked, said -24 or gave 126: ")
+  pnl(good)
+  ps("and those that worked: ")
+  pnl(worked)
+  ^ 0
+}

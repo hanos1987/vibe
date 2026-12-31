@@ -1,0 +1,107 @@
+; http_get and http_post: ms is for the whole call, to the last byte of the body. The server sends one byte every 100 ms, in the status
+; line, a header, the body, a chunk or the chunks' sizes; with a limit of 400 ms that used to go on for ever. Time that the
+; head took is gone for the body. A body that comes in time is whole, and without a limit there is none
+; out: status line -110 in time 1
+; out: header -110 in time 1
+; out: body -110 in time 1
+; out: body to the end of the connection -110 in time 1
+; out: chunk -110 in time 1
+; out: size of a chunk -110 in time 1
+; out: lines after the last chunk -110 in time 1
+; out: head after 300 ms, then the body -110 in time 1
+; out: slow, without a limit 7 bytes
+; out: large, in time 3000000 bytes
+; exit: 0
+<<"http.vibe"
+<<"heap.vibe"
+<<"lib/netpair.vibe"
+
+$ NAMES [10]%Str = ["status line", "header", "body", "body to the end of the connection", "chunk", "size of a chunk", "lines after the last chunk",
+  "head after 300 ms, then the body", "slow, without a limit", "large, in time"]
+$ BEGIN [10]%Str = ["", "HTTP/1.1 200 OK\r\nX: ", "HTTP/1.1 200 OK\r\nContent-Length: 90\r\n\r\n", "HTTP/1.1 200 OK\r\n\r\n",
+  "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5a\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+  "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 90\r\n\r\n",
+  "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 3000000\r\n\r\n"]
+$ DRIP [10]%Str = ["H", "x", "x", "x", "x", "0", "x", "x", "x", ""]
+
+; answer case i on l
+@ serve (l s64, i s64) %Res<s64, s64> {
+  $~ c %Conn = conn_accept(l, 3000)!
+  $~ q %Req = http_req(&c)!
+  body_all(&q.body)!
+  ? i == 7 {
+    nap(300)
+  }
+  conn_send(&c, BEGIN[i].p, BEGIN[i].n)!
+  ? i == 9 {
+    conn_send(&c, mm(3000000), 3000000)!
+  } : {
+    $~ n s64 = 15
+    ? i == 8 {
+      n = 7
+    }
+    ; an error once the client has gone
+    * k 0 n {
+      nap(100)
+      conn_send(&c, DRIP[i].p, 1)!
+    }
+  }
+  conn_close(&c)
+  ^ %Res|Ok(0)
+}
+
+@ ask (l s64, i s64) %Res<%Http, s64> {
+  $ port s64 = tcp_port(l)!
+  ? i == 8 {
+    ^ http_get("127.0.0.1", port, "/", 0)
+  }
+  ? i == 9 {
+    ^ http_get("127.0.0.1", port, "/", 2000)
+  }
+  ? i == 2 {
+    ^ http_post("127.0.0.1", port, "/", "", "a", 400)
+  }
+  ^ http_get("127.0.0.1", port, "/", 400)
+}
+
+; case i in two processes, a server and a client that writes its line to out
+@ start (i s64, out s64) %Res<s64, s64> {
+  $ l s64 = tcp_listen("127.0.0.1", 0)!
+  ? \57() == 0 {
+    err(serve(l, i))
+    ex(0)
+  }
+  ? \57() == 0 {
+    $ t0 s64 = now_ns()
+    $ r %Res<%Http, s64> = ask(l, i)
+    $ took s64 = (now_ns() - t0) / 1000000
+    $~ s %Str = ""
+    ?? r {
+      |Ok(h) {
+        s = \fmt("{} {} bytes\n", NAMES[i], h.body.n)
+      }
+      |Err(e) {
+        s = \fmt("{} {} in time {}\n", NAMES[i], e, (took >= 399) && (took < 650))
+      }
+    }
+    \1(out, s.p, s.n)
+    ex(0)
+  }
+  fc(l)
+  ^ %Res|Ok(0)
+}
+
+@! () s64 {
+  $~ ends [20]s32
+  * i 0 10 {
+    \22(&ends[i * 2])
+    err(start(i, s64(ends[(i * 2) + 1])))
+    fc(s64(ends[(i * 2) + 1]))
+  }
+  * i 0 10 {
+    $~ t [200]u8
+    $ n s64 = rd(s64(ends[i * 2]), &t[0], 200)
+    ps(%Str{ p: &t[0], n: max(n, 0) })
+  }
+  ^ 0
+}

@@ -426,7 +426,7 @@
     c = 16
   }
   del(*u8(t.ix))
-  t.ix = *s64(new(c * 8))
+  t.ix = *s64(heap_need(c, 8))
   set(*u8(t.ix), 255, (c * 8))
   t.icap = c
   * e 0 t.v.n {

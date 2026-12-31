@@ -38,6 +38,33 @@
 <<"opt_lift.vibe"
 <<"opt_low.vibe"
 <<"opt_thread.vibe"
+<<"opt_exit.vibe"
+
+; the names of the functions that can be reached from @!, by calls and by pointers
+@ prune_reach (f *%Front, byname *%SMap<s64>) %SMap<s64> {
+  $~ seen %SMap<s64> = smnew<s64>()
+  $~ stack %Vec<%Str> = vnew<%Str>()
+  vpush(&stack, "@!")
+  prune_roots(f, &stack)
+  * stack.n > 0 {
+    $ n %Str = vpop(&stack)
+    ? !smhas(&seen, n) && smhas(byname, n) {
+      smset(&seen, n, 1)
+      $ fi s64 = smget(byname, n, -1)
+      $ fr %IFn = f.funcs.p[fi]
+      $ i0 s64 = fr.i0
+      $ i1 s64 = fr.i1
+      * i i0 i1 {
+        $ ins %Ins = f.ins.p[i]
+        ? (ins.k == OP_CALL) || (ins.k == OP_LEAF) {
+          vpush(&stack, ivt(f, ins.o2))
+        }
+      }
+    }
+  }
+  vfree(&stack)
+  ^ seen
+}
 
 ; Drop the functions that cannot be reached from the entry point, so a program pays only for
 ; the library functions it actually uses. A call or leaf names its target by its text; a name
@@ -50,25 +77,10 @@
     smset(&byname, f.funcs.p[k].name, k)
     k += 1
   }
-  $~ seen %SMap<s64> = smnew<s64>()
-  $~ stack %Vec<%Str> = vnew<%Str>()
-  vpush(&stack, "@!")
-  prune_roots(f, &stack)
-  * stack.n > 0 {
-    $ n %Str = vpop(&stack)
-    ? !smhas(&seen, n) && smhas(&byname, n) {
-      smset(&seen, n, 1)
-      $ fi s64 = smget(&byname, n, -1)
-      $ fr %IFn = f.funcs.p[fi]
-      $ i0 s64 = fr.i0
-      $ i1 s64 = fr.i1
-      * i i0 i1 {
-        $ ins %Ins = f.ins.p[i]
-        ? (ins.k == OP_CALL) || (ins.k == OP_LEAF) {
-          vpush(&stack, ivt(f, ins.o2))
-        }
-      }
-    }
+  $~ seen %SMap<s64> = prune_reach(f, &byname)
+  ? exit_hook(f, &seen, &byname) {
+    smfree(&seen)
+    seen = prune_reach(f, &byname)
   }
   $~ kept %Vec<%IFn> = vnew<%IFn>()
   $~ newe s64 = -1
@@ -89,7 +101,6 @@
   vfree(&old)
   smfree(&seen)
   smfree(&byname)
-  vfree(&stack)
   ^
 }
 

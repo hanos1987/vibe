@@ -10,8 +10,13 @@
 ;   cdp_close_page(c *%Cdp) v                 closes the current page
 ;   cdp_goto(c *%Cdp, url %Str, ms s64) %Res<s64, %Str>      Page.navigate, then the load event
 ;   cdp_eval(c *%Cdp, expr %Str) %Res<*%JV, %Str>            Runtime.evaluate, awaitPromise, returnByValue:
-;                                                            the value as a tree (nil when undefined)
-;   cdp_eval_str(c *%Cdp, expr %Str) %Res<%Str, %Str>        the value as text ("" if not a string)
+;                                                            the value as a tree (nil when undefined);
+;                                                            jfree(v) when done, unless it is nil
+;   cdp_eval_str(c *%Cdp, expr %Str) %Res<%Str, %Str>        the value as text, a heap string: a string itself,
+;                                                            the JSON text of anything else, "" when undefined
+;   cdp_call(c *%Cdp, method %Str, params %Str) %Res<*%JV, %Str>
+;                                                            any command on the current page, params as JSON text:
+;                                                            its result, a tree as from cdp_eval
 ;   cdp_wait_true(c *%Cdp, expr %Str, ms s64) %Res<s64, %Str>  poll the expression until true
 ;   cdp_pump(c *%Cdp, ms s64) %Res<s64, %Str>                 handle page events for ms
 ;   cdp_rect(c *%Cdp, sel %Str) %Res<%Rect, %Str>            getBoundingClientRect of the first match
@@ -25,14 +30,15 @@
 ;                                             profile folder is removed. Safe on any state; call it on every exit path.
 ;
 ; c.errors (%Vec<%Str>) holds the current page's console errors and uncaught exceptions, in order, as
-; "console: text" and "pageerror: text". c.loaded is 1 after the load event of the current page.
+; "console: text" and "pageerror: text", heap strings. c.loaded is 1 after the load event of the current page.
 ;
 ; Everything is one command at a time on one connection. Commands time out after CDP_TIMEOUT ms.
-; Errors are heap strings. The JSON trees come from json.vibe and are freed with the process.
+; Errors are heap strings; "errno -104" is the end of the connection: Chrome has ended or crashed.
 
 <<"ws.vibe"
 <<"json.vibe"
 <<"fs.vibe"
+<<"proc.vibe"
 <<"heap.vibe"
 
 $$ CDP_TIMEOUT s64 = 60000    ; ms to wait for the reply to one command
@@ -117,6 +123,65 @@ $ CDP_DISABLED [17]%Str = [
     }
   }
   ^ ""
+}
+
+; cdp_text in a heap string of its own, which stays when the tree goes
+@ cdp_copy (v *%JV) %Str {
+  $~ b %Buf = bnew()
+  ? v == *%JV(0) {
+    ^ bstr(&b)
+  }
+  $ x %JV = v'
+  ?? x {
+    |Str(s) {
+      bps(&b, s)
+      ^ bstr(&b)
+    }
+    |_ {
+      ^ jstr(v)
+    }
+  }
+}
+
+; the member key of v by itself, or nil; the rest of v is given back
+@ cdp_part (v *%JV, key %Str) *%JV {
+  $~ part *%JV = *%JV(0)
+  ? v == part {
+    ^ part
+  }
+  $~ x %JV = v'
+  ?? x {
+    |Obj(kv0) {
+      $~ kv %Vec<%JKV> = kv0
+      * i 0 kv.n {
+        ? seq(kv.p[i].k, key) {
+          part = kv.p[i].v
+          del(kv.p[i].k.p)
+          kv.n -= 1
+          kv.p[i] = kv.p[kv.n]
+          v' = %JV|Obj(kv)
+          *<
+        }
+      }
+    }
+    |_ {
+    }
+  }
+  jfree(v)
+  ^ part
+}
+
+; what a script threw, from exceptionDetails: the description of an error, the text of another value
+@ cdp_thrown (exd *%JV) %Str {
+  $ ex *%JV = cdp_get(exd, "exception")
+  $~ v *%JV = cdp_get(ex, "description")
+  ? v == *%JV(0) {
+    v = cdp_get(ex, "value")
+  }
+  ? v == *%JV(0) {
+    v = cdp_get(exd, "text")
+  }
+  ^ cdp_copy(v)
 }
 
 ; a boolean value: true only for Bool(1)
@@ -238,33 +303,20 @@ $ CDP_DISABLED [17]%Str = [
 ; fork and exec av[0] with av as its argv and the process environment. stdin is /dev/null, and
 ; stdout and stderr go to log. Chrome leads a new process group, so one kill reaches all its processes.
 @ cdp_spawn (av %Vec<%Str>, log %Str) %Res<s64, %Str> {
-  $ path *u8 = fs_cstr(av.p[0])
-  $ argv **u8 = **u8(alloc((av.n + 1) * 8))
-  * i 0 av.n {
-    argv[i] = fs_cstr(av.p[i])
+  $~ e s64 = 0
+  $ argv **u8 = pr_strs(av.p, av.n, &e)
+  ? e != 0 {
+    ^ %Res|Err(cdp_fail("the switches", e))
   }
-  argv[av.n] = *u8(0)
-  $~ n s64 = 0
-  * envp(n) != *u8(0) {
-    n += 1
-  }
-  $ ep **u8 = **u8(alloc((n + 1) * 8))
-  * i 0 n {
-    ep[i] = envp(i)
-  }
-  ep[n] = *u8(0)
-  $ lfd s64 = fo(fs_cstr(log), (O_WRONLY | O_CREAT) | (O_TRUNC | O_CLOEXEC), 420)
-  ? lfd < 0 {
-    ^ %Res|Err(cdp_fail("log", lfd))
-  }
+  ~ del(*u8(argv))
+  $ lfd s64 = cdp_e(open_fd(log, (O_WRONLY | O_CREAT) | (O_TRUNC | O_CLOEXEC), 420), "log")!
   $ nul s64 = fo("/dev/null".p, O_RDONLY | O_CLOEXEC, 0)
   $ kid s64 = fork()
   ? kid == 0 {
     \109(0, 0)
-    dup2(nul, 0)
-    dup2(lfd, 1)
-    dup2(lfd, 2)
-    exec(path, argv, ep)
+    pr_ends(nul, lfd, lfd)
+    $ base *s64 = *s64(__sp)
+    exec(argv[0], argv, **u8(&base[(base' + 2)]))
     ex(127)
   }
   fc(lfd)
@@ -295,7 +347,14 @@ $ CDP_DISABLED [17]%Str = [
       ? (nl2 == 0) || (rest.p[0] != `/) {
         ^ 0
       }
-      port' = nat(ssub(txt, 0, nl))
+      ?? sint_chk(ssub(txt, 0, nl)) {
+        |Ok(x) {
+          port' = x
+        }
+        |Err(e) {
+          ^ 0
+        }
+      }
       wpath' = ssub(rest, 0, nl2)
       ^ 1
     }
@@ -309,7 +368,8 @@ $ CDP_DISABLED [17]%Str = [
   $ dl s64 = now_ns() + (ms * 1000000)
   * 1 {
     $ r s64 = \61(pid, &st, 1, 0)
-    ? r != 0 {
+    ; an error other than EINTR: somebody else has reaped it
+    ? (r != 0) && (r != EINTR) {
       ^ 1
     }
     ? now_ns() > dl {
@@ -326,13 +386,20 @@ $ CDP_DISABLED [17]%Str = [
   ? tmp.n == 0 {
     tmp = "/tmp"
   }
+  $ parent s64 = cdp_e(mkdirp(tmp), "mkdir")!
   $ dir %Str = fs_cat(tmp, fs_cat("/vibe-cdp-", fs_cat(fs_dec(pid()), fs_cat("-", fs_dec(now_ns())))))
+  ; a new folder that nobody else can open
+  $ mk s64 = \83(fs_cstr(dir), 448)
+  ? mk < 0 {
+    ^ %Res|Err(cdp_fail("mkdir", mk))
+  }
   c.dir = dir
-  $ mk s64 = cdp_e(mkdirp(dir), "mkdir")!
   $ prof %Str = fs_cat(dir, "/profile")
   $ mp s64 = cdp_e(mkdirp(prof), "mkdir")!
-  $ av %Vec<%Str> = cdp_argv(exe, extra, prof)
-  $ kid s64 = cdp_spawn(av, fs_cat(dir, "/chrome.log"))!
+  $ log %Str = fs_cat(dir, "/chrome.log")
+  $~ av %Vec<%Str> = cdp_argv(exe, extra, prof)
+  ~ vfree(&av)
+  $ kid s64 = cdp_spawn(av, log)!
   c.pid = kid
   $ active %Str = fs_cat(prof, "/DevToolsActivePort")
   $~ port s64 = 0
@@ -343,9 +410,22 @@ $ CDP_DISABLED [17]%Str = [
       *<
     }
     $~ st s32 = 0
-    ? \61(kid, &st, 1, 0) == kid {
+    $ r s64 = \61(kid, &st, 1, 0)
+    ? (r != 0) && (r != EINTR) {
       c.pid = 0
-      ^ %Res|Err(fs_cat("Chrome exited before it listened; see ", fs_cat(dir, "/chrome.log")))
+      ; the log goes with the folder, so its end is part of the error
+      $~ said %Str = ""
+      ?? read_file(log) {
+        |Ok(t) {
+          said = strim(ssub(t, max(0, t.n - 500), t.n))
+        }
+        |Err(e) {
+        }
+      }
+      ? (st & 127) != 0 {
+        ^ %Res|Err(\fmt("Chrome was ended by signal {} before it listened: {}", s64(st & 127), said))
+      }
+      ^ %Res|Err(\fmt("Chrome exited with code {} before it listened: {}", s64(st >> 8), said))
     }
     ? now_ns() > dl {
       ^ %Res|Err("Chrome did not write DevToolsActivePort in time")
@@ -353,6 +433,7 @@ $ CDP_DISABLED [17]%Str = [
     nap(20)
   }
   $ url %Str = \fmt("ws://127.0.0.1:{}{}", port, wpath)
+  ~ del(url.p)
   c.ws = cdp_e(ws_dial(url, 10000), "dial the browser")!
   c.wsup = 1
   c.next = 1
@@ -387,9 +468,8 @@ $ CDP_DISABLED [17]%Str = [
   ? c.pid > 0 {
     $ gone b = cdp_reap(c.pid, 3000)
     \62(-c.pid, 9)
-    $~ st s32 = 0
     ? !gone {
-      $ rr s64 = \61(c.pid, &st, 0, 0)
+      cdp_reap(c.pid, 5000)
     }
     c.pid = 0
   }
@@ -402,22 +482,29 @@ $ CDP_DISABLED [17]%Str = [
 
 ; ---- commands and replies --------------------------------------------------------------
 
-; one command on session sid ("" for the browser): its reply's result, nil when there is none.
+; one command on session sid ("" for the browser): its reply's result, nil when there is none; jfree it when done.
 ; Events that arrive first are handled, not returned.
 @ cdp_send (c *%Cdp, sid %Str, method %Str, params %Str) %Res<*%JV, %Str> {
   $ id s64 = c.next
   c.next += 1
-  $~ sp %Str = ""
+  $~ msg %Buf = bnew()
+  ~ bfree(&msg)
+  bps(&msg, "{\"id\":")
+  bpn(&msg, id)
+  bps(&msg, ",\"method\":")
+  jesc(&msg, method)
+  bps(&msg, ",\"params\":")
+  bps(&msg, params)
   ? sid.n > 0 {
-    sp = \fmt(",\"sessionId\":{}", jq(sid))
+    bps(&msg, ",\"sessionId\":")
+    jesc(&msg, sid)
   }
-  $ msg %Str = \fmt("{{\"id\":{},\"method\":{},\"params\":{}{}}}", id, jq(method), params, sp)
-  $ sr %Res<s64, s64> = ws_send(&c.ws, WS_TEXT, msg.p, msg.n)
-  ?? sr {
+  bpc(&msg, `})
+  ?? ws_send(&c.ws, WS_TEXT, msg.p, msg.n) {
     |Ok(x) {
     }
     |Err(e) {
-      ^ %Res|Err(cdp_fail(\fmt("send {}", method), e))
+      ^ %Res|Err(\fmt("send {}: errno {}", method, e))
     }
   }
   $ dl s64 = now_ns() + (CDP_TIMEOUT * 1000000)
@@ -432,17 +519,25 @@ $ CDP_DISABLED [17]%Str = [
         ^ %Res|Err(cdp_fail(method, e))
       }
       |Ok(v) {
-        ? v != *%JV(0) {
-          $ iv *%JV = cdp_get(v, "id")
-          ? iv != *%JV(0) {
-            ? jnum(iv) == f64(id) {
-              $ er *%JV = cdp_get(v, "error")
-              ? er != *%JV(0) {
-                ^ %Res|Err(\fmt("{}: {}", method, cdp_text(cdp_get(er, "message"))))
-              }
-              ^ %Res|Ok(cdp_get(v, "result"))
-            }
+        $ iv *%JV = cdp_get(v, "id")
+        ? (iv != *%JV(0)) && (jnum(iv) == f64(id)) {
+          $ er *%JV = cdp_get(v, "error")
+          ? er == *%JV(0) {
+            ^ %Res|Ok(cdp_part(v, "result"))
           }
+          ; its message, or all of it if it has none
+          $~ said *%JV = cdp_get(er, "message")
+          ? said == *%JV(0) {
+            said = er
+          }
+          $ why %Str = cdp_copy(said)
+          $ text %Str = \fmt("{}: {}", method, why)
+          del(why.p)
+          jfree(v)
+          ^ %Res|Err(text)
+        }
+        ? v != *%JV(0) {
+          jfree(v)
         }
       }
     }
@@ -453,6 +548,21 @@ $ CDP_DISABLED [17]%Str = [
 ; a command on the current page's session
 @ cdp_call (c *%Cdp, method %Str, params %Str) %Res<*%JV, %Str> {
   ^ cdp_send(c, c.session, method, params)
+}
+
+; the same for params on the heap, which are given back
+@ cdp_ask (c *%Cdp, method %Str, params %Str) %Res<*%JV, %Str> {
+  ~ del(params.p)
+  ^ cdp_send(c, c.session, method, params)
+}
+
+; the reply to a command whose result doesn't matter
+@ cdp_done (r %Res<*%JV, %Str>) %Res<s64, %Str> {
+  $ v *%JV = r!
+  ? v != *%JV(0) {
+    jfree(v)
+  }
+  ^ %Res|Ok(0)
 }
 
 ; the text of the arguments of a console call, joined with spaces
@@ -470,11 +580,13 @@ $ CDP_DISABLED [17]%Str = [
           bpc(&b, 32)
         }
         $ x *%JV = xs.p[i]
-        $~ t %Str = cdp_text(cdp_get(x, "value"))
-        ? t.n == 0 {
-          t = cdp_text(cdp_get(x, "description"))
+        $~ a *%JV = cdp_get(x, "value")
+        ? a == *%JV(0) {
+          a = cdp_get(x, "description")
         }
+        $ t %Str = cdp_copy(a)
         bps(&b, t)
+        del(t.p)
       }
     }
     |_ {
@@ -483,9 +595,10 @@ $ CDP_DISABLED [17]%Str = [
   ^ bstr(&b)
 }
 
-; one error line for the current page
+; one error line for the current page; text is a heap string, which is given back
 @ cdp_line (c *%Cdp, prefix %Str, text %Str) v {
   vpush(&c.errors, \fmt("{}{}", prefix, text))
+  del(text.p)
   ^
 }
 
@@ -503,7 +616,7 @@ $ CDP_DISABLED [17]%Str = [
   ? seq(m, "Page.loadEventFired") {
     c.loaded = 1
   } : ? seq(m, "Network.requestWillBeSent") {
-    vpush(&c.requests, cdp_text(cdp_get(cdp_get(p, "request"), "url")))
+    vpush(&c.requests, cdp_copy(cdp_get(cdp_get(p, "request"), "url")))
   } : ? seq(m, "Runtime.consoleAPICalled") {
     $ ty %Str = cdp_text(cdp_get(p, "type"))
     ? seq(ty, "error") {
@@ -511,42 +624,44 @@ $ CDP_DISABLED [17]%Str = [
     }
   } : ? seq(m, "Runtime.exceptionThrown") {
     $ exd *%JV = cdp_get(p, "exceptionDetails")
-    $~ d %Str = cdp_text(cdp_get(cdp_get(exd, "exception"), "description"))
-    ? d.n == 0 {
-      d = cdp_text(cdp_get(exd, "text"))
+    $~ d *%JV = cdp_get(cdp_get(exd, "exception"), "description")
+    ? d == *%JV(0) {
+      d = cdp_get(exd, "text")
     }
-    cdp_line(c, "pageerror: ", d)
+    cdp_line(c, "pageerror: ", cdp_copy(d))
   } : ? seq(m, "Log.entryAdded") {
     $ en *%JV = cdp_get(p, "entry")
     $ lv %Str = cdp_text(cdp_get(en, "level"))
     ? seq(lv, "error") {
-      cdp_line(c, "console: ", cdp_text(cdp_get(en, "text")))
+      cdp_line(c, "console: ", cdp_copy(cdp_get(en, "text")))
     }
   }
   ^
 }
 
-; the next message from the browser within ms: its tree, or nil for a binary message. Err(NET_ETIME)
-; at the limit, and Err(WS_EOF) when Chrome closed the connection.
+; the next message from the browser within ms: its tree, to be given back with jfree, or nil for a binary message.
+; Err(NET_ETIME) at the limit, Err(WS_EOF) when Chrome closed the connection, Err(FS_EINVAL) for text that is not JSON
 @ cdp_next (c *%Cdp, ms s64) %Res<*%JV, s64> {
   $ m %WsMsg = ws_recv(&c.ws, ms)!
+  ~ del(m.data.p)
   ? m.op == WS_CLOSE {
     ^ %Res|Err(WS_EOF)
   }
   ? m.op != WS_TEXT {
     ^ %Res|Ok(*%JV(0))
   }
-  $ pr %Res<*%JV, %Str> = cdp_json(m.data)
-  ?? pr {
+  ?? jparse(m.data) {
     |Ok(v) {
       cdp_event(c, v)
       ^ %Res|Ok(v)
     }
     |Err(e) {
-      ^ %Res|Err(-22)
+      ? seq(e.msg, "out of memory") {
+        ^ %Res|Err(FS_ENOMEM)
+      }
+      ^ %Res|Err(FS_EINVAL)
     }
   }
-  ^ %Res|Err(-22)
 }
 
 ; handle events for ms
@@ -560,6 +675,9 @@ $ CDP_DISABLED [17]%Str = [
     $ r %Res<*%JV, s64> = cdp_next(c, left)
     ?? r {
       |Ok(v) {
+        ? v != *%JV(0) {
+          jfree(v)
+        }
       }
       |Err(e) {
         ? e != NET_ETIME {
@@ -578,16 +696,34 @@ $ CDP_DISABLED [17]%Str = [
   ^ cdp_new_page_in(c, w, h, "")
 }
 
+; the name (an id) that the reply v has for key, a heap string; v is given back
+@ cdp_name (v *%JV, key %Str) %Res<%Str, %Str> {
+  $ t %Str = cdp_copy(cdp_get(v, key))
+  ? v != *%JV(0) {
+    jfree(v)
+  }
+  ? t.n == 0 {
+    ^ %Res|Err(\fmt("no {} in the reply", key))
+  }
+  ^ %Res|Ok(t)
+}
+
 ; The context is optional. An isolated context gives each benchmark load a cold cache.
 @ cdp_new_page_in (c *%Cdp, w s64, h s64, context %Str) %Res<s64, %Str> {
-  $~ args %Str = "{\"url\":\"about:blank\"}"
+  $~ args %Buf = bnew()
+  ~ bfree(&args)
+  bps(&args, "{\"url\":\"about:blank\"")
   ? context.n > 0 {
-    args = \fmt("{{\"url\":\"about:blank\",\"browserContextId\":{}}}", jq(context))
+    bps(&args, ",\"browserContextId\":")
+    jesc(&args, context)
   }
-  $ tr *%JV = cdp_send(c, "", "Target.createTarget", args)!
-  $ tid %Str = cdp_text(cdp_get(tr, "targetId"))
-  $ pr *%JV = cdp_send(c, "", "Target.attachToTarget", \fmt("{{\"targetId\":{},\"flatten\":true}}", jq(tid)))!
-  $ sid %Str = cdp_text(cdp_get(pr, "sessionId"))
+  bpc(&args, `})
+  $ tid %Str = cdp_name(cdp_send(c, "", "Target.createTarget", bstr(&args))!, "targetId")!
+  args.n = 0
+  bps(&args, "{\"targetId\":")
+  jesc(&args, tid)
+  bps(&args, ",\"flatten\":true}")
+  $ sid %Str = cdp_name(cdp_send(c, "", "Target.attachToTarget", bstr(&args))!, "sessionId")!
   c.session = sid
   c.target = tid
   c.loaded = 0
@@ -595,21 +731,33 @@ $ CDP_DISABLED [17]%Str = [
   c.requests.n = 0
   c.w = w
   c.h = h
-  $ e1 *%JV = cdp_call(c, "Page.enable", "{}")!
-  $ e2 *%JV = cdp_call(c, "Runtime.enable", "{}")!
-  $ e3 *%JV = cdp_call(c, "Log.enable", "{}")!
-  $ e4 *%JV = cdp_call(c, "Emulation.setDeviceMetricsOverride", \fmt("{{\"width\":{},\"height\":{},\"deviceScaleFactor\":1,\"mobile\":false,\"screenWidth\":{},\"screenHeight\":{}}}", w, h, w, h))!
-  $ e5 *%JV = cdp_call(c, "Emulation.setFocusEmulationEnabled", "{\"enabled\":true}")!
+  $ e1 s64 = cdp_done(cdp_call(c, "Page.enable", "{}"))!
+  $ e2 s64 = cdp_done(cdp_call(c, "Runtime.enable", "{}"))!
+  $ e3 s64 = cdp_done(cdp_call(c, "Log.enable", "{}"))!
+  $ e4 s64 = cdp_done(cdp_ask(c, "Emulation.setDeviceMetricsOverride", \fmt("{{\"width\":{},\"height\":{},\"deviceScaleFactor\":1,\"mobile\":false,\"screenWidth\":{},\"screenHeight\":{}}}", w, h, w, h)))!
+  $ e5 s64 = cdp_done(cdp_call(c, "Emulation.setFocusEmulationEnabled", "{\"enabled\":true}"))!
   ; the same fonts and media Playwright sets; without the font names, headless shell draws text with other glyph smoothing
-  $ e6 *%JV = cdp_call(c, "Page.setFontFamilies", "{\"fontFamilies\":{\"standard\":\"Times New Roman\",\"fixed\":\"Monospace\",\"serif\":\"Times New Roman\",\"sansSerif\":\"Arial\",\"cursive\":\"Comic Sans MS\",\"fantasy\":\"Impact\"}}")!
-  $ e7 *%JV = cdp_call(c, "Emulation.setEmulatedMedia", "{\"media\":\"\",\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":\"light\"},{\"name\":\"prefers-reduced-motion\",\"value\":\"no-preference\"},{\"name\":\"forced-colors\",\"value\":\"none\"},{\"name\":\"prefers-contrast\",\"value\":\"no-preference\"}]}")!
+  $ e6 s64 = cdp_done(cdp_call(c, "Page.setFontFamilies", "{\"fontFamilies\":{\"standard\":\"Times New Roman\",\"fixed\":\"Monospace\",\"serif\":\"Times New Roman\",\"sansSerif\":\"Arial\",\"cursive\":\"Comic Sans MS\",\"fantasy\":\"Impact\"}}"))!
+  $ e7 s64 = cdp_done(cdp_call(c, "Emulation.setEmulatedMedia", "{\"media\":\"\",\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":\"light\"},{\"name\":\"prefers-reduced-motion\",\"value\":\"no-preference\"},{\"name\":\"forced-colors\",\"value\":\"none\"},{\"name\":\"prefers-contrast\",\"value\":\"no-preference\"}]}"))!
   ^ %Res|Ok(0)
 }
 
 ; close the current page
 @ cdp_close_page (c *%Cdp) v {
   ? c.target.n > 0 {
-    $ cr %Res<*%JV, %Str> = cdp_send(c, "", "Target.closeTarget", \fmt("{{\"targetId\":{}}}", jq(c.target)))
+    $ q %Str = jq(c.target)
+    $ params %Str = \fmt("{{\"targetId\":{}}}", q)
+    ?? cdp_send(c, "", "Target.closeTarget", params) {
+      |Ok(v) {
+        ? v != *%JV(0) {
+          jfree(v)
+        }
+      }
+      |Err(e) {
+      }
+    }
+    del(params.p)
+    del(q.p)
     c.target = ""
     c.session = ""
   }
@@ -627,6 +775,9 @@ $ CDP_DISABLED [17]%Str = [
     $ r %Res<*%JV, s64> = cdp_next(c, left)
     ?? r {
       |Ok(v) {
+        ? v != *%JV(0) {
+          jfree(v)
+        }
       }
       |Err(e) {
         ? e != NET_ETIME {
@@ -641,37 +792,57 @@ $ CDP_DISABLED [17]%Str = [
 ; navigate the current page to url, then wait up to ms for its load event
 @ cdp_goto (c *%Cdp, url %Str, ms s64) %Res<s64, %Str> {
   c.loaded = 0
-  $ nr *%JV = cdp_call(c, "Page.navigate", \fmt("{{\"url\":{}}}", jq(url)))!
-  $ et %Str = cdp_text(cdp_get(nr, "errorText"))
+  $ q %Str = jq(url)
+  ~ del(q.p)
+  $ nr *%JV = cdp_ask(c, "Page.navigate", \fmt("{{\"url\":{}}}", q))!
+  $ et %Str = cdp_copy(cdp_get(nr, "errorText"))
+  ? nr != *%JV(0) {
+    jfree(nr)
+  }
   ? et.n > 0 {
     ^ %Res|Err(\fmt("navigate to {}: {}", url, et))
   }
   ^ cdp_wait_loaded(c, ms)
 }
 
-; evaluate expr in the current page: its value as a tree, nil for undefined
+; evaluate expr in the current page: its value as a tree, nil for undefined; jfree it when done
 @ cdp_eval (c *%Cdp, expr %Str) %Res<*%JV, %Str> {
-  $ r *%JV = cdp_call(c, "Runtime.evaluate", \fmt("{{\"expression\":{},\"returnByValue\":true,\"awaitPromise\":true}}", jq(expr)))!
+  $ q %Str = jq(expr)
+  ~ del(q.p)
+  $ r *%JV = cdp_ask(c, "Runtime.evaluate", \fmt("{{\"expression\":{},\"returnByValue\":true,\"awaitPromise\":true}}", q))!
   $ exd *%JV = cdp_get(r, "exceptionDetails")
   ? exd != *%JV(0) {
-    ^ %Res|Err(\fmt("evaluate {}: {}", expr, cdp_text(cdp_get(cdp_get(exd, "exception"), "description"))))
+    $ d %Str = cdp_thrown(exd)
+    $ text %Str = \fmt("evaluate {}: {}", expr, d)
+    del(d.p)
+    jfree(r)
+    ^ %Res|Err(text)
   }
-  ^ %Res|Ok(cdp_get(cdp_get(r, "result"), "value"))
+  ^ %Res|Ok(cdp_part(cdp_part(r, "result"), "value"))
 }
 
-; the value of expr as text (JSON text for non-strings)
+; the value of expr as text (JSON text for non-strings), a heap string
 @ cdp_eval_str (c *%Cdp, expr %Str) %Res<%Str, %Str> {
   $ v *%JV = cdp_eval(c, expr)!
-  ^ %Res|Ok(cdp_text(v))
+  $ t %Str = cdp_copy(v)
+  ? v != *%JV(0) {
+    jfree(v)
+  }
+  ^ %Res|Ok(t)
 }
 
 ; poll expr until it is true, up to ms. Each poll is a Runtime.evaluate, with events handled between.
 @ cdp_wait_true (c *%Cdp, expr %Str, ms s64) %Res<s64, %Str> {
   $ dl s64 = now_ns() + (ms * 1000000)
   $ test %Str = \fmt("!!({})", expr)
+  ~ del(test.p)
   * 1 {
     $ v *%JV = cdp_eval(c, test)!
-    ? cdp_bool(v) {
+    $ yes b = cdp_bool(v)
+    ? v != *%JV(0) {
+      jfree(v)
+    }
+    ? yes {
       ^ %Res|Ok(1)
     }
     ? now_ns() > dl {
@@ -684,19 +855,30 @@ $ CDP_DISABLED [17]%Str = [
 
 ; getBoundingClientRect of the first element matching sel, in viewport pixels, with the scroll offset
 @ cdp_rect (c *%Cdp, sel %Str) %Res<%Rect, %Str> {
-  $ js %Str = \fmt("(() => {{ const e = document.querySelector({}); if (!e) return null; const r = e.getBoundingClientRect(); return {{ x: r.left, y: r.top, w: r.width, h: r.height, sx: window.scrollX, sy: window.scrollY }}; }})()", jq(sel))
+  $ q %Str = jq(sel)
+  ~ del(q.p)
+  $ js %Str = \fmt("(() => {{ const e = document.querySelector({}); if (!e) return null; const r = e.getBoundingClientRect(); return {{ x: r.left, y: r.top, w: r.width, h: r.height, sx: window.scrollX, sy: window.scrollY }}; }})()", q)
+  ~ del(js.p)
   $ v *%JV = cdp_eval(c, js)!
   ? cdp_get(v, "x") == *%JV(0) {
+    ? v != *%JV(0) {
+      jfree(v)
+    }
     ^ %Res|Err(\fmt("no element matches {}", sel))
   }
-  ^ %Res|Ok(%Rect{ x: jnum(cdp_get(v, "x")), y: jnum(cdp_get(v, "y")), w: jnum(cdp_get(v, "w")), h: jnum(cdp_get(v, "h")), sx: jnum(cdp_get(v, "sx")), sy: jnum(cdp_get(v, "sy")) })
+  $ box %Rect = %Rect{ x: jnum(cdp_get(v, "x")), y: jnum(cdp_get(v, "y")), w: jnum(cdp_get(v, "w")), h: jnum(cdp_get(v, "h")), sx: jnum(cdp_get(v, "sx")), sy: jnum(cdp_get(v, "sy")) }
+  jfree(v)
+  ^ %Res|Ok(box)
 }
 
 ; a PNG of the viewport (sel "") or of the box of sel, written to path. Returns its size in bytes.
 @ cdp_shot (c *%Cdp, path %Str, sel %Str) %Res<s64, %Str> {
+  $~ rc %Rect = %Rect{ x: 0.0, y: 0.0, w: f64(c.w), h: f64(c.h), sx: 0.0, sy: 0.0 }
   $~ clip %Str = \fmt("{{\"x\":0,\"y\":0,\"width\":{},\"height\":{},\"scale\":1}}", c.w, c.h)
+  ~ del(clip.p)
   ? sel.n > 0 {
-    $ rc %Rect = cdp_rect(c, sel)!
+    rc = cdp_rect(c, sel)!
+    del(clip.p)
     clip = \fmt("{{\"x\":{.3},\"y\":{.3},\"width\":{.3},\"height\":{.3},\"scale\":1}}", rc.x + rc.sx, rc.y + rc.sy, rc.w, rc.h)
   }
   ^ cdp_capture(c, path, clip, "false")
@@ -705,15 +887,23 @@ $ CDP_DISABLED [17]%Str = [
 @ cdp_full_shot (c *%Cdp, path %Str) %Res<s64, %Str> {
   $ metrics *%JV = cdp_call(c, "Page.getLayoutMetrics", "{}")!
   $ size *%JV = cdp_get(metrics, "cssContentSize")
+  ? size == *%JV(0) {
+    ^ %Res|Err("no cssContentSize in the reply")
+  }
   $ w s64 = s64(jnum(cdp_get(size, "width")))
   $ h s64 = s64(jnum(cdp_get(size, "height")))
+  jfree(metrics)
   $ clip %Str = \fmt("{{\"x\":0,\"y\":0,\"width\":{},\"height\":{},\"scale\":1}}", w, h)
+  ~ del(clip.p)
   ^ cdp_capture(c, path, clip, "true")
 }
 
 @ cdp_capture (c *%Cdp, path %Str, clip %Str, beyond %Str) %Res<s64, %Str> {
-  $ sr *%JV = cdp_call(c, "Page.captureScreenshot", \fmt("{{\"format\":\"png\",\"clip\":{},\"captureBeyondViewport\":{}}}", clip, beyond))!
-  $ png %Str = b64_dec(cdp_text(cdp_get(sr, "data")))!
+  $ sr *%JV = cdp_ask(c, "Page.captureScreenshot", \fmt("{{\"format\":\"png\",\"clip\":{},\"captureBeyondViewport\":{}}}", clip, beyond))!
+  $ data %Str = cdp_name(sr, "data")!
+  ~ del(data.p)
+  $ png %Str = b64_dec(data)!
+  ~ del(png.p)
   $ wn s64 = cdp_e(write_file(path, png), "write the screenshot")!
   ^ %Res|Ok(png.n)
 }
@@ -722,7 +912,8 @@ $ CDP_DISABLED [17]%Str = [
 
 ; a mouse event at x, y (CSS pixels); the position is remembered for down, up and wheel
 @ cdp_mouse (c *%Cdp, typ %Str, x f64, y f64, button %Str, buttons s64, clicks s64) %Res<s64, %Str> {
-  $ m *%JV = cdp_call(c, "Input.dispatchMouseEvent", \fmt("{{\"type\":{},\"x\":{.3},\"y\":{.3},\"button\":{},\"buttons\":{},\"clickCount\":{},\"modifiers\":0}}", jq(typ), x, y, jq(button), buttons, clicks))!
+  ; typ and button are plain words
+  $ m s64 = cdp_done(cdp_ask(c, "Input.dispatchMouseEvent", \fmt("{{\"type\":\"{}\",\"x\":{.3},\"y\":{.3},\"button\":\"{}\",\"buttons\":{},\"clickCount\":{},\"modifiers\":0}}", typ, x, y, button, buttons, clicks)))!
   c.mx = x
   c.my = y
   ^ %Res|Ok(0)
@@ -744,21 +935,37 @@ $ CDP_DISABLED [17]%Str = [
 
 ; a wheel step of dy at the last position
 @ cdp_wheel (c *%Cdp, dy f64) %Res<s64, %Str> {
-  $ m *%JV = cdp_call(c, "Input.dispatchMouseEvent", \fmt("{{\"type\":\"mouseWheel\",\"x\":{.3},\"y\":{.3},\"deltaX\":0,\"deltaY\":{.3},\"button\":\"none\",\"buttons\":0,\"clickCount\":0,\"modifiers\":0}}", c.mx, c.my, dy))!
+  $ m s64 = cdp_done(cdp_ask(c, "Input.dispatchMouseEvent", \fmt("{{\"type\":\"mouseWheel\",\"x\":{.3},\"y\":{.3},\"deltaX\":0,\"deltaY\":{.3},\"button\":\"none\",\"buttons\":0,\"clickCount\":0,\"modifiers\":0}}", c.mx, c.my, dy)))!
   ^ %Res|Ok(0)
 }
 
 ; a key down (down 1, with text when it has one, as Playwright sends it) or up (down 0)
 @ cdp_key (c *%Cdp, down s64, key %Str, code %Str, vk s64, text %Str) %Res<s64, %Str> {
   $~ typ %Str = "keyUp"
-  $~ extra %Str = ""
+  $~ p %Buf = bnew()
   ? down != 0 {
     typ = "rawKeyDown"
     ? text.n > 0 {
       typ = "keyDown"
-      extra = \fmt(",\"text\":{},\"unmodifiedText\":{}", jq(text), jq(text))
     }
   }
-  $ m *%JV = cdp_call(c, "Input.dispatchKeyEvent", \fmt("{{\"type\":{},\"key\":{},\"code\":{},\"windowsVirtualKeyCode\":{},\"nativeVirtualKeyCode\":{},\"autoRepeat\":false,\"modifiers\":0{}}}", jq(typ), jq(key), jq(code), vk, vk, extra))!
-  ^ %Res|Ok(0)
+  bps(&p, "{\"type\":")
+  jesc(&p, typ)
+  bps(&p, ",\"key\":")
+  jesc(&p, key)
+  bps(&p, ",\"code\":")
+  jesc(&p, code)
+  bps(&p, ",\"windowsVirtualKeyCode\":")
+  bpn(&p, vk)
+  bps(&p, ",\"nativeVirtualKeyCode\":")
+  bpn(&p, vk)
+  bps(&p, ",\"autoRepeat\":false,\"modifiers\":0")
+  ? (down != 0) && (text.n > 0) {
+    bps(&p, ",\"text\":")
+    jesc(&p, text)
+    bps(&p, ",\"unmodifiedText\":")
+    jesc(&p, text)
+  }
+  bpc(&p, `})
+  ^ cdp_done(cdp_ask(c, "Input.dispatchKeyEvent", bstr(&p)))
 }
