@@ -34,5 +34,11 @@ $R "$V" "$D/hello.vibe" -o "$D/pipe" < /dev/null || bad=1
 wait
 same "a pipe keeps its mode" "$(mode "$D/pipe")" 600
 same "  the program came through" "$(wc -c < "$D/got" | tr -d ' ')" "$(wc -c < "$D/p.022.-" | tr -d ' ')"
+# a link to a program, by a relative and an absolute way: the link stays, the program behind it is the new one
+mkdir "$D/sub"; ln -s sub/two "$D/one"; ln -s "$D/real" "$D/sub/two"; echo old > "$D/real"
+$R "$V" "$D/hello.vibe" -o "$D/one" < /dev/null || bad=1
+same "a link stays a link" "$(readlink "$D/one") $(readlink "$D/sub/two")" "sub/two $D/real"
+same "  the program behind it is new" "$($R "$D/real" < /dev/null)" hello
+
 same "--run" "$(umask 077; $R "$V" "$D/hello.vibe" --run < /dev/null)" hello
 exit $bad

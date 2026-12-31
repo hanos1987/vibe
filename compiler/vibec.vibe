@@ -68,14 +68,34 @@
 
 ; removes the program that is about to be written again. macOS remembers the signature of a file it
 ; has run, and stops a program whose file got other bytes later; a new file has no such past.
+; A link stays: the program it leads to is the one removed, and written again through the link.
 @ cli_make_way (out %Str) v {
-  ?? stat(out) {
-    |Ok(info) {
-      ? (info.mode & S_IFMT) == S_IFREG {
-        \87(fs_cstr(out))
+  $~ p %Str = out
+  * hop 0 32 {
+    ?? lstat(p) {
+      |Ok(info) {
+        $ t s64 = info.mode & S_IFMT
+        ? t == S_IFREG {
+          \87(fs_cstr(p))
+        }
+        ? t != S_IFLNK {
+          ^
+        }
+      }
+      |Err(e) {
+        ^
       }
     }
-    |Err(e) {
+    $ buf *u8 = alloc(4096)
+    $ n s64 = \89(fs_cstr(p), buf, 4096)
+    ? (n <= 0) || (n >= 4096) {
+      ^
+    }
+    $ to %Str = %Str{ p: buf, n: n }
+    ? to.p[0] == `/ {
+      p = to
+    } : {
+      p = fs_cat(fs_cat(dirname(p), "/"), to)
     }
   }
 }
