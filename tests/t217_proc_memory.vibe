@@ -1,0 +1,209 @@
+; proc.vibe and jobs.vibe: a child leaves nothing behind but its output, and that can be given back with del (every run used to keep
+; its path, arguments and environment). An argument or an environment entry with a NUL in it is -22, because the child would see
+; only the part before it. When there is no memory for the output the result is -12; it used to be written through address 0
+; out: 400 children, memory grown 0
+; out: 400 children with 3000 bytes each and their output given back, 1200000 bytes, memory grown 0
+; out: 400 jobs, memory grown 0
+; out: argument with a NUL -22 -22
+; out: environment with a NUL -22
+; out: cwd too long -36
+; out: empty name -2
+; out: environment [A=1|B=two|] 0
+; out: pr_find /bin/sh ./x -2
+; out: too much output -12 -12, afterwards 0 [ab]
+<<"jobs.vibe"
+<<"heap.vibe"
+
+@ rss () s64 {
+  $ s %Str = fs_ok(read_file("/proc/self/statm"))
+  ^ nat(ssub(s, sidx(s, ` ) + 1, s.n)) * 4
+}
+
+@ fs_ok (r %Res<%Str, s64>) %Str {
+  ?? r {
+    |Ok(s) {
+      ^ s
+    }
+    |Err(e) {
+      ex(90)
+    }
+  }
+  ^ ""
+}
+
+$~ long [2000]u8
+
+@ cmd (a *%Str, n s64) %Cmd {
+  ^ %Cmd{ argv: a, nargv: n, envs: *%Str(0), nenvs: 0, cwd: "", timeout_ms: 10000 }
+}
+
+; the error, or the exit code
+@ code (r %Res<%Run, s64>) s64 {
+  ?? r {
+    |Ok(x) {
+      ^ x.code
+    }
+    |Err(e) {
+      ^ e
+    }
+  }
+}
+
+@ grown (a s64) v {
+  ps(", memory grown ")
+  ; in steps of 200 KB
+  pnl((rss() - a) / 200)
+}
+
+; this program as its own children: write N bytes, or show the environment
+@ child () s64 {
+  ? arg(1) == "write" {
+    $~ left s64 = nat(arg(2))
+    $~ t [4096]u8
+    set(&t[0], `a, 4096)
+    t[1] = `b
+    * left > 0 {
+      $ k s64 = wr(1, &t[0], min(left, 4096))
+      ? k <= 0 {
+        ^ 1
+      }
+      left -= k
+    }
+  }
+  ? arg(1) == "env" {
+    $~ i = 0
+    * envp(i) != *u8(0) {
+      \print("{}|", envp(i))
+      i += 1
+    }
+  }
+  ^ 0
+}
+
+@! () s64 {
+  ? argc() > 1 {
+    ^ child()
+  }
+  \37(30)
+  set(&long[0], `x, 2000)
+  $~ a [3]%Str = ["/proc/self/exe", "quiet", ""]
+  a[2] = %Str{ p: &long[0], n: 2000 }
+  $ c %Cmd = cmd(&a[0], 3)
+  $~ bad = 0
+  code(pspawn(c))
+  $~ m s64 = rss()
+  * i 0 400 {
+    bad += code(pspawn(c))
+  }
+  \print("{} children", 400 - bad)
+  grown(m)
+
+  $~ w [3]%Str = ["/proc/self/exe", "write", "3000"]
+  $~ total = 0
+  m = rss()
+  * i 0 400 {
+    ?? pspawn(cmd(&w[0], 3)) {
+      |Ok(r) {
+        total += r.out.n
+        del(r.out.p)
+        del(r.err.p)
+      }
+      |Err(e) {
+        bad += 1
+      }
+    }
+  }
+  \print("{} children with 3000 bytes each and their output given back, {} bytes", 400 - bad, total)
+  grown(m)
+
+  $~ jobs [4]%Cmd
+  $~ res [4]%JobRes
+  * i 0 4 {
+    jobs[i] = c
+  }
+  m = rss()
+  * i 0 100 {
+    ?? jobs_run(&jobs[0], 4, 2, &res[0]) {
+      |Ok(x) {
+      }
+      |Err(e) {
+        bad += 1
+      }
+    }
+  }
+  \print("{} jobs", 400 - bad)
+  grown(m)
+
+  $~ n [2]%Str = ["/proc/self/exe", "wri\0te"]
+  jobs[0] = cmd(&n[0], 2)
+  ?? jobs_run(&jobs[0], 1, 1, &res[0]) {
+    |Ok(x) {
+    }
+    |Err(e) {
+      bad += 1
+    }
+  }
+  \print("argument with a NUL {} {}\n", code(pspawn(jobs[0])), res[0].spawn_err)
+  $~ ev [2]%Str = ["A=1", "B=\0two"]
+  $~ s [2]%Str = ["/proc/self/exe", "env"]
+  $~ ce %Cmd = cmd(&s[0], 2)
+  ce.envs = &ev[0]
+  ce.nenvs = 2
+  \print("environment with a NUL {}\n", code(pspawn(ce)))
+  $~ cc %Cmd = c
+  $ far *u8 = new(5000)
+  set(far, `/, 5000)
+  cc.cwd = %Str{ p: far, n: 5000 }
+  \print("cwd too long {}\n", code(pspawn(cc)))
+  $~ none [1]%Str = [""]
+  \print("empty name {}\n", code(pspawn(cmd(&none[0], 1))))
+  ev[1] = "B=two"
+  ?? pspawn(ce) {
+    |Ok(r) {
+      \print("environment [{}] {}\n", r.out, r.code)
+    }
+    |Err(e) {
+      \print("environment {}\n", e)
+    }
+  }
+
+  ; for a program that looks for one by itself
+  $ names [3]%Str = ["sh", "./x", "no such program"]
+  ps("pr_find")
+  * i 0 3 {
+    ?? pr_find(names[i], "/no/such/folder:/bin") {
+      |Ok(s) {
+        \print(" {}", s)
+      }
+      |Err(e) {
+        \print(" {}", e)
+      }
+    }
+  }
+  nl()
+
+  ; 40 MB of address space, and a child that writes 60 MB. The limit is this process's and its children's
+  $~ lim [2]s64 = [41943040, 41943040]
+  \160(9, &lim[0])
+  w[2] = "60000000"
+  $ e1 s64 = code(pspawn(cmd(&w[0], 3)))
+  jobs[0] = cmd(&w[0], 3)
+  ?? jobs_run(&jobs[0], 1, 1, &res[0]) {
+    |Ok(x) {
+      del(res[0].out.p)
+    }
+    |Err(e) {
+      bad += 1
+    }
+  }
+  w[2] = "2"
+  ?? pspawn(cmd(&w[0], 3)) {
+    |Ok(r) {
+      \print("too much output {} {}, afterwards {} [{}]\n", e1, res[0].spawn_err, r.code, r.out)
+    }
+    |Err(e) {
+      \print("too much output {} {}, afterwards {}\n", e1, res[0].spawn_err, e)
+    }
+  }
+  ^ bad
+}

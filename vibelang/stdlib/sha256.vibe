@@ -4,7 +4,8 @@
 ;   sha256_hex (s %Str) %Str      the digest as 64 lowercase hex digits, a heap %Str
 ;   hexenc (p *u8, n s64) %Str    n bytes as lowercase hex, a heap %Str; del(r.p) when done
 ;
-; The whole input must be in memory: there is no streaming form yet.
+; The whole input must be in memory: there is no streaming form yet. sha256 takes no memory; the other two
+; end the program when there is none.
 
 <<"heap.vibe"
 
@@ -122,7 +123,7 @@ $ SHA_K [64]u32 = [
 
 ; n bytes at p as lowercase hex, a heap %Str; free it with del(r.p)
 @ hexenc (p *u8, n s64) %Str {
-  $ d *u8 = new((n * 2) + 1)
+  $ d *u8 = heap_need((n * 2) + 1, 1)
   * i 0 n {
     d[i * 2] = hexd(p[i] >> 4)
     d[(i * 2) + 1] = hexd(p[i] & 15)

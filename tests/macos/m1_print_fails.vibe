@@ -1,0 +1,460 @@
+; Printing that fails, on a Mac: print_failed, and how the program ends. t209, t226, t236, t242 and
+; t250 check the same with /dev/full, which a Mac doesn't have. Here standard output is a file that
+; may not grow, so a print gives EFBIG in place of ENOSPC.
+; out: every function 0
+; out: asked twice 0
+; out: the first one counts 0
+; out: closed output 0
+; out: stderr does not count 0
+; out: wr is not a print 0
+; out: reader gone, then no room 0
+; out: a slow reader is no error 0
+; out: a socket with a time limit 0
+; out: a file with room for 10 bytes 0
+; out: threads 0
+; out: fork 0
+; out: goes on after a failed print: 7, 0 lines
+; out: nothing printed: 0, 0 lines
+; out: printed well: 0, 0 lines
+; out: no room, by return: 1, 1 lines
+; out: no room, by ex(0): 1, 1 lines
+; out: no room, by exit(256): 1, 1 lines
+; out: no room, by a pointer to exit: 1, 1 lines
+; out: no room, own code by return: 3, 0 lines
+; out: no room, own code by ex: 4, 0 lines
+; out: asked, by return: 0, 0 lines
+; out: asked, then failed again: 1, 1 lines
+; out: only the first print failed: 1, 1 lines
+; out: closed output: 1, 1 lines
+; out: reader gone, signal ignored: 0, 0 lines
+; out: reader gone: signal 13, 0 lines
+; out: stderr without room, nothing else wrong: 0, 0 lines
+; out: both without room: 1, 0 lines
+; out: \print: 1, 1 lines
+; out: \eprint only: 0, 0 lines
+; out: failed in a thread: 1, 1 lines
+; out: asked, by ex(0): 0, 0 lines
+; out: only the last print failed: 1, 1 lines
+; out: fork, the child: 0, 0 lines
+; out: fork, the parent: 1, 1 lines
+; out: bare \57, the child: 1, 1 lines
+; out: reader gone, pn: signal 13, 0 lines
+; out: reader gone, \print: signal 13, 0 lines
+; out: reader gone, \eprint: signal 13, 0 lines
+; exit: 0
+<<"room.vibe"
+<<"heap.vibe"
+<<"thread.vibe"
+
+$$ EFBIG s64 = 27
+$$ EBADF s64 = 9
+
+$~ screen s64 = 0                   ; the real standard output
+$~ file s64 = 0                     ; a file that has no room
+$~ bad s64 = 0
+
+@ to_file (to s64) v {
+  dup2(file, to)
+}
+
+@ to_nothing () v {
+  $ fd s64 = fo("/dev/null".p, O_WRONLY, 0)
+  dup2(fd, 1)
+  fc(fd)
+}
+
+@ told (what %Str) v {
+  dup2(screen, 1)
+  say(what, bad)
+  bad = 0
+}
+
+@ want (e s64) v {
+  $ got s64 = print_failed()
+  ? got != e {
+    bad += 1
+    \eprint("print_failed gave {}, not {}\n", got, e)
+  }
+}
+
+@ every_function () v {
+  $~ long [500]u8
+  set(&long[0], `x, 500)
+  to_file(1)
+  * i 0 14 {
+    ? i == 0 { ps("text") }
+    ? i == 1 { pc(`x) }
+    ? i == 2 { nl() }
+    ? i == 3 { pn(-5) }
+    ? i == 4 { pnl(5) }
+    ? i == 5 { px(255) }
+    ? i == 6 { println("a line") }
+    ? i == 7 { println(%Str{ p: &long[0], n: 500 }) }
+    ? i == 8 { pf(1.5, 2) }
+    ? i == 9 { pfl(1.5, 2) }
+    ? i == 10 { pfl(\fbits(0x7E37E43C8800759C), 2) }
+    ? i == 11 { pfl(\fbits(1), 1200) }
+    ? i == 12 { pfl(1.0 / 0.0, 2) }
+    ? i == 13 { \print("{}\n", i) }
+    want(EFBIG)
+  }
+  ps("")
+  want(0)
+  told("every function")
+}
+
+@ which_counts () v {
+  to_file(1)
+  ps("text")
+  want(EFBIG)
+  want(0)
+  told("asked twice")
+  to_file(1)
+  ps("text")
+  to_nothing()
+  ps("text")
+  fc(1)
+  ps("text")
+  want(EFBIG)
+  want(0)
+  told("the first one counts")
+  fc(1)
+  pnl(1)
+  want(EBADF)
+  told("closed output")
+  $ err s64 = \32(2)
+  to_file(2)
+  pe("text")
+  eprint("text")
+  dup2(err, 2)
+  fc(err)
+  want(0)
+  told("stderr does not count")
+  to_file(1)
+  ? wr(1, "text".p, 4) != -EFBIG {
+    bad += 1
+  }
+  want(0)
+  told("wr is not a print")
+}
+
+@ reader_gone () v {
+  $ k s64 = os_kid()
+  ? k == 0 {
+    os_plain(13, 1)
+    to_gone()
+    ps("text")
+    want(0)
+    ; it does not hide a real error that comes later
+    to_file(1)
+    ps("text")
+    want(EFBIG)
+    ex(1 + bad)
+  }
+  bad += os_end(k) - 1
+  told("reader gone, then no room")
+}
+
+; standard output is a pipe that nobody reads
+@ to_gone () v {
+  $~ ends [2]s32
+  os_pipe(&ends[0], 0)
+  os_shut(s64(ends[0]))
+  dup2(s64(ends[1]), 1)
+  os_shut(s64(ends[1]))
+}
+
+; 90000 bytes in one print, into a pipe that is set not to wait
+@ slow_reader () v {
+  $~ ends [2]s32
+  \293(&ends[0], 2048)
+  $ k s64 = os_kid()
+  ? k == 0 {
+    os_shut(s64(ends[0]))
+    dup2(s64(ends[1]), 1)
+    os_shut(s64(ends[1]))
+    $ d *u8 = os_fill(90000)
+    ps(%Str{ p: d, n: 90000 })
+    ex(1 + print_failed())
+  }
+  os_shut(s64(ends[1]))
+  \72(s64(ends[0]), 4, 0)
+  nap(50)
+  $~ s %OsSum = os_new()
+  os_take(s64(ends[0]), &s, 5000, 3000)
+  os_shut(s64(ends[0]))
+  bad += os_end(k) - 1
+  bad += s64((s.n != 90000) || (s.bad >= 0))
+  told("a slow reader is no error")
+}
+
+; nobody reads, and the socket gives up after 50 ms: so does the print, with that error (EAGAIN)
+@ time_limit () v {
+  $~ ends [2]s32
+  \53(1, 1, 0, &ends[0])
+  $ k s64 = os_kid()
+  ? k == 0 {
+    $~ limit [2]s64
+    limit[1] = 50000
+    \54(s64(ends[1]), 1, 21, &limit[0], 16)               ; SO_SNDTIMEO
+    dup2(s64(ends[1]), 1)
+    ps(%Str{ p: os_fill(1000000), n: 1000000 })
+    ex(1 + s64(print_failed() != 11))
+  }
+  bad += os_end(k) - 1
+  os_shut(s64(ends[0]))
+  os_shut(s64(ends[1]))
+  told("a socket with a time limit")
+}
+
+; what fits is written, then the error is kept
+@ ten_bytes (dir %Str) v {
+  $ fd s64 = no_name(dir)
+  $ k s64 = os_kid()
+  ? k == 0 {
+    dup2(fd, 1)
+    ps("1234567")
+    want(0)
+    println("890abc")
+    want(EFBIG)
+    ex(1 + bad)
+  }
+  bad += os_end(k) - 1
+  $~ text [16]u8
+  ? (\17(fd, &text[0], 16, 0) != 10) || !beq(&text[0], "1234567890".p, 10) {
+    bad += 1
+  }
+  os_shut(fd)
+  told("a file with room for 10 bytes")
+}
+
+@ worker (arg s64) v {
+  * i 0 200 {
+    pnl(arg)
+  }
+}
+
+@ threads () v {
+  to_file(1)
+  $~ t [4]*%Thread
+  * round 0 20 {
+    * i 0 4 {
+      t[i] = spawn(@worker, i)
+    }
+    * i 0 4 {
+      join(t[i])
+    }
+    want(EFBIG)
+    want(0)
+  }
+  told("threads")
+}
+
+; a child of fork() starts with no error kept, one of \57 with that of its parent
+@ children () v {
+  to_file(1)
+  ps("text")
+  $~ code s64 = 0
+  * bare 0 2 {
+    $~ k s64 = 0
+    ? bare == 1 {
+      k = \57()
+    } : {
+      k = fork()
+    }
+    ? k == 0 {
+      $ first s64 = print_failed()
+      ps("text")
+      ex(1 + s64((first != (bare * EFBIG)) || (print_failed() != EFBIG)))
+    }
+    bad += os_end(k) - 1
+  }
+  want(EFBIG)
+  told("fork")
+}
+
+; ---- how the program ends -----------------------------------------------------------------------
+
+@ fail () v {
+  to_file(1)
+  println("text")
+}
+
+@ thread_prints (x s64) v {
+  println("text")
+}
+
+$$ ENDS s64 = 28
+$ names [ENDS]%Str = ["goes on after a failed print", "nothing printed", "printed well", "no room, by return", "no room, by ex(0)", "no room, by exit(256)", "no room, by a pointer to exit", "no room, own code by return", "no room, own code by ex", "asked, by return", "asked, then failed again", "only the first print failed", "closed output", "reader gone, signal ignored", "reader gone", "stderr without room, nothing else wrong", "both without room", "\\print", "\\eprint only", "failed in a thread", "asked, by ex(0)", "only the last print failed", "fork, the child", "fork, the parent", "bare \\57, the child", "reader gone, pn", "reader gone, \\print", "reader gone, \\eprint"]
+
+; ends as its child ended, or for the parent with 0
+@ as_child (k s64, parent b) s64 {
+  $ e s64 = os_end(k)
+  ? parent {
+    ^ 0
+  }
+  print_failed()
+  ^ e
+}
+
+@ one_end (i s64) s64 {
+  ? i == 20 {
+    fail()
+    print_failed()
+    ex(0)
+  }
+  ? i == 21 {
+    to_nothing()
+    println("text")
+    fail()
+  }
+  ? (i >= 22) && (i <= 24) {
+    fail()
+    $~ k s64 = 0
+    ? i == 24 {
+      k = \57()
+    } : {
+      k = fork()
+    }
+    ? k == 0 {
+      ^ 0
+    }
+    ^ as_child(k, i == 23)
+  }
+  ? i >= 25 {
+    to_gone()
+    ? i == 25 {
+      pn(12345)
+    } : ? i == 26 {
+      \print("text {}\n", 1)
+    } : {
+      dup2(1, 2)
+      \eprint("text {}\n", 1)
+    }
+  }
+  ? i == 0 {
+    * j 0 100 {
+      fail()
+    }
+    ^ 7
+  }
+  ? i == 2 {
+    to_nothing()
+    println("text")
+  }
+  ? (i >= 3) && (i <= 11) {
+    fail()
+  }
+  ? i == 4 {
+    ex(0)
+  }
+  ? i == 5 {
+    exit(256)
+  }
+  ? i == 6 {
+    $~ end @(s64) v = @exit
+    end(0)
+  }
+  ? i == 7 {
+    ^ 3
+  }
+  ? i == 8 {
+    ex(4)
+  }
+  ? (i == 9) || (i == 10) {
+    print_failed()
+  }
+  ? i == 10 {
+    nl()
+  }
+  ? i == 11 {
+    to_nothing()
+    println("text")
+  }
+  ? i == 12 {
+    fc(1)
+    println("text")
+  }
+  ? i == 13 {
+    os_plain(13, 1)
+  }
+  ? (i == 13) || (i == 14) {
+    to_gone()
+    println("text")
+    println("text")
+  }
+  ? (i == 15) || (i == 16) {
+    to_file(2)
+    pe("text")
+  }
+  ? i == 16 {
+    fail()
+  }
+  ? i == 17 {
+    to_file(1)
+    \print("{}\n", 5)
+  }
+  ? i == 18 {
+    $ keep s64 = \32(2)
+    to_file(2)
+    \eprint("{}\n", 5)
+    dup2(keep, 2)
+  }
+  ? i == 19 {
+    to_file(1)
+    join(spawn(@thread_prints, 0))
+  }
+  ^ 0
+}
+
+@! () s64 {
+  os_dog(110)      ; below the 120 s of the runner, and enough for a busy computer
+  screen = \32(1)
+  $ dir %Str = folder()
+  file = no_name(dir)
+  room(0)
+  every_function()
+  which_counts()
+  reader_gone()
+  slow_reader()
+  time_limit()
+  room(10)
+  ten_bytes(dir)
+  room(0)
+  num(rmtree(dir))
+  threads()
+  children()
+  * i 0 ENDS {
+    $~ ends [2]s32
+    os_pipe(&ends[0], 0)
+    $ k s64 = fork()
+    ? k == 0 {
+      os_shut(s64(ends[0]))
+      dup2(s64(ends[1]), 2)
+      os_shut(s64(ends[1]))
+      os_plain(13, 0)
+      ^ one_end(i)
+    }
+    os_shut(s64(ends[1]))
+    ; the lines on its stderr; text without a newline at its end counts as 100
+    $~ said [1000]u8
+    $ n s64 = max(0, rd(s64(ends[0]), &said[0], 1000))
+    os_shut(s64(ends[0]))
+    $ e s64 = os_end(k)
+    $~ lines s64 = 0
+    * j 0 n {
+      lines += s64(said[j] == `\n)
+    }
+    ? (n > 0) && (said[n - 1] != `\n) {
+      lines += 100
+    }
+    ps(names[i])
+    ps(": ")
+    ? e >= 1000 {
+      ps("signal ")
+    }
+    pn(e % 1000)
+    \print(", {} lines\n", lines)
+  }
+  ^ 0
+}

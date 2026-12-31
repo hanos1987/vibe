@@ -1,0 +1,23 @@
+; fork.vibe: fork() for macOS. Part of sys.vibe, which includes it; the one for Linux is ../fork.vibe.
+
+; the child starts with no error of printing; the parent keeps its own (print_err). A bare \57 copies it.
+; It has only the thread that forked. A Mac copies the memory piece by piece while the other threads go on, so
+; the lists of free blocks could come out torn although their lock reads 0. So the layer takes the heap's lock for
+; that time, when it can within a few ms. When it can't, because another thread keeps it or a signal handler forks
+; in the middle of new or del, the child finds the lock held and starts with empty lists: it asks for new memory
+; in place of what was free.
+; A child that a signal handler makes has to end or to start another program in that handler: on a Mac it can't
+; go back from it (__m_on_signal in os_proc.vibe).
+@ fork () s64 {
+  $ r = __m_fork(&hlock)
+  ? r == 0 {
+    print_err = 0
+    ? \load(&hlock) != 0 {
+      * i 0 HCLASSES {
+        hfree[i] = *u8(0)
+      }
+      \store(&hlock, 0)
+    }
+  }
+  ^ r
+}

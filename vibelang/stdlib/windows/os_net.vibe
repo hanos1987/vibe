@@ -9,6 +9,11 @@
 ;   program, with or without MSG_NOSIGNAL.
 ; - MSG_DONTWAIT is refused: make the socket non-blocking instead.
 ; - dup does not take a socket.
+; - socketpair (\53) gives two ends of a connection within this computer.
+;
+; A socket that waits has two time limits of its own, SO_RCVTIMEO and SO_SNDTIMEO. Windows has them
+; too, but does not say how much of a text went out before the time was over. So a socket with such
+; a limit is one that doesn't wait as far as Windows knows, and the waiting is done here (soft).
 
 @< "ws2_32" WSAStartup (u32, *s64) s32
 @< "ws2_32" WSAGetLastError () s32
@@ -35,6 +40,7 @@
 $$ WIN_POLLS s64 = 1024
 
 %WinSet { n u32, pad u32, s [WIN_POLLS]s64 }
+%WinOne { n u32, pad u32, s s64 }       ; a set with room for one
 %WinPoll { fd s32, want s16, got s16 }
 
 ; ---- errors and start ---------------------------------------------------------------------
@@ -44,6 +50,9 @@ $$ WIN_POLLS s64 = 1024
 @ __w_net_errno (e s64) s64 {
   ? e == 0 {
     ^ 0
+  }
+  ? e < 10000 {
+    ^ __w_errno(e)      ; one of Windows itself, such as 8 and 1455: no memory
   }
   ? e == 10035 {
     ^ -11       ; would have to wait
@@ -146,6 +155,7 @@ $~ __w_net_on s64 = 0
       __w_net.get = @__w_net_read
       __w_net.put = @__w_net_write
       __w_net.close = @__w_net_close
+      __w_net.mode = @__w_net_mode
       \store(&__w_net_on, 1)
     }
   }
@@ -170,13 +180,61 @@ $~ __w_net_on s64 = 0
   ^ -88
 }
 
-; make calls on the socket h wait, or not wait when flags has SOCK_NONBLOCK
-@ __w_net_wait (h s64, flags s64) v {
-  $~ on u32 = 0
-  ? (flags & 2048) != 0 {
-    on = 1
+; make calls on the socket h wait, or not wait when now is set; 0 or the error
+@ __w_net_wait (h s64, now b) s64 {
+  $~ on u32 = u32(now)
+  ^ __w_net_end(s64(ioctlsocket(h, 0x8004667E, &on)))
+}
+
+; the socket fd is to wait, or not to wait when now is set, with its own limits as they are
+@ __w_net_mode (fd s64, now b) s64 {
+  $ f *%WinFd = &__w_fds[fd]
+  f.soft = !now && ((f.most_in > 0) || (f.most_out > 0))
+  f.nowait = now
+  ^ __w_net_wait(f.h, now || f.soft)
+}
+
+; a place for the new socket h among the open files; it waits, unless flags has SOCK_NONBLOCK
+@ __w_net_new (h s64, flags s64) s64 {
+  $ now b = (flags & 2048) != 0
+  __w_net_wait(h, now)
+  $ fd s64 = __w_fd_new(WF_SOCKET, h)
+  ? fd >= 0 {
+    __w_fds[fd].way = 2
+    __w_fds[fd].nowait = now
   }
-  ioctlsocket(h, 0x8004667E, &on)
+  ^ fd
+}
+
+; a call on the socket fd would have to wait. 0 when it can be made again: the socket has something
+; to take (want 1) or room (want 4). -11 when the socket is set not to wait, or when its own limit is
+; over; until' is the end of that, and 0 before the first wait
+@ __w_net_hold (fd s64, want s64, until *s64) s64 {
+  $ f *%WinFd = &__w_fds[fd]
+  ? f.nowait {
+    ^ -11
+  }
+  $~ most s64 = f.most_in
+  ? want == 4 {
+    most = f.most_out
+  }
+  $~ left s64 = -1
+  ? most > 0 {
+    ? until' == 0 {
+      until' = __w_now() + (most * 1000000)
+    }
+    left = ((until' - __w_now()) + 999999) / 1000000
+    ? left <= 0 {
+      ^ -11
+    }
+  }
+  $~ list %WinPoll = %WinPoll{ fd: s32(fd), want: s16(want), got: s16(0) }
+  $~ sets [3]%WinOne
+  $ r s64 = __w_poll_socks(&list, 1, *%WinSet(&sets[0]), #%WinOne, left)
+  ? r == 0 {
+    ^ -11
+  }
+  ^ __w_min(r, 0)
 }
 
 ; ---- read, write, close: called from os_layer.vibe ----------------------------------------
@@ -209,8 +267,7 @@ $~ __w_net_on s64 = 0
   ? h == -1 {
     ^ __w_net_err()
   }
-  __w_net_wait(h, kind)
-  ^ __w_fd_new(WF_SOCKET, h)
+  ^ __w_net_new(h, kind)
 }
 
 ; connect
@@ -227,9 +284,19 @@ $~ __w_net_on s64 = 0
     $~ n u32 = 0
     WSAIoctl(h, 0x98000011, &once, 4, 0, 0, &n, 0, 0)
   }
-  $ e s64 = __w_net_end(s64(__ws_connect(h, addr, s32(len))))
+  $~ e s64 = __w_net_end(s64(__ws_connect(h, addr, s32(len))))
   ? e == -11 {
-    ^ -115              ; on its way
+    $~ until s64 = 0
+    e = __w_net_hold(fd, 4, &until)
+    ? e == -11 {
+      ^ -115            ; on its way
+    }
+    ? e == 0 {
+      $~ how s32 = 0
+      $~ n s32 = 4
+      __ws_getopt(h, 0xFFFF, 0x1007, &how, &n)
+      e = __w_net_errno(s64(how))
+    }
   }
   ^ e
 }
@@ -240,13 +307,34 @@ $~ __w_net_on s64 = 0
   ? h == -1 {
     ^ __w_no_sock(fd)
   }
-  $ c s64 = __ws_accept(h, addr, len)
-  ? c == -1 {
-    ^ __w_net_err()
+  ; its number comes first: when there is none, the connection goes on waiting to be accepted
+  $ fresh s64 = __w_fd_new(WF_SOCKET, -1)
+  ? fresh < 0 {
+    ^ fresh
   }
-  ; a new connection starts out with the mode of the listening socket; on Linux it does not
-  __w_net_wait(c, flags)
-  ^ __w_fd_new(WF_SOCKET, c)
+  $~ until s64 = 0
+  * 1 {
+    $ c s64 = __ws_accept(h, addr, len)
+    ? c != -1 {
+      ; a new connection starts out with the mode of the listening socket; on Linux it does not
+      __w_net_wait(c, (flags & 2048) != 0)
+      __w_fds[fresh].way = 2
+      __w_fds[fresh].nowait = (flags & 2048) != 0
+      __w_fds[fresh].h = c
+      ^ fresh
+    }
+    $~ e s64 = __w_net_err()
+    ? e == -11 {
+      e = __w_net_hold(fd, 1, &until)
+    } : ? e == -104 {
+      e = 0             ; somebody came and went before they were let in: the next one
+    }
+    ? e != 0 {
+      __w_fds[fresh].kind = WF_FREE
+      ^ e
+    }
+  }
+  ^ 0
 }
 
 @ __sys43 (fd s64, addr s64, len s64, a3 s64, a4 s64, a5 s64) s64 {
@@ -274,7 +362,30 @@ $~ __w_net_on s64 = 0
   ? how < 0 {
     ^ -95
   }
-  ^ __w_net_end(s64(__ws_sendto(h, p, s32(__w_min(n, WIN_MOST)), s32(how), addr, s32(len))))
+  $~ done s64 = 0
+  $~ until s64 = 0
+  * 1 {
+    $ part s64 = __w_min(n - done, WIN_MOST)
+    $~ r s64 = __w_net_end(s64(__ws_sendto(h, p + done, s32(part), s32(how), addr, s32(len))))
+    ? r >= 0 {
+      done += r
+      ; a socket that waits sends all of it, as Windows does by itself for one without a limit
+      ? !__w_fds[fd].soft || (done >= n) || (r == 0) {
+        ^ done
+      }
+      *>
+    }
+    ? r == -11 {
+      r = __w_net_hold(fd, 4, &until)
+    }
+    ? r != 0 {
+      ? done > 0 {
+        ^ done
+      }
+      ^ r
+    }
+  }
+  ^ 0
 }
 
 ; recvfrom, and recv when addr is 0
@@ -283,11 +394,117 @@ $~ __w_net_on s64 = 0
   ? h == -1 {
     ^ __w_no_sock(fd)
   }
-  $ how s64 = __w_net_flags(flags)
+  $~ how s64 = __w_net_flags(flags)
   ? how < 0 {
     ^ -95
   }
-  ^ __w_net_end(s64(__ws_recvfrom(h, p, s32(__w_min(n, WIN_MOST)), s32(how), addr, len)))
+  ; "wait for all of it" (8) is only for sockets that wait
+  $ all b = __w_fds[fd].soft && ((how & 8) != 0)
+  ? __w_fds[fd].soft || __w_fds[fd].nowait {
+    how = how & ~8
+  }
+  $~ done s64 = 0
+  $~ until s64 = 0
+  * 1 {
+    $ part s64 = __w_min(n - done, WIN_MOST)
+    $~ r s64 = __w_net_end(s64(__ws_recvfrom(h, p + done, s32(part), s32(how), addr, len)))
+    ? r >= 0 {
+      done += r
+      ? !all || (done >= n) || (r == 0) {
+        ^ done
+      }
+      *>
+    }
+    ? r == -11 {
+      r = __w_net_hold(fd, 1, &until)
+    }
+    ? r != 0 {
+      ? done > 0 {
+        ^ done
+      }
+      ^ r
+    }
+  }
+  ^ 0
+}
+
+; socketpair: the two ends of a connection from this program to itself, for streams of the
+; family AF_UNIX (1). Windows has no such call, so it is made the usual way, over 127.0.0.1
+@ __sys53 (family s64, kind s64, proto s64, fds s64, a4 s64, a5 s64) s64 {
+  ? family != 1 {
+    ^ -97
+  }
+  ? (kind & 15) != 1 {
+    ^ -94
+  }
+  $~ e s64 = __w_net_start()
+  ? e < 0 {
+    ^ e
+  }
+  $~ h [3]s64 = [-1, -1, -1]       ; the socket that listens, and the two ends
+  e = __w_net_pair(&h[0])
+  ? h[0] != -1 {
+    closesocket(h[0])
+  }
+  ? e < 0 {
+    * i 1 3 {
+      ? h[i] != -1 {
+        closesocket(h[i])
+      }
+    }
+    ^ e
+  }
+  $ a s64 = __w_net_new(h[1], kind)
+  ? a < 0 {
+    closesocket(h[2])
+    ^ a
+  }
+  $ b s64 = __w_net_new(h[2], kind)
+  ? b < 0 {
+    __sys3(a, 0, 0, 0, 0, 0)
+    ^ b
+  }
+  $ out *s32 = *s32(fds)
+  out[0] = s32(a)
+  out[1] = s32(b)
+  ^ 0
+}
+
+@ __w_net_pair (h *s64) s64 {
+  * i 0 2 {
+    h[i] = WSASocketW(2, 1, 0, 0, 0, 0x81)
+    ? h[i] == -1 {
+      ^ __w_net_err()
+    }
+  }
+  ; an address is the family (2), the port, 127.0.0.1 and 8 bytes that are not used
+  $~ at [2]u64 = [0x0100007F00000002, 0]
+  $~ me [2]u64
+  $~ who [2]u64
+  $~ n s32 = 16
+  $~ one s32 = 1
+  __ws_setopt(h[0], 0xFFFF, -5, s64(&one), 4)       ; nobody else may listen on the same port
+  ? (__ws_bind(h[0], s64(&at[0]), 16) != 0) || (__ws_listen(h[0], 8) != 0) || (__ws_name(h[0], s64(&at[0]), s64(&n)) != 0) {
+    ^ __w_net_err()
+  }
+  ? (__ws_connect(h[1], s64(&at[0]), 16) != 0) || (__ws_name(h[1], s64(&me[0]), s64(&n)) != 0) {
+    ^ __w_net_err()
+  }
+  * 1 {
+    n = 16
+    h[2] = __ws_accept(h[0], s64(&who[0]), s64(&n))
+    ? h[2] == -1 {
+      ^ __w_net_err()
+    }
+    ? who[0] == me[0] {
+      *<
+    }
+    closesocket(h[2])              ; somebody else came first
+  }
+  * i 1 3 {
+    __ws_setopt(h[i], 6, 1, s64(&one), 4)           ; send small texts at once
+  }
+  ^ 0
 }
 
 ; shutdown: 0 stops reading, 1 writing, 2 both
@@ -371,6 +588,33 @@ $~ __w_net_on s64 = 0
     ; allows anyway. The Windows option of that name lets two programs share a port: not that.
     ^ 0
   }
+  ? (level == 1) && ((name == 20) || (name == 21)) {
+    ; SO_RCVTIMEO and SO_SNDTIMEO: seconds and microseconds, 0 for no limit
+    ? len < 16 {
+      ^ -22
+    }
+    $ t *s64 = *s64(p)
+    ? (t[1] < 0) || (t[1] > 999999) {
+      ^ -33
+    }
+    $ f *%WinFd = &__w_fds[fd]
+    $ ms s64 = (__w_min(t[0], 1000000000) * 1000) + ((t[1] + 999) / 1000)
+    ? name == 20 {
+      f.most_in = ms
+    } : {
+      f.most_out = ms
+    }
+    ^ __w_net_mode(fd, f.nowait)
+  }
+  ? (level == 1) && (name == 13) {
+    ; SO_LINGER: on or off and the seconds, two numbers of 4 bytes on Linux and of 2 bytes here
+    ? len < 8 {
+      ^ -22
+    }
+    $ given *s32 = *s32(p)
+    $~ both u32 = u32(given[0] != 0) | (u32(__w_min(s64(given[1]), 0xFFFF)) << 16)
+    ^ __w_net_end(s64(__ws_setopt(h, 0xFFFF, 0x80, s64(&both), 4)))
+  }
   $ opt s64 = __w_net_opt(name)
   ? (level != 1) || (opt < 0) {
     ^ -92
@@ -388,9 +632,36 @@ $~ __w_net_on s64 = 0
   ? size' < 4 {
     ^ -22
   }
+  ? (level == 1) && ((name == 20) || (name == 21)) {
+    ? size' < 16 {
+      ^ -22
+    }
+    $~ ms s64 = __w_fds[fd].most_in
+    ? name == 21 {
+      ms = __w_fds[fd].most_out
+    }
+    $ t *s64 = *s64(p)
+    t[0] = ms / 1000
+    t[1] = (ms % 1000) * 1000
+    size' = 16
+    ^ 0
+  }
   $~ v s32 = 0
   $~ n s32 = 4
   $~ r s32 = -1
+  $ out *s32 = *s32(p)
+  ? (level == 1) && (name == 13) {
+    ? size' < 8 {
+      ^ -22
+    }
+    ? __ws_getopt(h, 0xFFFF, 0x80, &v, &n) < 0 {
+      ^ __w_net_err()
+    }
+    out[0] = v & 0xFFFF
+    out[1] = (v >> 16) & 0xFFFF
+    size' = 8
+    ^ 0
+  }
   ? (level == 6) && (name == 1) {
     r = __ws_getopt(h, 6, 1, &v, &n)
   } : {
@@ -403,7 +674,6 @@ $~ __w_net_on s64 = 0
   ? r < 0 {
     ^ __w_net_err()
   }
-  $ out *s32 = *s32(p)
   out' = v
   ? (level == 1) && (name == 4) {
     out' = s32(-__w_net_errno(s64(v)))
@@ -465,21 +735,23 @@ $~ __w_net_on s64 = 0
 }
 
 ; look at the sockets among the n entries of list, for up to ms milliseconds (-1: no limit).
-; sets has room for three sets. How many are ready, or the error.
-@ __w_poll_socks (list *%WinPoll, n s64, sets *%WinSet, ms s64) s64 {
-  sets[0].n = 0
-  sets[1].n = 0
-  sets[2].n = 0
+; room is for three sets of size bytes each. How many are ready, or the error.
+@ __w_poll_socks (list *%WinPoll, n s64, room *%WinSet, size s64, ms s64) s64 {
+  $~ sets [3]*%WinSet
+  * i 0 3 {
+    sets[i] = *%WinSet(*u8(room) + (i * size))
+    sets[i].n = 0
+  }
   * i 0 n {
     $ h s64 = __w_sock(s64(list[i].fd))
     ? h != -1 {
       ? (list[i].want & 1) != 0 {
-        __w_set_add(&sets[0], h)
+        __w_set_add(sets[0], h)
       }
       ? (list[i].want & 4) != 0 {
-        __w_set_add(&sets[1], h)
+        __w_set_add(sets[1], h)
       }
-      __w_set_add(&sets[2], h)
+      __w_set_add(sets[2], h)
     }
   }
   $~ t [2]s32
@@ -489,7 +761,7 @@ $~ __w_net_on s64 = 0
   ? ms < 0 {
     limit = *s32(0)
   }
-  $ r s64 = s64(__ws_select(0, &sets[0], &sets[1], &sets[2], limit))
+  $ r s64 = s64(__ws_select(0, sets[0], sets[1], sets[2], limit))
   ? r < 0 {
     ^ __w_net_err()
   }
@@ -501,15 +773,15 @@ $~ __w_net_on s64 = 0
     $ h s64 = __w_sock(s64(list[i].fd))
     ? h != -1 {
       $~ got s64 = 0
-      ? __w_set_has(&sets[0], h) {
+      ? __w_set_has(sets[0], h) {
         got = 1
       }
-      ? __w_set_has(&sets[1], h) {
+      ? __w_set_has(sets[1], h) {
         got = got | 4
       }
       ; a connect that failed shows only in the third set. Linux says that it is ready and has
       ; an error.
-      ? __w_set_has(&sets[2], h) {
+      ? __w_set_has(sets[2], h) {
         got = got | 8 | 5
       }
       got = got & (s64(list[i].want) | 8)
@@ -547,6 +819,9 @@ $~ __w_net_on s64 = 0
   $~ sets *%WinSet = *%WinSet(0)
   ? socks > 0 {
     sets = *%WinSet(__w_new(3 * #%WinSet))
+    ? sets == *%WinSet(0) {
+      ^ -12
+    }
   }
   $~ step s64 = 0
   $~ ready s64 = 0
@@ -585,7 +860,7 @@ $~ __w_net_on s64 = 0
       wait = 0
     }
     ? socks > 0 {
-      $ r s64 = __w_poll_socks(list, n, sets, wait)
+      $ r s64 = __w_poll_socks(list, n, sets, #%WinSet, wait)
       ? r < 0 {
         ready = r
         *<
